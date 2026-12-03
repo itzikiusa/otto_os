@@ -92,7 +92,7 @@ jobs:
   # released unless CI on main succeeded.
   build-ottod:
     name: Build ottod (arm64, release)
-    runs-on: macos-15 # Apple Silicon
+    runs-on: macos-latest # Apple Silicon
     timeout-minutes: 60
     permissions:
       contents: read
@@ -163,7 +163,7 @@ jobs:
   # placeholder, and hands the app skeleton to `build` to drop in the real ottod.
   build-app:
     name: Build desktop shell (Tauri, arm64)
-    runs-on: macos-15 # Apple Silicon
+    runs-on: macos-latest # Apple Silicon
     timeout-minutes: 60
     permissions:
       contents: read
@@ -284,7 +284,7 @@ jobs:
   sign:
     name: Sign and package
     needs: [ci-gate, build]
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 120 # two notary submissions; Apple took 33 and 31 min on 2026-11-26
     environment: release
     permissions:

@@ -19,7 +19,11 @@
   let pairState = $state<PairState | null>(loadPairState());
   let phase = $state<Phase>('claiming');
   let errorText = $state('');
+  let reconnecting = $state(false);
   let stopped = false;
+  let pollInFlight = false;
+  let deadlinePolled = false;
+  let pollFailures = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const left = $derived(secondsLeft(pairState?.expiresAt, now()));
@@ -27,6 +31,21 @@
   function persist(next: PairState | null): void {
     pairState = next;
     savePairState(next);
+  }
+
+  function clearPollTimer(): void {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function schedulePoll(): void {
+    clearPollTimer();
+    if (stopped || phase !== 'waiting') return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const delay = pollFailures > 0 ? Math.min(10_000, 1500 * 2 ** Math.min(pollFailures, 3)) : 1500;
+    timer = setTimeout(() => void poll(), delay);
   }
 
   async function claim(): Promise<void> {
@@ -41,6 +60,7 @@
       return;
     }
     phase = 'claiming';
+    errorText = '';
     try {
       const r = await phoneApi.claim(s.code);
       // The code is spent: keep only the poll handle.
@@ -52,28 +72,42 @@
         confirmCode: r.confirm_code,
         expiresAt: r.expires_at,
       });
+      pollFailures = 0;
+      deadlinePolled = false;
+      reconnecting = false;
       phase = 'waiting';
       void poll();
     } catch (e) {
-      persist(null);
-      if (e instanceof ApiError && e.status === 403) phase = 'not-tailnet';
-      else if (e instanceof ApiError && (e.status === 404 || e.status === 410 || e.status === 409)) phase = 'invalid';
-      else if (e instanceof ApiError && e.status === 429) phase = 'throttled';
-      else {
+      // Codex UX #129: only clear the one-time code on permanent rejection
+      // (invalid / already used / expired). Preserve it on transient errors,
+      // 429 throttle, or not-tailnet so Try again can re-claim without a new QR scan.
+      if (e instanceof ApiError && (e.status === 404 || e.status === 410 || e.status === 409)) {
+        persist(null);
+        phase = 'invalid';
+      } else if (e instanceof ApiError && e.status === 403) {
+        phase = 'not-tailnet';
+      } else if (e instanceof ApiError && e.status === 429) {
+        phase = 'throttled';
+      } else {
         phase = 'error';
         errorText = loadErrorText(e);
       }
     }
   }
 
-  async function poll(): Promise<void> {
-    if (stopped) return;
+  async function poll(opts: { force?: boolean } = {}): Promise<void> {
+    if (stopped || pollInFlight) return;
+    if (typeof document !== 'undefined' && document.hidden && !opts.force) return;
     const s = pairState;
     if (!s?.pairingId || !s.pollSecret) return;
+    pollInFlight = true;
     try {
       const r = await phoneApi.poll(s.pairingId, s.pollSecret);
       if (stopped) return;
+      pollFailures = 0;
+      reconnecting = false;
       if (r.status === 'approved' && r.token) {
+        clearPollTimer();
         phase = 'approved';
         const dest = validNext(r.next ?? s.next) ?? '';
         persist(null);
@@ -83,20 +117,52 @@
         return;
       }
       if (r.status === 'denied' || r.status === 'expired') {
+        clearPollTimer();
         persist(null);
         phase = r.status;
         return;
       }
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 404 || e.status === 410 || e.status === 403)) {
+      if (stopped) return;
+      // Clear pollSecret ONLY on an authoritative missing/gone response.
+      // Transient network errors (even past the original displayed deadline,
+      // when Mac approval may have extended the server's collection window)
+      // and temporary non-tailnet switches keep pollSecret intact so retrying
+      // or reconnecting can still collect the approved device token.
+      if (e instanceof ApiError && (e.status === 404 || e.status === 410)) {
+        clearPollTimer();
         persist(null);
+        reconnecting = false;
         phase = 'expired';
         return;
       }
-      /* transient network blip: keep polling */
+      if (e instanceof ApiError && e.status === 403) {
+        clearPollTimer();
+        reconnecting = false;
+        phase = 'not-tailnet';
+        return;
+      }
+      // Transient network blip: back off and surface reconnect status.
+      pollFailures++;
+      reconnecting = true;
+    } finally {
+      pollInFlight = false;
     }
-    timer = setTimeout(() => void poll(), 1500);
+    schedulePoll();
   }
+
+  // When the displayed countdown reaches 0, ask the server immediately rather
+  // than expiring locally — Mac approval just before the deadline extends the
+  // server's collection window, so only an authoritative server reply expires it.
+  $effect(() => {
+    if (phase === 'waiting' && pairState?.expiresAt && left <= 0 && !deadlinePolled) {
+      deadlinePolled = true;
+      if (!pollInFlight) {
+        clearPollTimer();
+        void poll({ force: true });
+      }
+    }
+  });
 
   // One announcement per phase edge (the page's lines are inserted text).
   const SPOKEN: Record<Phase, string> = {
@@ -111,12 +177,27 @@
     error: 'Couldn’t reach your Mac.',
   };
   $effect(() => announce(SPOKEN[phase], { assertive: phase !== 'claiming' && phase !== 'waiting' && phase !== 'approved' }));
+  $effect(() => {
+    if (phase === 'waiting' && reconnecting) {
+      announce('Connection interrupted. Reconnecting to your Mac…');
+    }
+  });
 
   onMount(() => {
+    const onVis = (): void => {
+      if (stopped || phase !== 'waiting') return;
+      if (document.hidden) {
+        clearPollTimer();
+      } else {
+        void poll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
     void claim();
     return () => {
       stopped = true;
-      if (timer) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVis);
+      clearPollTimer();
     };
   });
 </script>
@@ -132,8 +213,16 @@
       <p class="pair-dim">Approve this phone on your Mac. Check both screens show the same code:</p>
       <div class="pair-code" aria-label="Confirmation code {pairState?.confirmCode ?? ''}">{pairState?.confirmCode ?? '——'}</div>
       <p class="pair-dim">
-        <span class="spinner" aria-hidden="true"></span> Waiting for approval{left > 0 ? ` · ${left}s` : ''}
+        <span class="spinner" aria-hidden="true"></span>
+        {#if reconnecting}
+          Reconnecting to your Mac…{left > 0 ? ` · ${left}s left` : ''}
+        {:else}
+          Waiting for approval{left > 0 ? ` · ${left}s` : ''}
+        {/if}
       </p>
+      {#if reconnecting}
+        <button class="btn small" onclick={() => { clearPollTimer(); void poll(); }}>Reconnect now</button>
+      {/if}
       <p class="pair-hint">Didn’t start this? Don’t approve it on the Mac — the code expires on its own.</p>
     {:else if phase === 'approved'}
       <p class="pair-dim">Approved — signing you in…</p>
@@ -144,11 +233,23 @@
       <p class="pair-err">This pairing expired.</p>
       <p class="pair-dim">Codes last two minutes. Create a new one on the Mac and scan it again.</p>
     {:else if phase === 'not-tailnet'}
-      <p class="pair-err">This phone isn’t on your tailnet.</p>
-      <p class="pair-dim">Open the Tailscale app, sign in to the same tailnet as your Mac, connect, then scan the code again.</p>
+      <EmptyState
+        tone="error"
+        icon="warning"
+        title="This phone isn’t on your tailnet"
+        body="Open the Tailscale app, sign in to the same tailnet as your Mac, connect, then try again or scan a fresh code."
+        actionLabel={pairState?.code || pairState?.pollSecret ? 'Try again' : undefined}
+        onaction={pairState?.code || pairState?.pollSecret ? () => void claim() : undefined}
+      />
     {:else if phase === 'throttled'}
-      <p class="pair-err">Too many attempts.</p>
-      <p class="pair-dim">Wait a minute, then scan a fresh code from the Mac.</p>
+      <EmptyState
+        tone="error"
+        icon="warning"
+        title="Too many attempts"
+        body="Wait a minute, then try again or scan a fresh code from the Mac."
+        actionLabel={pairState?.code || pairState?.pollSecret ? 'Try again' : undefined}
+        onaction={pairState?.code || pairState?.pollSecret ? () => void claim() : undefined}
+      />
     {:else if phase === 'invalid'}
       <p class="pair-err">This pairing code is invalid or was already used.</p>
       <p class="pair-dim">Each code works once. Create a new one on the Mac and scan it again.</p>

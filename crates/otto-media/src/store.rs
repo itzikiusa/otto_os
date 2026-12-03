@@ -1,5 +1,7 @@
 //! SQLite persistence for 3D generation providers, 3D jobs, TTS providers, and TTS clips.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use otto_core::{Error, Id, Result};
 use otto_state::DbPool;
@@ -16,6 +18,7 @@ use crate::types::{
 #[derive(Clone)]
 pub struct MediaStore {
     pool: DbPool,
+    builtins_seeded: Arc<tokio::sync::OnceCell<()>>,
 }
 
 fn dberr(op: &'static str) -> impl Fn(sqlx::Error) -> Error {
@@ -40,7 +43,10 @@ fn opt_ts(s: Option<String>) -> Result<Option<DateTime<Utc>>> {
 
 impl MediaStore {
     pub fn new(pool: DbPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            builtins_seeded: Arc::new(tokio::sync::OnceCell::new()),
+        }
     }
 
     pub fn pool(&self) -> &DbPool {
@@ -50,8 +56,16 @@ impl MediaStore {
     /// Idempotently seed built-in 3D providers (`otto-forge`, `trellis-2`,
     /// `hunyuan3d-omni` — with `hunyuan3d-omni` NOT default and carrying its
     /// territory license warning) and built-in TTS provider (`macos-say`).
-    /// Never overwrites user edits.
+    /// Never overwrites user edits. Gated by a `OnceCell` so repeated reads do
+    /// not run 4 `INSERT OR IGNORE` write transactions on every request.
     pub async fn ensure_builtins(&self) -> Result<()> {
+        self.builtins_seeded
+            .get_or_try_init(|| self.seed_builtins_once())
+            .await?;
+        Ok(())
+    }
+
+    async fn seed_builtins_once(&self) -> Result<()> {
         let now = stamp(Utc::now());
 
         let forge_args = json!([

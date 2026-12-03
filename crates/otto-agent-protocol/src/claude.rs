@@ -78,19 +78,27 @@ fn session_allow_label(tool: &str, input: &Value, suggestions: &[Value]) -> Stri
 }
 
 /// `classifyClaudeNativeTool` (`ClaudeAdapterV2.ts:2815-2860`).
+/// Zero-allocation stack normalization (longest known native tool is 12 bytes).
 fn classify(tool: &str) -> (ToolType, RequestKind) {
-    let n: String = tool
-        .to_lowercase()
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '_' | '-'))
-        .collect();
-    match n.as_str() {
-        "bash" => (ToolType::Command, RequestKind::Command),
-        "edit" | "multiedit" | "notebookedit" | "write" => {
+    let mut buf = [0u8; 16];
+    let mut len = 0usize;
+    for b in tool.bytes() {
+        if matches!(b, b' ' | b'_' | b'-') {
+            continue;
+        }
+        if len == buf.len() {
+            return (ToolType::Dynamic, RequestKind::Command);
+        }
+        buf[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    match &buf[..len] {
+        b"bash" => (ToolType::Command, RequestKind::Command),
+        b"edit" | b"multiedit" | b"notebookedit" | b"write" => {
             (ToolType::FileChange, RequestKind::FileChange)
         }
-        "glob" | "grep" | "ls" | "read" => (ToolType::Dynamic, RequestKind::FileRead),
-        "webfetch" | "websearch" => (ToolType::WebSearch, RequestKind::Command),
+        b"glob" | b"grep" | b"ls" | b"read" => (ToolType::Dynamic, RequestKind::FileRead),
+        b"webfetch" | b"websearch" => (ToolType::WebSearch, RequestKind::Command),
         _ => (ToolType::Dynamic, RequestKind::Command),
     }
 }
@@ -974,6 +982,16 @@ impl ClaudeDriver {
         });
         self.turn_id = None;
         self.streamed.clear();
+        // Prune multi-hour driver bookkeeping once no background tasks/agents
+        // remain open, and cap the finished-task deduplication ring.
+        if self.tasks.is_empty() && self.agents.is_empty() {
+            self.bg_inputs.clear();
+            self.sub_tools.clear();
+        }
+        if self.finished.len() > 256 {
+            let excess = self.finished.len() - 256;
+            self.finished.drain(..excess);
+        }
     }
 
     /// The context the last message filled, against the window this Claude

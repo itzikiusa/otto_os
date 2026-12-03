@@ -1,8 +1,10 @@
 <script lang="ts">
   // Unified "Fires next" radar + one-click "Pause all automations…" kill switch
   // across workspace scheduled tasks and personal agent routines (E-15).
+  import { untrack } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import RelTime from '../../lib/components/RelTime.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { router } from '../../lib/router.svelte';
@@ -22,18 +24,36 @@
 
   let pausingAll = $state(false);
   let showAll = $state(false);
+  /** Per-workspace load state: prevents an infinite reload loop when a
+   *  workspace has 0 agents or when loading fails (Perf #149 / Codex UX #139). */
+  let agentState = $state<'uninitialized' | 'loading' | 'ready' | 'error'>('uninitialized');
+  let agentStateWs = $state<string | null>(null);
+
+  async function loadWsAgents(id: string): Promise<void> {
+    agentStateWs = id;
+    agentState = 'loading';
+    await personalAgents.loadAgents(id);
+    if (wsId !== id) return;
+    agentState = personalAgents.agentsError ? 'error' : 'ready';
+  }
 
   $effect(() => {
     const id = wsId;
-    if (!id) return;
-    if (personalAgents.agents.length === 0 && !personalAgents.loadingAgents) {
-      void personalAgents.loadAgents(id);
+    if (!id) {
+      agentStateWs = null;
+      agentState = 'uninitialized';
+      return;
     }
+    if (agentStateWs === id && agentState !== 'uninitialized') return;
+    untrack(() => {
+      void loadWsAgents(id);
+    });
   });
 
   const wsAgents = $derived(personalAgents.agents.filter((a) => a.workspace_id === wsId));
   const upcoming = $derived(buildFiresNext(tasks, wsAgents, personalAgents.schedulesByAgent, 6));
   const active = $derived(countActiveAutomations(tasks, wsAgents, personalAgents.schedulesByAgent));
+  const agentsLoadError = $derived(agentStateWs === wsId && agentState === 'error' ? personalAgents.agentsError : null);
 
   async function pauseAll(): Promise<void> {
     if (pausingAll || active.total === 0) return;
@@ -62,13 +82,13 @@
   }
 </script>
 
-{#if upcoming.length > 0 || active.total > 0}
+{#if upcoming.length > 0 || active.total > 0 || agentsLoadError}
   <section class="radar" aria-label="Fires next" data-testid="fires-next-radar">
     <div class="radar-head">
       <Icon name="clock" size={13} />
       <h3>Fires next</h3>
       <!-- The tasks are listed right below: say what fires first, fold the rest. -->
-      <span class="radar-count" dir="auto">{#if upcoming.length}{upcoming[0].title} · <RelTime iso={upcoming[0].nextAt} />{:else}No upcoming runs scheduled{/if}</span>
+      <span class="radar-count" dir="auto">{#if upcoming.length}{upcoming[0].title} · <RelTime iso={upcoming[0].nextAt} />{:else if agentsLoadError}Personal agent routines unavailable{:else}No upcoming runs scheduled{/if}</span>
       <span class="grow"></span>
       {#if active.total > 0}
         <button
@@ -83,6 +103,9 @@
         </button>
       {/if}
     </div>
+    {#if agentsLoadError}
+      <LoadState what="personal agent routines" variant="compact" error={agentsLoadError} empty={false} onretry={() => void loadWsAgents(wsId)} />
+    {/if}
     {#if upcoming.length > 1}
       <button type="button" class="radar-more" aria-expanded={showAll} onclick={() => (showAll = !showAll)}>{showAll ? 'Hide upcoming' : `All ${upcoming.length} upcoming`}</button>
     {/if}

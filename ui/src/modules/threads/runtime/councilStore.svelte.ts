@@ -21,7 +21,9 @@ import { threads } from '../threadsStore.svelte';
 import { answerOf } from './childThreads';
 import { COUNCIL_MAX_SEATS, COUNCIL_MIN_SEATS, councilChipLabel, councilMembers, councilOf, toggleSeat, type CouncilSeat } from './council';
 import { paneMessage } from './paneMessage.svelte';
-import { askSeatsText, councilErrorText, seatLabel as runningSeatLabel, sideBySideIds, type SeatNamer } from './paneStrip';
+import { askSeatsText, councilErrorText, sideBySideIds } from './paneStrip';
+import { paneSeatLabel, seatNamer } from './paneSeatLabel';
+export { paneSeatLabel, seatNamer };
 import { asThreadSession, isRuntimeProvider, runtimeThreads } from './runtimeThreads.svelte';
 import { runtimeViews } from './runtimeView.svelte';
 import { stopThreadWork } from './taskStops.svelte';
@@ -132,19 +134,6 @@ export const council = new CouncilStore();
 export function seatLabel(seat: CouncilSeat, meta: Parameters<typeof formatModelLabel>[2]): string {
   const model = seat.model ? formatModelLabel(seat.provider, seat.model, meta) : harnessLabel(seat.provider);
   return seat.effort ? `${model} · ${formatEffortShort(seat.effort)}` : model;
-}
-
-/** How a running seat's model and effort read (paneStrip.ts `seatLabel`). */
-export const seatNamer: SeatNamer = (provider, model, effort) => ({
-  model: model ? formatModelLabel(provider, model, auth.meta) : harnessLabel(provider),
-  effort: effort ? formatEffortShort(effort) : null,
-});
-
-/** "Seat 2 · Opus · High" for a council thread, null for any other. */
-export function paneSeatLabel(id: string): string | null {
-  const c = membersOf(id);
-  const s = runtimeThreads.get(id);
-  return c && s ? runningSeatLabel(s, c.seats, seatNamer) : null;
 }
 
 /** The agent chip while "Ask several" is on: "Opus, Sol, +1". */

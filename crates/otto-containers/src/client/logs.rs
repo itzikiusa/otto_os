@@ -1,19 +1,48 @@
 //! Docker multiplexed log framing decoder and plain TTY fallback.
 
+use std::borrow::Cow;
+
 use crate::types::ContainerLogLine;
 
 /// Decode either Docker's 8-byte multiplexed log framing (`stdout`/`stderr`) or
-/// plain TTY output into structured lines.
+/// plain TTY output into structured lines in a single pass with zero
+/// intermediate frame vectors.
 pub fn decode_docker_log_stream(raw: &[u8], timestamps: bool) -> Vec<ContainerLogLine> {
     if raw.is_empty() {
         return Vec::new();
     }
-    if let Some(frames) = try_demux_docker_frames(raw) {
-        let mut lines = Vec::new();
-        for (stream, payload) in frames {
+    if is_multiplexed_docker_stream(raw) {
+        let est_lines = raw
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            .saturating_add(1);
+        let mut lines = Vec::with_capacity(est_lines);
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let stream: Cow<'static, str> = match raw[pos] {
+                1 => Cow::Borrowed("stdout"),
+                2 => Cow::Borrowed("stderr"),
+                _ => Cow::Borrowed("stdin"),
+            };
+            let len = u32::from_be_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]])
+                as usize;
+            pos += 8;
+            let payload = match pos.checked_add(len) {
+                Some(end) if end <= raw.len() => {
+                    let slice = &raw[pos..end];
+                    pos = end;
+                    slice
+                }
+                _ => {
+                    let slice = &raw[pos..];
+                    pos = raw.len();
+                    slice
+                }
+            };
             let text = String::from_utf8_lossy(payload);
             for line in text.lines() {
-                lines.push(split_log_line(stream, line, timestamps));
+                lines.push(split_log_line(stream.as_ref(), line, timestamps));
             }
         }
         return lines;
@@ -24,36 +53,26 @@ pub fn decode_docker_log_stream(raw: &[u8], timestamps: bool) -> Vec<ContainerLo
         .collect()
 }
 
-fn try_demux_docker_frames(raw: &[u8]) -> Option<Vec<(&'static str, &[u8])>> {
+/// Zero-allocation header validation pass for Docker's 8-byte multiplexed stream.
+fn is_multiplexed_docker_stream(raw: &[u8]) -> bool {
     let mut pos = 0usize;
-    let mut frames = Vec::new();
     while pos < raw.len() {
         if raw.len() - pos < 8 {
-            return None;
+            return false;
         }
-        let stream_byte = raw[pos];
-        if raw[pos + 1] != 0 || raw[pos + 2] != 0 || raw[pos + 3] != 0 {
-            return None;
+        if raw[pos] > 2 || raw[pos + 1] != 0 || raw[pos + 2] != 0 || raw[pos + 3] != 0 {
+            return false;
         }
-        let stream = match stream_byte {
-            1 => "stdout",
-            2 => "stderr",
-            0 => "stdin",
-            _ => return None,
-        };
         let len =
             u32::from_be_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]) as usize;
         pos += 8;
-        let end = pos.checked_add(len)?;
-        if end > raw.len() {
-            // Allow final frame truncation cleanly if the response hit the log cap.
-            frames.push((stream, &raw[pos..]));
-            return Some(frames);
+        match pos.checked_add(len) {
+            Some(end) if end <= raw.len() => pos = end,
+            Some(_) => return true, // Truncated final frame at log cap.
+            None => return false,
         }
-        frames.push((stream, &raw[pos..end]));
-        pos = end;
     }
-    Some(frames)
+    true
 }
 
 fn split_log_line(stream: &str, raw_line: &str, timestamps: bool) -> ContainerLogLine {

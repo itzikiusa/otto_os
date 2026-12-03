@@ -134,22 +134,22 @@ pub(crate) async fn list(
 ) -> Result<Json<Vec<SftpTransfer>>, ApiErr> {
     let conn = ctx.connections().get(&id).await?;
     check_conn_role(&ctx, &user, &conn, WorkspaceRole::Editor).await?;
-    let mut visible = Vec::new();
-    for transfer in ctx.connections().transfers.list(&user.id, &id) {
+    let items = ctx.connections().transfers.list(&user.id, &id);
+    // Authorize each distinct direction present at most ONCE outside the loop
+    // (at most 2 checks total instead of N serial DB+policy round-trips).
+    let has_upload = items.iter().any(|t| t.direction == "upload");
+    let has_download = items.iter().any(|t| t.direction != "upload");
+    if has_upload {
         ctx.connections()
-            .authorize(
-                &id,
-                &user.id,
-                if transfer.direction == "upload" {
-                    "sftp_write"
-                } else {
-                    "sftp_read"
-                },
-            )
+            .authorize(&id, &user.id, "sftp_write")
             .await?;
-        visible.push(transfer);
     }
-    Ok(Json(visible))
+    if has_download {
+        ctx.connections()
+            .authorize(&id, &user.id, "sftp_read")
+            .await?;
+    }
+    Ok(Json(items))
 }
 pub(crate) async fn cancel(
     State(ctx): State<Arc<dyn ConnectionsCtx>>,
@@ -194,7 +194,7 @@ pub(crate) async fn start(
     let (connection, sftp) =
         open_sftp_with_connection(&ctx, &user, &id, WorkspaceRole::Editor, operation).await?;
     let mut local = expand_home(&req.local_path)?;
-    if !upload && local.is_dir() {
+    if !upload && tokio::fs::metadata(&local).await.is_ok_and(|m| m.is_dir()) {
         let name = std::path::Path::new(&req.remote_path)
             .file_name()
             .ok_or_else(|| Error::Invalid("remote_path must name a file".into()))?;
@@ -209,7 +209,7 @@ pub(crate) async fn start(
         }
         Some(metadata.len())
     } else {
-        if local.exists() {
+        if tokio::fs::try_exists(&local).await.unwrap_or(false) {
             return Err(Error::Conflict(
                 "download destination already exists; choose a new filename".into(),
             )

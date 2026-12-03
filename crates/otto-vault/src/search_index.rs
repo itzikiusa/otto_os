@@ -29,17 +29,18 @@
 //! once the file is in incremental mode. Within the vault index, the merge
 //! pass ([`Store::fts_merge`]) compacts segments and drops delete tombstones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use otto_core::{Error, Result};
 use sqlx::Connection;
 
-use crate::engine::VaultEngine;
+use crate::engine::{fuzzy_score, VaultEngine};
 use crate::scan::MAX_FTS_BYTES;
 use crate::store::{fts_put_conn, Store};
-use crate::types::{SearchHit, SearchIndexStatus};
+use crate::types::{SearchHit, SearchIndexStatus, SwitchHit};
 
 /// Notes per backfill transaction: one short write-lock hold each.
 pub(crate) const BACKFILL_BATCH: i64 = 100;
@@ -49,6 +50,27 @@ const MERGE_AFTER_ROWS: i64 = 500;
 /// the step cap of one pass, so a pass never holds the writer for long.
 const MERGE_PAGES: i64 = 256;
 const MERGE_MAX_STEPS: usize = 400;
+/// Bounded cache for FTS5 snippets keyed by `(root, path, expr)` and validated
+/// against `(mtime_ns, size)` so repeated searches skip reopening & tokenizing.
+const SNIPPET_CACHE_CAP: usize = 512;
+/// Only materialize disk snippets for the leading visible page rows so a
+/// 200-row query does not open and tokenize 200 note bodies synchronously.
+const SNIPPET_MAX_ROWS: usize = 50;
+
+type FileRev = (i64, u64);
+type SnippetCacheKey = (String, String, String);
+type SwitcherCacheKey = (i64, i64, usize, usize);
+type SwitcherCacheEntry = (SwitcherCacheKey, Arc<Vec<SwitchCand>>);
+
+/// Compact, lock-free snapshot of one note's switcher metadata so fuzzy
+/// matching runs off-lock on a blocking worker without pinning the index lock.
+pub(crate) struct SwitchCand {
+    pub path: String,
+    pub title: String,
+    pub aliases: Vec<String>,
+    pub mtime_ns: i64,
+    pub search_lc: Vec<String>,
+}
 
 /// Engine-side state of the full-text index.
 #[derive(Default)]
@@ -66,6 +88,12 @@ pub(crate) struct SearchIndexes {
     /// The snippet scratch: a private in-memory SQLite connection, never the
     /// state database (no writer contention, no read-only reader issue).
     snip: tokio::sync::Mutex<Option<sqlx::SqliteConnection>>,
+    /// Revision-validated snippet cache `(root, path, expr) -> (rev, snippet)`.
+    snippet_cache: Mutex<HashMap<SnippetCacheKey, (FileRev, String)>>,
+    /// Per-vault immutable snapshot of switcher note candidates, keyed by
+    /// `(generation, epoch, index_ptr, record_count)` so keystrokes never hold
+    /// the vault index read lock across full fuzzy scoring.
+    switcher_cache: Mutex<HashMap<i64, SwitcherCacheEntry>>,
     /// Tests that drive the backfill by hand turn the read-path kick off.
     #[cfg(test)]
     pub(crate) no_auto_backfill: std::sync::atomic::AtomicBool,
@@ -99,10 +127,22 @@ fn dberr(op: &'static str) -> impl Fn(sqlx::Error) -> Error {
     move |e| Error::Internal(format!("{op}: {e}"))
 }
 
-/// The body exactly as indexing sees it (`prepare.rs`): the whole file as
-/// lossy UTF-8, or empty when it is over [`MAX_FTS_BYTES`]. `None` when the
-/// file cannot be opened (gone, a symlink, unreadable).
-pub(crate) fn read_body(root: &str, rel: &str) -> Option<String> {
+fn rev_from_meta(meta: &std::fs::Metadata) -> FileRev {
+    (
+        meta.mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec()),
+        meta.len(),
+    )
+}
+
+fn stat_file_rev(root: &str, rel: &str) -> Option<FileRev> {
+    let meta = std::fs::symlink_metadata(std::path::Path::new(root).join(rel)).ok()?;
+    meta.is_file().then(|| rev_from_meta(&meta))
+}
+
+/// The body + `(mtime_ns, len)` revision as indexing sees it (`prepare.rs`).
+fn read_body_with_rev(root: &str, rel: &str) -> Option<(FileRev, String)> {
     use std::io::Read;
     let path = std::path::Path::new(root).join(rel);
     let fd = rustix::fs::open(
@@ -115,18 +155,177 @@ pub(crate) fn read_body(root: &str, rel: &str) -> Option<String> {
     )
     .ok()?;
     let file = std::fs::File::from(fd);
-    if !file.metadata().ok()?.is_file() {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
         return None;
     }
-    let mut bytes = Vec::new();
+    let rev = rev_from_meta(&meta);
+    let cap = (meta.len().min(MAX_FTS_BYTES) as usize).saturating_add(1);
+    let mut bytes = Vec::with_capacity(cap);
     file.take(MAX_FTS_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_FTS_BYTES {
-        return Some(String::new());
+        return Some((rev, String::new()));
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let body = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    Some((rev, body))
+}
+
+/// The body exactly as indexing sees it (`prepare.rs`): the whole file as
+/// lossy UTF-8, or empty when it is over [`MAX_FTS_BYTES`]. `None` when the
+/// file cannot be opened (gone, a symlink, unreadable).
+pub(crate) fn read_body(root: &str, rel: &str) -> Option<String> {
+    read_body_with_rev(root, rel).map(|(_, body)| body)
 }
 
 impl SearchIndexes {
+    pub(crate) fn evict_switcher(&self, vault_id: i64) {
+        self.switcher_cache.lock().unwrap().remove(&vault_id);
+    }
+
+    pub(crate) fn switcher_snapshot(
+        &self,
+        vault_id: i64,
+        key: SwitcherCacheKey,
+        ix: &crate::index::VaultIndexes,
+    ) -> Arc<Vec<SwitchCand>> {
+        if let Some((cached_key, snap)) = self.switcher_cache.lock().unwrap().get(&vault_id) {
+            if *cached_key == key {
+                return Arc::clone(snap);
+            }
+        }
+        let cands: Vec<SwitchCand> = ix
+            .records
+            .values()
+            .filter(|r| r.kind == "note" && !r.reserved)
+            .map(|r| SwitchCand {
+                path: r.path.clone(),
+                title: r.title.clone().unwrap_or_default(),
+                aliases: r.aliases.clone(),
+                mtime_ns: r.mtime_ns,
+                search_lc: r.search_lc.clone(),
+            })
+            .collect();
+        let snap = Arc::new(cands);
+        self.switcher_cache
+            .lock()
+            .unwrap()
+            .insert(vault_id, (key, Arc::clone(&snap)));
+        snap
+    }
+
+    /// Score top-50 switcher candidates off-lock on a blocking worker.
+    pub(crate) fn score_switcher(cands: &[SwitchCand], q: &str) -> Vec<SwitchHit> {
+        const LIMIT: usize = 50;
+        let ql = q.trim().to_lowercase();
+        if ql.is_empty() {
+            struct RecentItem<'a>(&'a SwitchCand);
+            impl Eq for RecentItem<'_> {}
+            impl PartialEq for RecentItem<'_> {
+                fn eq(&self, other: &Self) -> bool {
+                    self.0.mtime_ns == other.0.mtime_ns && self.0.path == other.0.path
+                }
+            }
+            impl Ord for RecentItem<'_> {
+                fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                    other
+                        .0
+                        .mtime_ns
+                        .cmp(&self.0.mtime_ns)
+                        .then_with(|| self.0.path.cmp(&other.0.path))
+                }
+            }
+            impl PartialOrd for RecentItem<'_> {
+                fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                    Some(self.cmp(other))
+                }
+            }
+            let mut heap = BinaryHeap::with_capacity(LIMIT + 1);
+            for c in cands {
+                let item = RecentItem(c);
+                if heap.len() < LIMIT {
+                    heap.push(item);
+                } else if heap.peek().is_some_and(|worst| item < *worst) {
+                    heap.pop();
+                    heap.push(item);
+                }
+            }
+            return heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|RecentItem(c)| SwitchHit {
+                    path: c.path.clone(),
+                    title: c.title.clone(),
+                    alias: None,
+                    score: 0.0,
+                })
+                .collect();
+        }
+        struct ScoredItem<'a> {
+            score: f32,
+            cand_idx: usize,
+            cand: &'a SwitchCand,
+        }
+        impl Eq for ScoredItem<'_> {}
+        impl PartialEq for ScoredItem<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.score.to_bits() == other.score.to_bits() && self.cand.path == other.cand.path
+            }
+        }
+        impl Ord for ScoredItem<'_> {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other
+                    .score
+                    .total_cmp(&self.score)
+                    .then_with(|| self.cand.path.cmp(&other.cand.path))
+            }
+        }
+        impl PartialOrd for ScoredItem<'_> {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        let mut heap = BinaryHeap::with_capacity(LIMIT + 1);
+        for c in cands {
+            let mut best: Option<(f32, usize)> = None;
+            for (i, cand_lc) in c.search_lc.iter().enumerate() {
+                if let Some(s) = fuzzy_score(&ql, cand_lc) {
+                    if best.is_none_or(|(b, _)| s > b) {
+                        best = Some((s, i));
+                    }
+                }
+            }
+            if let Some((score, cand_idx)) = best {
+                let item = ScoredItem {
+                    score,
+                    cand_idx,
+                    cand: c,
+                };
+                if heap.len() < LIMIT {
+                    heap.push(item);
+                } else if heap.peek().is_some_and(|worst| item < *worst) {
+                    heap.pop();
+                    heap.push(item);
+                }
+            }
+        }
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|item| SwitchHit {
+                path: item.cand.path.clone(),
+                title: item.cand.title.clone(),
+                alias: item
+                    .cand_idx
+                    .checked_sub(2)
+                    .and_then(|k| item.cand.aliases.get(k))
+                    .cloned(),
+                score: item.score,
+            })
+            .collect()
+    }
+
     /// FTS5 `snippet()` for each `(title, body)` against `expr`, computed in
     /// the scratch table (same tokenizer and arguments as the v1 query).
     /// `None` for a row the expression no longer matches (file changed).
@@ -230,20 +429,29 @@ impl Store {
         vault: i64,
         docs: &[(String, String, String)],
     ) -> std::result::Result<i64, sqlx::Error> {
+        if docs.is_empty() {
+            return Ok(0);
+        }
         let mut tx = self.pool().begin().await?;
+        let paths: Vec<&str> = docs.iter().map(|(p, _, _)| p.as_str()).collect();
+        let json = serde_json::to_string(&paths).unwrap_or_else(|_| "[]".into());
+        // Prefetch all eligible (still-present, not-yet-indexed) paths in ONE
+        // query per batch instead of 2 EXISTS subqueries per note.
+        let mut eligible: HashSet<String> = sqlx::query_scalar(
+            "SELECT n.path FROM vault_notes n \
+             WHERE n.vault_id = ? AND n.path IN (SELECT value FROM json_each(?)) \
+             AND NOT EXISTS (SELECT 1 FROM vault_fts2_docs d \
+                             WHERE d.vault_id = n.vault_id AND d.path = n.path)",
+        )
+        .bind(vault)
+        .bind(&json)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
         let mut filled = 0;
         for (path, title, body) in docs {
-            let (have, note): (bool, bool) = sqlx::query_as(
-                "SELECT EXISTS(SELECT 1 FROM vault_fts2_docs WHERE vault_id = ? AND path = ?), \
-                        EXISTS(SELECT 1 FROM vault_notes WHERE vault_id = ? AND path = ?)",
-            )
-            .bind(vault)
-            .bind(path)
-            .bind(vault)
-            .bind(path)
-            .fetch_one(&mut *tx)
-            .await?;
-            if have || !note {
+            if !eligible.remove(path) {
                 continue;
             }
             fts_put_conn(&mut tx, vault, path, title, body).await?;
@@ -577,29 +785,86 @@ impl VaultEngine {
             }))
     }
 
-    /// Snippets for one page of FTS hits, from the note files.
+    /// Snippets for one page of FTS hits, from the note files (capped to the
+    /// leading visible rows and cached by `(root, path, expr)` + `(mtime_ns, len)`).
     pub(crate) async fn fill_snippets(&self, root: &str, expr: &str, hits: &mut [SearchHit]) {
-        let root = root.to_string();
-        let paths: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();
-        let Ok(bodies) = tokio::task::spawn_blocking(move || {
-            paths
+        let count = hits.len().min(SNIPPET_MAX_ROWS);
+        if count == 0 {
+            return;
+        }
+        let cached_entries: Vec<(String, Option<(FileRev, String)>)> = {
+            let cache = self.search_index.snippet_cache.lock().unwrap();
+            hits[..count]
                 .iter()
-                .map(|p| read_body(&root, p).unwrap_or_default())
+                .map(|h| {
+                    let hit = cache
+                        .get(&(root.to_string(), h.path.clone(), expr.to_string()))
+                        .cloned();
+                    (h.path.clone(), hit)
+                })
+                .collect()
+        };
+        let root_owned = root.to_string();
+        enum RowFetch {
+            Cached(String),
+            Fresh(Option<FileRev>, String),
+        }
+        let Ok(fetched) = tokio::task::spawn_blocking(move || {
+            cached_entries
+                .into_iter()
+                .map(|(path, cached)| {
+                    if let Some((cached_rev, snip)) = cached {
+                        if stat_file_rev(&root_owned, &path) == Some(cached_rev) {
+                            return RowFetch::Cached(snip);
+                        }
+                    }
+                    match read_body_with_rev(&root_owned, &path) {
+                        Some((rev, body)) => RowFetch::Fresh(Some(rev), body),
+                        None => RowFetch::Fresh(None, String::new()),
+                    }
+                })
                 .collect::<Vec<_>>()
         })
         .await
         else {
             return;
         };
-        let docs: Vec<(&str, &str)> = hits
+        let mut miss_indices = Vec::new();
+        let mut miss_revs: Vec<Option<FileRev>> = Vec::new();
+        let mut miss_bodies: Vec<String> = Vec::new();
+        for (i, row) in fetched.into_iter().enumerate() {
+            match row {
+                RowFetch::Cached(snip) => hits[i].snippet = snip,
+                RowFetch::Fresh(rev, body) => {
+                    miss_indices.push(i);
+                    miss_revs.push(rev);
+                    miss_bodies.push(body);
+                }
+            }
+        }
+        if miss_indices.is_empty() {
+            return;
+        }
+        let docs: Vec<(&str, &str)> = miss_indices
             .iter()
-            .zip(&bodies)
-            .map(|(h, b)| (h.title.as_str(), b.as_str()))
+            .zip(&miss_bodies)
+            .map(|(&idx, body)| (hits[idx].title.as_str(), body.as_str()))
             .collect();
         match self.search_index.snippets(expr, &docs).await {
             Ok(snips) => {
-                for (hit, snip) in hits.iter_mut().zip(snips) {
-                    hit.snippet = snip.unwrap_or_default();
+                let mut cache = self.search_index.snippet_cache.lock().unwrap();
+                if cache.len().saturating_add(snips.len()) > SNIPPET_CACHE_CAP {
+                    cache.clear();
+                }
+                for ((&idx, rev), snip) in miss_indices.iter().zip(miss_revs).zip(snips) {
+                    let s = snip.unwrap_or_default();
+                    hits[idx].snippet = s.clone();
+                    if let Some(rev) = rev {
+                        cache.insert(
+                            (root.to_string(), hits[idx].path.clone(), expr.to_string()),
+                            (rev, s),
+                        );
+                    }
                 }
             }
             Err(e) => tracing::warn!(error = %e, "vault search snippets failed"),
@@ -903,5 +1168,37 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(sig, -1);
+    }
+
+    /// G13: repeated searches hit the revision-keyed snippet cache and
+    /// invalidate automatically when the note file changes on disk.
+    #[tokio::test]
+    async fn snippet_cache_hits_and_invalidates_on_edit() {
+        let (e, dir, id) = fixture().await;
+        let p1 = e.search_page("ws", id, &req("deployment")).await.unwrap();
+        assert!(!p1.hits.is_empty());
+        assert!(
+            !e.search_index.snippet_cache.lock().unwrap().is_empty(),
+            "first search populates snippet cache"
+        );
+        // Second identical search serves cached snippets with identical output.
+        let p2 = e.search_page("ws", id, &req("deployment")).await.unwrap();
+        assert_eq!(
+            p1.hits.iter().map(|h| &h.snippet).collect::<Vec<_>>(),
+            p2.hits.iter().map(|h| &h.snippet).collect::<Vec<_>>()
+        );
+        // Modifying the file changes its (mtime, len) revision and refreshes the snippet.
+        std::fs::write(
+            dir.path().join("deploy.md"),
+            "# Deploy\nBrand new deployment paragraph after edit with different length.",
+        )
+        .unwrap();
+        let p3 = e.search_page("ws", id, &req("deployment")).await.unwrap();
+        let deploy_hit = p3.hits.iter().find(|h| h.path == "deploy.md").unwrap();
+        assert!(
+            deploy_hit.snippet.contains("Brand new"),
+            "edited file must bust cached snippet: {:?}",
+            deploy_hit.snippet
+        );
     }
 }

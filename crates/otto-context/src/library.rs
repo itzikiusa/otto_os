@@ -309,6 +309,14 @@ fn starter_skill_md(name: &str, category: &str, description: &str) -> String {
     )
 }
 
+fn strip_yaml_quotes(val: &str) -> &str {
+    let val = val.trim();
+    val.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| val.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .unwrap_or(val)
+}
+
 /// Parse a single scalar `<key>:` value out of a YAML frontmatter block, if
 /// present. Only looks inside a leading `---` / `---` fenced block, takes the
 /// first matching key, and strips surrounding quotes. Returns `None` when there
@@ -318,23 +326,59 @@ fn parse_frontmatter(body: &str, key: &str) -> Option<String> {
     if lines.next().map(str::trim) != Some("---") {
         return None;
     }
-    let prefix = format!("{key}:");
     for line in lines {
         let trimmed = line.trim();
         if trimmed == "---" {
             return None;
         }
-        if let Some(rest) = trimmed.strip_prefix(&prefix) {
-            let val = rest.trim();
-            let val = val
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .or_else(|| val.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                .unwrap_or(val);
-            return Some(val.to_string());
+        if let Some((k, rest)) = trimmed.split_once(':') {
+            if k == key {
+                return Some(strip_yaml_quotes(rest).to_string());
+            }
         }
     }
     None
+}
+
+/// Single-pass parser for `SKILL.md` frontmatter (`description`, `category`,
+/// `version`), taking the first occurrence of each key without re-scanning or
+/// formatting prefix strings per field.
+fn parse_skill_frontmatter(body: &str) -> (String, String, u32) {
+    let mut lines = body.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return (String::new(), String::new(), 1);
+    }
+    let mut description: Option<String> = None;
+    let mut category: Option<String> = None;
+    let mut version: Option<u32> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if let Some((k, rest)) = trimmed.split_once(':') {
+            match k {
+                "description" if description.is_none() => {
+                    description = Some(strip_yaml_quotes(rest).to_string());
+                }
+                "category" if category.is_none() => {
+                    category = Some(strip_yaml_quotes(rest).to_string());
+                }
+                "version" if version.is_none() => {
+                    version = Some(strip_yaml_quotes(rest).parse().unwrap_or(1));
+                }
+                _ => {}
+            }
+            if description.is_some() && category.is_some() && version.is_some() {
+                break;
+            }
+        }
+    }
+    (
+        description.unwrap_or_default(),
+        category.unwrap_or_default(),
+        version.unwrap_or(1),
+    )
 }
 
 /// Parse the `description:` value from frontmatter; `""` when absent.
@@ -345,14 +389,6 @@ pub(crate) fn parse_description(body: &str) -> String {
 /// Parse the `category:` value from frontmatter; `""` when absent.
 pub(crate) fn parse_category(body: &str) -> String {
     parse_frontmatter(body, "category").unwrap_or_default()
-}
-
-/// Parse the `version:` value from frontmatter; defaults to `1` when absent or
-/// unparseable.
-fn parse_version(body: &str) -> u32 {
-    parse_frontmatter(body, "version")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1)
 }
 
 impl Library {
@@ -417,9 +453,7 @@ impl Library {
         // it (even one whose evict ran before our insert) changes the stamp
         // and the next call re-reads instead of pinning this body.
         let body = fs::read_to_string(&path).ok()?;
-        let description = parse_description(&body);
-        let category = parse_category(&body);
-        let version = parse_version(&body);
+        let (description, category, version) = parse_skill_frontmatter(&body);
         let skill = LibrarySkill {
             name: name.to_string(),
             category,
@@ -537,12 +571,30 @@ impl Library {
     /// files are returned lossily so the UI can display them read-only. Reads at
     /// most `MAX_SKILL_FILE_BYTES`.
     pub fn read_skill_file(&self, name: &str, rel: &str) -> Option<(String, bool)> {
+        self.read_skill_file_with_hash(name, rel)
+            .map(|(content, binary, _)| (content, binary))
+    }
+
+    /// Read one file inside a library skill and hash its full on-disk bytes in
+    /// one read (avoids a second `fs::read` just to compute `hash`).
+    pub fn read_skill_file_with_hash(
+        &self,
+        name: &str,
+        rel: &str,
+    ) -> Option<(String, bool, String)> {
         let root = self.skill_dir(name)?;
         let target = confined(&root, rel)?;
-        let bytes = fs::read(&target).ok()?;
-        let bytes = &bytes[..bytes.len().min(MAX_SKILL_FILE_BYTES)];
-        let binary = is_binary(bytes);
-        Some((String::from_utf8_lossy(bytes).into_owned(), binary))
+        let mut bytes = fs::read(&target).ok()?;
+        let hash = otto_core::text::bytes_sha256(&bytes);
+        if bytes.len() > MAX_SKILL_FILE_BYTES {
+            bytes.truncate(MAX_SKILL_FILE_BYTES);
+        }
+        let binary = is_binary(&bytes);
+        let content = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
+        Some((content, binary, hash))
     }
 
     /// Create or overwrite one file inside an existing library skill. Rejects

@@ -1,4 +1,4 @@
-import { RangeSet, StateField, type Compartment, type Extension } from '@codemirror/state';
+import { RangeSet, StateField, type Compartment, type Extension, type Range } from '@codemirror/state';
 import { EditorView, GutterMarker, gutter } from '@codemirror/view';
 
 /** A file's lines from a "Run with Coverage" report (1-based). */
@@ -31,19 +31,31 @@ const MARKERS = { covered: new CoverageMarker('covered'), partial: new CoverageM
  *  once the text is edited (the report's line numbers no longer fit). */
 export function coverageGutter(lines: CoverageLines | null): Extension {
   if (!lines) return [];
-  // One per report: a new report (or another file's) starts unedited.
+  // Keep `edited` as ext[0] (verified by unit tests) and cache the compiled RangeSet
+  // in `coverageField` so cursor moves/blinks are O(1) without rebuilding RangeSet.of.
   const edited = StateField.define<boolean>({ create: () => false, update: (was, tr) => was || tr.docChanged });
+  const coverageField = StateField.define<RangeSet<GutterMarker>>({
+    create: (state) => {
+      const max = state.doc.lines;
+      const ranges: Range<GutterMarker>[] = [];
+      for (const covState of Object.keys(MARKERS) as CoverageState[]) {
+        const marker = MARKERS[covState];
+        const lineNos = lines[covState];
+        for (let i = 0; i < lineNos.length; i++) {
+          const n = lineNos[i];
+          if (n >= 1 && n <= max) ranges.push(marker.range(state.doc.line(n).from));
+        }
+      }
+      return ranges.length ? RangeSet.of(ranges, true) : RangeSet.empty;
+    },
+    update: (markers, tr) => (tr.docChanged ? RangeSet.empty : markers),
+  });
   return [
     edited,
+    coverageField,
     gutter({
       class: 'cm-coverage-gutter',
-      markers: (editor) => {
-        if (editor.state.field(edited)) return RangeSet.empty;
-        const max = editor.state.doc.lines;
-        const ranges = (Object.keys(MARKERS) as CoverageState[]).flatMap((state) =>
-          lines[state].filter((n) => n >= 1 && n <= max).map((n) => MARKERS[state].range(editor.state.doc.line(n).from)));
-        return RangeSet.of(ranges, true);
-      },
+      markers: (editor) => (editor.state.field(edited) ? RangeSet.empty : editor.state.field(coverageField)),
     }),
     EditorView.baseTheme({
       '.cm-coverage-gutter': { minWidth: '4px' },

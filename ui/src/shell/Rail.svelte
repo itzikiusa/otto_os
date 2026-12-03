@@ -110,6 +110,22 @@
   const isActive = (id: string): boolean => activeId === id;
   const split = $derived(navUsage.split(sections));
 
+  function openCustomizeSidebar(): void {
+    ui.sidebarEditMode = true;
+    if (viewport.isTablet) viewport.toggleTabletRail(true);
+    else if (!ui.railExpanded) ui.toggleRail();
+    const focusHeading = (): boolean => {
+      const heading = document.querySelector<HTMLElement>('.navigator .edit-hint-title');
+      if (!heading) return false;
+      if (!heading.hasAttribute('tabindex')) heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+      return true;
+    };
+    void tick().then(() => {
+      if (!focusHeading()) requestAnimationFrame(() => void focusHeading());
+    });
+  }
+
   function moduleMenu(e: MouseEvent, id: string, label: string): void {
     const fav = ui.sidebarFavorites.includes(id);
     const splitItems = splitMenuItems(id, label);
@@ -125,10 +141,7 @@
       {
         label: 'Customize sidebar',
         icon: 'edit',
-        action: () => {
-          if (!ui.railExpanded) ui.toggleRail();
-          ui.sidebarEditMode = true;
-        },
+        action: openCustomizeSidebar,
       },
     ];
     ctxMenu.show(e, items);
@@ -301,10 +314,7 @@
     <button
       type="button"
       class="rail-btn"
-      onclick={() => {
-        if (!ui.railExpanded) ui.toggleRail();
-        ui.sidebarEditMode = true;
-      }}
+      onclick={openCustomizeSidebar}
       title="Customize sidebar"
       aria-label="Customize sidebar"
     >

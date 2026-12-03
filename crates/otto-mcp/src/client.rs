@@ -213,12 +213,17 @@ enum Live {
     },
 }
 
-/// Why an op on a live session failed — decides whether a fresh retry is safe.
+/// Why an op on a live session failed — decides whether a fresh retry is safe
+/// and whether the parked transport is still synchronized and reusable.
 enum OpError {
     /// The request never reached the server (write failed, or the stream was
     /// already closed before anything was written): safe to retry fresh.
     NotDelivered(String),
-    /// The server may have seen the request: never replay it.
+    /// The server returned a complete JSON-RPC `error` reply for our request id:
+    /// the transport itself is healthy and synchronized, so keep it parked.
+    ServerError(String),
+    /// Transport/framing failure where the server may have seen the request:
+    /// never replay it, and drop the transport.
     Failed(String),
 }
 
@@ -379,16 +384,32 @@ impl McpClient {
         })
     }
 
-    /// Health probe = an `initialize` round-trip on a ONE-SHOT session (it must
-    /// prove the server can start, not that a parked session is still up).
+    /// Lightweight MCP JSON-RPC `ping` over a parked session (with a short
+    /// timeout so legacy servers that ignore `ping` fail fast and allow fallback).
+    pub async fn ping(&self) -> Result<(), String> {
+        const PING_TIMEOUT: Duration = Duration::from_secs(2);
+        tokio::time::timeout(
+            PING_TIMEOUT,
+            self.op(json!({"jsonrpc":"2.0","method":"ping"})),
+        )
+        .await
+        .map_err(|_| "ping timed out".to_string())?
+        .map(|_| ())
+    }
+
+    /// Health probe = an `initialize` round-trip that proves the server can
+    /// start, keeping the newly verified session parked in the slot for reuse.
     pub async fn health(&self) -> Result<(), String> {
         let mut slot = self
             .checkout()
             .await
             .ok_or_else(|| "MCP server busy; try again".to_string())?;
-        // Probe startup within the same process budget, replacing this parked session.
+        // Probe startup within the same process budget, replacing any prior
+        // parked session and retaining the freshly verified session.
         *slot = None;
-        self.open().await.map(drop)
+        let live = self.open().await?;
+        *slot = Some(live);
+        Ok(())
     }
 
     /// Run one post-initialize op, returning its `result`. Uses (and keeps) a
@@ -434,6 +455,13 @@ impl McpClient {
                 *guard = Some(live);
                 Ok(value)
             }
+            Ok(Err(OpError::ServerError(error))) => {
+                // Complete JSON-RPC error reply: the transport is healthy and
+                // synchronized (e.g. a legacy server rejecting `ping` with
+                // -32601 before the `tools/list` fallback), so keep it parked.
+                *guard = Some(live);
+                Err(CheckedCallError::Transport(error))
+            }
             Ok(Err(OpError::NotDelivered(error))) if reused => {
                 drop(live);
                 authorize().await.map_err(CheckedCallError::Denied)?;
@@ -442,16 +470,22 @@ impl McpClient {
                 let result =
                     tokio::time::timeout(OP_TIMEOUT, run_on(&mut fresh, &self.transport, request))
                         .await
-                        .map_err(|_| timeout_msg())?
-                        .map_err(|err| match err {
-                            OpError::NotDelivered(e) | OpError::Failed(e) => {
-                                format!("{e} (after stale session: {error})")
-                            }
-                        });
-                if result.is_ok() {
-                    *guard = Some(fresh);
+                        .map_err(|_| timeout_msg())?;
+                match result {
+                    Ok(value) => {
+                        *guard = Some(fresh);
+                        Ok(value)
+                    }
+                    Err(OpError::ServerError(e)) => {
+                        *guard = Some(fresh);
+                        Err(CheckedCallError::Transport(format!(
+                            "{e} (after stale session: {error})"
+                        )))
+                    }
+                    Err(OpError::NotDelivered(e) | OpError::Failed(e)) => Err(
+                        CheckedCallError::Transport(format!("{e} (after stale session: {error})")),
+                    ),
                 }
-                result.map_err(CheckedCallError::Transport)
             }
             Ok(Err(OpError::NotDelivered(error) | OpError::Failed(error))) => {
                 Err(CheckedCallError::Transport(error))
@@ -836,13 +870,13 @@ async fn run_on(live: &mut Live, transport: &Transport, request: Value) -> Resul
                 Err(SseError::NotDelivered(e)) => return Err(OpError::NotDelivered(e)),
                 Err(SseError::Failed(e)) => return Err(OpError::Failed(e)),
             };
-            msg.get("result").cloned().ok_or_else(|| {
-                OpError::Failed(
-                    msg.get("error")
-                        .map(|e| format!("server error: {e}"))
-                        .unwrap_or_else(|| "no result in response".into()),
-                )
-            })
+            if let Some(result) = msg.get("result").cloned() {
+                Ok(result)
+            } else if let Some(error) = msg.get("error") {
+                Err(OpError::ServerError(format!("server error: {error}")))
+            } else {
+                Err(OpError::Failed("no result in response".into()))
+            }
         }
         Live::Stdio { io, next_id, .. } => {
             let StdioIo {
@@ -863,8 +897,14 @@ async fn run_on(live: &mut Live, transport: &Transport, request: Value) -> Resul
             if let Err(e) = write_line(stdin, &request).await {
                 return Err(OpError::NotDelivered(stderr.annotate(e).await));
             }
-            match read_until_id(reader, Some(stdin), id).await {
-                Ok(value) => Ok(value),
+            match read_response_until_id(reader, Some(stdin), id).await {
+                Ok(msg) => {
+                    if let Some(err) = msg.get("error") {
+                        Err(OpError::ServerError(format!("server error: {err}")))
+                    } else {
+                        Ok(msg.get("result").cloned().unwrap_or(json!({})))
+                    }
+                }
                 Err(e) => Err(OpError::Failed(stderr.annotate(e).await)),
             }
         }
@@ -920,13 +960,13 @@ async fn run_on(live: &mut Live, transport: &Transport, request: Value) -> Resul
             let msg = parse_http_message_answering(resp, id, &answer)
                 .await
                 .map_err(OpError::Failed)?;
-            msg.get("result").cloned().ok_or_else(|| {
-                OpError::Failed(
-                    msg.get("error")
-                        .map(|e| format!("server error: {e}"))
-                        .unwrap_or_else(|| "no result in response".into()),
-                )
-            })
+            if let Some(result) = msg.get("result").cloned() {
+                Ok(result)
+            } else if let Some(error) = msg.get("error") {
+                Err(OpError::ServerError(format!("server error: {error}")))
+            } else {
+                Err(OpError::Failed("no result in response".into()))
+            }
         }
     }
 }
@@ -1160,12 +1200,12 @@ async fn write_line<W: AsyncWriteExt + Unpin>(w: &mut W, v: &Value) -> Result<()
 }
 
 /// Read newline-delimited JSON-RPC lines until the *response* with
-/// `id == want_id` arrives, return its `result` (or surface its `error`).
-/// Notifications and responses to other ids are skipped. A server→client
-/// request (it has a `method`) is never mistaken for our response even when
-/// its id collides with ours: a `ping` is answered with `{}`, anything else
-/// with "method not found", on `reply` when given (best-effort).
-async fn read_until_id<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+/// `id == want_id` arrives, returning the raw response envelope (`result` or
+/// `error`). Notifications and responses to other ids are skipped. A
+/// server→client request (it has a `method`) is never mistaken for our
+/// response even when its id collides with ours: a `ping` is answered with
+/// `{}`, anything else with "method not found", on `reply` when given.
+async fn read_response_until_id<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     mut reply: Option<&mut W>,
     want_id: i64,
@@ -1217,11 +1257,22 @@ async fn read_until_id<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
         if !id_matches || !is_response(&msg) {
             continue;
         }
-        if let Some(err) = msg.get("error") {
-            return Err(format!("server error: {err}"));
-        }
-        return Ok(msg.get("result").cloned().unwrap_or(json!({})));
+        return Ok(msg);
     }
+}
+
+/// Read newline-delimited JSON-RPC lines until the *response* with
+/// `id == want_id` arrives, return its `result` (or surface its `error`).
+async fn read_until_id<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    reply: Option<&mut W>,
+    want_id: i64,
+) -> Result<Value, String> {
+    let msg = read_response_until_id(reader, reply, want_id).await?;
+    if let Some(err) = msg.get("error") {
+        return Err(format!("server error: {err}"));
+    }
+    Ok(msg.get("result").cloned().unwrap_or(json!({})))
 }
 
 #[cfg(test)]
@@ -2165,6 +2216,7 @@ while IFS= read -r line; do
     *'"initialize"'*) printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"mock","version":"1"}}}\n' ;;
     *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"echo","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
     *'"tools/call"'*) [ -n "$CALLS" ] && echo x >> "$CALLS"; [ -n "$CALL_SLEEP" ] && sleep "$CALL_SLEEP"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}\n' "$id"; [ -n "$EXIT_AFTER_CALL" ] && exit 0 ;;
+    *'"ping"'*) if [ -n "$PING_REJECT" ]; then printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"; else printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"; fi ;;
     *'"notifications/initialized"'*) : ;;
   esac
 done
@@ -2296,5 +2348,33 @@ done
             assert!(a.is_ok() && b.is_ok());
         }
         assert_eq!(spawns(&log), 2, "two parked sessions serve every round");
+    }
+
+    #[tokio::test]
+    async fn ping_method_not_found_preserves_parked_stdio_session_for_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("spawns");
+        let c = stdio_client_with(&[
+            ("SPAWNS", log.display().to_string()),
+            ("PING_REJECT", "1".into()),
+        ]);
+        c.list_tools().await.unwrap();
+        assert_eq!(spawns(&log), 1);
+        let err = c.ping().await.unwrap_err();
+        assert!(
+            err.contains("-32601"),
+            "expected method-not-found error: {err}"
+        );
+        assert!(
+            c.has_live_session(),
+            "complete JSON-RPC error reply must keep the healthy stdio session parked"
+        );
+        // Fallback tools/list must reuse the same parked process (no respawn).
+        c.list_tools().await.unwrap();
+        assert_eq!(
+            spawns(&log),
+            1,
+            "fallback must reuse the existing stdio process"
+        );
     }
 }

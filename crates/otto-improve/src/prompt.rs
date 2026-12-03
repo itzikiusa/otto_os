@@ -14,6 +14,45 @@ const BUNDLED_SKILL: &str = include_str!("../assets/workspace-self-reflection.md
 const UNTRUSTED_OPEN: &str = "<<<OTTO_UNTRUSTED_CONTENT>>>";
 const UNTRUSTED_CLOSE: &str = "<<<END_OTTO_UNTRUSTED_CONTENT>>>";
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn push_defanged(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        // `<` (0x3C) and `` ` `` (0x60) are ASCII, so whenever they match they
+        // are guaranteed UTF-8 character boundaries (never continuation bytes).
+        let matched = if bytes[i] == b'<' {
+            let rest = &text[i..];
+            if rest.starts_with(UNTRUSTED_OPEN) {
+                Some((UNTRUSTED_OPEN.len(), "<otto_untrusted_open>"))
+            } else if rest.starts_with(UNTRUSTED_CLOSE) {
+                Some((UNTRUSTED_CLOSE.len(), "<otto_untrusted_close>"))
+            } else {
+                None
+            }
+        } else if bytes[i] == b'`' && text[i..].starts_with("```") {
+            Some((3, "ʼʼʼ"))
+        } else {
+            None
+        };
+        if let Some((len, repl)) = matched {
+            out.push_str(&text[last..i]);
+            out.push_str(repl);
+            i += len;
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[last..]);
+}
+
 /// Neutralize a span of untrusted text so it cannot break out of its fence or
 /// be mistaken for instructions when interpolated into the prompt:
 ///   * strip the sentinel markers (so the model can't be told the fence closed),
@@ -24,8 +63,30 @@ const UNTRUSTED_CLOSE: &str = "<<<END_OTTO_UNTRUSTED_CONTENT>>>";
 ///
 /// We replace rather than delete so evidence stays human-legible in the prompt.
 fn escape_untrusted(raw: &str) -> String {
-    // Walk line-by-line so role markers anchored at line start are caught even
-    // when the payload pads them with whitespace.
+    const ROLE_PREFIXES: &[&str] = &[
+        "system:",
+        "assistant:",
+        "user:",
+        "developer:",
+        "tool:",
+        "function:",
+        "human:",
+        "ai:",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|system|>",
+        "<|assistant|>",
+        "<|user|>",
+        "[system]",
+        "[assistant]",
+        "[user]",
+        "###system",
+        "### system",
+        "###instruction",
+        "### instruction",
+    ];
+    // Single-pass walk: zero per-line lowercase allocations and zero follow-up
+    // whole-string `.replace()` scans.
     let mut out = String::with_capacity(raw.len() + 16);
     for line in raw.split_inclusive('\n') {
         let (body, nl) = match line.strip_suffix('\n') {
@@ -33,43 +94,16 @@ fn escape_untrusted(raw: &str) -> String {
             None => (line, ""),
         };
         let trimmed = body.trim_start();
-        let lower = trimmed.to_ascii_lowercase();
-        // Defang a line that tries to impersonate a privileged conversation
-        // turn or tool result. We prefix (not drop) so reviewers still see it.
-        const ROLE_PREFIXES: &[&str] = &[
-            "system:",
-            "assistant:",
-            "user:",
-            "developer:",
-            "tool:",
-            "function:",
-            "human:",
-            "ai:",
-            "<|im_start|>",
-            "<|im_end|>",
-            "<|system|>",
-            "<|assistant|>",
-            "<|user|>",
-            "[system]",
-            "[assistant]",
-            "[user]",
-            "###system",
-            "### system",
-            "###instruction",
-            "### instruction",
-        ];
-        let is_role_line = ROLE_PREFIXES.iter().any(|p| lower.starts_with(p));
-        if is_role_line {
+        if ROLE_PREFIXES
+            .iter()
+            .any(|p| starts_with_ignore_ascii_case(trimmed, p))
+        {
             out.push_str("(quoted) ");
         }
-        out.push_str(body);
+        push_defanged(&mut out, body);
         out.push_str(nl);
     }
-    out.replace(UNTRUSTED_OPEN, "<otto_untrusted_open>")
-        .replace(UNTRUSTED_CLOSE, "<otto_untrusted_close>")
-        // Break up code fences so untrusted text can't terminate the ``` block
-        // the template wraps file contents in, then inject pseudo-instructions.
-        .replace("```", "ʼʼʼ")
+    out
 }
 
 /// Fence an already-escaped untrusted span between the sentinel markers.

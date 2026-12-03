@@ -332,9 +332,16 @@ impl VaultEngine {
         let bytes = bytes.to_vec();
         let size = bytes.len() as i64;
         let (stem2, ext2) = (stem.clone(), ext.clone());
-        let saved = tokio::task::spawn_blocking(move || {
+        let (saved, mtime_ns) = tokio::task::spawn_blocking(move || -> Result<(String, i64)> {
             let (parent, _) = Self::text_parent(&root_for_write, &probe_for_write)?;
-            create_unique(&parent, &stem2, &ext2, &bytes)
+            let name = create_unique(&parent, &stem2, &ext2, &bytes)?;
+            let stat = rustix::fs::statat(
+                &parent,
+                name.as_str(),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(|e| Error::Internal(format!("attachment metadata: {e}")))?;
+            Ok((name, crate::engine::stat_mtime_ns(&stat)))
         })
         .await
         .map_err(|e| Error::Internal(format!("attachment write: {e}")))??;
@@ -344,9 +351,33 @@ impl VaultEngine {
             format!("{}/{saved}", style.folder)
         };
         state.mutated(&[&rel]);
+        // Single-file upsert + cache update instead of a full vault rescan.
+        self.store().upsert_file(id, &rel, size, mtime_ns).await?;
+        let mut need_reconcile = false;
+        {
+            let mut cached = state.cache.write().unwrap();
+            if let Some(cache) = cached.as_mut() {
+                need_reconcile = !cache.records.contains_key(&rel);
+                cache.upsert(crate::index::IndexRecord::file(rel.clone()));
+            }
+        }
+        if !style.folder.is_empty()
+            && state
+                .disk_dirs_scanned
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let mut indexed_dirs = state.disk_dirs.lock().unwrap();
+            for (i, _) in style.folder.match_indices('/') {
+                indexed_dirs.insert(style.folder[..i].to_string());
+            }
+            indexed_dirs.insert(style.folder.clone());
+        }
+        if need_reconcile {
+            self.reconcile_links(id, &state).await?;
+        }
+        self.generation(id)
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         drop(publication);
-        // Index it now so the embed resolves on the next render.
-        self.rescan_after_mutation(id).await;
         Ok(VaultAttachment {
             embed: embed_for(&rel, style.markdown_links),
             path: rel,

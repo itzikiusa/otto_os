@@ -28,7 +28,7 @@ const MODELS_PROVISIONAL_TTL: Duration = Duration::from_secs(3);
 const MODELS_MAX_STALE: Duration = Duration::from_secs(24 * 3600);
 /// Cold-cache inline wait budget on `/meta` before serving local disk/fallback
 /// catalogs and letting slow CLI subprocesses (`opencode models`) finish behind.
-const MODELS_COLD_BUDGET: Duration = Duration::from_millis(250);
+const MODELS_COLD_BUDGET: Duration = Duration::from_millis(60);
 
 /// What discovery needs: each enabled provider's catalog family
 /// (`ProviderRegistry::model_families`) and the resolved programs of the CLIs

@@ -100,16 +100,34 @@ export function toggleMarkdownTask(raw: string, taskIndex: number): string | nul
     while (i < lines.length && lines[i].trim() !== '---' && lines[i].trim() !== '...') i++;
     if (i < lines.length) i++;
   }
-  let inFence: string | null = null;
+  let inFence: { char: '`' | '~'; len: number; bqDepth: number } | null = null;
   let seen = 0;
   for (; i < lines.length; i++) {
-    const trimmed = lines[i].trimStart();
-    if (inFence) {
-      if (trimmed.startsWith(inFence)) inFence = null;
-      continue;
+    const line = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
+    // Strip leading blockquote markers (`>`) so fenced blocks inside quotes are tracked accurately.
+    let bqDepth = 0;
+    let rest = line;
+    while (true) {
+      const bq = /^\s{0,3}> ?/.exec(rest);
+      if (!bq) break;
+      bqDepth++;
+      rest = rest.slice(bq[0].length);
     }
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = trimmed.slice(0, 3);
+    if (inFence) {
+      // Leaving the enclosing blockquote also closes any open fence inside it.
+      if (bqDepth < inFence.bqDepth) {
+        inFence = null;
+      } else {
+        const close = /^\s*(`{3,}|~{3,})\s*$/.exec(rest);
+        if (close && close[1][0] === inFence.char && close[1].length >= inFence.len) {
+          inFence = null;
+        }
+        continue;
+      }
+    }
+    const open = /^\s*(`{3,}|~{3,})(.*)$/.exec(rest);
+    if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
+      inFence = { char: open[1][0] as '`' | '~', len: open[1].length, bqDepth };
       continue;
     }
     const m = /^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\]\s)/.exec(lines[i]);
@@ -192,7 +210,7 @@ export function enhanceRenderedNoteDom(host: HTMLElement, notePath: string): voi
   // 1. Enable task checkboxes directly in Reading mode (skip transcluded embeds).
   let taskIdx = 0;
   for (const input of Array.from(host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))) {
-    if (input.closest('div.note-embed')) continue;
+    if (input.closest('div.note-embed, pre, code')) continue;
     input.removeAttribute('disabled');
     input.dataset.vaultTaskIdx = String(taskIdx++);
     input.setAttribute('aria-label', 'Toggle task');

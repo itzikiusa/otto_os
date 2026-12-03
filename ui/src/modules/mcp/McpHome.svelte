@@ -72,6 +72,8 @@
   });
   const canDecide = (a: McpApproval): boolean =>
     canDecideTriageApproval(a, auth.me?.id, (id, tool) => resourceAccess.can('mcp_server', id, 'approve', 'mcp', 'admin', tool), () => auth.can('mcp', 'admin'));
+  const actionablePending = $derived(pending.filter((a) => canDecide(a)));
+  const readOnlyPending = $derived(pending.filter((a) => !canDecide(a)));
   const KIND_WORD: Record<string, string> = { mcp_server: 'An MCP server', gateway: 'The gateway', agent: 'An agent', user: 'A person' };
   /** Who asks, in words: the requesting session's title, else what kind of caller. */
   function who(a: McpApproval): string {
@@ -134,36 +136,61 @@
 
   {#if approvals === null && !approvalsError}
     <LoadState what="approvals" loading empty rows={2} />
-  {:else if pending.length > 0}
-    <InboxFold label="Waiting for you">
-      {#each pending as a (a.id)}
-        <div class="appr" data-testid="mcp-home-approval">
-          <InboxRow
-            onPage
-            strong
-            title={a.detail ?? a.title}
-            word={word(a)}
-            tone={wordTone(word(a))}
-            tip="Open the request"
-            onclick={() => (open = a)}
-          >
-            {#snippet context()}<span class="who ellipsis" dir="auto">{who(a)} asks</span>{/snippet}
-            {#snippet line3()}<span class="ellipsis mono">{argsLine(a)}</span>{#if a.expires_at}<span class="exp">· expires {rel(a.expires_at)}</span>{/if}{/snippet}
-          </InboxRow>
-          <div class="appr-act">
-            <ApprovalActions busy={busy[a.id] ?? null} disabled={!canDecide(a)} disabledReason={triageBlockedReason(a, auth.me?.id)}
-              denyTarget="this {a.kind === 'human_ask' ? 'request' : 'tool call'}" onapprove={() => decide(a, true)} ondeny={(reason) => decide(a, false, reason)} />
-          </div>
-        </div>
-      {/each}
-    </InboxFold>
   {:else if approvals !== null}
-    <section class="calm read-prose" aria-label="Summary" data-testid="mcp-summary">
-      <p class="lead"><Icon name="check" size={16} /> Nothing waits on you.</p>
-      {#each sentences as s (s.testid)}
-        <p data-testid={s.testid}>{s.text} <button class="link" onclick={() => router.go(s.to)}>{s.link}</button></p>
-      {/each}
-    </section>
+    {#if actionablePending.length > 0}
+      <InboxFold label="Waiting for you">
+        {#each actionablePending as a (a.id)}
+          <div class="appr" data-testid="mcp-home-approval">
+            <InboxRow
+              onPage
+              strong
+              title={a.detail ?? a.title}
+              word={word(a)}
+              tone={wordTone(word(a))}
+              tip="Open the request"
+              onclick={() => (open = a)}
+            >
+              {#snippet context()}<span class="who ellipsis" dir="auto">{who(a)} asks</span>{/snippet}
+              {#snippet line3()}<span class="ellipsis mono">{argsLine(a)}</span>{#if a.expires_at}<span class="exp">· expires {rel(a.expires_at)}</span>{/if}{/snippet}
+            </InboxRow>
+            <div class="appr-act">
+              <ApprovalActions busy={busy[a.id] ?? null} disabled={!canDecide(a)} disabledReason={triageBlockedReason(a, auth.me?.id)}
+                denyTarget="this {a.kind === 'human_ask' ? 'request' : 'tool call'}" onapprove={() => decide(a, true)} ondeny={(reason) => decide(a, false, reason)} />
+            </div>
+          </div>
+        {/each}
+      </InboxFold>
+    {:else}
+      <section class="calm read-prose" aria-label="Summary" data-testid="mcp-summary">
+        <p class="lead"><Icon name="check" size={16} /> Nothing waits on you.</p>
+        {#each sentences as s (s.testid)}
+          <p data-testid={s.testid}>{s.text} <button class="link" onclick={() => router.go(s.to)}>{s.link}</button></p>
+        {/each}
+      </section>
+    {/if}
+    {#if readOnlyPending.length > 0}
+      <InboxFold label="Pending (view only)">
+        {#each readOnlyPending as a (a.id)}
+          <div class="appr" data-testid="mcp-home-approval">
+            <InboxRow
+              onPage
+              title={a.detail ?? a.title}
+              word={word(a)}
+              tone={wordTone(word(a))}
+              tip="Open the request"
+              onclick={() => (open = a)}
+            >
+              {#snippet context()}<span class="who ellipsis" dir="auto">{who(a)} asks</span>{/snippet}
+              {#snippet line3()}<span class="ellipsis mono">{argsLine(a)}</span>{#if a.expires_at}<span class="exp">· expires {rel(a.expires_at)}</span>{/if}{/snippet}
+            </InboxRow>
+            <div class="appr-act">
+              <ApprovalActions busy={busy[a.id] ?? null} disabled={!canDecide(a)} disabledReason={triageBlockedReason(a, auth.me?.id)}
+                denyTarget="this {a.kind === 'human_ask' ? 'request' : 'tool call'}" onapprove={() => decide(a, true)} ondeny={(reason) => decide(a, false, reason)} />
+            </div>
+          </div>
+        {/each}
+      </InboxFold>
+    {/if}
   {/if}
 </div>
 </div>

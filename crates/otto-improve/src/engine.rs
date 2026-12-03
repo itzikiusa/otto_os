@@ -343,7 +343,7 @@ impl ImprovementEngine {
             )
             .await?;
             match batch.digest {
-                Some(digest) => self.execute_evolve_digest(run_id, ws_id, digest).await?,
+                Some(digest) => self.execute_evolve_digest(run_id, &ws, digest).await?,
                 None => self.skip_evolve(run_id, ws_id, "no new evidence").await?,
             }
             let run = self.improvements.get_run(run_id).await?;
@@ -368,10 +368,9 @@ impl ImprovementEngine {
     async fn execute_evolve_digest(
         &self,
         run_id: &Id,
-        ws_id: &Id,
+        ws: &otto_core::domain::Workspace,
         digest: SessionDigest,
     ) -> Result<()> {
-        let ws = self.workspaces.get(ws_id).await?;
         let cfg = effective_config(&ws.settings);
         let _ = self.events.send(Event::ImprovementRunStarted {
             workspace_id: ws.id.clone(),
@@ -531,6 +530,54 @@ impl ImprovementEngine {
         self.execute_evolve_session(&run.id, &session.workspace_id, session_id)
             .await?;
         Ok(run.id)
+    }
+
+    /// Execute a live-evolve pass using an already-claimed [`EvidenceBatch`]
+    /// and [`Workspace`] (avoids re-reading the session, workspace, and
+    /// transcript a second time after `LiveEvolver`'s pre-check). Always
+    /// releases `claim` (advancing its checkpoint only when the run did not
+    /// fail).
+    pub(crate) async fn evolve_session_with_evidence(
+        &self,
+        session_id: &Id,
+        ws: &otto_core::domain::Workspace,
+        claim: otto_state::improvements::EvidenceClaim,
+        batch: crate::evidence::EvidenceBatch,
+    ) -> Result<Option<Id>> {
+        let source = format!("session:{session_id}");
+        let Some(digest) = batch.digest else {
+            self.improvements
+                .finish_evidence(&source, &claim.token, None)
+                .await?;
+            return Ok(None);
+        };
+        let run = match self
+            .improvements
+            .create_run(&ws.id, ImprovementTrigger::Live)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self
+                    .improvements
+                    .finish_evidence(&source, &claim.token, None)
+                    .await;
+                return Err(e);
+            }
+        };
+        let res = self.execute_evolve_digest(&run.id, ws, digest).await;
+        let settled = self.settle_unfinished(&ws.id, &run.id, res).await;
+        let advance = settled.is_ok()
+            && self
+                .improvements
+                .get_run(&run.id)
+                .await
+                .is_ok_and(|r| r.status != ImprovementRunStatus::Failed);
+        self.improvements
+            .finish_evidence(&source, &claim.token, advance.then_some(&batch.checkpoint))
+            .await?;
+        settled?;
+        Ok(Some(run.id))
     }
 
     /// Automatic review feedback is an observation, never authorization to edit.

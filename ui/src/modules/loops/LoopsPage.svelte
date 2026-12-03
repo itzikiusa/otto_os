@@ -43,8 +43,9 @@
   const list = $derived(loops.list);
 
   function open(id: string): void {
+    // LoopDetail owns loading its own detail so opening a loop never fires a
+    // duplicate GET /goal-loops/{id} (Codex UX #141).
     selectedId = id;
-    void loops.loadDetail(id);
   }
   function back(): void {
     selectedId = null;

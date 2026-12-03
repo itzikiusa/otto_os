@@ -269,6 +269,21 @@
   let chartsLoading = $state(true);
   let chartsError = $state('');
   let sAbort: AbortController | null = null;
+  /** Direct structural equality for K8sFleetSeries (avoids JSON.stringify allocations on every live tick). */
+  function sameFleetSeries(a: K8sFleetSeries, b: K8sFleetSeries): boolean {
+    if (a === b) return true;
+    if (a.window !== b.window || a.metric !== b.metric || a.by !== b.by || a.step_secs !== b.step_secs) return false;
+    if (a.series.length !== b.series.length) return false;
+    for (let i = 0; i < a.series.length; i++) {
+      const sa = a.series[i];
+      const sb = b.series[i];
+      if (sa.key !== sb.key || sa.label !== sb.label || sa.points.length !== sb.points.length) return false;
+      for (let j = 0; j < sa.points.length; j++) {
+        if (sa.points[j].t !== sb.points[j].t || sa.points[j].v !== sb.points[j].v) return false;
+      }
+    }
+    return true;
+  }
   async function loadSeries(quiet = false): Promise<void> {
     sAbort?.abort();
     sAbort = new AbortController();
@@ -279,7 +294,7 @@
       for (const m of METRICS) {
         const f = fresh[m.id];
         const p = charts[m.id];
-        next[m.id] = p && f && JSON.stringify(p) === JSON.stringify(f) ? p : f;
+        next[m.id] = p && f && sameFleetSeries(p, f) ? p : f;
       }
       charts = next;
       chartsError = '';
@@ -1036,79 +1051,24 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .vt-body :global(.vt-list) {
-    max-height: min(70vh, 720px);
-  }
-  .vt-row {
-    border-bottom: 1px solid var(--border);
-  }
-  .vt-row:focus-visible {
-    outline: none;
-    box-shadow: inset 0 0 0 2px var(--accent-line-strong);
-  }
-  .vt-td {
-    padding: 0 10px;
-    min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .wl-row {
-    cursor: pointer;
-  }
-  .wl-row:hover {
-    background: var(--accent-faint);
-  }
-  .num {
-    text-align: end;
-    white-space: nowrap;
-  }
-  .mono {
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
-  }
-  .small {
-    font-size: var(--fs-xs);
-  }
-  .dim {
-    color: var(--text-dim);
-  }
-  .bad {
-    color: var(--danger);
-  }
-  .warn {
-    color: var(--warning);
-  }
-  .tclass {
-    font-weight: 600;
-  }
-  .more {
-    display: flex;
-    justify-content: center;
-    padding: 8px;
-  }
-  .note {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 12px 14px;
-    font-size: var(--fs-m);
-  }
-  .note .links {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
+  .vt-body :global(.vt-list) { max-height: min(70vh, 720px); }
+  .vt-row { border-bottom: 1px solid var(--border); }
+  .vt-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent-line-strong); }
+  .vt-td { padding: 0 10px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wl-row { cursor: pointer; }
+  .wl-row:hover { background: var(--accent-faint); }
+  .num { text-align: end; white-space: nowrap; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .small { font-size: var(--fs-xs); }
+  .dim { color: var(--text-dim); }
+  .bad { color: var(--danger); }
+  .warn { color: var(--warning); }
+  .tclass { font-weight: 600; }
+  .more { display: flex; justify-content: center; padding: 8px; }
+  .note { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; font-size: var(--fs-m); }
+  .note .links { display: flex; flex-wrap: wrap; gap: 6px; }
   @media (max-width: 640px) {
-    .charts {
-      grid-template-columns: 1fr;
-    }
-  }
-  /* Phone: the window picker shares the header row with the title and the
-     overflow ⋯ — the shared segmented padding is a few px too wide at 375. */
-  @media (max-width: 640px) {
-    .win-seg > :global(button) {
-      padding-inline: 6px;
-    }
+    .charts { grid-template-columns: 1fr; }
+    .win-seg > :global(button) { padding-inline: 6px; }
   }
 </style>

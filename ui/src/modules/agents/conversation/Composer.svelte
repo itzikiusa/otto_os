@@ -226,7 +226,9 @@
   $effect(() => {
     void text;
     if (!text) customReplyHint = false;
-    void tick().then(autosize);
+    // When CSS `field-sizing: content` is supported, the browser grows the
+    // textarea natively; maxHeight only depends on pane size / chrome budget.
+    if (!supportsFieldSizing) void tick().then(autosize);
   });
 
   // ---- busy: queue, steer + interrupt ------------------------------------------
@@ -281,6 +283,7 @@
   const activeMention = $derived(!cmdOpen && !mentionDismissed ? detectMentionAtCaret(text, caret) : null);
   const mentionOpen = $derived(activeMention !== null && (fileSearching || fileHits.length > 0 || activeMention.query.length > 0));
 
+  const MENTION_DEBOUNCE_MS = 120;
   $effect(() => {
     const m = activeMention;
     const root = workspaceRoot;
@@ -291,21 +294,30 @@
     }
     const ctrl = new AbortController();
     fileSearching = true;
-    void searchWorkspaceFiles(root, m.query, ctrl.signal)
-      .then((hits) => {
-        if (!ctrl.signal.aborted) {
-          fileHits = hits;
-          fileIdx = 0;
-          fileSearching = false;
-        }
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) {
-          fileHits = [];
-          fileSearching = false;
-        }
-      });
-    return () => ctrl.abort();
+    const run = (): void => {
+      void searchWorkspaceFiles(root, m.query, ctrl.signal)
+        .then((hits) => {
+          if (!ctrl.signal.aborted) {
+            fileHits = hits;
+            fileIdx = 0;
+            fileSearching = false;
+          }
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted) {
+            fileHits = [];
+            fileSearching = false;
+          }
+        });
+    };
+    // Debounce typed `@file` queries by 120ms to avoid a 9-request storm per keystroke;
+    // bare `@` still opens immediately so the root directory feels instant.
+    const timer = m.query.length > 0 ? setTimeout(run, MENTION_DEBOUNCE_MS) : null;
+    if (timer === null) run();
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      ctrl.abort();
+    };
   });
 
   $effect(() => {

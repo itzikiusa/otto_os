@@ -10,7 +10,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 const CAPACITY: usize = 32;
 const IDLE: Duration = Duration::from_secs(60);
@@ -28,6 +28,7 @@ struct Entry {
 pub(crate) struct SftpPool {
     entries: Mutex<HashMap<Key, Entry>>,
     started: AtomicBool,
+    wake: Arc<Notify>,
     program: Option<std::path::PathBuf>,
 }
 impl SftpPool {
@@ -48,6 +49,20 @@ impl SftpPool {
             let weak = Arc::downgrade(self);
             tokio::spawn(async move {
                 loop {
+                    let Some(pool) = weak.upgrade() else { break };
+                    let empty = pool.entries.lock().await.is_empty();
+                    if empty {
+                        // Park until a session is inserted instead of waking
+                        // every 10 s on an idle daemon.
+                        let wake = Arc::clone(&pool.wake);
+                        let notified = wake.notified();
+                        if pool.entries.lock().await.is_empty() {
+                            drop(pool);
+                            notified.await;
+                            continue;
+                        }
+                    }
+                    drop(pool);
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     let Some(pool) = weak.upgrade() else { break };
                     pool.prune().await;
@@ -96,6 +111,7 @@ impl SftpPool {
                 touched: Instant::now(),
             },
         );
+        self.wake.notify_one();
         Ok(session)
     }
     #[cfg(test)]

@@ -431,21 +431,57 @@ fn completion_manifest(path: &Path) -> Option<serde_json::Value> {
 }
 
 /// Read `<insights>/index.json` and report whether its `series` array contains
-/// a row whose `period_key` equals `key`.
+/// a row whose `period_key` equals `key`. Cached by `(mtime, len)` so repeated
+/// checks across active-run polls and catch-up scans skip re-reading/re-parsing
+/// an unchanged `index.json`.
 fn index_has_period(dir: &Path, key: &str) -> bool {
-    let Ok(raw) = std::fs::read_to_string(dir.join("index.json")) else {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex as StdMutex, OnceLock};
+    use std::time::SystemTime;
+
+    type CacheEntry = (Option<SystemTime>, u64, HashSet<String>);
+    static INDEX_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
+
+    let path = dir.join("index.json");
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    let sig = (meta.modified().ok(), meta.len());
+    let cache = INDEX_CACHE.get_or_init(Default::default);
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((mtime, len, keys)) = guard.get(&path) {
+            if *mtime == sig.0 && *len == sig.1 {
+                return keys.contains(key);
+            }
+        }
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
         return false;
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return false;
     };
-    v.get("series")
+    let keys: HashSet<String> = v
+        .get("series")
         .and_then(|s| s.as_array())
         .map(|rows| {
             rows.iter()
-                .any(|r| r.get("period_key").and_then(|k| k.as_str()) == Some(key))
+                .filter_map(|r| {
+                    r.get("period_key")
+                        .and_then(|k| k.as_str())
+                        .map(str::to_owned)
+                })
+                .collect()
         })
-        .unwrap_or(false)
+        .unwrap_or_default();
+    let hit = keys.contains(key);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 16 && !guard.contains_key(&path) {
+        guard.clear();
+    }
+    guard.insert(path, (sig.0, sig.1, keys));
+    hit
 }
 
 // ---------------------------------------------------------------------------
@@ -491,32 +527,164 @@ pub fn list_reports(dir: &Path) -> Vec<ReportView> {
     )
 }
 
+#[cfg(unix)]
+type DirSig = (u64, i64, i64, i64, i64, u64);
+#[cfg(not(unix))]
+type DirSig = (Option<std::time::SystemTime>, u64);
+
+#[allow(clippy::disallowed_methods)] // called only by blocking archive readers
+fn dir_signature(path: &Path) -> Option<DirSig> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.size(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((meta.modified().ok(), meta.len()))
+    }
+}
+
+#[derive(Default)]
+struct ArchivePeriodIndex {
+    /// Per-kind directory signature (`daily`, `weekly`, `monthly`).
+    sigs: [Option<DirSig>; 3],
+    /// Per-kind periods sorted descending by `(end, start)`.
+    by_kind: [Vec<(String, String)>; 3],
+    /// At most one newest period per kind, sorted descending by `(end, start, kind)`.
+    latest: Vec<(String, String, &'static str)>,
+    /// All periods across all kinds, sorted descending by `(end, start, kind)`.
+    all_desc: Vec<(String, String, &'static str)>,
+}
+
+#[cfg(test)]
+thread_local! { static ARCHIVE_DIR_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 #[allow(clippy::disallowed_methods)] // synchronous archive work runs on the blocking pool
-fn report_page(dir: &Path, q: &ReportsQuery) -> Vec<ReportView> {
-    let mut periods = std::collections::BTreeSet::new();
-    for kind in Kind::ALL {
-        let Ok(entries) = std::fs::read_dir(dir.join(kind.word())) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if let Some((start, end)) =
-                parse_period_from_filename(&entry.file_name().to_string_lossy(), kind.word())
-            {
-                periods.insert((end, start, kind.word()));
+fn reconciled_periods(
+    dir: &Path,
+    latest: bool,
+    offset: usize,
+    limit: usize,
+) -> Vec<(String, String, &'static str)> {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::{Mutex as StdMutex, OnceLock};
+
+    static PERIOD_INDEX: OnceLock<StdMutex<HashMap<PathBuf, ArchivePeriodIndex>>> = OnceLock::new();
+
+    let current_sigs = [
+        dir_signature(&dir.join(Kind::Day.word())),
+        dir_signature(&dir.join(Kind::Week.word())),
+        dir_signature(&dir.join(Kind::Month.word())),
+    ];
+
+    let cache = PERIOD_INDEX.get_or_init(Default::default);
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = guard.get(dir) {
+            if idx.sigs == current_sigs {
+                return if latest {
+                    idx.latest.clone()
+                } else {
+                    idx.all_desc
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .cloned()
+                        .collect()
+                };
             }
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    periods
+
+    // Reconcile only the kind directories whose signature changed.
+    let mut prev_sigs = [None, None, None];
+    let mut prev_by_kind: [Vec<(String, String)>; 3] = Default::default();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = guard.get(dir) {
+            prev_sigs = idx.sigs;
+            prev_by_kind = idx.by_kind.clone();
+        }
+    }
+
+    let mut by_kind = prev_by_kind;
+    for (slot, kind) in Kind::ALL.iter().enumerate() {
+        if prev_sigs[slot] == current_sigs[slot] {
+            continue;
+        }
+        let mut set: BTreeSet<(String, String)> = BTreeSet::new();
+        if current_sigs[slot].is_some() {
+            #[cfg(test)]
+            ARCHIVE_DIR_SCANS.with(|c| c.set(c.get() + 1));
+            if let Ok(entries) = std::fs::read_dir(dir.join(kind.word())) {
+                for entry in entries.flatten() {
+                    if let Some((start, end)) = parse_period_from_filename(
+                        &entry.file_name().to_string_lossy(),
+                        kind.word(),
+                    ) {
+                        set.insert((end, start));
+                    }
+                }
+            }
+        }
+        by_kind[slot] = set.into_iter().rev().collect();
+    }
+
+    let mut latest_rows: Vec<(String, String, &'static str)> = Vec::with_capacity(3);
+    let mut all_desc: Vec<(String, String, &'static str)> =
+        Vec::with_capacity(by_kind.iter().map(Vec::len).sum());
+    for (slot, kind) in Kind::ALL.iter().enumerate() {
+        if let Some((end, start)) = by_kind[slot].first() {
+            latest_rows.push((end.clone(), start.clone(), kind.word()));
+        }
+        for (end, start) in &by_kind[slot] {
+            all_desc.push((end.clone(), start.clone(), kind.word()));
+        }
+    }
+    latest_rows.sort_by(|a, b| b.cmp(a));
+    all_desc.sort_by(|a, b| b.cmp(a));
+
+    let out = if latest {
+        latest_rows.clone()
+    } else {
+        all_desc.iter().skip(offset).take(limit).cloned().collect()
+    };
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 16 && !guard.contains_key(dir) {
+        guard.clear();
+    }
+    guard.insert(
+        dir.to_path_buf(),
+        ArchivePeriodIndex {
+            sigs: current_sigs,
+            by_kind,
+            latest: latest_rows,
+            all_desc,
+        },
+    );
+    out
+}
+
+#[allow(clippy::disallowed_methods)] // synchronous archive work runs on the blocking pool
+fn report_page(dir: &Path, q: &ReportsQuery) -> Vec<ReportView> {
+    let offset = if q.latest { 0 } else { q.offset.unwrap_or(0) };
+    let limit = if q.latest {
+        3
+    } else {
+        q.limit.unwrap_or(200).clamp(1, 200)
+    };
+    reconciled_periods(dir, q.latest, offset, limit)
         .into_iter()
-        .rev()
-        .filter(|(_, _, kind)| !q.latest || seen.insert(*kind))
-        .skip(if q.latest { 0 } else { q.offset.unwrap_or(0) })
-        .take(if q.latest {
-            3
-        } else {
-            q.limit.unwrap_or(200).clamp(1, 200)
-        })
         .filter_map(|(end, start, kind)| {
             report_status(dir, &format!("{kind}:{start}_{end}"), q.summaries)
                 .ok()?
@@ -612,15 +780,17 @@ fn summary_preview(path: &Path, revision: Option<String>) -> String {
     type Entry = (PathBuf, Option<String>, String);
     static CACHE: OnceLock<StdMutex<std::collections::VecDeque<Entry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = cache
-        .iter()
-        .position(|(p, r, _)| p == path && r == &revision)
     {
-        let entry = cache.remove(i).unwrap();
-        let text = entry.2.clone();
-        cache.push_back(entry);
-        return text;
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = guard
+            .iter()
+            .position(|(p, r, _)| p == path && r == &revision)
+        {
+            let entry = guard.remove(i).unwrap();
+            let text = entry.2.clone();
+            guard.push_back(entry);
+            return text;
+        }
     }
     let mut bytes = Vec::new();
     #[cfg(test)]
@@ -632,10 +802,11 @@ fn summary_preview(path: &Path, revision: Option<String>) -> String {
         let _ = file.take(64 * 1024).read_to_end(&mut bytes);
     }
     let text = truncate_lines(&String::from_utf8_lossy(&bytes), 80);
-    cache.retain(|(p, _, _)| p != path);
-    cache.push_back((path.to_owned(), revision, text.clone()));
-    while cache.len() > 64 {
-        cache.pop_front();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(p, _, _)| p != path);
+    guard.push_back((path.to_owned(), revision, text.clone()));
+    while guard.len() > 64 {
+        guard.pop_front();
     }
     text
 }
@@ -1001,11 +1172,10 @@ pub async fn run_insights(
 ) -> otto_core::Result<Option<otto_core::Id>> {
     // The insights skill is manual-install. If absent, skip (don't spawn a
     // session that would just say "no such skill").
-    let installed = ctx
-        .library()
-        .skill_path(INSIGHTS_SKILL)
-        .map(|p| p.exists())
-        .unwrap_or(false);
+    let installed = match ctx.library().skill_path(INSIGHTS_SKILL) {
+        Some(p) => tokio::fs::try_exists(&p).await.unwrap_or(false),
+        None => false,
+    };
     if !installed {
         warn!("insights: skill '{INSIGHTS_SKILL}' not installed in the library — skipping run; install it from Settings → Skills");
         return Ok(None);
@@ -1030,7 +1200,8 @@ pub async fn run_insights(
     // Provider/model come from the insights config (built-in or custom, e.g.
     // grok); an empty provider falls back to the host workspace's default agent,
     // then the global default.
-    let cfg = read_config(&dir);
+    let dir_for_cfg = dir.clone();
+    let cfg = ctx::blocking(move || read_config(&dir_for_cfg)).await;
     let provider = if cfg.provider.trim().is_empty() {
         ctx.resolve_provider(Some(&ws), None).await?
     } else {
@@ -1098,20 +1269,33 @@ pub async fn run_insights(
             .and_then(|s| s.html_revision)
     };
 
-    let collector = materialize_collector(&insights_dir(ctx.as_ref()))
-        .map_err(|e| otto_core::Error::Internal(format!("prepare insights collector: {e}")))?;
     let (artifact_dir, stem) = artifact_stem(&dir, &report_key)
         .ok_or_else(|| otto_core::Error::Invalid("invalid insights report key".into()))?;
     let manifest_path = artifact_dir.join(format!("completion-{stem}.json"));
-    let mode = if mode == RunMode::Scheduled
-        && (manifest_path.exists()
-            || index_has_period(&dir, &report_key)
-            || artifact_dir.join(format!("metrics-{stem}.json")).exists()
-            || artifact_dir.join(format!("report-{stem}.html")).exists())
-    {
-        RunMode::Recovery
-    } else {
-        mode
+    let (collector, mode) = {
+        let (d, rk, ad, st, mp) = (
+            dir.clone(),
+            report_key.clone(),
+            artifact_dir.clone(),
+            stem.clone(),
+            manifest_path.clone(),
+        );
+        ctx::blocking(move || -> std::io::Result<(PathBuf, RunMode)> {
+            let collector = materialize_collector(&d)?;
+            let resolved_mode = if mode == RunMode::Scheduled
+                && (mp.exists()
+                    || index_has_period(&d, &rk)
+                    || ad.join(format!("metrics-{st}.json")).exists()
+                    || ad.join(format!("report-{st}.html")).exists())
+            {
+                RunMode::Recovery
+            } else {
+                mode
+            };
+            Ok((collector, resolved_mode))
+        })
+        .await
+        .map_err(|e| otto_core::Error::Internal(format!("prepare insights collector: {e}")))?
     };
     let mut prompt = build_run_prompt(kind, offset, as_of, &collector, mode);
     let mut meta = serde_json::json!({ "source": "insights" });
@@ -1134,7 +1318,9 @@ pub async fn run_insights(
     let (dir_for_watch, report_key_for_watch, report_revision_for_watch) =
         (dir.clone(), report_key.clone(), report_revision.clone());
     {
-        // Swap the reservation for the real run (same period slot).
+        // Verify our reservation is still current, then drop ACTIVE_RUNS before
+        // doing disk I/O for the completion manifest so concurrent polls and
+        // cancellations never block behind filesystem writes.
         let mut registry = ACTIVE_RUNS.lock().await;
         if registry.live(&dir, &report_key, |_| true).map(|r| r.run_id) != Some(pending_id.clone())
         {
@@ -1144,27 +1330,38 @@ pub async fn run_insights(
                 "insights admission expired; retry the run".into(),
             ));
         }
-        // Fence this period before dispatch. A crash or failed submission now
-        // leaves a pending manifest, so catch-up must finish the partial report.
-        let (path, id) = (manifest_path.clone(), sid.clone());
-        let manual = mode == RunMode::Manual;
-        let prepared = ctx::blocking(move || -> std::io::Result<()> {
-            std::fs::create_dir_all(path.parent().expect("manifest parent"))?;
-            let attempt = next_attempt(completion_manifest(&path).as_ref(), manual);
-            write_atomic(
-                &path,
-                serde_json::json!({"run_id":id,"complete":false,"attempt":attempt})
-                    .to_string()
-                    .as_bytes(),
-            )
-        })
-        .await;
-        if let Err(error) = prepared {
+    }
+    // Fence this period before dispatch. A crash or failed submission now
+    // leaves a pending manifest, so catch-up must finish the partial report.
+    let (path, id) = (manifest_path.clone(), sid.clone());
+    let manual = mode == RunMode::Manual;
+    let prepared = ctx::blocking(move || -> std::io::Result<()> {
+        std::fs::create_dir_all(path.parent().expect("manifest parent"))?;
+        let attempt = next_attempt(completion_manifest(&path).as_ref(), manual);
+        write_atomic(
+            &path,
+            serde_json::json!({"run_id":id,"complete":false,"attempt":attempt})
+                .to_string()
+                .as_bytes(),
+        )
+    })
+    .await;
+    if let Err(error) = prepared {
+        let _ = ctx.manager().archive(&sid).await;
+        return Err(otto_core::Error::Internal(format!(
+            "prepare insights completion: {error}"
+        )));
+    }
+    {
+        // Swap the reservation for the real run (same period slot).
+        let mut registry = ACTIVE_RUNS.lock().await;
+        if registry.live(&dir, &report_key, |_| true).map(|r| r.run_id) != Some(pending_id.clone())
+        {
             drop(registry);
             let _ = ctx.manager().archive(&sid).await;
-            return Err(otto_core::Error::Internal(format!(
-                "prepare insights completion: {error}"
-            )));
+            return Err(otto_core::Error::Conflict(
+                "insights admission expired; retry the run".into(),
+            ));
         }
         registry.remove_run(&dir, &pending_id);
         registry.register(
@@ -1555,9 +1752,7 @@ async fn post_run(
 // Scheduler — the hourly-gated catch-up supervisor
 // ---------------------------------------------------------------------------
 
-/// Tick cadence (mirrors otto-improve's 60s tick); an internal hourly gate makes
-/// the actual due-check run at most once per hour.
-const SCAN_INTERVAL: Duration = Duration::from_secs(60);
+/// Hourly catch-up interval; `cancel.sleep(HOURLY_GATE)` wakes immediately on shutdown.
 const HOURLY_GATE: Duration = Duration::from_secs(60 * 60);
 /// Scheduled attempts at one period before the scheduler leaves it alone.
 const MAX_PERIOD_ATTEMPTS: u32 = 3;
@@ -1691,24 +1886,15 @@ impl InsightsScheduler {
         let mut attempts = PeriodAttempts::default();
 
         // Run the due-check immediately on startup (catch-up after the app was
-        // closed), then once per hourly gate.
-        let mut last_check: Option<std::time::Instant> = None;
+        // closed), then sleep the full hourly gate (`cancel.sleep` wakes
+        // immediately on shutdown — no 60 s wakeup polling).
         loop {
             if cancel.is_cancelled() {
                 return;
             }
-
-            let gate_open = last_check
-                .map(|t| t.elapsed() >= HOURLY_GATE)
-                .unwrap_or(true);
-            if gate_open {
-                last_check = Some(std::time::Instant::now());
-                let today = local_today(Utc::now(), &chrono::Local);
-                self.tick(today, &in_flight, &mut attempts).await;
-            }
-
-            // One timer per scan; cancel() wakes it (was 500 ms slices).
-            if cancel.sleep(SCAN_INTERVAL).await {
+            let today = local_today(Utc::now(), &chrono::Local);
+            self.tick(today, &in_flight, &mut attempts).await;
+            if cancel.sleep(HOURLY_GATE).await {
                 return;
             }
         }
@@ -1725,7 +1911,6 @@ impl InsightsScheduler {
     ) {
         use std::sync::atomic::Ordering;
         let dir = insights_dir(self.ctx.as_ref());
-        let cfg = read_config(&dir);
         let due: Vec<String> = Kind::ALL
             .into_iter()
             .map(|kind| {
@@ -1738,7 +1923,15 @@ impl InsightsScheduler {
         let busy = in_flight.load(Ordering::SeqCst);
         // `tick` runs on the one supervisor task and only a finished run
         // clears the flag, so check-then-set here cannot race another start.
-        let Some((kind, start, end)) = next_scheduled(&dir, &cfg, today, busy, attempts) else {
+        let mut taken = std::mem::take(attempts);
+        let (scheduled, restored) = ctx::blocking(move || {
+            let cfg = read_config(&dir);
+            let next = next_scheduled(&dir, &cfg, today, busy, &mut taken);
+            (next, taken)
+        })
+        .await;
+        *attempts = restored;
+        let Some((kind, start, end)) = scheduled else {
             return;
         };
         let Some(flight_guard) = InFlightGuard::claim(in_flight) else {
@@ -1789,7 +1982,9 @@ impl InsightsScheduler {
             // If so, emit `InsightReady` so the channel notifier + UI can react
             // without polling. Best-effort: a missed send is not an error.
             let dir = insights_dir(ctx.as_ref());
-            if period_done(&dir, kind, start, end) {
+            let dir_check = dir.clone();
+            let done = ctx::blocking(move || period_done(&dir_check, kind, start, end)).await;
+            if done {
                 let _ = ctx::blocking(move || write_schedule_status(&dir, word, None)).await;
                 let period_label = format!("{} {}", word, start.format("%Y-%m-%d"));
                 let _ = ctx.events().send(Event::InsightReady {
@@ -2120,6 +2315,29 @@ mod tests {
             1
         );
         assert_eq!(REPORT_IO.with(|c| c.get()).0, 3);
+        // M21: a second latest=true or cursor page read hits the reconciled
+        // period index without re-enumerating unchanged archive directories.
+        ARCHIVE_DIR_SCANS.with(|c| c.set(0));
+        let latest = report_page(
+            tmp.path(),
+            &ReportsQuery {
+                latest: true,
+                summaries: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(latest.len(), 1);
+        assert_eq!(ARCHIVE_DIR_SCANS.with(|c| c.get()), 0);
+        let page2 = report_page(
+            tmp.path(),
+            &ReportsQuery {
+                offset: Some(20),
+                limit: Some(10),
+                ..Default::default()
+            },
+        );
+        assert_eq!(page2.len(), 10);
+        assert_eq!(ARCHIVE_DIR_SCANS.with(|c| c.get()), 0);
     }
 
     #[test]

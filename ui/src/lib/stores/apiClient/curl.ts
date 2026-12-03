@@ -9,8 +9,32 @@ import { loadErrorText } from '../../loadError';
 import type { ImportCurlReq, ParsedCurl } from '../../api/types';
 import { isSecretRef } from '../../api/types';
 import type { ApiClientStore } from '../apiClient.svelte';
-import { liveKv, secretMasked, type ApiDraft } from './model';
+import { defaultSettings, liveKv, secretMasked, type ApiDraft, type ApiSettings } from './model';
 import { newId } from '../../id';
+
+/** Extract curl transport settings (`-k`/`--insecure`, `-L`/`--location`,
+ *  `-m`/`--max-time`, and bundled short flags like `-kL`) from raw curl text. */
+function parseCurlSettings(raw: string): ApiSettings | undefined {
+  const s = defaultSettings();
+  let touched = false;
+  if (/(?:^|\s)(?:--insecure|-[a-zA-Z]*k[a-zA-Z]*)(?=\s|$)/.test(raw)) {
+    s.verify_ssl = false;
+    touched = true;
+  }
+  if (/(?:^|\s)(?:--location|-[a-zA-Z]*L[a-zA-Z]*)(?=\s|$)/.test(raw)) {
+    s.follow_redirects = true;
+    touched = true;
+  }
+  const m = raw.match(/(?:^|\s)(?:--max-time(?:=|\s+)|-[a-zA-Z]*m\s*)(\d+(?:\.\d+)?)(?=\s|$)/);
+  if (m) {
+    const secs = Number(m[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      s.timeout_ms = Math.round(secs * 1000);
+      touched = true;
+    }
+  }
+  return touched ? s : undefined;
+}
 
 /** The store members `importCurl` reads and calls. */
 export type CurlHost = Pick<ApiClientStore, 'workspaceOwner' | 'placeDraft' | 'isDirty' | 'draft'>;
@@ -23,6 +47,7 @@ export async function importCurl(host: CurlHost, curl: string): Promise<boolean>
   try {
     const p = await api.post<ParsedCurl>('/api-client/import-curl', req);
     if (!current()) return false;
+    const settings = parseCurlSettings(curl);
     // Fills the current tab only while it holds nothing unsaved; otherwise
     // the import opens in a new tab (placeDraft).
     host.placeDraft({
@@ -37,6 +62,7 @@ export async function importCurl(host: CurlHost, curl: string): Promise<boolean>
       body_mode: p.body_mode,
       body: p.body,
       auth: p.auth,
+      ...(settings ? { settings } : {}),
       proto: '',
       grpc_method: '',
     });
@@ -49,10 +75,17 @@ export async function importCurl(host: CurlHost, curl: string): Promise<boolean>
   }
 }
 
+const SENSITIVE_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)$/i;
+
 /** Build a curl command string from a draft (for "Copy as curl"). */
 export function toCurl(draft: ApiDraft): string {
   const sh = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
   const parts: string[] = ['curl'];
+  if (draft.settings?.verify_ssl === false) parts.push('-k');
+  if (draft.settings?.follow_redirects === true) parts.push('-L');
+  if (draft.settings?.timeout_ms != null && draft.settings.timeout_ms > 0) {
+    parts.push('--max-time', String(Math.max(1, Math.round(draft.settings.timeout_ms / 1000))));
+  }
   if (draft.method && draft.method.toUpperCase() !== 'GET') {
     parts.push('-X', draft.method.toUpperCase());
   }
@@ -65,9 +98,10 @@ export function toCurl(draft: ApiDraft): string {
   if (qs) url += (url.includes('?') ? '&' : '?') + qs;
   parts.push(sh(url));
 
-  // Headers.
+  // Headers (mask sensitive literal credentials unless templated with {{var}}).
   for (const h of liveKv(draft.headers)) {
-    parts.push('-H', sh(`${h.key}: ${h.value}`));
+    const val = SENSITIVE_HEADER_RE.test(h.key.trim()) && h.value && !h.value.includes('{{') ? '***' : h.value;
+    parts.push('-H', sh(`${h.key}: ${val}`));
   }
 
   // Auth. Keychain-backed members render as `***` — a copied snippet must
@@ -75,6 +109,8 @@ export function toCurl(draft: ApiDraft): string {
   const a = draft.auth;
   if (a.type === 'bearer' && (isSecretRef(a.token) || a.token)) {
     parts.push('-H', sh(`Authorization: Bearer ${secretMasked(a.token)}`));
+  } else if (a.type === 'oauth2' && (isSecretRef(a.access_token) || a.access_token)) {
+    parts.push('-H', sh(`Authorization: ${a.token_type || 'Bearer'} ${secretMasked(a.access_token)}`));
   } else if (a.type === 'basic') {
     parts.push('-u', sh(`${a.username}:${secretMasked(a.password)}`));
   } else if (a.type === 'api_key' && a.key) {
@@ -95,6 +131,15 @@ export function toCurl(draft: ApiDraft): string {
         parts.push('-H', sh('Content-Type: application/json'));
       }
       parts.push('--data', sh(draft.body));
+    } else if (draft.body_mode === 'graphql') {
+      if (!liveKv(draft.headers).some((h) => h.key.toLowerCase() === 'content-type')) {
+        parts.push('-H', sh('Content-Type: application/json'));
+      }
+      let variables: unknown = {};
+      if (draft.graphql_variables?.trim()) {
+        try { variables = JSON.parse(draft.graphql_variables); } catch { /* fallback empty */ }
+      }
+      parts.push('--data', sh(JSON.stringify({ query: draft.body, variables })));
     } else if (draft.body_mode === 'multipart') {
       // multipart/form-data → -F per field; files as -F key=@filename.
       try {

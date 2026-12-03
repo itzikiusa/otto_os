@@ -138,16 +138,24 @@
         return;
       }
       const created: K8sCluster[] = [];
+      const known = knownNsList();
       if (mode === 'paste') {
-        created.push(
-          await k8s.importCluster({
-            name: name.trim(),
-            kubeconfig_yaml: yamlText,
-            context_name: pasteContext.trim() || null,
-            default_namespace: defaultNs.trim().toLowerCase() || null,
-            environment: env,
-          }),
-        );
+        let imported = await k8s.importCluster({
+          name: name.trim(),
+          kubeconfig_yaml: yamlText,
+          context_name: pasteContext.trim() || null,
+          default_namespace: defaultNs.trim().toLowerCase() || null,
+          environment: env,
+        });
+        // UX #88: persist manually entered fallback namespaces for pasted kubeconfigs too.
+        if (known.length > 0) {
+          try {
+            imported = await k8s.updateCluster(imported.id, { known_namespaces: known });
+          } catch (e) {
+            toasts.warn(`Imported ${imported.name}, but couldn’t save namespaces`, loadErrorText(e));
+          }
+        }
+        created.push(imported);
       } else if (pickedList.length === 1) {
         created.push(
           await k8s.createCluster({
@@ -157,7 +165,7 @@
             context_name: contextName.trim(),
             default_namespace: defaultNs.trim().toLowerCase() || null,
             environment: env,
-            known_namespaces: knownNsList(),
+            known_namespaces: known,
           }),
         );
       } else {
@@ -170,6 +178,8 @@
               context_name: c.name,
               default_namespace: defaultNs.trim().toLowerCase() || c.namespace || null,
               environment: env,
+              // UX #88: include manual fallback namespaces in multi-context import too.
+              known_namespaces: known,
             }),
           );
         }

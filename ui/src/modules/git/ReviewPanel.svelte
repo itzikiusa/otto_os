@@ -505,7 +505,10 @@
       return false;
     }
     const retry = c.state === 'approved' && !c.posted;
-    if (retry && (await lookupOnPr(c, quiet))) return false;
+    if (retry) {
+      const rec = { hit: false };
+      if (await lookupOnPr(c, quiet, rec)) return rec.hit;
+    }
     if (!confirmed) {
       const ok = await confirmOutward({
         verb: 'Post to PR',
@@ -544,13 +547,12 @@
     }
   }
 
-  /** Retry guard: true when a copy of `c` is already on the PR (a forge 5xx
-   *  that created it). A failed lookup refuses the retry — a duplicate is the
-   *  outward mistake this exists to prevent. */
-  async function lookupOnPr(c: ReviewComment, quiet: boolean): Promise<boolean> {
+  /** Retry guard: true when a copy of `c` is already on the PR (`reconciled.hit = true`) or lookup failed. */
+  async function lookupOnPr(c: ReviewComment, quiet: boolean, reconciled?: { hit: boolean }): Promise<boolean> {
     try {
       const pr = await api.get<PrDetail>(`/repos/${repoId}/prs/${prNumber}`);
       if (alreadyOnPr(c, pr.comments ?? [])) {
+        if (reconciled) reconciled.hit = true;
         if (!quiet) toasts.info('Already on the PR', 'The earlier attempt did post this comment — not posting it again.');
         // Record it posted (nothing is sent), or it stays "postable" forever
         // and every Post-all re-runs this lookup (S15-302).
@@ -560,9 +562,7 @@
             review = patchCommentInReview(review, updated);
             if (history.length > 0) history = [review, ...history.slice(1)];
           }
-        } catch {
-          // Best effort: the guard above still blocks a duplicate next time.
-        }
+        } catch { /* Best effort: the guard above still blocks a duplicate next time. */ }
         return true;
       }
       return false;

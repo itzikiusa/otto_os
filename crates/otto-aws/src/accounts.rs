@@ -219,11 +219,47 @@ pub struct LoginReq {
 }
 
 /// Keychain payload for access-keys accounts.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 struct KeySecret {
     secret_access_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_token: Option<String>,
+}
+
+/// Merge an updated access-key secret with the existing Keychain entry.
+///
+/// An explicit empty `session_token` always clears the stored token. Rotating
+/// either `access_key_id` or `secret_access_key` without supplying a new
+/// `session_token` also clears the old token because AWS session tokens are
+/// bound to the temporary key pair they were minted with (UX #84).
+/// Only treat a key edit as rotation when the access key ID or secret key
+/// actually differs from the stored credential.
+fn keys_were_rotated(
+    akid_changed: bool,
+    existing: Option<&KeySecret>,
+    new_sk: Option<&str>,
+) -> bool {
+    akid_changed || new_sk.is_some_and(|sk| existing.is_none_or(|e| e.secret_access_key != sk))
+}
+
+fn merge_key_secret(
+    existing: Option<&KeySecret>,
+    new_secret_access_key: Option<&str>,
+    new_session_token: Option<&str>,
+    keys_rotated: bool,
+) -> KeySecret {
+    KeySecret {
+        secret_access_key: new_secret_access_key
+            .map(str::to_string)
+            .or_else(|| existing.map(|e| e.secret_access_key.clone()))
+            .unwrap_or_default(),
+        session_token: match new_session_token {
+            Some(t) if t.trim().is_empty() => None,
+            Some(t) => Some(t.trim().to_string()),
+            None if keys_rotated => None,
+            None => existing.and_then(|e| e.session_token.clone()),
+        },
+    }
 }
 
 fn secret_ref_for(id: &Id) -> String {
@@ -795,12 +831,18 @@ impl AwsService {
                 }
             }
             AuthMode::AccessKeys => {
+                let prev_akid = params
+                    .get("access_key_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let mut akid_changed = false;
                 if let Some(a) = req
                     .access_key_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    akid_changed = prev_akid.as_deref() != Some(a);
                     params.insert("access_key_id".into(), a.into());
                 }
                 if !params.contains_key("access_key_id") {
@@ -823,17 +865,13 @@ impl AwsService {
                         "access_keys mode needs 'secret_access_key'".into(),
                     ));
                 }
-                let merged = KeySecret {
-                    secret_access_key: new_sk
-                        .map(str::to_string)
-                        .or_else(|| existing.as_ref().map(|e| e.secret_access_key.clone()))
-                        .unwrap_or_default(),
-                    session_token: match &req.session_token {
-                        Some(t) if t.trim().is_empty() => None,
-                        Some(t) => Some(t.trim().to_string()),
-                        None => existing.and_then(|e| e.session_token),
-                    },
-                };
+                let keys_rotated = keys_were_rotated(akid_changed, existing.as_ref(), new_sk);
+                let merged = merge_key_secret(
+                    existing.as_ref(),
+                    new_sk,
+                    req.session_token.as_deref(),
+                    keys_rotated,
+                );
                 otto_core::secrets::put_async(
                     &self.secrets,
                     &sref,
@@ -1671,5 +1709,68 @@ mod tests {
         assert_eq!(v["identity"]["account"], "1");
         assert!(v.get("secret_ref").is_none());
         assert!(v.get("secret_access_key").is_none());
+    }
+
+    #[test]
+    fn key_rotation_clears_incompatible_session_token_while_metadata_edit_keeps_it() {
+        let existing = KeySecret {
+            secret_access_key: "old-secret".into(),
+            session_token: Some("old-temp-token".into()),
+        };
+
+        // Metadata-only update (same keys, omitted token) preserves stored token.
+        let kept = merge_key_secret(Some(&existing), None, None, false);
+        assert_eq!(kept.secret_access_key, "old-secret");
+        assert_eq!(kept.session_token.as_deref(), Some("old-temp-token"));
+
+        // Explicit empty string clears the token even without rotating keys.
+        let cleared = merge_key_secret(Some(&existing), None, Some(""), false);
+        assert_eq!(cleared.secret_access_key, "old-secret");
+        assert_eq!(cleared.session_token, None);
+
+        // Re-entering the identical secret with unchanged access_key_id is not
+        // rotation and must preserve the stored temporary session token.
+        assert!(!keys_were_rotated(
+            false,
+            Some(&existing),
+            Some("old-secret")
+        ));
+        let kept_same_secret = merge_key_secret(
+            Some(&existing),
+            Some("old-secret"),
+            None,
+            keys_were_rotated(false, Some(&existing), Some("old-secret")),
+        );
+        assert_eq!(kept_same_secret.secret_access_key, "old-secret");
+        assert_eq!(
+            kept_same_secret.session_token.as_deref(),
+            Some("old-temp-token")
+        );
+
+        // Entering a different secret IS rotation and clears the old token.
+        assert!(keys_were_rotated(
+            false,
+            Some(&existing),
+            Some("new-long-lived-secret")
+        ));
+        assert!(keys_were_rotated(true, Some(&existing), Some("old-secret")));
+
+        // Rotating access_key_id or secret_access_key with omitted token clears old token.
+        let rotated = merge_key_secret(Some(&existing), Some("new-long-lived-secret"), None, true);
+        assert_eq!(rotated.secret_access_key, "new-long-lived-secret");
+        assert_eq!(rotated.session_token, None);
+
+        // Rotating keys with a new temporary session token stores the new token.
+        let rotated_temp = merge_key_secret(
+            Some(&existing),
+            Some("new-temp-secret"),
+            Some("  new-temp-token  "),
+            true,
+        );
+        assert_eq!(rotated_temp.secret_access_key, "new-temp-secret");
+        assert_eq!(
+            rotated_temp.session_token.as_deref(),
+            Some("new-temp-token")
+        );
     }
 }

@@ -514,20 +514,15 @@
   }
 
   onMount(() => {
-    // Refetch the persisted list, then re-surface the most recent ACTIVE run
-    // when nothing is selected — a run launched before a tab switch (or a
-    // daemon restart, as `interrupted` history) is visible again immediately.
+    let alive = true;
     void vault.refreshDocsRuns().then(() => {
-      if (!vault.docsRun) {
-        const live = vault.docsRuns.find(isActive);
-        if (live) vault.docsRun = live;
-      }
+      if (!alive) return;
+      if (!vault.docsRun) { const live = vault.docsRuns.find(isActive); if (live) vault.docsRun = live; }
       const r = vault.docsRun;
       if ((r && isActive(r)) || vault.docsRuns.some(isActive)) startPoll();
     });
-    const r = vault.docsRun;
-    if (r && isActive(r)) startPoll();
-    return () => stopPoll();
+    if (vault.docsRun && isActive(vault.docsRun)) startPoll();
+    return () => { alive = false; stopPoll(); };
   });
 
   /** Run / agent / review state → the shared Badge tone. */

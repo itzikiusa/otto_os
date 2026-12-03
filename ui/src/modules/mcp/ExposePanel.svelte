@@ -45,7 +45,8 @@
   });
 
   let networkOpen = $state(false);
-  let networkLoading = $state(true);
+  let networkLoaded = $state(false);
+  let networkLoading = $state(false);
   let networkForbidden = $state(false);
   let networkError = $state<string | null>(null);
   let netEnabled = $state(false);
@@ -132,7 +133,10 @@
     }
   }
 
+  // Lazy-load network listener settings only when the user expands the advanced section.
   $effect(() => {
+    if (!networkOpen || networkLoaded || networkLoading) return;
+    networkLoaded = true;
     void loadNetwork();
   });
 </script>

@@ -7,10 +7,10 @@
 #[path = "pool_mux_rpc.rs"]
 mod pool_mux_rpc;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -23,6 +23,50 @@ use super::pool::{
 };
 #[cfg(unix)]
 use super::pool_spawn::{kill_process_group_sync, terminate_process_group};
+
+/// Maximum unread stdout bytes buffered between the reader task and the mux actor (`I20`).
+const STDOUT_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum unread server→client bytes queued per attached WebSocket before detaching (`I20`).
+const CLIENT_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Minimum interval between global RSS sweeps across all active LSP mux actors (`I19`).
+const RSS_SWEEP_MIN_GAP: Duration = Duration::from_secs(14);
+
+static RSS_SWEEP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn last_rss_sweep() -> &'static Mutex<Option<std::time::Instant>> {
+    static LAST: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(None))
+}
+
+struct RssSweepGuard;
+impl Drop for RssSweepGuard {
+    fn drop(&mut self) {
+        RSS_SWEEP_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+/// Coalesce global RSS budget checks across all mux actors and run off-actor so
+/// no server's JSON-RPC dispatch loop pauses during process RSS sampling (`I19`).
+fn maybe_spawn_rss_sweep(pool: &Arc<LspPool>, protect: Option<PoolKey>) {
+    {
+        let mut last = last_rss_sweep().lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < RSS_SWEEP_MIN_GAP) {
+            return;
+        }
+        if RSS_SWEEP_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let pool_cl = Arc::clone(pool);
+    tokio::task::spawn_blocking(move || {
+        let _guard = RssSweepGuard;
+        pool_cl.enforce_rss_budget(protect.as_ref());
+    });
+}
 
 #[cfg(unix)]
 struct PgidDropGuard(Option<u32>);
@@ -107,36 +151,54 @@ pub(super) async fn run_actor(
         })
     };
     let (r_tx, mut r_rx) = mpsc::channel::<Vec<u8>>(SERVER_CAPACITY);
-    let reader_task = tokio::spawn(async move {
-        let mut reader = reader;
-        loop {
-            match crate::jsonrpc_framing::read_frame_or_skip(&mut reader).await {
-                Ok(Some(crate::jsonrpc_framing::Frame::Body(body))) => {
-                    if r_tx.send(body).await.is_err() {
-                        break;
-                    }
+    let stdout_backlog = Arc::new(AtomicUsize::new(0));
+    let stdout_drained = Arc::new(tokio::sync::Notify::new());
+    let reader_task = {
+        let stdout_backlog = Arc::clone(&stdout_backlog);
+        let stdout_drained = Arc::clone(&stdout_drained);
+        tokio::spawn(async move {
+            let mut reader = reader;
+            loop {
+                // Enforce byte budget on the stdout→actor channel (`I20`), while always
+                // allowing at least one frame through when backlog == 0 so a large frame
+                // cannot deadlock.
+                while stdout_backlog.load(Ordering::Acquire) >= STDOUT_QUEUE_MAX_BYTES {
+                    stdout_drained.notified().await;
                 }
-                // One response over the 16 MiB cap fails that request for its
-                // editor; the shared server keeps serving every other socket.
-                Ok(Some(crate::jsonrpc_framing::Frame::Oversized { len, head })) => {
-                    tracing::warn!(len, "lsp: skipped an oversized server message");
-                    if let Some(err) = oversized_response_error(&head, len) {
-                        if r_tx.send(err).await.is_err() {
+                match crate::jsonrpc_framing::read_frame_or_skip(&mut reader).await {
+                    Ok(Some(crate::jsonrpc_framing::Frame::Body(body))) => {
+                        let n = body.len();
+                        stdout_backlog.fetch_add(n, Ordering::AcqRel);
+                        if r_tx.send(body).await.is_err() {
+                            stdout_backlog.fetch_sub(n, Ordering::AcqRel);
                             break;
                         }
                     }
-                }
-                Ok(None) => {
-                    tracing::debug!("lsp: server stdout closed");
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!("lsp: stdout framing error: {e}");
-                    break;
+                    // One response over the 16 MiB cap fails that request for its
+                    // editor; the shared server keeps serving every other socket.
+                    Ok(Some(crate::jsonrpc_framing::Frame::Oversized { len, head })) => {
+                        tracing::warn!(len, "lsp: skipped an oversized server message");
+                        if let Some(err) = oversized_response_error(&head, len) {
+                            let n = err.len();
+                            stdout_backlog.fetch_add(n, Ordering::AcqRel);
+                            if r_tx.send(err).await.is_err() {
+                                stdout_backlog.fetch_sub(n, Ordering::AcqRel);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        tracing::debug!("lsp: server stdout closed");
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!("lsp: stdout framing error: {e}");
+                        break;
+                    }
                 }
             }
-        }
-    });
+        })
+    };
 
     let mut mux = Mux::new(
         key.clone(),
@@ -182,6 +244,9 @@ pub(super) async fn run_actor(
             _ = drained.notified(), if !has_room => {}
             s = r_rx.recv() => match s {
                 Some(body) => {
+                    let n = body.len();
+                    stdout_backlog.fetch_sub(n, Ordering::AcqRel);
+                    stdout_drained.notify_one();
                     if !mux.on_server(&body) {
                         break;
                     }
@@ -190,11 +255,7 @@ pub(super) async fn run_actor(
             },
             _ = rss_tick.tick() => {
                 let protect = (!mux.clients.is_empty()).then(|| key.clone());
-                let pool_cl = Arc::clone(&pool);
-                let _ = tokio::task::spawn_blocking(move || {
-                    pool_cl.enforce_rss_budget(protect.as_ref());
-                })
-                .await;
+                maybe_spawn_rss_sweep(&pool, protect);
             }
             _ = tokio::time::sleep_until(idle_at.unwrap_or_else(Instant::now)), if idle_at.is_some() => {
                 let mut entries = pool.lock();
@@ -293,6 +354,37 @@ fn oversized_response_error(head: &[u8], len: usize) -> Option<Vec<u8>> {
 struct Client {
     tx: mpsc::Sender<String>,
     open: HashSet<String>,
+    /// FIFO sizes of frames currently queued in `tx`, pruned against live
+    /// channel occupancy (`max_capacity - capacity`) to enforce `CLIENT_QUEUE_MAX_BYTES` (`I20`).
+    frame_sizes: VecDeque<usize>,
+    queued_bytes: usize,
+}
+
+impl Client {
+    fn sync_occupancy(&mut self) -> usize {
+        let in_channel = self.tx.max_capacity().saturating_sub(self.tx.capacity());
+        while self.frame_sizes.len() > in_channel {
+            if let Some(old) = self.frame_sizes.pop_front() {
+                self.queued_bytes = self.queued_bytes.saturating_sub(old);
+            }
+        }
+        in_channel
+    }
+
+    fn try_enqueue(&mut self, text: String) -> bool {
+        let in_channel = self.sync_occupancy();
+        let len = text.len();
+        // Allow at least 1 frame through even if larger than the budget, then enforce cap.
+        if in_channel > 0 && self.queued_bytes.saturating_add(len) > CLIENT_QUEUE_MAX_BYTES {
+            return false;
+        }
+        if self.tx.try_send(text).is_err() {
+            return false;
+        }
+        self.frame_sizes.push_back(len);
+        self.queued_bytes = self.queued_bytes.saturating_add(len);
+        true
+    }
 }
 
 enum Init {
@@ -416,13 +508,25 @@ impl Mux {
     }
 
     fn send_client(&mut self, client: u64, text: String) {
-        let full = match self.clients.get(&client) {
-            Some(c) => c.tx.try_send(text).is_err(),
-            None => false,
+        let ok = match self.clients.get_mut(&client) {
+            Some(c) => c.try_enqueue(text),
+            None => true,
         };
-        if full {
+        if !ok {
             tracing::warn!(client, "lsp: socket fell behind; detaching it");
             self.detach(client);
+        }
+    }
+
+    /// Share one immutable `Arc<str>` notification frame across multiple
+    /// subscribers (`I20`), detaching any subscriber that exceeds the byte or
+    /// frame budget.
+    pub(super) fn broadcast_shared(&mut self, targets: &[u64], frame: Arc<str>) {
+        if targets.is_empty() {
+            return;
+        }
+        for &client in targets {
+            self.send_client(client, frame.as_ref().to_owned());
         }
     }
 
@@ -433,6 +537,8 @@ impl Mux {
             Client {
                 tx,
                 open: HashSet::new(),
+                frame_sizes: VecDeque::new(),
+                queued_bytes: 0,
             },
         );
     }

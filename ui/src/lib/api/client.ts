@@ -507,10 +507,13 @@ async function requestOnce<T>(
 const BG_MAX = 2;
 const BG_GLOBAL_FAST = 3;
 const BG_GLOBAL_SLOW = 2;
-const BG_GLOBAL_WAIT_MS = 5_000;
 type BgWaiter = { go: () => void; priority: number };
 const bgPool = { active: 0, waiters: [] as BgWaiter[] };
 const slowBgPool = { active: 0, waiters: [] as BgWaiter[] };
+// Local fallback queues enforce the per-document BG_MAX cap when Web Locks are
+// unavailable or fail, without ever handing out an unbounded no-op bypass.
+const fallbackFastPool = { active: 0, waiters: [] as BgWaiter[] };
+const fallbackSlowPool = { active: 0, waiters: [] as BgWaiter[] };
 
 function enqueueWaiter(pool: { waiters: BgWaiter[] }, entry: BgWaiter): void {
   // Lower priority number runs first (0 = visible/foreground bg work, 1 = hidden/speculative).
@@ -523,9 +526,37 @@ function abortError(): DOMException {
   return new DOMException('The operation was aborted.', 'AbortError');
 }
 
-type LockManagerLike = {
-  request(name: string, opts: { ifAvailable?: boolean; signal?: AbortSignal }, cb: (lock: unknown) => unknown): Promise<unknown>;
-};
+async function acquireLocalSlot(pool: { active: number; waiters: BgWaiter[] }, cap: number, signal: AbortSignal | undefined, priority = 0): Promise<{ release: () => void; waited: boolean }> {
+  if (signal?.aborted) throw abortError();
+  let waited = false;
+  if (pool.active < cap) {
+    pool.active += 1;
+  } else {
+    waited = true;
+    await new Promise<void>((resolve, reject) => {
+      const entry: BgWaiter = { priority, go: () => { signal?.removeEventListener('abort', onAbort); resolve(); } };
+      const onAbort = (): void => {
+        const i = pool.waiters.indexOf(entry);
+        if (i >= 0) pool.waiters.splice(i, 1);
+        reject(abortError());
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      enqueueWaiter(pool, entry);
+    });
+  }
+  let released = false;
+  return {
+    waited,
+    release: (): void => {
+      if (released) return;
+      released = true;
+      const next = pool.waiters.shift();
+      if (next) next.go(); else pool.active -= 1;
+    },
+  };
+}
+
+type LockManagerLike = { request(name: string, opts: { ifAvailable?: boolean; signal?: AbortSignal }, cb: (lock: unknown) => unknown): Promise<unknown> };
 
 function webLocks(): LockManagerLike | null {
   const n = typeof navigator !== 'undefined' ? (navigator as unknown as { locks?: LockManagerLike }) : null;
@@ -536,19 +567,16 @@ function holdLock(locks: LockManagerLike, name: string, opts: { ifAvailable?: bo
   return new Promise((resolve, reject) => {
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
-    locks.request(name, opts, (lock) => {
-      if (!lock) { resolve(null); return undefined; }
-      resolve(release);
-      return held;
-    }).catch(reject);
+    locks.request(name, opts, (lock) => { if (!lock) { resolve(null); return undefined; } resolve(release); return held; }).catch(reject);
   });
 }
 
-/** One app-wide slot from the fast or slow Web Lock tier; races all slots when busy. */
-async function globalBgSlot(signal: AbortSignal | undefined, slow: boolean): Promise<{ release: () => void; waited: boolean }> {
+/** One app-wide Web Lock slot (abortable bounded queue; never times out into an unbounded no-op). Falls back to a local BG_MAX cap if Web Locks fail/are absent. */
+async function globalBgSlot(signal: AbortSignal | undefined, slow: boolean, priority = 0): Promise<{ release: () => void; waited: boolean }> {
   if (signal?.aborted) throw abortError();
+  const fallbackPool = slow ? fallbackSlowPool : fallbackFastPool;
   const locks = webLocks();
-  if (!locks) return { release: noop, waited: false };
+  if (!locks) return acquireLocalSlot(fallbackPool, BG_MAX, signal, priority);
   const count = slow ? BG_GLOBAL_SLOW : BG_GLOBAL_FAST;
   const prefix = slow ? 'otto-bg-slow' : 'otto-bg-fast';
   const first = Math.floor(Math.random() * count);
@@ -557,90 +585,44 @@ async function globalBgSlot(signal: AbortSignal | undefined, slow: boolean): Pro
       const rel = await holdLock(locks, `${prefix}-${(first + k) % count}`, { ifAvailable: true });
       if (rel) return { release: rel, waited: false };
     }
+    if (signal?.aborted) throw abortError();
     const ctl = new AbortController();
     const onAbort = (): void => ctl.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => ctl.abort(), BG_GLOBAL_WAIT_MS);
     try {
       const release = await new Promise<() => void>((resolve, reject) => {
         let settled = false;
         let remaining = count;
-        const finish = (rel: () => void): void => {
-          if (settled) { rel(); return; }
-          settled = true;
-          ctl.abort();
-          resolve(rel);
-        };
-        const fail = (err: unknown): void => {
-          remaining -= 1;
-          if (!settled && remaining === 0) { settled = true; reject(err); }
-        };
-        for (let k = 0; k < count; k++) {
-          if (settled) break;
-          holdLock(locks, `${prefix}-${(first + k) % count}`, { signal: ctl.signal }).then(
-            (rel) => (rel ? finish(rel) : fail(abortError())),
-            fail,
-          );
+        const finish = (rel: () => void): void => { if (settled) { rel(); return; } settled = true; ctl.abort(); resolve(rel); };
+        const fail = (err: unknown): void => { if (--remaining === 0 && !settled) { settled = true; reject(err); } };
+        for (let k = 0; k < count && !settled; k++) {
+          holdLock(locks, `${prefix}-${(first + k) % count}`, { signal: ctl.signal }).then((rel) => (rel ? finish(rel) : fail(abortError())), fail);
         }
       });
       return { release, waited: true };
-    } catch (e) {
-      if (signal?.aborted) throw abortError();
-      if (isAbortError(e)) return { release: noop, waited: true };
-      throw e;
     } finally {
-      clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
     }
   } catch (e) {
-    if (signal?.aborted) throw abortError();
-    return { release: noop, waited: false };
+    if (signal?.aborted || isAbortError(e)) throw abortError();
+    return acquireLocalSlot(fallbackPool, BG_MAX, signal, priority);
   }
 }
 
-async function withBgSlot<T>(
-  run: (waited: boolean, releaseSlot: () => void) => Promise<T>,
-  signal?: AbortSignal,
-  pool = bgPool,
-  slow = false,
-  priority = typeof document !== 'undefined' && document.hidden ? 1 : 0,
-): Promise<T> {
-  if (signal?.aborted) throw abortError();
-  let waited = false;
-  if (pool.active < BG_MAX) {
-    pool.active += 1;
-  } else {
-    waited = true;
-    await new Promise<void>((resolve, reject) => {
-      const entry: BgWaiter = {
-        priority,
-        go: (): void => { signal?.removeEventListener('abort', onAbort); resolve(); },
-      };
-      const onAbort = (): void => {
-        const i = pool.waiters.indexOf(entry);
-        if (i >= 0) pool.waiters.splice(i, 1);
-        reject(abortError());
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-      enqueueWaiter(pool, entry);
-    });
-  }
+async function withBgSlot<T>(run: (waited: boolean, releaseSlot: () => void) => Promise<T>, signal?: AbortSignal, pool = bgPool, slow = false, priority = typeof document !== 'undefined' && document.hidden ? 1 : 0): Promise<T> {
+  const local = await acquireLocalSlot(pool, BG_MAX, signal, priority);
   let releaseGlobal = noop;
   let slotReleased = false;
   const releaseSlot = (): void => {
     if (slotReleased) return;
     slotReleased = true;
-    const rel = releaseGlobal;
-    releaseGlobal = noop;
-    rel();
-    const next = pool.waiters.shift();
-    if (next) next.go();
-    else pool.active -= 1;
+    const rel = releaseGlobal; releaseGlobal = noop;
+    rel(); local.release();
   };
   try {
-    const slot = await globalBgSlot(signal, slow);
+    const slot = await globalBgSlot(signal, slow, priority);
     releaseGlobal = slot.release;
-    return await run(waited || slot.waited, releaseSlot);
+    return await run(local.waited || slot.waited, releaseSlot);
   } finally {
     releaseSlot();
   }

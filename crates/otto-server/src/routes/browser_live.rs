@@ -897,7 +897,7 @@ async fn serve_viewer(
                     }
                 }
                 Some(ViewerOut::Frame(f)) => {
-                    if sink.send(Message::Binary(Bytes::from(f.as_ref().clone()))).await.is_err() {
+                    if sink.send(Message::Binary(f.as_ref().clone())).await.is_err() {
                         break;
                     }
                 }

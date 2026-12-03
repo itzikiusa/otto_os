@@ -29,7 +29,14 @@
 
   // Mounted fresh per open: the routine's values seed the form once.
   // svelte-ignore state_referenced_locally
+  const ownerAgentId = agent.id;
+  // svelte-ignore state_referenced_locally
   const init = routine;
+  $effect(() => {
+    // UX #117: defense in depth — if the parent ever swaps `agent` without
+    // unmounting, close instead of letting A's scheduleId submit under B.
+    if (agent.id !== ownerAgentId) onclose();
+  });
   const parsed = init ? daysOf(init.schedule) : { days: workdays(), at: '09:00' };
   let repeats = $state<'days' | 'interval' | 'once' | 'cron'>(parsed ? 'days' : (loadCadence(init?.schedule ?? {}).cadence as 'interval' | 'once' | 'cron'));
   let days = $state<number[]>(parsed?.days ?? workdays());
@@ -49,7 +56,9 @@
   }
 
   const preview = $derived.by(() => {
-    if (!agent.enabled) return 'Won’t run — the agent is paused';
+    // Editing an existing routine keeps a paused agent paused; adding a new
+    // routine resumes the agent on the server, so show its upcoming run time.
+    if (init && !agent.enabled) return 'Won’t run — the agent is paused';
     if (init && !init.enabled) return 'Paused — won’t run until you resume it';
     if (repeats === 'days') {
       const n = nextForDays(days, at, tz);
@@ -84,13 +93,19 @@
   });
 
   async function save(): Promise<void> {
-    if (busy) return;
+    if (busy || (typeof ownerAgentId === 'string' && agent.id !== ownerAgentId)) return;
     error = '';
     if (repeats === 'days' && days.length === 0) return void (error = 'Pick at least one day.');
     if (repeats === 'interval' && (!Number.isFinite(Number(other.everyMin)) || Number(other.everyMin) < 5)) {
       return void (error = 'The shortest interval is 5 minutes.');
     }
-    if (repeats === 'once' && !other.runAt) return void (error = 'Pick the date and time it runs.');
+    if (repeats === 'once') {
+      if (!other.runAt) return void (error = 'Pick the date and time it runs.');
+      const d = nextForOnce(other.runAt, tz);
+      if (!d || d.getTime() <= Date.now()) {
+        return void (error = 'That time is in the past — pick a future time.');
+      }
+    }
     if (repeats === 'cron' && other.cronExpr.trim().split(/\s+/).filter(Boolean).length !== 5) {
       return void (error = 'Cron expression needs 5 fields (minute hour day month weekday).');
     }
@@ -215,7 +230,13 @@
       </select>
     </div>
     {#if preview}<p class="rf-next" data-testid="pa-routine-preview">{preview}</p>{/if}
-    {#if !agent.enabled}<p class="rf-note">{agent.name} is paused — saving a routine resumes it.</p>{/if}
+    {#if !agent.enabled}
+      <p class="rf-note">
+        {init
+          ? `${agent.name} is paused — your changes will be saved, but this routine won’t run until you resume ${agent.name}.`
+          : `${agent.name} is paused — adding a routine resumes it.`}
+      </p>
+    {/if}
   </form>
   {#snippet footer()}
     <button type="button" class="btn" disabled={busy} onclick={onclose}>Cancel</button>

@@ -127,13 +127,55 @@ function cellAt(term: Terminal, x: number, y: number): { col: number; row: numbe
   return { col: clamp((x - box.left) / box.width, term.cols) + 1, row: term.buffer.active.viewportY + clamp((y - box.top) / box.height, term.rows) };
 }
 
+// Cached prefers-reduced-motion media query so coast frames don't re-evaluate matchMedia at 60fps.
+let reducedMotionMql: MediaQueryList | null = null;
+let cachedReducedMotion = false;
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  if (!reducedMotionMql) {
+    reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    cachedReducedMotion = reducedMotionMql.matches;
+    reducedMotionMql.addEventListener?.('change', (e) => {
+      cachedReducedMotion = e.matches;
+    });
+  }
+  return cachedReducedMotion;
+}
+
 /** `openLink(col, row)` (1-based, as xterm's link ranges): a tap on a link
  *  opens it — touch sends no mouse click to xterm's link layer. */
 export function createTerminalTouch(getTerminal: () => Terminal | null | undefined, readOnly: () => boolean, openLink?: (col: number, row: number) => boolean): TerminalTouch {
   let touchScrollAccum = 0;
   let anchor = 0;
+  let cachedTerm: Terminal | null = null;
+  let cachedRows = 0;
+  let cachedLineHeight = 0;
+  let cachedLineHeightAt = 0;
+
+  function lineHeightFor(term: Terminal): number {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (
+      cachedTerm === term &&
+      cachedRows === term.rows &&
+      cachedLineHeight > 0 &&
+      now - cachedLineHeightAt < 2_000
+    ) {
+      return cachedLineHeight;
+    }
+    const height = term.element?.querySelector('.xterm-screen')?.getBoundingClientRect().height;
+    const lh = height && term.rows ? height / term.rows : 20;
+    cachedTerm = term;
+    cachedRows = term.rows;
+    cachedLineHeight = lh;
+    cachedLineHeightAt = now;
+    return lh;
+  }
+
   return new TerminalTouch({
-    reset: () => { touchScrollAccum = 0; },
+    reset: () => {
+      touchScrollAccum = 0;
+      cachedLineHeightAt = 0;
+    },
     tap: (x, y) => {
       const term = getTerminal();
       const cell = term ? cellAt(term, x, y) : null;
@@ -148,9 +190,15 @@ export function createTerminalTouch(getTerminal: () => Terminal | null | undefin
       if (!extend) anchor = row;
       term.selectLines(Math.min(anchor, row), Math.max(anchor, row));
     },
-    canCoast: () => { const term = getTerminal(); return !!term && term.buffer.active.type === 'normal'
-      && term.modes.mouseTrackingMode === 'none'
-      && !window.matchMedia('(prefers-reduced-motion: reduce)').matches; },
+    canCoast: () => {
+      const term = getTerminal();
+      return (
+        !!term &&
+        term.buffer.active.type === 'normal' &&
+        term.modes.mouseTrackingMode === 'none' &&
+        !prefersReducedMotion()
+      );
+    },
     scroll: (dx, dy, x, y) => {
       const term = getTerminal();
       if (!term) return;
@@ -164,8 +212,7 @@ export function createTerminalTouch(getTerminal: () => Terminal | null | undefin
         }));
         return;
       }
-      const height = term.element?.querySelector('.xterm-screen')?.getBoundingClientRect().height;
-      const lineHeight = height && term.rows ? height / term.rows : 20;
+      const lineHeight = lineHeightFor(term);
       touchScrollAccum += dy;
       const lines = Math.trunc(touchScrollAccum / lineHeight);
       if (lines) {

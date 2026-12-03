@@ -40,25 +40,38 @@ on:
       - 'crates/otto-channels/**'
       - 'crates/otto-connections/**'
       - 'crates/otto-containers/**'
+      - 'crates/otto-context/**'
       - 'crates/otto-dbviewer/**'
+      - 'crates/otto-design/**'
       - 'crates/otto-design-assist/**'
+      - 'crates/otto-git/**'
       - 'crates/otto-ide/**'
       - 'crates/otto-improve/**'
       - 'crates/otto-insights/**'
+      - 'crates/otto-issues/**'
+      - 'crates/otto-jenkins/**'
       - 'crates/otto-k8s/**'
       - 'crates/otto-keychain/**'
+      - 'crates/otto-mcp/**'
       - 'crates/otto-media/**'
+      - 'crates/otto-memory/**'
       - 'crates/otto-orchestrator/**'
+      - 'crates/otto-phone/**'
       - 'crates/otto-product/**'
       - 'crates/otto-pty/**'
+      - 'crates/otto-rbac/**'
       - 'crates/otto-review/**'
       - 'crates/otto-rooms/**'
       - 'crates/otto-sandbox/**'
       - 'crates/otto-security/**'
       - 'crates/otto-server/**'
       - 'crates/otto-sessions/**'
+      - 'crates/otto-skills/**'
       - 'crates/otto-ssh/**'
+      - 'crates/otto-state/**'
       - 'crates/otto-telemetry-collector/**'
+      - 'crates/otto-usage/**'
+      - 'crates/otto-vault/**'
       - 'crates/otto-workflows/**'
       - 'crates/ottod/**'
       - 'Cargo.toml'
@@ -81,25 +94,38 @@ on:
       - 'crates/otto-channels/**'
       - 'crates/otto-connections/**'
       - 'crates/otto-containers/**'
+      - 'crates/otto-context/**'
       - 'crates/otto-dbviewer/**'
+      - 'crates/otto-design/**'
       - 'crates/otto-design-assist/**'
+      - 'crates/otto-git/**'
       - 'crates/otto-ide/**'
       - 'crates/otto-improve/**'
       - 'crates/otto-insights/**'
+      - 'crates/otto-issues/**'
+      - 'crates/otto-jenkins/**'
       - 'crates/otto-k8s/**'
       - 'crates/otto-keychain/**'
+      - 'crates/otto-mcp/**'
       - 'crates/otto-media/**'
+      - 'crates/otto-memory/**'
       - 'crates/otto-orchestrator/**'
+      - 'crates/otto-phone/**'
       - 'crates/otto-product/**'
       - 'crates/otto-pty/**'
+      - 'crates/otto-rbac/**'
       - 'crates/otto-review/**'
       - 'crates/otto-rooms/**'
       - 'crates/otto-sandbox/**'
       - 'crates/otto-security/**'
       - 'crates/otto-server/**'
       - 'crates/otto-sessions/**'
+      - 'crates/otto-skills/**'
       - 'crates/otto-ssh/**'
+      - 'crates/otto-state/**'
       - 'crates/otto-telemetry-collector/**'
+      - 'crates/otto-usage/**'
+      - 'crates/otto-vault/**'
       - 'crates/otto-workflows/**'
       - 'crates/ottod/**'
       - 'Cargo.toml'
@@ -193,7 +219,7 @@ jobs:
     name: macOS · daemon crates & desktop app
     needs: changes
     if: (needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.mac_tests == 'true')) || needs.changes.outputs.desktop == 'true'
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
     permissions:
       contents: read
@@ -266,7 +292,7 @@ jobs:
           if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
             echo "MAC_SCOPE=-p otto-keychain -p otto-pty -p otto-sandbox -p otto-sessions -p otto-ssh --lib --bins" >> "$GITHUB_ENV"
           else
-            echo "MAC_SCOPE=-p otto-agent-protocol -p otto-apiclient -p otto-automation -p otto-browser -p otto-containers -p otto-ide -p otto-keychain -p otto-media -p otto-pty -p otto-rooms -p otto-sandbox -p otto-security -p otto-server -p otto-sessions -p otto-ssh -p otto-telemetry-collector -p ottod --features otto-server/test-util --lib --bins --test holder --test ring_allocation --test seatbelt_exec --test agent_messaging --test broadcast_e2e --test folder_trust_overcome --test isolation --test persist_restart --test terminal_latency --test lightpanda --test lightpanda_login --test snips --test profile_lock" >> "$GITHUB_ENV"
+            echo "MAC_SCOPE=-p otto-agent-protocol -p otto-apiclient -p otto-automation -p otto-browser -p otto-containers -p otto-ide -p otto-keychain -p otto-media -p otto-pty -p otto-rooms -p otto-sandbox -p otto-security -p otto-server -p otto-sessions -p otto-ssh -p otto-state -p otto-telemetry-collector -p ottod --features otto-server/test-util --lib --bins --test holder --test ring_allocation --test seatbelt_exec --test agent_messaging --test broadcast_e2e --test folder_trust_overcome --test isolation --test persist_restart --test terminal_latency --test lightpanda --test lightpanda_login --test snips --test profile_lock" >> "$GITHUB_ENV"
           fi
 
       - name: Cache Cargo registry & git checkouts

@@ -270,10 +270,19 @@ impl GraphCache {
         entries.get(key).map(|(_, g)| Arc::clone(g))
     }
     pub(super) fn put(&self, key: String, graph: Arc<SchemaGraph>) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, (Instant::now(), graph));
+        const MAX_GRAPHS: usize = 32;
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, (at, _)| at.elapsed() < SCHEMA_GRAPH_TTL);
+        if entries.len() >= MAX_GRAPHS && !entries.contains_key(&key) {
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(key, (Instant::now(), graph));
     }
     pub(super) fn gate(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.gates.handle(key)
@@ -299,16 +308,19 @@ impl GraphCache {
 }
 
 /// Bounded short-TTL cache for raw driver metadata (`schema_root_with_version`
-/// and `object_detail`). Per-user authorization filtering always runs on every
-/// request after the lookup; keys include `conn_id` + `ResolvedConfig::cache_key`
-/// so credential/policy-revision changes miss automatically.
+/// and `object_detail`). Values are stored behind `Arc<V>` so hits only bump a
+/// refcount under the cache mutex and never deep-clone or drop large metadata
+/// payloads while holding the lock. Per-user authorization filtering always
+/// runs on every request after the lookup; keys include `conn_id` +
+/// `ResolvedConfig::cache_key` so credential/policy-revision changes miss
+/// automatically.
 pub(super) struct TtlCache<V> {
-    entries: std::sync::Mutex<HashMap<String, (Instant, V)>>,
+    entries: std::sync::Mutex<HashMap<String, (Instant, Arc<V>)>>,
     ttl: Duration,
     max_entries: usize,
 }
 
-impl<V: Clone> TtlCache<V> {
+impl<V> TtlCache<V> {
     pub(super) fn new(ttl: Duration, max_entries: usize) -> Self {
         Self {
             entries: std::sync::Mutex::new(HashMap::new()),
@@ -317,47 +329,128 @@ impl<V: Clone> TtlCache<V> {
         }
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<V> {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        match entries.get(key) {
-            Some((at, v)) if at.elapsed() < self.ttl => Some(v.clone()),
-            Some(_) => {
-                entries.remove(key);
-                None
+    pub(super) fn get_shared(&self, key: &str) -> Option<Arc<V>> {
+        let mut expired = None;
+        let hit = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            match entries.get(key) {
+                Some((at, v)) if at.elapsed() < self.ttl => Some(Arc::clone(v)),
+                Some(_) => {
+                    expired = entries.remove(key);
+                    None
+                }
+                None => None,
             }
-            None => None,
-        }
+        };
+        drop(expired);
+        hit
     }
 
     pub(super) fn put(&self, key: String, value: V) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if entries.len() >= self.max_entries && !entries.contains_key(&key) {
-            entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < self.ttl);
-            if entries.len() >= self.max_entries {
-                if let Some(oldest) = entries
+        let value = Arc::new(value);
+        let mut evicted = Vec::new();
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if entries.len() >= self.max_entries && !entries.contains_key(&key) {
+                let stale_keys: Vec<String> = entries
                     .iter()
-                    .min_by_key(|(_, (at, _))| *at)
+                    .filter(|(_, (at, _))| now.saturating_duration_since(*at) >= self.ttl)
                     .map(|(k, _)| k.clone())
-                {
-                    entries.remove(&oldest);
+                    .collect();
+                for k in stale_keys {
+                    if let Some((_, v)) = entries.remove(&k) {
+                        evicted.push(v);
+                    }
+                }
+                if entries.len() >= self.max_entries {
+                    if let Some(oldest) = entries
+                        .iter()
+                        .min_by_key(|(_, (at, _))| *at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        if let Some((_, v)) = entries.remove(&oldest) {
+                            evicted.push(v);
+                        }
+                    }
                 }
             }
+            if let Some((_, old)) = entries.insert(key, (now, value)) {
+                evicted.push(old);
+            }
         }
-        entries.insert(key, (now, value));
+        drop(evicted);
     }
 
     pub(super) fn invalidate_prefix(&self, prefix: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|k, _| !k.starts_with(prefix));
+        let mut evicted = Vec::new();
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let doomed: Vec<String> = entries
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect();
+            for k in doomed {
+                if let Some((_, v)) = entries.remove(&k) {
+                    evicted.push(v);
+                }
+            }
+        }
+        drop(evicted);
     }
 
     pub(super) fn sweep(&self) -> usize {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let before = entries.len();
-        entries.retain(|_, (at, _)| at.elapsed() < self.ttl);
-        before - entries.len()
+        let mut evicted = Vec::new();
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let stale: Vec<String> = entries
+                .iter()
+                .filter(|(_, (at, _))| at.elapsed() >= self.ttl)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale {
+                if let Some((_, v)) = entries.remove(&k) {
+                    evicted.push(v);
+                }
+            }
+        }
+        let count = evicted.len();
+        drop(evicted);
+        count
+    }
+}
+
+impl<V: Clone> TtlCache<V> {
+    pub(super) fn get(&self, key: &str) -> Option<V> {
+        let shared = self.get_shared(key)?;
+        Some((*shared).clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ttl_cache_stores_arc_and_clones_outside_mutex() {
+        let cache = TtlCache::new(Duration::from_secs(60), 2);
+        cache.put("k1".into(), vec![1u32, 2, 3]);
+        let a = cache.get_shared("k1").expect("shared hit");
+        let b = cache.get_shared("k1").expect("second shared hit");
+        assert!(Arc::ptr_eq(&a, &b), "hits must share the same Arc");
+        assert_eq!(cache.get("k1"), Some(vec![1, 2, 3]));
+
+        cache.put("k2".into(), vec![4]);
+        cache.put("k3".into(), vec![5]);
+        // max_entries == 2: oldest entry evicted cleanly
+        assert_eq!(cache.get_shared("k3").as_deref(), Some(&vec![5]));
+        assert_eq!(
+            [cache.get_shared("k1"), cache.get_shared("k2")]
+                .into_iter()
+                .flatten()
+                .count(),
+            1
+        );
     }
 }

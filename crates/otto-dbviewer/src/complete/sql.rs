@@ -193,8 +193,13 @@ fn push_columns(
         ctx.tables.iter().map(|t| t.name.as_str()).collect()
     };
 
+    let by_lower = (targets.len() > 1 && snap.objects.len() > 16).then(|| snap.object_map());
     for tname in &targets {
-        if let Some(obj) = snap.object(tname) {
+        let obj = match by_lower.as_ref() {
+            Some(map) => map.get(&tname.to_ascii_lowercase()).copied(),
+            None => snap.object(tname),
+        };
+        if let Some(obj) = obj {
             for f in &obj.fields {
                 let key = f.name.to_ascii_lowercase();
                 if !seen.insert(key) {

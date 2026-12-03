@@ -72,8 +72,13 @@
   // "Breakpoints (n)…" in the debugger's ⋯ asks for this view (`ideBreakpointsNav.seq` bumps).
   let seenBpSeq = ideBreakpointsNav.seq;
   $effect(() => { const seq = ideBreakpointsNav.seq; if (seq !== seenBpSeq) { seenBpSeq = seq; ideLayout.explorerView = 'breakpoints'; } });
-  let treeScrollEl = $state<HTMLDivElement | undefined>(undefined);
-  let scrollTop = $state(0);
+  let treeScrollEl = $state<HTMLDivElement | undefined>(undefined), scrollTop = $state(0), scrollRaf = 0;
+  function onTreeScroll(e: Event): void {
+    treeScroll.top = (e.currentTarget as HTMLDivElement).scrollTop;
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; if (treeScrollEl) scrollTop = treeScrollEl.scrollTop; });
+  }
+  $effect(() => () => { if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; } });
   // Back to the IDE (a remount): the tree goes back to where it was scrolled.
   treeScroll.pending ??= treeScroll.top;
   let clientHeight = $state(720);
@@ -396,37 +401,37 @@
     const parent = cachedNestSiblings(siblings, true).parentOf.get(path);
     if (parent && !nestOpen[parent]) nestOpen = { ...nestOpen, [parent]: true };
   }
-  const visibleIndexByKey = $derived.by(() => {
-    const map = new Map<string, number>();
+  // Single-pass index + navigation projection over `visibleNodes` (`I12`) instead of
+  // four separate full-tree passes (`visibleIndexByKey`, `visibleIndexByPath`,
+  // `filteredMatchCount`, `navRows`).
+  const treeProjection = $derived.by(() => {
     const nodes = visibleNodes;
-    for (let i = 0; i < nodes.length; i++) map.set(rowKey(nodes[i]), i);
-    return map;
-  });
-  const visibleIndexByPath = $derived.by(() => {
-    const map = new Map<string, number>();
-    const nodes = visibleNodes;
+    const expanded = ide.expandedDirs;
+    const hasFilter = Boolean(ide.treeFilter.trim());
+    const indexByKey = new Map<string, number>();
+    const indexByPath = new Map<string, number>();
+    const navRows = new Array<{ depth: number; isDir: boolean; expanded: boolean; loadError?: string }>(nodes.length);
+    let filteredCount = 0;
     for (let i = 0; i < nodes.length; i++) {
-      if (!nodes[i].isProjectRoot) map.set(nodes[i].entry.path, i);
+      const n = nodes[i];
+      indexByKey.set(rowKey(n), i);
+      if (!n.isProjectRoot) {
+        indexByPath.set(n.entry.path, i);
+        if (hasFilter && !n.loadError) filteredCount++;
+      }
+      navRows[i] = {
+        depth: n.depth,
+        isDir: n.entry.kind === 'dir' || Boolean(n.nestKids),
+        expanded: n.nestKids ? Boolean(n.nestOpen) : n.entry.kind === 'dir' && Boolean(expanded[n.entry.path] ?? n.defaultExpanded ?? false),
+        loadError: n.loadError,
+      };
     }
-    return map;
+    return { indexByKey, indexByPath, filteredCount, navRows };
   });
-  const filteredMatchCount = $derived.by(() => {
-    if (!ide.treeFilter.trim()) return 0;
-    let count = 0;
-    for (let i = 0; i < visibleNodes.length; i++) {
-      const n = visibleNodes[i];
-      if (!n.isProjectRoot && !n.loadError) count++;
-    }
-    return count;
-  });
-  const navRows = $derived.by(() =>
-    visibleNodes.map((n) => ({
-      depth: n.depth,
-      isDir: n.entry.kind === 'dir' || Boolean(n.nestKids),
-      expanded: rowExpanded(n),
-      loadError: n.loadError,
-    })),
-  );
+  const visibleIndexByKey = $derived(treeProjection.indexByKey);
+  const visibleIndexByPath = $derived(treeProjection.indexByPath);
+  const filteredMatchCount = $derived(treeProjection.filteredCount);
+  const navRows = $derived(treeProjection.navRows);
   const tabStopKey = $derived.by((): string | null => {
     const nodes = visibleNodes;
     if (focusKey && visibleIndexByKey.has(focusKey)) return focusKey;
@@ -482,6 +487,31 @@
     const start = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
     const end = Math.min(total, Math.ceil((top + viewH) / ROW_H) + OVERSCAN);
     return { virtual: true, items: visibleNodes.slice(start, end), startIdx: start, topPx: start * ROW_H, bottomPx: Math.max(0, (total - end) * ROW_H) };
+  });
+
+  // Codex UX #53: keep a mounted row at tabindex=0 when virtualization unmounts `tabStopKey`.
+  const mountedTabStopKey = $derived.by((): string | null => {
+    const items = treeWin.items;
+    if (!items.length) return null;
+    if (tabStopKey) {
+      const idx = visibleIndexByKey.get(tabStopKey);
+      if (idx !== undefined && idx >= treeWin.startIdx && idx < treeWin.startIdx + items.length) return tabStopKey;
+    }
+    const fallback = items.find((n) => !n.loadError);
+    return fallback ? rowKey(fallback) : null;
+  });
+
+  const treeWinGitMeta = $derived.by(() => {
+    const enabled = ideDockPrefs.gitStatusInTree, overlay = enabled && liveGit ? liveGit.treeGitOverlay : null;
+    return treeWin.items.map((node): { gitLetter: IdeGitLetter | null; dirtyDir: boolean } => {
+      if (!enabled || node.loadError) return { gitLetter: null, dirtyDir: false };
+      if (node.entry.kind === 'dir') return { gitLetter: null, dirtyDir: Boolean(overlay && ideTreeDirIsDirty(overlay, node.entry.path)) };
+      const live = overlay ? ideTreeGitLetter(overlay, node.entry.path) : undefined;
+      if (live !== undefined) return { gitLetter: live, dirtyDir: false };
+      const raw = node.entry.git_status;
+      const gitLetter: IdeGitLetter | null = (raw === 'M' || raw === 'A' || raw === 'D' || raw === 'U' || raw === 'R' || raw === 'C') ? raw : (raw === '?' ? 'U' : null);
+      return { gitLetter, dirtyDir: false };
+    });
   });
 
   // What is on screen drives the listings: a folder open but not listed yet (it came back
@@ -551,21 +581,6 @@
       else void ide.revealInProjectTree(p);
     });
   });
-
-  // One key normaliser for the overlay and the rows (`gitTreeKey`): a loaded repo status is the
-  // truth (a clean file shows nothing), the listing's own mark only covers repos not loaded yet.
-  function resolveGitLetter(node: FlatTreeNode): IdeGitLetter | null {
-    if (!ideDockPrefs.gitStatusInTree || node.entry.kind === 'dir') return null;
-    const live = liveGit ? ideTreeGitLetter(liveGit.treeGitOverlay, node.entry.path) : undefined;
-    if (live !== undefined) return live;
-    const raw = node.entry.git_status;
-    if (raw === 'M' || raw === 'A' || raw === 'D' || raw === 'U' || raw === 'R' || raw === 'C') return raw;
-    return raw === '?' ? 'U' : null;
-  }
-
-  function isDirtyFolder(node: FlatTreeNode): boolean {
-    return Boolean(ideDockPrefs.gitStatusInTree && node.entry.kind === 'dir' && liveGit && ideTreeDirIsDirty(liveGit.treeGitOverlay, node.entry.path));
-  }
 
   function onNodeClick(node: FlatTreeNode, e?: MouseEvent): void {
     // A nested-file parent (go.mod): its chevron folds go.sum, the rest of the row opens it
@@ -645,22 +660,11 @@
       { label: 'Refresh', icon: 'refresh', action: () => void ide.loadTree() },
     ];
   }
-  const selectOpenedFile = $derived({
-    icon: 'target' as const,
-    label: 'Select Opened File',
-    disabled: !ide.activePath,
-    testid: 'ide-tree-select-opened-file',
-    onclick: () => void ide.revealInProjectTree(),
-  });
+  const selectOpenedFile = $derived({ icon: 'target' as const, label: 'Select Opened File', disabled: !ide.activePath, testid: 'ide-tree-select-opened-file', onclick: () => void ide.revealInProjectTree() });
   const newFile = $derived(onScratches()
     ? { icon: 'plus' as const, label: 'New scratch file…', onclick: () => void newScratchFile(), testid: 'ide-tree-new-file' }
     : { icon: 'plus' as const, label: 'New file…', onclick: () => triggerNewTreeEntry(selectedDirPath || ide.target.root || '', 'create_file'), testid: 'ide-tree-new-file' });
-
-  const menuCallbacks = {
-    openCompare: openCompareModal,
-    onOpenFolderPicker: () => (addFolderPickerOpen = true),
-    onManifestOutput: (title: string, output: string) => (manifestTreeModal = { title, output }),
-  };
+  const menuCallbacks = { openCompare: openCompareModal, onOpenFolderPicker: () => (addFolderPickerOpen = true), onManifestOutput: (title: string, output: string) => (manifestTreeModal = { title, output }) };
 </script>
 
 {#snippet filesSearch()}
@@ -675,7 +679,7 @@
 
   {#if activeTab === 'files'}
     <div class="tree-panel" role="tabpanel" id="ide-explorer-panel-files" aria-labelledby="ide-explorer-tab-files">
-      <div class="tree-scroll" bind:this={treeScrollEl} onscroll={(e) => { const el = e.currentTarget as HTMLDivElement; scrollTop = el.scrollTop; treeScroll.top = el.scrollTop; clientHeight = el.clientHeight || 720; }}>
+      <div class="tree-scroll" bind:this={treeScrollEl} onscroll={onTreeScroll}>
         {#if ideProjectHealth.issue && ide.treeError}<IdeProjectMissingState issue={ideProjectHealth.issue} />{:else}
         <LoadState what="project files" variant="compact" loading={ide.treeLoading} error={ide.treeError} empty={visibleNodes.length === 0} onretry={() => void ide.loadTree()}>
           {#snippet emptyView()}
@@ -704,10 +708,11 @@
                 </div>
               {:else}
               {@const isExpanded = rowExpanded(node)}
-              {@const gitLetter = resolveGitLetter(node)}
-              {@const dirtyDir = isDirtyFolder(node)}
+              {@const meta = treeWinGitMeta[localIdx]}
+              {@const gitLetter = meta?.gitLetter ?? null}
+              {@const dirtyDir = meta?.dirtyDir ?? false}
               <div class="tree-row side-row" class:active={!node.isProjectRoot && ide.activePath === node.entry.path} class:selected={!node.isProjectRoot && ide.activePath === node.entry.path} class:is-root={Boolean(node.isProjectRoot)} role="none" style:--side-depth={node.isProjectRoot ? 0 : node.depth - 1} data-testid={node.isProjectRoot ? (node.isPrimaryRoot ? 'ide-tree-root-node' : 'ide-tree-attached-root') : undefined}>
-                <button type="button" class="tree-item side-row-main" data-side-row dir="ltr" role="treeitem" aria-level={node.depth + 1} aria-selected={!node.isProjectRoot && ide.activePath === node.entry.path} tabindex={rowKey(node) === tabStopKey ? 0 : -1} data-tree-key={rowKey(node)} onfocus={() => (focusKey = rowKey(node))} aria-expanded={node.entry.kind === 'dir' || node.nestKids ? isExpanded : undefined} data-ignored={node.entry.ignored ? 'true' : undefined} aria-current={node.entry.kind !== 'dir' && ide.activePath === node.entry.path ? 'true' : undefined} onclick={(e) => onNodeClick(node, e)} ondblclick={() => node.entry.kind !== 'dir' && void ide.openFile(node.entry.path, { preview: false })} onkeydown={(e) => onNodeKeyDown(e, node, rowIndex)} oncontextmenu={(e) => openNodeMenu(e, node)} use:rowMenu title={node.isProjectRoot ? node.entry.path : `${ide.relativePath(node.entry.path)}${node.entry.ignored ? ' — ignored by .gitignore' : ''}`}>
+                <button type="button" class="tree-item side-row-main" data-side-row dir="ltr" role="treeitem" aria-level={node.depth + 1} aria-selected={!node.isProjectRoot && ide.activePath === node.entry.path} tabindex={rowKey(node) === mountedTabStopKey ? 0 : -1} data-tree-key={rowKey(node)} onfocus={() => (focusKey = rowKey(node))} aria-expanded={node.entry.kind === 'dir' || node.nestKids ? isExpanded : undefined} data-ignored={node.entry.ignored ? 'true' : undefined} aria-current={node.entry.kind !== 'dir' && ide.activePath === node.entry.path ? 'true' : undefined} onclick={(e) => onNodeClick(node, e)} ondblclick={() => node.entry.kind !== 'dir' && void ide.openFile(node.entry.path, { preview: false })} onkeydown={(e) => onNodeKeyDown(e, node, rowIndex)} oncontextmenu={(e) => openNodeMenu(e, node)} use:rowMenu title={node.isProjectRoot ? node.entry.path : `${ide.relativePath(node.entry.path)}${node.entry.ignored ? ' — ignored by .gitignore' : ''}`}>
                   {#if node.isProjectRoot}
                     <span class="tree-name side-row-title is-root-name" data-git={gitLetter ?? undefined}>{node.entry.name}</span>
                     {#if dirtyDir}<span class="tree-dirty-dot" title="Contains uncommitted Git changes" aria-hidden="true"></span>{/if}

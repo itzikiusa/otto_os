@@ -28,6 +28,7 @@ import {
   dedupePorts,
   displayEnvEntry,
   engineKindLabel,
+  extractIncrementalLogLines,
   filterContainers,
   filterImages,
   filterLogLines,
@@ -38,8 +39,10 @@ import {
   formatPortsSummary,
   groupContainersByProject,
   imageDisplayName,
+  lastLogSinceSeconds,
   maskEnvValue,
   parseCommandArgs,
+  parseCommandArgsResult,
   parseEnvLines,
   parsePortSpecs,
   pickInitialContainer,
@@ -773,7 +776,7 @@ describe('RunContainerModal initialImage seeding and clearing', () => {
         fieldErrors: {} as Record<string, string>,
         parsePortSpecs,
         parseEnvLines,
-        parseCommandArgs,
+        parseCommandArgsResult,
         containersApi: {
           run: async (body: unknown) => {
             runCalls.push(body);
@@ -803,5 +806,74 @@ describe('RunContainerModal initialImage seeding and clearing', () => {
     await state.submit();
     assert.equal(runCalls.length, 1);
     assert.equal((runCalls[0] as { image: string }).image, 'postgres:16');
+
+    // Submitting with malformed quoted command sets inline fieldErrors.command without throwing.
+    state.commandText = 'sh -c "unterminated';
+    await state.submit();
+    assert.match(state.fieldErrors.command ?? '', /unterminated double quote/i);
+    assert.equal(runCalls.length, 1);
+    state.commandText = '';
+    state.clearError('command');
+    assert.equal(state.fieldErrors.command, undefined);
+  });
+
+  it('preserves explicit empty quoted args and rejects unterminated quotes (UX #86)', () => {
+    assert.deepEqual(parseCommandArgs('echo "" next'), ['echo', '', 'next']);
+    assert.deepEqual(parseCommandArgs("echo '' next"), ['echo', '', 'next']);
+    assert.deepEqual(parseCommandArgs('"" \'\''), ['', '']);
+    assert.deepEqual(parseCommandArgs('foo""bar'), ['foobar']);
+    assert.deepEqual(parseCommandArgs('   '), []);
+    assert.deepEqual(parseCommandArgs('echo \\ '), ['echo', ' ']);
+
+    const badDouble = parseCommandArgsResult('echo "unterminated');
+    assert.match(badDouble.error ?? '', /unterminated double quote/i);
+    assert.deepEqual(badDouble.args, []);
+    assert.throws(() => parseCommandArgs('echo "unterminated'), /unterminated double quote/i);
+
+    const badSingle = parseCommandArgsResult("echo 'unterminated");
+    assert.match(badSingle.error ?? '', /unterminated single quote/i);
+    assert.throws(() => parseCommandArgs("echo 'unterminated"), /unterminated single quote/i);
+
+    const badEscape = parseCommandArgsResult('echo trailing\\');
+    assert.match(badEscape.error ?? '', /trailing backslash/i);
+    assert.throws(() => parseCommandArgs('echo trailing\\'), /trailing backslash/i);
+  });
+
+  it('extracts incremental log deltas with overlap dedup and burst gap detection (M07 / UX #87)', () => {
+    const existing = [
+      { stream: 'stdout', timestamp: '2026-01-01T00:00:01.100000000Z', text: 'line-1' },
+      { stream: 'stdout', timestamp: '2026-01-01T00:00:02.200000000Z', text: 'line-2' },
+      { stream: 'stdout', timestamp: '2026-01-01T00:00:02.500000000Z', text: 'line-3' },
+    ];
+    const sinceSec = lastLogSinceSeconds(existing);
+    assert.equal(sinceSec, Math.floor(Date.parse('2026-01-01T00:00:02.500000000Z') / 1000));
+
+    // Quiet poll returning only the overlapping second produces zero new lines and no gap.
+    const quiet = extractIncrementalLogLines(existing, existing.slice(1), sinceSec!, 200, false);
+    assert.deepEqual(quiet, { added: [], gap: false });
+
+    // Normal incremental poll strips overlapping suffix and returns only new lines.
+    const nextLine = { stream: 'stdout', timestamp: '2026-01-01T00:00:03.000000000Z', text: 'line-4' };
+    const inc = extractIncrementalLogLines(existing, [...existing.slice(1), nextLine], sinceSec!, 200, false);
+    assert.deepEqual(inc, { added: [nextLine], gap: false });
+
+    // Burst exceeding tail cap (backend marks truncated=true and overlap fell off window).
+    const burst = [
+      { stream: 'stdout', timestamp: '2026-01-01T00:00:04.100000000Z', text: 'burst-99' },
+      { stream: 'stdout', timestamp: '2026-01-01T00:00:04.200000000Z', text: 'burst-100' },
+    ];
+    const gapped = extractIncrementalLogLines(existing, burst, sinceSec!, 2, true);
+    assert.equal(gapped.gap, true);
+    assert.deepEqual(gapped.added, burst);
+
+    // Silence after a >tail burst returns the exact same truncated tail again:
+    // added === 0 and overlap matched, so MUST NOT invent repeated false gaps.
+    const silentAfterBurst = extractIncrementalLogLines(existing, existing.slice(1), sinceSec!, 2, true);
+    assert.deepEqual(silentAfterBurst, { added: [], gap: false });
+
+    // One newer line arriving in the same truncated second still overlaps the tail cleanly: no gap.
+    const sameSecLine = { stream: 'stdout', timestamp: '2026-01-01T00:00:02.900000000Z', text: 'line-3b' };
+    const sameSecOverlap = extractIncrementalLogLines(existing, [existing[2], sameSecLine], sinceSec!, 2, true);
+    assert.deepEqual(sameSecOverlap, { added: [sameSecLine], gap: false });
   });
 });

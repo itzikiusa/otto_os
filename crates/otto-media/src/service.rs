@@ -1083,6 +1083,28 @@ impl MediaService {
                 b
             }
         };
+        let actual_ext = if bytes.starts_with(b"glTF") {
+            Some("glb")
+        } else if artifact.format == "gltf" || artifact.mime == "model/gltf+json" {
+            Some("gltf")
+        } else if artifact.format == "obj" || artifact.mime == "model/obj" {
+            Some("obj")
+        } else {
+            None
+        };
+        if let (Some(actual), Some(req_ext)) = (
+            actual_ext,
+            Path::new(relative_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase),
+        ) {
+            if matches!(req_ext.as_str(), "glb" | "gltf" | "obj") && req_ext != actual {
+                return Err(Error::Invalid(format!(
+                    "3D artifact contains .{actual} data and cannot be exported as .{req_ext}; use a .{actual} filename"
+                )));
+            }
+        }
         export_bytes_to_workspace(
             workspace_root,
             &self.data_dir,

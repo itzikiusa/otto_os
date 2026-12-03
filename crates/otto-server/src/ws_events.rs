@@ -12,7 +12,7 @@
 //! client; `Notification` events are delivered per the notice's owner. A Ping
 //! frame is sent every 30 seconds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -21,12 +21,14 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
-use otto_core::auth::{AuthContext, RoleChecker};
+use otto_core::auth::AuthContext;
+#[cfg(test)]
+use otto_core::auth::RoleChecker;
 use otto_core::domain::{User, WorkspaceRole};
 use otto_core::event::Event;
 use otto_core::{Error, Id};
 use serde::Deserialize;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{mpsc, watch};
 
 use crate::error::ApiError;
 use crate::state::ServerCtx;
@@ -35,28 +37,14 @@ use crate::state::ServerCtx;
 /// on a successful upgrade so the handshake completes.
 pub(crate) const BEARER_SUBPROTOCOL: &str = "otto-bearer";
 
-/// Server→client Ping cadence.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
-/// No client frame at all for this long = a half-open peer (a remote client
-/// that lost its network without a FIN): close it, which also drops its
-/// `ui_bridge` registration so `ui_command`s stop routing to a ghost. Every
-/// browser answers each Ping with a Pong on its own (no JS involved), so a
-/// healthy idle client always counts as inbound within one ping interval.
 const INBOUND_DEADLINE: Duration = Duration::from_secs(2 * PING_INTERVAL.as_secs());
-/// Longest one frame may wait in the send path. A frame "sent" into a dead
-/// peer's full kernel buffer would otherwise block this loop — and with it
-/// the re-auth beat and the liveness check above — until TCP gives up.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const CTRL_QUEUE_CAP: usize = 32;
+const EVENT_QUEUE_CAP: usize = 128;
+const WRITER_BATCH_MAX: usize = 16;
 
-/// `sink.send` bounded by [`SEND_TIMEOUT`]; `false` = failed or timed out (the
-/// caller closes the socket either way).
-async fn send_bounded<S>(sink: &mut S, frame: Message) -> bool
-where
-    S: futures_util::Sink<Message> + Unpin,
-{
-    send_within(sink, frame, SEND_TIMEOUT).await
-}
-
+#[cfg(test)]
 async fn send_within<S>(sink: &mut S, frame: Message, budget: Duration) -> bool
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -65,6 +53,68 @@ where
         tokio::time::timeout(budget, sink.send(frame)).await,
         Ok(Ok(()))
     )
+}
+
+/// Dedicated bounded writer task: prioritizes control frames (Close, Ping,
+/// subscribe_ack, UI bridge, resync) over ordinary events and batches flushes
+/// so a slow peer never stalls the socket control loop.
+async fn run_writer<S>(
+    mut sink: S,
+    mut ctrl_rx: mpsc::Receiver<Message>,
+    mut ev_rx: mpsc::Receiver<Message>,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let mut pacer = crate::ws_fanout::Pacer::new();
+    loop {
+        let first = tokio::select! {
+            biased;
+            msg = ctrl_rx.recv() => match msg {
+                Some(m) => m,
+                None => break,
+            },
+            msg = ev_rx.recv() => match msg {
+                Some(m) => m,
+                None => break,
+            },
+        };
+        let is_close = matches!(first, Message::Close(_));
+        let mut batch_bytes = frame_len(&first);
+        let flush_ok = tokio::time::timeout(SEND_TIMEOUT, async {
+            sink.feed(first).await.map_err(|_| ())?;
+            if !is_close {
+                let mut count = 1usize;
+                while count < WRITER_BATCH_MAX {
+                    let next = match ctrl_rx.try_recv() {
+                        Ok(m) => Some(m),
+                        Err(_) => ev_rx.try_recv().ok(),
+                    };
+                    let Some(m) = next else { break };
+                    let closing = matches!(m, Message::Close(_));
+                    batch_bytes = batch_bytes.saturating_add(frame_len(&m));
+                    sink.feed(m).await.map_err(|_| ())?;
+                    count += 1;
+                    if closing {
+                        break;
+                    }
+                }
+            }
+            sink.flush().await.map_err(|_| ())
+        })
+        .await;
+        if !matches!(flush_ok, Ok(Ok(()))) || is_close {
+            break;
+        }
+        pacer.sent(batch_bytes).await;
+    }
+}
+
+fn frame_len(msg: &Message) -> usize {
+    match msg {
+        Message::Text(t) => t.len(),
+        Message::Binary(b) => b.len(),
+        _ => 0,
+    }
 }
 
 /// Whether a socket whose last client frame arrived `since_inbound` ago is
@@ -233,20 +283,22 @@ async fn handle_events(
     token: String,
     authenticated_generation: u64,
 ) {
-    let mut events = crate::ws_fanout::subscribe(&ctx.events);
+    let mut events =
+        crate::ws_fanout::subscribe_filtered(&ctx.events, user.id.clone(), user.is_root);
     let (ui_conn, mut ui_frames) = if ui_capable {
         let (id, rx) = ctx.ui_bridge.register(&user.id);
         (Some(id), Some(rx))
     } else {
         (None, None)
     };
-    let (mut sink, mut stream) = socket.split();
+    let (sink, mut stream) = socket.split();
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(CTRL_QUEUE_CAP);
+    let (ev_tx, ev_rx) = mpsc::channel::<Message>(EVENT_QUEUE_CAP);
+    let writer = tokio::spawn(run_writer(sink, ctrl_rx, ev_rx));
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
     let mut last_inbound = std::time::Instant::now();
-    let mut topics: Option<std::collections::HashSet<String>> = None;
     let mut caches = AuthCaches::new(std::time::Instant::now());
-    let mut pacer = crate::ws_fanout::Pacer::new();
     let mut rev_rx = subscribe_revocations();
     let mut reauth = tokio::time::interval(EVENTS_REAUTH_INTERVAL);
     reauth.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -261,14 +313,10 @@ async fn handle_events(
                 seen_generation = generation;
                 retry_reauth = false;
                 if !authorized {
-                    let _ = send_bounded(
-                        &mut sink,
-                        Message::Close(Some(axum::extract::ws::CloseFrame {
-                            code: CLOSE_AUTH_REVOKED,
-                            reason: "credential revoked".into(),
-                        })),
-                    )
-                    .await;
+                    let _ = ctrl_tx.try_send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: CLOSE_AUTH_REVOKED,
+                        reason: "credential revoked".into(),
+                    })));
                     break;
                 }
             }
@@ -284,48 +332,39 @@ async fn handle_events(
             }
             _ = tokio::time::sleep(REVOCATION_POLL), if retry_reauth => {}
             event = events.recv() => match event {
-                Ok(crate::ws_fanout::FanItem::Event(frame)) => {
+                Some(crate::ws_fanout::FanItem::Event(frame)) => {
                     let event = &frame.event;
-                    if topics.as_ref().is_some_and(|t| !t.contains(event.type_name())) {
-                        continue;
-                    }
                     caches.expire(std::time::Instant::now());
-                    let ok = allowed(&ctx, &user, event, &mut caches.role, &mut caches.owner, &mut caches.admin).await;
-                    // After the check: the owner must still receive its own
-                    // `session_removed` before the entry goes.
+                    let ok = allowed(&ctx, &user, event, &mut caches).await;
                     caches.forget(event);
                     if !ok {
                         continue;
                     }
                     let Some(text) = frame.text() else { continue };
-                    let len = text.len();
-                    if !send_bounded(&mut sink, Message::Text(text)).await {
-                        break;
+                    match ev_tx.try_send(Message::Text(text)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            if ctrl_tx.try_send(Message::Text(resync_frame(1).into())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
-                    pacer.sent(len).await;
                 }
-                // The shared pump fell behind the bus (every socket missed
-                // the same events), or this socket fell behind the pump:
-                // either way this client refetches (ws.md "Lag resync frame").
-                Ok(crate::ws_fanout::FanItem::Lagged(skipped))
-                | Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    // The bounded bus dropped events this socket hadn't read
-                    // yet. Logging alone left the client silently stale until
-                    // its next reconnect; tell it to refetch instead (it reuses
-                    // its reconnect resync). See docs/contracts/ws.md.
+                Some(crate::ws_fanout::FanItem::Lagged(skipped)) => {
                     tracing::warn!("events ws lagged, skipped {skipped} events — sent resync");
-                    if !send_bounded(&mut sink, Message::Text(resync_frame(skipped).into())).await {
+                    if ctrl_tx.try_send(Message::Text(resync_frame(skipped).into())).is_err() {
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                None => break,
             },
             _ = ping.tick() => {
                 if inbound_expired(last_inbound.elapsed()) {
                     tracing::debug!("events ws: no client frame within the liveness deadline — closing");
                     break;
                 }
-                if !send_bounded(&mut sink, Message::Ping(Bytes::new())).await {
+                if ctrl_tx.try_send(Message::Ping(Bytes::new())).is_err() {
                     break;
                 }
             }
@@ -336,25 +375,19 @@ async fn handle_events(
                 }
             } => match frame {
                 Some(text) => {
-                    if !send_bounded(&mut sink, Message::Text(text.into())).await {
+                    if ctrl_tx.try_send(Message::Text(text.into())).is_err() {
                         break;
                     }
                 }
                 None => break,
             },
             incoming = stream.next() => match incoming {
-                // Client→server: only the UI-control `hello` / `presence`
-                // frames (parsed strictly, ≤ 64 KiB); everything else, and
-                // anything from a non-human socket, is ignored — but every
-                // frame (Pong included) proves the peer is alive.
                 Some(Ok(Message::Text(text))) => {
                     last_inbound = std::time::Instant::now();
-                    // `subscribe` (any socket, see ws.md): set/clear the topic
-                    // filter and acknowledge with this daemon's boot id.
                     if let Some(filter) = parse_subscribe(text.as_str()) {
                         let ack = subscribe_ack(filter.as_ref());
-                        topics = filter;
-                        if !send_bounded(&mut sink, Message::Text(ack.into())).await {
+                        events.set_topics(filter);
+                        if ctrl_tx.try_send(Message::Text(ack.into())).is_err() {
                             break;
                         }
                         continue;
@@ -371,6 +404,9 @@ async fn handle_events(
             },
         }
     }
+    drop(ev_tx);
+    drop(ctrl_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     if let Some(conn) = &ui_conn {
         ctx.ui_bridge.unregister(conn);
     }
@@ -650,50 +686,100 @@ fn scope_of(event: &Event) -> Scope<'_> {
     }
 }
 
-/// Notice → everyone; workspace events → members (viewer+); session-family
-/// events → the session's owner, a workspace Admin, or root (after the same
-/// viewer-membership gate).
-/// How long a cached workspace role / Admin answer is trusted. There is no
-/// membership-change event, so a demoted (or removed) member kept receiving a
-/// workspace's events for the socket's whole lifetime; now within this window.
 const AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
-/// Session owners cached per socket before the map is reset (a long-lived
-/// socket otherwise remembered every session it ever saw an event for).
 const OWNER_CACHE_CAP: usize = 4096;
+
+/// Bounded LRU cache for immutable session owners (`session_id -> Option<owner_id>`),
+/// evicting only the least-recently-used entries instead of flushing all 4,096 at once.
+struct OwnerCache {
+    cap: usize,
+    tick: u64,
+    map: HashMap<Id, (Option<Id>, u64)>,
+    order: VecDeque<(Id, u64)>,
+}
+
+impl OwnerCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            tick: 0,
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.order.len() > self.cap.saturating_mul(2) {
+            self.order
+                .retain(|(k, t)| self.map.get(k).is_some_and(|(_, cur)| *cur == *t));
+        }
+    }
+
+    fn get(&mut self, id: &Id) -> Option<Option<Id>> {
+        let entry = self.map.get_mut(id)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.1 = self.tick;
+        let owner = entry.0.clone();
+        self.order.push_back((id.clone(), self.tick));
+        self.compact();
+        Some(owner)
+    }
+
+    fn insert(&mut self, id: Id, owner: Option<Id>) {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        self.map.insert(id.clone(), (owner, t));
+        self.order.push_back((id, t));
+        while self.map.len() > self.cap {
+            let Some((old_id, old_t)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&old_id).is_some_and(|(_, cur)| *cur == old_t) {
+                self.map.remove(&old_id);
+            }
+        }
+        self.compact();
+    }
+
+    fn remove(&mut self, id: &Id) {
+        self.map.remove(id);
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, id: &str) -> bool {
+        self.map.contains_key(id)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
 
 /// The per-connection authorization caches `allowed` reads.
 struct AuthCaches {
-    /// Workspace viewer-membership results.
-    role: HashMap<Id, bool>,
-    /// Session owner (`created_by`, immutable) per session_id — keeps the
-    /// high-frequency `TrailAppended` path off the DB.
-    owner: HashMap<Id, Option<Id>>,
-    /// Workspace-Admin results — a non-owner, non-root recipient used to pay
-    /// an Admin role query per `session_status` / `trail_appended` (F8).
-    admin: HashMap<Id, bool>,
+    /// Actual `WorkspaceRole` per workspace (replaces separate viewer/admin caches).
+    roles: HashMap<Id, Option<WorkspaceRole>>,
+    /// Session owner (`created_by`, immutable) per session_id with LRU eviction.
+    owner: OwnerCache,
     refreshed: std::time::Instant,
 }
 
 impl AuthCaches {
     fn new(now: std::time::Instant) -> Self {
         Self {
-            role: HashMap::new(),
-            owner: HashMap::new(),
-            admin: HashMap::new(),
+            roles: HashMap::new(),
+            owner: OwnerCache::new(OWNER_CACHE_CAP),
             refreshed: now,
         }
     }
 
-    /// Drop role/Admin answers older than [`AUTH_CACHE_TTL`] so a membership
-    /// change takes effect on open sockets, and bound the owner map.
+    /// Drop cached roles older than [`AUTH_CACHE_TTL`] so a membership change
+    /// takes effect on open sockets.
     fn expire(&mut self, now: std::time::Instant) {
         if now.saturating_duration_since(self.refreshed) >= AUTH_CACHE_TTL {
-            self.role.clear();
-            self.admin.clear();
+            self.roles.clear();
             self.refreshed = now;
-        }
-        if self.owner.len() >= OWNER_CACHE_CAP {
-            self.owner.clear();
         }
     }
 
@@ -705,14 +791,7 @@ impl AuthCaches {
     }
 }
 
-async fn allowed(
-    ctx: &ServerCtx,
-    user: &User,
-    event: &Event,
-    role_cache: &mut HashMap<Id, bool>,
-    owner_cache: &mut HashMap<Id, Option<Id>>,
-    admin_cache: &mut HashMap<Id, bool>,
-) -> bool {
+async fn allowed(ctx: &ServerCtx, user: &User, event: &Event, caches: &mut AuthCaches) -> bool {
     let (workspace_id, session) = match scope_of(event) {
         Scope::Everyone => return true,
         Scope::User(target) => {
@@ -730,46 +809,57 @@ async fn allowed(
         } => (workspace_id, Some((session_id, owner))),
     };
 
-    // Root sees every workspace and session event (`Scope::Owner` was already
-    // enforced above): short-circuit before workspace-role and session-owner
-    // DB lookups.
     if user.is_root {
         return true;
     }
 
-    // Workspace membership (viewer+) gate — required for both workspace and
-    // session events; cached per workspace for this connection's lifetime.
-    if !workspace_viewer(ctx.roles.as_ref(), user, workspace_id, role_cache).await {
+    let role = match caches.roles.get(workspace_id) {
+        Some(role) => *role,
+        None => {
+            let role = ctx
+                .workspaces
+                .role_of(user, workspace_id)
+                .await
+                .ok()
+                .flatten();
+            caches.roles.insert(workspace_id.clone(), role);
+            role
+        }
+    };
+    let Some(role) = role else {
         return false;
-    }
+    };
 
-    // Session-family events add the owner/admin/root axis on top of membership.
     let Some((session_id, owner)) = session else {
         return true;
     };
     let owner = match owner {
-        // The event ships the owner (created / removed / runtime); no lookup.
         Some(owner) => owner.clone(),
-        // Otherwise resolve the immutable `created_by` once per session_id and
-        // cache it, so the hot `TrailAppended` path stays off the DB after that.
-        None => match resolve_owner(ctx, session_id, owner_cache).await {
+        None => match resolve_owner(ctx, session_id, &mut caches.owner).await {
             Some(owner) => owner,
-            // Session vanished / lookup failed: fail closed for non-root.
             None => return false,
         },
     };
-    if owner == user.id {
-        return true;
-    }
-    if let Some(&admin) = admin_cache.get(workspace_id) {
-        return admin;
-    }
-    let admin = session_owner_admin_or_root(ctx.roles.as_ref(), user, workspace_id, &owner).await;
-    admin_cache.insert(workspace_id.clone(), admin);
-    admin
+    owner == user.id || role == WorkspaceRole::Admin
 }
 
-/// Cached workspace viewer-membership check for this connection's lifetime.
+/// Resolve and cache a session's immutable `created_by` owner using a narrow
+/// single-column query instead of decoding the full session row.
+async fn resolve_owner(ctx: &ServerCtx, session_id: &Id, cache: &mut OwnerCache) -> Option<Id> {
+    if let Some(owner) = cache.get(session_id) {
+        return owner;
+    }
+    let owner: Option<Id> = sqlx::query_scalar("SELECT created_by FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .fetch_optional(&ctx.pool)
+        .await
+        .ok()
+        .flatten();
+    cache.insert(session_id.clone(), owner.clone());
+    owner
+}
+
+#[cfg(test)]
 async fn workspace_viewer(
     roles: &dyn RoleChecker,
     user: &User,
@@ -787,26 +877,7 @@ async fn workspace_viewer(
     ok
 }
 
-/// Resolve and cache a session's immutable `created_by` owner. At most one DB
-/// lookup per `session_id` per connection; `None` is cached on a missing session
-/// so a vanished session is never re-queried on the hot path.
-async fn resolve_owner(
-    ctx: &ServerCtx,
-    session_id: &Id,
-    cache: &mut HashMap<Id, Option<Id>>,
-) -> Option<Id> {
-    if let Some(owner) = cache.get(session_id) {
-        return owner.clone();
-    }
-    let owner = ctx.manager.get(session_id).await.ok().map(|s| s.created_by);
-    cache.insert(session_id.clone(), owner.clone());
-    owner
-}
-
-/// The session-event recipient rule: root, the session's owner, or a workspace
-/// Admin. This mirrors [`otto_core::auth::session_owner_or_admin`] (root /
-/// owner short-circuit before the Admin DB check) but takes a bare `owner` id
-/// rather than a `Session`, since `allowed` only ever holds the owner id.
+#[cfg(test)]
 async fn session_owner_admin_or_root(
     roles: &dyn RoleChecker,
     user: &User,
@@ -1368,32 +1439,38 @@ mod tests {
         }
     }
 
-    /// Perf P3 / security: role + Admin answers expire after the TTL (a
-    /// demoted member stops receiving events), a removed session's owner is
-    /// evicted, and the owner map stays bounded.
+    /// Perf P3 / H08 / H09: cached roles expire after the TTL (a demoted member
+    /// stops receiving events), a removed session's owner is evicted, and the
+    /// owner cache stays bounded via LRU eviction rather than a full clear.
     #[test]
     fn auth_caches_expire_roles_and_evict_removed_sessions() {
         let t0 = std::time::Instant::now();
         let mut c = AuthCaches::new(t0);
-        c.role.insert("w".into(), true);
-        c.admin.insert("w".into(), true);
+        c.roles.insert("w".into(), Some(WorkspaceRole::Admin));
         c.owner.insert("s1".into(), Some("u".into()));
         c.owner.insert("s2".into(), Some("u".into()));
         c.expire(t0 + Duration::from_secs(5));
-        assert!(c.role.contains_key("w") && c.admin.contains_key("w"));
+        assert!(c.roles.contains_key("w"));
         c.expire(t0 + AUTH_CACHE_TTL);
-        assert!(c.role.is_empty() && c.admin.is_empty());
+        assert!(c.roles.is_empty());
         c.forget(&Event::SessionRemoved {
             session_id: "s1".into(),
             workspace_id: "w".into(),
             owner_id: "u".into(),
         });
         assert!(!c.owner.contains_key("s1") && c.owner.contains_key("s2"));
+        // Touch s2 so it stays hottest, then fill past OWNER_CACHE_CAP:
+        // LRU eviction keeps s2 and bounds the total to OWNER_CACHE_CAP.
+        let _ = c.owner.get(&"s2".into());
         for i in 0..OWNER_CACHE_CAP {
             c.owner.insert(format!("x{i}"), None);
         }
-        c.expire(t0 + AUTH_CACHE_TTL);
-        assert!(c.owner.is_empty(), "owner cache is bounded");
+        assert_eq!(c.owner.len(), OWNER_CACHE_CAP, "owner cache is LRU-bounded");
+        assert!(c.owner.contains_key(&format!("x{}", OWNER_CACHE_CAP - 1)));
+        for i in 0..OWNER_CACHE_CAP * 3 {
+            let _ = c.owner.get(&format!("x{}", i & 1));
+        }
+        assert!(c.owner.order.len() <= OWNER_CACHE_CAP * 2);
     }
 
     /// `session_removed` is sent after the row is deleted, so the owner must
@@ -1431,7 +1508,7 @@ mod tests {
             (&root, true, "root always does"),
         ] {
             let mut c = AuthCaches::new(std::time::Instant::now());
-            let got = allowed(&ctx, u, &ev, &mut c.role, &mut c.owner, &mut c.admin).await;
+            let got = allowed(&ctx, u, &ev, &mut c).await;
             assert_eq!(got, expect, "{why}");
         }
     }

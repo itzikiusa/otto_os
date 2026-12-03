@@ -110,13 +110,12 @@
     const origin = (session.meta?.work as { origin?: string } | undefined)?.origin;
     const userStarted = (origin === undefined || origin === 'manual') && isForeground(session);
     idleSuspend.ensure();
-    const idleMs = Date.now() - Date.parse(session.last_active_at);
-    // Reactive dependency: the 1-second clock only while the label shows
-    // seconds; past a minute the label is minute-grain, so re-run once a
-    // minute (12 tiled panes stop recomputing every second — A3).
-    if (idleMs > 60_000) nowMinute();
-    else now();
-    return suspendHint(idleMs, userStarted, idleSuspend.policy);
+    const policy = idleSuspend.policy, lastActiveMs = Date.parse(session.last_active_at);
+    const graceSecs = userStarted ? policy.manualGraceSecs : policy.engineGraceSecs;
+    const leftMs = graceSecs > 0 ? graceSecs * 1000 - (untrack(() => now()) - lastActiveMs) : Infinity;
+    // Subscribe to 1s `now()` only within 90s of auto-suspend; else 60s `nowMinute()`.
+    if (leftMs > 0 && leftMs < 90_000) now(); else nowMinute();
+    return suspendHint(Date.now() - lastActiveMs, userStarted, policy);
   });
   const readOnly = $derived(ws.myRole === 'viewer');
 
@@ -357,18 +356,14 @@
   async function commitRename(): Promise<void> {
     if (!renaming) return;
     renaming = false;
-    const next = draftTitle.trim();
-    if (!next || next === session?.title) {
-      void tick().then(() => titleBtnEl?.focus());
-      return;
-    }
+    const targetId = sessionId, next = draftTitle.trim();
+    if (!next || next === session?.title) { void tick().then(() => titleBtnEl?.focus()); return; }
     try {
-      await ws.renameSession(sessionId, next);
-      void tick().then(() => titleBtnEl?.focus());
+      await ws.renameSession(targetId, next);
+      if (sessionId === targetId) void tick().then(() => titleBtnEl?.focus());
     } catch (e) {
       toastError('Couldn’t rename the session', e);
-      draftTitle = next;
-      renaming = true;
+      if (sessionId === targetId) { draftTitle = next; renaming = true; }
     }
   }
 

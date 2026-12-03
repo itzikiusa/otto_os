@@ -9,7 +9,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import { dropShareToken, storeShareToken, storedShareToken } from './shareTokenStore';
 import { winKey } from './win';
 import { lsGet, lsSet } from './storage';
-import { isEmbedded } from './desktop';
+import { isEmbedded, isNativePane, nativePaneContext } from './desktop';
 import { captureRoomInvite } from './rooms/invites';
 import { parsePairRoute, savePairState } from './phonePair';
 import { activeNavId, moduleHome } from './sidebar';
@@ -188,6 +188,11 @@ class Router {
   private index = $state(-1);
   /** set while doing an internal back/forward so onHashChange doesn't push. */
   private navigating = false;
+  /** True while physical browser history entries match `this.stack` 1:1.
+   *  Cleared when a declined/diverted direct hash push leaves an extra physical
+   *  entry so `back()`/`forward()` fall back to `replaceState` instead of
+   *  traversing across duplicate hashes. */
+  private aligned = true;
   private delegate: RouteDelegate | null = null;
   /** Registered leave-guards ({@link guard}). Plain field — not reactive. */
   private guards = new Set<LeaveGuard>();
@@ -227,6 +232,47 @@ class Router {
       persistLastRoute(this.currentHash());
       this.rememberModule();
       window.addEventListener('hashchange', () => this.onHashChange());
+      (window as Window & { __ottoCanLeave?: (to?: string | null) => boolean | Promise<boolean> }).__ottoCanLeave = (
+        to = null,
+      ) => this.canLeave(to);
+      if (isNativePane && nativePaneContext) {
+        const { host } = nativePaneContext;
+        void Promise.all([
+          import('@tauri-apps/api/webview'),
+          import('@tauri-apps/api/event'),
+        ]).then(async ([{ getCurrentWebview }, { emitTo }]) => {
+          const view = getCurrentWebview();
+          const child = view.label;
+          await view.listen<{ id?: string; to?: string | null }>('otto://pane-can-leave-req', async (e) => {
+            const req = e.payload;
+            if (!req || typeof req.id !== 'string') return;
+            try {
+              await emitTo({ kind: 'Webview', label: host }, 'otto://pane-can-leave-ack', {
+                id: req.id,
+                child,
+              });
+            } catch {
+              /* host gone */
+            }
+            const to = typeof req.to === 'string' ? req.to : null;
+            let allowed = false;
+            try {
+              allowed = Boolean(await this.canLeave(to));
+            } catch {
+              allowed = false;
+            }
+            try {
+              await emitTo({ kind: 'Webview', label: host }, 'otto://pane-can-leave-res', {
+                id: req.id,
+                child,
+                allowed,
+              });
+            } catch {
+              /* host gone */
+            }
+          });
+        }).catch(() => {});
+      }
     }
   }
 
@@ -366,6 +412,22 @@ class Router {
     return this.mayLeave('');
   }
 
+  /** Ask registered leave-guards whether the current page allows leaving for `path`.
+   *  Pass `null` / `''` when the document is being disposed (no route destination)
+   *  so same-module allowlists never approve disposal. */
+  canLeave(path: string | null = null): boolean | Promise<boolean> {
+    if (this.guards.size === 0) return true;
+    return this.mayLeave(path ? this.toHash(path) : '');
+  }
+
+  /** Navigate after the caller has already run {@link canLeave} (avoids double prompts). */
+  goApproved(path: string): void {
+    const hash = this.toHash(path);
+    if (hash === this.currentHash()) return;
+    if (this.divert(hash)) return;
+    this.setHash(hash);
+  }
+
   /** Whether any leave-guard is currently registered. */
   get hasGuards(): boolean {
     return this.guards.size > 0;
@@ -452,8 +514,11 @@ class Router {
         if (traversal !== null) {
           this.undoTraversal(traversal);
         } else {
+          // A direct hash push created an extra physical entry; leave it
+          // unstamped and mark history unaligned so Otto Back never traverses
+          // onto a duplicate hash with the same stamp.
+          this.aligned = false;
           history.replaceState(null, '', prev);
-          this.stamp();
         }
         return;
       }
@@ -470,10 +535,28 @@ class Router {
             history.go(-dir);
           });
         } else {
+          const wasAligned = this.aligned;
+          this.aligned = false;
           history.replaceState(null, '', prev);
-          this.stamp();
           void this.mayLeave(h).then((ok) => {
-            if (ok) this.setHash(h);
+            if (!ok) return;
+            if (this.stack[this.index] === prev && this.currentHash() === prev) {
+              // Reuse the physical entry pushed by the direct hash write so an
+              // approved navigation leaves no duplicate entry behind.
+              this.aligned = wasAligned;
+              history.replaceState(null, '', h);
+              this.approved = null;
+              this.parse();
+              persistLastRoute(this.currentHash());
+              this.rememberModule();
+              const nextStack = [...this.stack.slice(0, this.index + 1), this.currentHash()];
+              if (nextStack.length > MAX_STACK) nextStack.splice(0, nextStack.length - MAX_STACK);
+              this.stack = nextStack;
+              this.index = this.stack.length - 1;
+              if (this.aligned) this.stamp();
+            } else {
+              this.setHash(h);
+            }
           });
         }
         return;
@@ -540,7 +623,7 @@ class Router {
     persistLastRoute(this.currentHash());
     this.rememberModule();
     if (this.index >= 0) this.stack[this.index] = this.currentHash();
-    this.stamp();
+    if (this.aligned) this.stamp();
   }
 
   /** Record the current hash as its module's resume point (never a route no
@@ -635,7 +718,7 @@ class Router {
   backTo(path: string): void {
     // The browser's own Back (the router's back() pushes a new entry); this
     // entry's stamp says the one before it is ours.
-    const here = (history.state as { ottoIdx?: unknown } | null)?.ottoIdx === this.index;
+    const here = this.aligned && (history.state as { ottoIdx?: unknown } | null)?.ottoIdx === this.index;
     if (here && this.index > 0 && this.stack[this.index - 1] === this.toHash(path)) history.back();
     else this.replace(path);
   }
@@ -651,8 +734,9 @@ class Router {
   private step(i: number): void {
     const target = this.stack[i];
     if (this.guards.size === 0 || target === this.currentHash()) {
+      const from = this.index;
       this.index = i;
-      this.moveTo(target);
+      this.moveTo(target, i - from, from);
       return;
     }
     const from = this.index;
@@ -660,15 +744,34 @@ class Router {
       // The stack moved while the guard was asking (another navigation won).
       if (!ok || this.index !== from || this.stack[i] !== target) return;
       this.index = i;
-      this.moveTo(target);
+      this.moveTo(target, i - from, from);
     });
   }
 
-  /** Internal back/forward. Setting the hash to its CURRENT value fires no
-   *  hashchange, which left `navigating` stuck true and made the next real
-   *  navigation skip its history push — only flag it when a change will fire. */
-  private moveTo(hash: string): void {
+  /** Internal back/forward: traverse the browser's own history when aligned so
+   *  Otto Back never pushes a duplicate forward entry (making browser Back jump
+   *  forward). Falls back to replaceState when history is unaligned/sandboxed. */
+  private moveTo(hash: string, delta: number, from: number): void {
     if (hash === this.currentHash()) return;
+    let stamped: unknown = null;
+    try {
+      stamped = (history.state as { ottoIdx?: unknown } | null)?.ottoIdx;
+    } catch {
+      stamped = null;
+    }
+    if (this.aligned && delta !== 0 && stamped === from && typeof history.go === 'function') {
+      this.navigating = true;
+      history.go(delta);
+      return;
+    }
+    if (typeof history.replaceState === 'function') {
+      this.aligned = false;
+      history.replaceState(null, '', hash);
+      this.parse();
+      persistLastRoute(this.currentHash());
+      this.rememberModule();
+      return;
+    }
     this.navigating = true;
     window.location.hash = hash;
   }

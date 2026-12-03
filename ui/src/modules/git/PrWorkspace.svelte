@@ -18,6 +18,8 @@
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { guardUnsaved } from '../../lib/leaveGuard';
   import { paneResizer } from '../../lib/paneResizer';
   import { startMouseDrag } from '../../lib/dragCursor';
   import { prWorkspace } from './prWorkspaceStore.svelte';
@@ -49,6 +51,34 @@
   let patch = $state<PrSummary | null>(null);
   /** Titles for the tab strip (from the list rows or the detail cache). */
   let titles = $state<Record<number, string>>({});
+  type PrTabDraft = { editMode: boolean; editTitle: string; editDesc: string; newComment: string; showRequestChanges: boolean; requestChangesBody: string };
+  /** Unsaved PR drafts preserved per (repo, PR) across tab switches (UX #42). */
+  let prDrafts = $state<Record<string, PrTabDraft>>({});
+  function draftOf(n: number): PrTabDraft | null { return prDrafts[prKey(repoId, n)] ?? null; }
+  function setDraft(n: number, draft: PrTabDraft | null): void {
+    const k = prKey(repoId, n);
+    if (!draft) {
+      if (!(k in prDrafts)) return;
+      const next = { ...prDrafts };
+      delete next[k];
+      prDrafts = next;
+    } else {
+      prDrafts = { ...prDrafts, [k]: draft };
+    }
+  }
+  function dropDrafts(nums: number[]): void {
+    const next = { ...prDrafts };
+    let changed = false;
+    for (const n of nums) {
+      const k = prKey(repoId, n);
+      if (k in next) { delete next[k]; changed = true; }
+    }
+    if (changed) prDrafts = next;
+  }
+  $effect(() => guardUnsaved(
+    () => tabs.open.some((n) => n !== tabs.active && !!draftOf(n)),
+    { what: 'unsaved pull request drafts in background tabs' },
+  ));
 
   const readNum = (k: string, d: number): number => {
     try { return Number(localStorage.getItem(k)) || d; } catch { return d; }
@@ -177,7 +207,19 @@
   let tablistEl = $state<HTMLElement | null>(null);
   let findPrBtnEl = $state<HTMLButtonElement | null>(null);
 
-  function closeTab(n: number): void {
+  async function confirmDiscardDrafts(nums: number[]): Promise<boolean> {
+    const dirty = nums.filter((n) => !!draftOf(n));
+    if (dirty.length === 0) return true;
+    const label = dirty.length === 1 ? `PR #${dirty[0]}` : `${dirty.length} pull requests (${dirty.map((n) => `#${n}`).join(', ')})`;
+    return confirmer.ask(
+      `Closing discards your unsaved edits or comment draft on ${label}.`,
+      { title: 'Discard unsaved PR draft?', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true },
+    );
+  }
+
+  async function closeTab(n: number): Promise<void> {
+    if (!(await confirmDiscardDrafts([n]))) return;
+    dropDrafts([n]);
     const nextFocus = nextTabAfterClose(tabs.open, n);
     prWorkspace.close(repoId, n);
     requestAnimationFrame(() => {
@@ -191,11 +233,26 @@
     });
   }
 
+  async function closeOthers(n: number): Promise<void> {
+    const victims = tabs.open.filter((x) => x !== n);
+    if (!(await confirmDiscardDrafts(victims))) return;
+    dropDrafts(victims);
+    prWorkspace.closeOthers(repoId, n);
+  }
+
+  async function closeAll(): Promise<void> {
+    const victims = [...tabs.open];
+    if (!(await confirmDiscardDrafts(victims))) return;
+    dropDrafts(victims);
+    prWorkspace.closeAll(repoId);
+    requestAnimationFrame(() => findPrBtnEl?.focus());
+  }
+
   function tabMenu(e: MouseEvent, n: number): void {
     ctxMenu.show(e, [
-      { label: 'Close', icon: 'x', action: () => closeTab(n) },
-      { label: 'Close others', disabled: tabs.open.length < 2, action: () => prWorkspace.closeOthers(repoId, n) },
-      { label: 'Close all', action: () => { prWorkspace.closeAll(repoId); requestAnimationFrame(() => findPrBtnEl?.focus()); } },
+      { label: 'Close', icon: 'x', action: () => void closeTab(n) },
+      { label: 'Close others', disabled: tabs.open.length < 2, action: () => void closeOthers(n) },
+      { label: 'Close all', action: () => void closeAll() },
     ]);
   }
   function onTabKeydown(e: KeyboardEvent, n: number): void {
@@ -337,10 +394,13 @@
 
       <div class="prw-pane">
         {#if tabs.active !== null}
-          {#key `${repoId}:${tabs.active}`}
+          {@const activeNum = tabs.active}
+          {#key `${repoId}:${activeNum}`}
             <PrDetail
               {repoId}
-              number={tabs.active}
+              number={activeNum}
+              initialDraft={draftOf(activeNum)}
+              ondraft={(d) => setDraft(activeNum, d)}
               onloaded={(p) => { patch = p; remember(p); }}
               onview={(v) => { prView = v; if (sheet) asked = false; }}
               ondetails={(card) => (detailsCard = card)}

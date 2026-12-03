@@ -25,6 +25,22 @@ const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>;
 
+/// RAII drop guard that removes an in-flight request id from `pending` even if
+/// `SseSession::request` is cancelled or timed out before a reply arrives.
+struct PendingGuard<'a> {
+    pending: &'a Pending,
+    id: i64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
 pub(crate) struct SseSession {
     client: reqwest::Client,
     endpoint: reqwest::Url,
@@ -109,14 +125,11 @@ impl SseSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, tx);
-        let sent = post(&self.client, &self.endpoint, &self.headers, &msg).await;
-        if let Err(e) = sent {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            return Err(e);
-        }
+        let _guard = PendingGuard {
+            pending: &self.pending,
+            id,
+        };
+        post(&self.client, &self.endpoint, &self.headers, &msg).await?;
         rx.await
             .map_err(|_| SseError::Failed("event stream closed before the response".into()))
     }
@@ -211,6 +224,11 @@ impl EventParser {
         }
         if cursor > 0 {
             buf.drain(..cursor);
+        }
+        // Reclaim large spike capacity after a big response event has been
+        // drained so long-lived SSE sessions don't retain multi-hundred-KiB buffers.
+        if buf.is_empty() && buf.capacity() > 64 * 1024 {
+            buf = Vec::new();
         }
         self.pending = buf;
         let held = self.pending.len() + self.data.as_ref().map_or(0, String::len);

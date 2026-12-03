@@ -27,39 +27,17 @@ import { idleMs } from '../../userIdle';
 import { router } from '../../router.svelte';
 import { cancelInactiveGridCacheEvict, scheduleInactiveGridCacheEvict } from '../db-result-budget';
 
-/** Maximum parked connections whose heavy schema caches stay resident in LRU
- *  memory; older parked connections trim schema caches (auto-refetched on
- *  restore) while preserving every unsaved query tab & SQL draft. */
 const MAX_SNAPSHOT_SCHEMAS = 3;
-/** Pause keep-alive `db/test` pings after 5 minutes away from Database/Connections. */
 const AWAY_KEEP_ALIVE_PAUSE_MS = 5 * 60_000;
+const HISTORY_TTL_MS = 30_000;
 
-/**
- * Per-connection open generation — the one stale-response guard every part
- * shares. `closeConnection` (and an access revocation) `bump`s a connection;
- * every async loader captures `of(id)` at start and, after each await, drops
- * its result unless `live(id, epoch)` — so a close mid-load can't resurrect
- * status entries, write stale singletons, or toast for a dead tab, and a
- * close → re-open can't let the first open's late response land. Non-reactive
- * bookkeeping.
- */
 export class ConnEpochs {
   private readonly epochs = new Map<Id, number>();
   private readonly openIds: () => readonly Id[];
-  constructor(openIds: () => readonly Id[]) {
-    this.openIds = openIds;
-  }
-  of(id: Id): number {
-    return this.epochs.get(id) ?? 0;
-  }
-  bump(id: Id): void {
-    this.epochs.set(id, this.of(id) + 1);
-  }
-  /** Still the same open generation started at `epoch` (i.e. the connection
-   *  wasn't closed — possibly re-opened — since the caller began)? */
-  live(id: Id, epoch: number): boolean {
-    return this.openIds().includes(id) && this.of(id) === epoch;
-  }
+  constructor(openIds: () => readonly Id[]) { this.openIds = openIds; }
+  of(id: Id): number { return this.epochs.get(id) ?? 0; }
+  bump(id: Id): void { this.epochs.set(id, this.of(id) + 1); }
+  live(id: Id, epoch: number): boolean { return this.openIds().includes(id) && this.of(id) === epoch; }
 }
 
 /** The DatabaseStore members this part reads and calls (its whole contract with the façade). */
@@ -96,6 +74,16 @@ export class DbConnectionsStore {
    *  `keepAliveTick` to skip pinging connections that were already active
    *  within `KEEP_ALIVE_MS`. Non-reactive bookkeeping. */
   lastActivityAt = new Map<Id, number>();
+
+  /** Last `/history` fetch timestamp per connection (TTL guard on snapshot restore). */
+  private historyLoadedAt = new Map<Id, number>();
+
+  private refreshHistoryIfStale(id: Id, hasCached: boolean): void {
+    const last = this.historyLoadedAt.get(id);
+    if (hasCached && last !== undefined && Date.now() - last < HISTORY_TTL_MS) return;
+    this.historyLoadedAt.set(id, Date.now());
+    void this.db.loadHistory(id);
+  }
 
   /** Record live DB activity for `id` (query, schema, object, completion, test). */
   touchActivity(id: Id, at = Date.now()): void {
@@ -273,6 +261,8 @@ export class DbConnectionsStore {
     // Object search is per connection; invalidate any in-flight search from the
     // previous one so its late result can't land over this restore.
     this.db.tree.objectSearchSeq++;
+    this.db.tree.objectSearchError = null;
+    this.db.tree.objectSearchErrorQuery = '';
     this.db.objectSearching = false;
     this.db.objectSearchQuery = snap.objectSearchQuery;
     this.db.objectSearchHits = snap.objectSearchHits;
@@ -285,7 +275,7 @@ export class DbConnectionsStore {
     // Saved queries belong to the workspace, not this connection snapshot.
     this.db.history = snap.history;
     this.db.historyError = null;
-    void this.db.loadHistory(id);
+    this.refreshHistoryIfStale(id, snap.history.length > 0);
     this.db.mainTab = snap.mainTab;
     this.db.sideTab = snap.sideTab;
     this.db.connView = snap.connView;
@@ -368,6 +358,7 @@ export class DbConnectionsStore {
     if (this.db.persist.restoring) this.db.persist.restoreTombstones.add(id);
     this.snapshots.delete(id);
     this.lastActivityAt.delete(id);
+    this.historyLoadedAt.delete(id);
     this.db.objects?.invalidateCache?.(id);
     const cs = new Map(this.db.connStatus);
     cs.delete(id);
@@ -691,6 +682,7 @@ export class DbConnectionsStore {
     for (const w of this.warming.values()) w.ctl.abort();
     this.warming.clear();
     this.lastActivityAt.clear();
+    this.historyLoadedAt.clear();
     this.db.objects?.invalidateCache?.();
     const sel = this.db.selectedConnId;
     const cs = new Map(this.db.connStatus);
@@ -816,8 +808,10 @@ export class DbConnectionsStore {
           if (this.db.selectedConnId === id) this.db.schemaLoading = false;
         }
       };
+      this.historyLoadedAt.set(id, Date.now());
       await Promise.all([promoteWarm(), this.db.loadHistory(id)]);
     } else {
+      this.historyLoadedAt.set(id, Date.now());
       await Promise.all([this.loadCapabilities(id), this.db.tree.loadSchemaRoot(id), this.db.loadHistory(id)]);
     }
     // Closed (or superseded) while the loads were in flight — stop here: no

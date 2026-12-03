@@ -27,6 +27,11 @@ import {
 } from './model';
 import { newId } from '../../id';
 
+/** Reason marker for clean saved requests whose >200 KB body was omitted from
+ *  localStorage and should be reloaded automatically from the daemon (UX #75). */
+export const RESTORE_SAVED_BODY_REASON = 'Restoring large request body from saved request…';
+const MAX_SESSION_BODY_BYTES = 10 * 1024 * 1024;
+
 /** The store members this part reads and calls (its whole contract with the façade). */
 export type TabsHost = Pick<ApiClientStore, 'fullRequests' | 'wsId' | 'upsertRequest' | 'isDirty'>;
 
@@ -40,6 +45,67 @@ export class ApiTabs {
    *  persistence so a not-yet-restored blank tab can't clobber a saved set. */
   wid: Id | null = null;
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Per-tab JSON serialization cache keyed by tab object reference so
+   *  untouched tabs are not re-stripped / re-serialized on every keystroke. */
+  private tabJsonCache = new WeakMap<ApiDraft, { saved: ApiRequest | undefined; json: string }>();
+  /** In-session cache of oversized (>200 KB) tab bodies keyed by `wid:tabId` so
+   *  workspace switches inside the same session never lose large bodies (UX #75). */
+  private sessionBodies = new Map<string, string>();
+  private sessionBodyBytes = 0;
+
+  private rememberSessionBody(wid: Id, tabId: string | undefined, body: string): void {
+    if (!tabId) return;
+    const key = `${wid}:${tabId}`;
+    const prev = this.sessionBodies.get(key);
+    if (prev !== undefined) {
+      this.sessionBodyBytes -= prev.length * 2;
+      this.sessionBodies.delete(key);
+    }
+    const bytes = body.length * 2;
+    if (bytes > MAX_SESSION_BODY_BYTES) return;
+    this.sessionBodies.set(key, body);
+    this.sessionBodyBytes += bytes;
+    while (this.sessionBodyBytes > MAX_SESSION_BODY_BYTES && this.sessionBodies.size > 1) {
+      const oldest = this.sessionBodies.entries().next().value;
+      if (!oldest) break;
+      this.sessionBodyBytes -= oldest[1].length * 2;
+      this.sessionBodies.delete(oldest[0]);
+    }
+  }
+
+  private forgetSessionBody(tabId: string | undefined): void {
+    if (!tabId || !this.wid) return;
+    const key = `${this.wid}:${tabId}`;
+    const prev = this.sessionBodies.get(key);
+    if (prev !== undefined) {
+      this.sessionBodyBytes -= prev.length * 2;
+      this.sessionBodies.delete(key);
+    }
+  }
+
+  /** Cap oversized bodies before writing to localStorage without ever silently
+   *  turning them into runnable/savable empty bodies on restore (UX #75). */
+  private boundTabForStorage(stripped: ApiDraft, saved: ApiRequest | undefined): ApiDraft {
+    if (stripped.body.length <= TABS_FALLBACK_BODY_MAX) {
+      this.forgetSessionBody(stripped.tabId);
+      return stripped;
+    }
+    if (this.wid) this.rememberSessionBody(this.wid, stripped.tabId, stripped.body);
+    const matchesSaved = Boolean(stripped.requestId && saved && stripped.body === saved.body);
+    return {
+      ...stripped,
+      body: '',
+      historyReplay: matchesSaved
+        ? { reason: RESTORE_SAVED_BODY_REASON, body: '', requestId: stripped.requestId! }
+        : {
+            reason: stripped.requestId
+              ? 'The request body exceeded the 200 KB tab-storage limit and was not persisted. Reload the saved request or replace the body before sending or saving.'
+              : 'The request body exceeded the 200 KB tab-storage limit and was not persisted. Replace the body before sending or saving.',
+            body: '',
+            ...(stripped.requestId ? { requestId: stripped.requestId } : {}),
+          },
+    };
+  }
 
   constructor(private readonly host: TabsHost) {
     // Flush a pending debounced write when the window/app goes away, so the
@@ -81,7 +147,9 @@ export class ApiTabs {
     }
   }
   closeTab(i: number): void {
-    this.dropSlot(this.tabs[i]?.tabId);
+    const id = this.tabs[i]?.tabId;
+    this.dropSlot(id);
+    this.forgetSessionBody(id);
     if (this.tabs.length === 1) {
       this.tabs = [blankDraft()];
       this.activeTab = 0;
@@ -114,7 +182,10 @@ export class ApiTabs {
 
   /** Remove all tabs whose `tabId` is in `dropIds`, keeping `preferredId` active when present. */
   private removeTabsById(dropIds: ReadonlySet<string | undefined>, preferredId?: string): void {
-    for (const id of dropIds) this.dropSlot(id);
+    for (const id of dropIds) {
+      this.dropSlot(id);
+      this.forgetSessionBody(id);
+    }
     const remaining = this.tabs.filter((t) => !dropIds.has(t.tabId));
     if (remaining.length === 0) {
       this.tabs = [blankDraft()];
@@ -185,24 +256,39 @@ export class ApiTabs {
     // Never at rest outside the Keychain: plaintext credentials typed into a
     // tab (or imported from curl / fetched via OAuth) are stripped from the
     // persisted copy (see stripSecretsForStorage).
-    const blob: PersistedTabs = {
-      tabs: ($state.snapshot(this.tabs) as ApiDraft[]).map((t) =>
-        stripSecretsForStorage(t, t.requestId ? this.host.fullRequests.get(t.requestId) : undefined),
-      ),
-      active: this.activeTab,
-    };
+    // Cache serialized JSON per tab ref and cap oversized bodies upfront
+    // before hitting QuotaExceededError.
+    const rawTabs = this.tabs;
+    const tabJsons: string[] = new Array(rawTabs.length);
+    for (let i = 0; i < rawTabs.length; i++) {
+      const tab = rawTabs[i];
+      const saved = tab.requestId ? this.host.fullRequests.get(tab.requestId) : undefined;
+      const cached = this.tabJsonCache.get(tab);
+      if (cached && cached.saved === saved) {
+        tabJsons[i] = cached.json;
+        continue;
+      }
+      const snap = $state.snapshot(tab) as ApiDraft;
+      const stripped = stripSecretsForStorage(snap, saved);
+      const bounded = this.boundTabForStorage(stripped, saved);
+      const json = JSON.stringify(bounded);
+      this.tabJsonCache.set(tab, { saved, json });
+      tabJsons[i] = json;
+    }
+    const payload = `{"tabs":[${tabJsons.join(',')}],"active":${this.activeTab}}`;
     try {
-      localStorage.setItem(key, JSON.stringify(blob));
+      localStorage.setItem(key, payload);
     } catch {
       // Quota: retry once without the heavyweight fields (proto uploads, huge
       // bodies) — a slim tab set beats losing the whole set.
       try {
-        const slim = blob.tabs.map((t) => ({
-          ...t,
-          proto: '',
-          body: t.body.length > TABS_FALLBACK_BODY_MAX ? '' : t.body,
-        }));
-        localStorage.setItem(key, JSON.stringify({ tabs: slim, active: blob.active }));
+        const slim = ($state.snapshot(this.tabs) as ApiDraft[]).map((t) => {
+          const saved = t.requestId ? this.host.fullRequests.get(t.requestId) : undefined;
+          const stripped = stripSecretsForStorage(t, saved);
+          const bounded = this.boundTabForStorage(stripped, saved);
+          return { ...bounded, proto: '' };
+        });
+        localStorage.setItem(key, JSON.stringify({ tabs: slim, active: this.activeTab }));
       } catch {
         /* storage unavailable — non-fatal */
       }
@@ -224,7 +310,14 @@ export class ApiTabs {
         const p = JSON.parse(raw) as Partial<PersistedTabs>;
         next = (Array.isArray(p.tabs) ? p.tabs : [])
           .map(sanitizeDraft)
-          .filter((d): d is ApiDraft => d !== null);
+          .filter((d): d is ApiDraft => d !== null)
+          .map((d) => {
+            if (d.body === '' && d.historyReplay?.body === '' && d.tabId) {
+              const cached = this.sessionBodies.get(`${wid}:${d.tabId}`);
+              if (cached !== undefined) return { ...d, body: cached, historyReplay: undefined };
+            }
+            return d;
+          });
         if (typeof p.active === 'number' && Number.isFinite(p.active)) active = Math.trunc(p.active);
       }
     } catch {

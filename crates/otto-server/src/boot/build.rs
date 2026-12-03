@@ -13,7 +13,7 @@ use otto_improve::{ImprovementEngine, RealProposalProducer};
 use otto_orchestrator::Orchestrator;
 use otto_sessions::{ProviderRegistry, SessionManager};
 use otto_state::{
-    ActivityRepo, DbPool, ImprovementsRepo, SessionsRepo, SettingsRepo, UsersRepo, WorkspacesRepo,
+    ActivityRepo, DbPool, ImprovementsRepo, SessionsRepo, SettingsRepo, WorkspacesRepo,
 };
 use tokio::sync::broadcast;
 
@@ -190,14 +190,10 @@ async fn start_usage_and_telemetry(
 
 /// Otto context library (skills/souls/context) under the data dir; the
 /// Provisioner materializes a workspace's active set into each CLI at spawn.
+/// Product skills fall back to embedded bodies (`otto_skills::product`) until
+/// post-listen work materializes any missing/upgraded files on disk.
 fn context_library(cfg: &BootConfig) -> otto_context::Library {
-    let context_library = otto_context::Library::new(cfg.data_dir.join("library"));
-    // Seed the product-analysis skills into the library (write-if-absent, so user
-    // and self-improvement edits are preserved across restarts).
-    if let Err(e) = otto_product::seed_skills(&context_library) {
-        tracing::warn!("failed to seed product skills: {e}");
-    }
-    context_library
+    otto_context::Library::new(cfg.data_dir.join("library"))
 }
 
 /// The session manager with its output scanners, spawn hook and every
@@ -361,11 +357,11 @@ fn plugin_manager(cfg: &BootConfig, pool: &DbPool) -> Arc<crate::plugins::Plugin
 /// channel/webhook messages. Used both for the webhook bridge and the channel
 /// manager. None until onboarding creates a root user.
 async fn root_user_id(pool: &DbPool) -> Option<String> {
-    UsersRepo::new(pool.clone())
-        .list()
+    sqlx::query_scalar("SELECT id FROM users WHERE is_root = 1 LIMIT 1")
+        .fetch_optional(pool)
         .await
         .ok()
-        .and_then(|users| users.into_iter().find(|u| u.is_root).map(|u| u.id))
+        .flatten()
 }
 
 /// Webhook-channel bridge: its own Bridge + Mirror, independent of the live

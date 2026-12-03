@@ -91,8 +91,11 @@
   async function send(): Promise<void> {
     const p = draft.trim();
     if (!p || database.assistBusy) return;
-    draft = '';
     await database.startAssist(p);
+    // Keep the user's question in the composer if startup failed or was canceled (#54).
+    if (database.assistSessionId !== null && draft.trim() === p) {
+      draft = '';
+    }
   }
   function onKey(e: KeyboardEvent): void {
     if (e.key === 'Enter' && !e.shiftKey) {

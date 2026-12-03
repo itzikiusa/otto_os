@@ -370,6 +370,9 @@ impl VaultEngine {
                     md.push_str(&format!("* [{name}]({name}/index.md)\n"));
                 }
             }
+            if before.as_deref() == Some(md.as_bytes()) {
+                continue;
+            }
             #[cfg(test)]
             {
                 let pause = self.okf_pause.lock().unwrap().take();
@@ -381,7 +384,6 @@ impl VaultEngine {
             self.write_note(ws, id, &rel, &md, Some(&expected)).await?;
             written += 1;
         }
-        self.rescan_after_mutation(id).await;
         Ok(written)
     }
 }

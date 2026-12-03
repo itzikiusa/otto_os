@@ -237,7 +237,7 @@ impl SftpSession {
     /// leftover socket so the next op dials a fresh connection. Best-effort.
     pub async fn reset_master(&self) {
         let path = std::path::Path::new(&self.ctl_path);
-        if !path.exists() {
+        if !tokio::fs::try_exists(path).await.unwrap_or(false) {
             return;
         }
         let exit = Command::new("ssh")
@@ -255,7 +255,7 @@ impl SftpSession {
             .kill_on_drop(true)
             .status();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), exit).await;
-        let _ = std::fs::remove_file(path);
+        let _ = tokio::fs::remove_file(path).await;
     }
 
     async fn run_inner(&self, batch: &str) -> Result<String> {

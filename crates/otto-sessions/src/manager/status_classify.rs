@@ -72,6 +72,11 @@ const STATUS_TAIL_BYTES: u64 = 64 * 1024;
 /// id a few seconds after spawn) retries the lookup.
 const LOCATE_RETRY: Duration = Duration::from_secs(60);
 
+/// When a session's PTY has printed zero new bytes since the last tick, back
+/// off `TranscriptProbe`'s `spawn_blocking` + `stat()` cadence to 10 s instead
+/// of hitting the filesystem every 2 s for dozens of quiet sessions.
+const QUIET_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+
 /// A turn verdict and the moment it was true.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TurnMark {
@@ -270,7 +275,8 @@ impl ScreenTracker {
     }
 }
 
-/// The provider transcript's turn verdict, re-read only when the file moved.
+/// The provider transcript's turn verdict, re-read incrementally from the
+/// cached byte offset when the file appends rather than re-reading 64 KiB.
 pub(super) struct TranscriptProbe {
     family: String,
     session: Session,
@@ -278,44 +284,104 @@ pub(super) struct TranscriptProbe {
     repo: SessionsRepo,
     path: Option<PathBuf>,
     next_locate: Instant,
+    last_probe: Option<Instant>,
     mtime: Option<SystemTime>,
+    /// File length at last probe (combined with `mtime` to skip unchanged files).
+    file_len: u64,
+    /// Complete-line byte offset already folded; subsequent appends read only
+    /// `offset..file_len` (bounded to `STATUS_TAIL_BYTES`).
+    offset: u64,
     mark: Option<TurnMark>,
 }
 
 impl TranscriptProbe {
-    async fn mark(&mut self) -> Option<TurnMark> {
+    async fn mark(&mut self, pty_moved: bool, now: Instant) -> Option<TurnMark> {
         if self.path.is_none() {
-            if Instant::now() < self.next_locate {
+            if now < self.next_locate {
                 return None;
             }
-            self.next_locate = Instant::now() + LOCATE_RETRY;
+            self.next_locate = now + LOCATE_RETRY;
             self.path = self.locate().await;
         }
         let path = self.path.clone()?;
-        let seen = self.mtime;
+        if !pty_moved
+            && self
+                .last_probe
+                .is_some_and(|t| now.saturating_duration_since(t) < QUIET_PROBE_INTERVAL)
+        {
+            return self.mark;
+        }
+        self.last_probe = Some(now);
+        let seen_mtime = self.mtime;
+        let seen_len = self.file_len;
+        let seen_offset = self.offset;
         let probe = tokio::task::spawn_blocking(move || {
-            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-            if Some(mtime) == seen {
-                return Some((mtime, None));
+            use std::io::{Read, Seek, SeekFrom};
+            let meta = std::fs::metadata(&path).ok()?;
+            let mtime = meta.modified().ok()?;
+            let len = meta.len();
+            if Some(mtime) == seen_mtime && len == seen_len {
+                return Some((mtime, len, seen_offset, None, false));
             }
-            let tail = read_tail(&path, STATUS_TAIL_BYTES).ok();
-            Some((mtime, tail))
+            // Append-only fast path: read only newly appended bytes when the
+            // delta fits within `STATUS_TAIL_BYTES`; fall back to full tail
+            // read on initial probe, truncation, or oversized jump.
+            let (tail, next_offset, incremental) =
+                if seen_offset > 0 && len > seen_offset && (len - seen_offset) <= STATUS_TAIL_BYTES
+                {
+                    let mut file = std::fs::File::open(&path).ok()?;
+                    file.seek(SeekFrom::Start(seen_offset)).ok()?;
+                    let mut buf = Vec::with_capacity((len - seen_offset) as usize);
+                    file.take(STATUS_TAIL_BYTES).read_to_end(&mut buf).ok()?;
+                    let complete_len = buf
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |idx| idx + 1);
+                    if complete_len == 0 {
+                        // Partial trailing line not yet newline-terminated: keep
+                        // `seen_offset` so the complete line is read next tick.
+                        return Some((mtime, len, seen_offset, None, true));
+                    }
+                    buf.truncate(complete_len);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    (Some(text), seen_offset + complete_len as u64, true)
+                } else {
+                    let tail = read_tail(&path, STATUS_TAIL_BYTES).ok();
+                    let next_off = tail.as_ref().map_or(0, |t| {
+                        let complete = t.rfind('\n').map_or(0, |i| i + 1);
+                        len.saturating_sub((t.len() - complete) as u64)
+                    });
+                    (tail, next_off, false)
+                };
+            Some((mtime, len, next_offset, tail, incremental))
         })
         .await
         .ok()
         .flatten();
-        let Some((mtime, tail)) = probe else {
+        let Some((mtime, len, next_offset, tail, incremental)) = probe else {
             // Gone (a `/clear` rotates claude's file): locate again later.
-            (self.path, self.mtime, self.mark) = (None, None, None);
+            (
+                self.path,
+                self.mtime,
+                self.file_len,
+                self.offset,
+                self.mark,
+                self.last_probe,
+            ) = (None, None, 0, 0, None, None);
             return None;
         };
+        self.mtime = Some(mtime);
+        self.file_len = len;
+        self.offset = next_offset;
         if let Some(tail) = tail {
-            self.mtime = Some(mtime);
             let at = Instant::now()
                 .checked_sub(mtime.elapsed().unwrap_or_default())
                 .unwrap_or_else(Instant::now);
-            self.mark = otto_transcript::turn::tail_open(&self.family, &tail)
+            let parsed = otto_transcript::turn::tail_open(&self.family, &tail)
                 .map(|open| TurnMark { open, at });
+            if parsed.is_some() || !incremental {
+                self.mark = parsed;
+            }
         }
         self.mark
     }
@@ -330,13 +396,25 @@ impl TranscriptProbe {
         if psid.is_empty() || psid.contains(['/', '\\', '\0']) || psid.contains("..") {
             return None;
         }
+        let persisted = self
+            .repo
+            .transcript_path(&self.session.id)
+            .await
+            .ok()
+            .flatten();
         let (session, family, roots) = (
             self.session.clone(),
             self.family.clone(),
             self.roots.clone(),
         );
         tokio::task::spawn_blocking(move || {
-            SessionManager::locate_activity_artifact(&session, &family, &psid, &roots)
+            SessionManager::locate_activity_artifact(
+                &session,
+                &family,
+                &psid,
+                persisted.as_deref(),
+                &roots,
+            )
         })
         .await
         .ok()
@@ -378,7 +456,10 @@ impl StatusClassifier {
             repo: manager.repo.clone(),
             path: None,
             next_locate: Instant::now(),
+            last_probe: None,
             mtime: None,
+            file_len: 0,
+            offset: 0,
             mark: None,
             family: family.clone(),
         });
@@ -402,7 +483,8 @@ impl StatusClassifier {
         let now = Instant::now();
         let last_out = self.handle.last_output_at();
         let mut burst = false;
-        if self.seen_output != Some(last_out) {
+        let pty_moved = self.seen_output != Some(last_out);
+        if pty_moved {
             self.seen_output = Some(last_out);
             let h = Arc::clone(&self.handle);
             let sample = tokio::task::spawn_blocking(move || h.screen_size_and_rows()).await;
@@ -420,7 +502,7 @@ impl StatusClassifier {
             self.screen.quiet_tick();
         }
         let transcript = match self.transcript.as_mut() {
-            Some(p) => p.mark().await,
+            Some(p) => p.mark(pty_moved, now).await,
             None => None,
         };
         let hook = self.marks.get(&self.id).map(|m| *m.value());

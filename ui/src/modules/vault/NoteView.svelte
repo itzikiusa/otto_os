@@ -82,8 +82,9 @@
   interface Props {
     refineShown: boolean;
     ontogglerefine: () => void;
+    stats?: ReturnType<typeof readingStats> | null;
   }
-  let { refineShown, ontogglerefine }: Props = $props();
+  let { refineShown, ontogglerefine, stats: statsProp = null }: Props = $props();
 
   const noAssetUrl = (): null => null;
   function hydrateImages(root: ParentNode): void {
@@ -164,10 +165,16 @@
     }, 150);
   });
 
+  let compAbort: AbortController | null = null;
+  let compTimer: ReturnType<typeof setTimeout> | null = null;
+  let editorEverMounted = $state(false);
+  $effect(() => { if (vault.viewMode === 'edit' || vault.viewMode === 'split') editorEverMounted = true; });
   onDestroy(() => {
     splitRenderSeq++;
     if (splitTimer) clearTimeout(splitTimer);
     if (savedFlashTimer) clearTimeout(savedFlashTimer);
+    if (compTimer) clearTimeout(compTimer);
+    compAbort?.abort();
     if (lightbox?.revoke) URL.revokeObjectURL(lightbox.src);
   });
 
@@ -346,6 +353,8 @@
       if (next !== null) {
         vault.onDraftChange(next);
         if (vault.viewMode === 'read') void vault.saveNow();
+      } else {
+        targetEl.checked = !targetEl.checked;
       }
       return;
     }
@@ -381,11 +390,14 @@
     const path = t.getAttribute('data-path') ?? t.getAttribute('data-embed-path');
     if (path) {
       e.preventDefault();
+      const newTab = Boolean(e.metaKey || e.ctrlKey);
       if (/\.md$/i.test(path)) {
         const anchor = t.getAttribute('data-anchor');
-        void vault.open(path, { newTab: Boolean(e.metaKey || e.ctrlKey) }).then(() => {
+        void vault.open(path, { newTab }).then(() => {
           if (anchor && !anchor.startsWith('^')) scrollToHeading(anchor);
         });
+      } else {
+        void vault.openFile(path, { newTab });
       }
       return;
     }
@@ -486,7 +498,22 @@
     const wiki = cx.matchBefore(/\[\[([^\]\n]*)$/);
     if (wiki) {
       const q = wiki.text.slice(2);
-      const hits = await vault.switcherQuery(q);
+      if (compTimer) { clearTimeout(compTimer); compTimer = null; }
+      compAbort?.abort();
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      compAbort = ac;
+      const cancel = () => { if (compTimer) { clearTimeout(compTimer); compTimer = null; } ac?.abort(); };
+      cx.addEventListener('abort', cancel);
+      if (q.length > 0 && !cx.explicit) {
+        const waited = await new Promise<boolean>((resolve) => {
+          compTimer = setTimeout(() => { compTimer = null; resolve(true); }, 90);
+          ac?.signal.addEventListener('abort', () => resolve(false), { once: true });
+        });
+        if (!waited || cx.aborted || ac?.signal.aborted) return null;
+      }
+      if (cx.aborted || ac?.signal.aborted) return null;
+      const hits = await vault.switcherQuery(q, ac?.signal).catch(() => []);
+      if (cx.aborted || ac?.signal.aborted) return null;
       const options: Completion[] = hits.slice(0, 30).map((h) => {
         const target = h.path.replace(/\.md$/i, '');
         const insert = h.alias ? `${target}|${h.alias}]]` : `${target}]]`;
@@ -524,7 +551,7 @@
       void vault.saveNow();
     } else if (key === 'e' && !shouldIgnoreVaultShortcut(e)) {
       e.preventDefault();
-      switchMode(vault.viewMode === 'read' ? 'edit' : 'read');
+      switchMode(vault.viewMode === 'read' ? vault.lastEditMode : 'read');
     }
   }
 
@@ -563,7 +590,7 @@
   }
 
   const crumb = $derived((vault.notePath ?? '').split('/'));
-  const stats = $derived(readingStats(vault.editing ? vault.draft : (vault.note?.raw ?? '')));
+  const stats = $derived(statsProp ?? readingStats(vault.editing ? vault.draft : (vault.note?.raw ?? '')));
   const STRUCTURED_KEY = 'otto.vault.structuredView';
   let structuredOn = $state((() => { try { return localStorage.getItem(STRUCTURED_KEY) !== 'off'; } catch { return true; } })());
   const structured = $derived(vault.note && vault.viewMode === 'read' ? structuredModel(vault.note) : null);
@@ -623,8 +650,8 @@
       <AttachmentBar bind:this={attach} note={vault.notePath} insert={insertAttachment} />
     {/if}
     <div class="note-body" class:split={vault.viewMode === 'split'}>
-      {#if vault.viewMode === 'edit' || vault.viewMode === 'split'}
-        <div class="editor-wrap is-md-assist" style:width={vault.viewMode === 'split' ? `${splitEditorW}px` : undefined} bind:this={editorWrapEl} use:fileTarget={(files, source) => attach?.add(files, source)}>
+      {#if editorEverMounted || vault.viewMode === 'edit' || vault.viewMode === 'split'}
+        <div class="editor-wrap is-md-assist" class:hidden-pane={vault.viewMode === 'read'} style:width={vault.viewMode === 'split' ? `${splitEditorW}px` : undefined} bind:this={editorWrapEl} use:fileTarget={(files, source) => attach?.add(files, source)}>
           <LazyCodeEditor bind:this={editor} path={vault.notePath ?? 'note.md'} content={vault.draft} root="" language="markdown" readOnly={false} minimal wrap completionSource={vaultCompletions} onchange={(c: string) => vault.onDraftChange(c)} />
         </div>
       {/if}
@@ -698,6 +725,7 @@
   .note-body.split > .editor-wrap { flex: 0 0 auto; max-width: 75%; }
   .note-body.split > .read { flex: 1 1 0; max-width: none; margin: 0; }
   .editor-wrap { flex: 1; min-height: 0; min-width: 0; display: flex; }
+  .editor-wrap.hidden-pane { display: none; }
   .editor-wrap > :global(*) { flex: 1; min-width: 0; }
   .read {
     flex: 1; min-height: 0; min-width: 0; overflow-y: auto; padding: 18px 24px 60px;

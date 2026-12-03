@@ -181,16 +181,24 @@ pub(crate) async fn list(pool: &DbPool, project: &str) -> Result<ProjectScans> {
         "SELECT ",
         " FROM ide_security_scans WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT 30"
     );
-    let scans = sqlx::query_as::<_, Row>(query)
-        .bind(project)
-        .fetch_all(pool)
-        .await
-        .map_err(db_error)?
-        .into_iter()
-        .map(ScanSummary::try_from)
-        .collect::<Result<_>>()?;
+    let scans_fut = async {
+        sqlx::query_as::<_, Row>(query)
+            .bind(project)
+            .fetch_all(pool)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(ScanSummary::try_from)
+            .collect::<Result<Vec<_>>>()
+    };
+    let (scans, settings, schedule, baseline) = tokio::try_join!(
+        scans_fut,
+        settings(pool, project),
+        crate::schedule::get(pool, project),
+        crate::preferences::baseline(pool, project),
+    )?;
     Ok(ProjectScans {
-        settings: settings(pool, project).await?,
+        settings,
         engine: None,
         scans,
         opengrep: None,
@@ -199,8 +207,8 @@ pub(crate) async fn list(pool: &DbPool, project: &str) -> Result<ProjectScans> {
         gitleaks: None,
         govulncheck: None,
         zap: None,
-        schedule: crate::schedule::get(pool, project).await?,
-        baseline: crate::preferences::baseline(pool, project).await?,
+        schedule,
+        baseline,
         roots: Vec::new(),
         latest_detail: None,
     })

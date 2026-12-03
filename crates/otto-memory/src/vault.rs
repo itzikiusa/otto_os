@@ -15,15 +15,17 @@ fn io(e: std::io::Error) -> Error {
 }
 
 fn slug(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len().min(64));
+    let mut alnum = 0usize;
     for c in s.chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
+            alnum += 1;
+            if alnum >= 40 {
+                break;
+            }
         } else if !out.ends_with('-') {
             out.push('-');
-        }
-        if out.chars().filter(|c| *c != '-').count() >= 40 {
-            break;
         }
     }
     out.trim_matches('-').to_string()
@@ -293,13 +295,38 @@ impl VaultWriter {
     }
 
     pub fn write(&self, ws: &str, m: &Memory, links: &[String]) -> Result<PathBuf> {
-        self.write_atomic(ws, m, links, false)
+        self.write_atomic(ws, m, links, false, true)
     }
 
     /// Idempotent mirror export. Existing files may contain human edits and
     /// are never replaced by a duplicate save or a retry after partial success.
     pub fn write_missing(&self, ws: &str, m: &Memory, links: &[String]) -> Result<PathBuf> {
-        self.write_atomic(ws, m, links, true)
+        self.write_atomic(ws, m, links, true, true)
+    }
+
+    /// Export a batch of memories into `<root>/<ws>/` and fsync the workspace
+    /// directory once at the end instead of once per file.
+    pub fn write_batch(
+        &self,
+        ws: &str,
+        items: &[(&Memory, &[String])],
+        missing_only: bool,
+    ) -> Result<Vec<PathBuf>> {
+        let dir = self.workspace_dir(ws)?;
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let mut paths = Vec::with_capacity(items.len());
+        let mut wrote_any = false;
+        for (m, links) in items {
+            let path =
+                self.write_atomic_in_dir(&dir, m, links, missing_only, false, &mut wrote_any)?;
+            paths.push(path);
+        }
+        if wrote_any {
+            std::fs::File::open(&dir)
+                .and_then(|d| d.sync_all())
+                .map_err(io)?;
+        }
+        Ok(paths)
     }
 
     fn write_atomic(
@@ -308,9 +335,23 @@ impl VaultWriter {
         m: &Memory,
         links: &[String],
         missing_only: bool,
+        sync_dir: bool,
     ) -> Result<PathBuf> {
         let dir = self.workspace_dir(ws)?;
         std::fs::create_dir_all(&dir).map_err(io)?;
+        let mut wrote = false;
+        self.write_atomic_in_dir(&dir, m, links, missing_only, sync_dir, &mut wrote)
+    }
+
+    fn write_atomic_in_dir(
+        &self,
+        dir: &Path,
+        m: &Memory,
+        links: &[String],
+        missing_only: bool,
+        sync_dir: bool,
+        wrote: &mut bool,
+    ) -> Result<PathBuf> {
         let path = dir.join(format!("{}-{}.md", slug(&m.title), short(&m.id)));
         if missing_only && existing_export(&path).map_err(io)? {
             return Ok(path);
@@ -330,7 +371,9 @@ impl VaultWriter {
                 // A hard link publishes a complete file without replacing a
                 // winner from another exporter/editor (same directory/device).
                 match std::fs::hard_link(&temp, &path) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        *wrote = true;
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         if !existing_export(&path)? {
                             return Err(e);
@@ -340,8 +383,12 @@ impl VaultWriter {
                 }
             } else {
                 std::fs::rename(&temp, &path)?;
+                *wrote = true;
             }
-            std::fs::File::open(&dir)?.sync_all()
+            if sync_dir && *wrote {
+                std::fs::File::open(dir)?.sync_all()?;
+            }
+            Ok(())
         })();
         let _ = std::fs::remove_file(&temp);
         result.map_err(io)?;

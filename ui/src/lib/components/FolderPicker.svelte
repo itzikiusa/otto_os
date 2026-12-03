@@ -69,7 +69,15 @@
 
   async function load(path: string, index?: number): Promise<void> {
     const restoreFocus = !!gridElement && (document.activeElement === gridElement || gridElement.contains(document.activeElement));
-    if (restoreFocus) filterElement?.focus();
+    const parkedOn = restoreFocus ? (filterElement ?? null) : null;
+    let userMovedFocus = false;
+    const onFocusIn = (): void => { userMovedFocus = true; };
+    const onFilterInput = (): void => { userMovedFocus = true; };
+    if (restoreFocus) {
+      filterElement?.focus();
+      document.addEventListener('focusin', onFocusIn, true);
+      filterElement?.addEventListener('input', onFilterInput);
+    }
     requestController?.abort();
     const controller = new AbortController();
     requestController = controller;
@@ -96,10 +104,19 @@
         : (e instanceof Error ? e.message : String(e)) || 'Couldn’t open folder.';
     } finally {
       clearTimeout(timeout);
+      if (restoreFocus) {
+        document.removeEventListener('focusin', onFocusIn, true);
+        filterElement?.removeEventListener('input', onFilterInput);
+      }
       if (seq === requestSeq) {
         loading = false;
         if (requestController === controller) requestController = null;
-        if (restoreFocus) { await tick(); if (seq === requestSeq) (error ? retryElement : gridElement)?.focus(); }
+        if (restoreFocus && !userMovedFocus) {
+          await tick();
+          const active = document.activeElement;
+          const stillParked = active === parkedOn || active === document.body || active === null;
+          if (seq === requestSeq && stillParked) (error ? retryElement : gridElement)?.focus();
+        }
       }
     }
   }

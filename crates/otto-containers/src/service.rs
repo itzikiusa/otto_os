@@ -54,7 +54,7 @@ impl ContainersConfig {
 
 struct CachedDiscovery {
     fetched_at: Instant,
-    contexts: ContainersContextsResp,
+    contexts: Arc<ContainersContextsResp>,
     active: ResolvedEndpoint,
     docker_cli: Option<PathBuf>,
 }
@@ -65,6 +65,8 @@ pub struct ContainersService {
     managed: ManagedRegistry,
     runtime_locks: StdMutex<HashMap<PathBuf, Arc<TokioMutex<()>>>>,
     discovery_cache: RwLock<Option<CachedDiscovery>>,
+    /// Single-flight lock so concurrent cold-cache callers share one probe pass.
+    discovery_flight: TokioMutex<()>,
 }
 
 impl ContainersService {
@@ -78,6 +80,7 @@ impl ContainersService {
             managed: StdMutex::new(HashMap::new()),
             runtime_locks: StdMutex::new(HashMap::new()),
             discovery_cache: RwLock::new(None),
+            discovery_flight: TokioMutex::new(()),
         }
     }
 
@@ -114,13 +117,22 @@ impl ContainersService {
     }
 
     /// Discover available Docker contexts (serving from the short-TTL cache
-    /// unless `force_refresh` is true).
-    pub async fn discover_contexts(&self, force_refresh: bool) -> ContainersContextsResp {
+    /// unless `force_refresh` is true), coalescing concurrent cold probes.
+    async fn discover_contexts_arc(&self, force_refresh: bool) -> Arc<ContainersContextsResp> {
         if !force_refresh {
             let guard = self.discovery_cache.read().await;
             if let Some(cached) = guard.as_ref() {
                 if cached.fetched_at.elapsed() < DISCOVERY_CACHE_TTL {
-                    return cached.contexts.clone();
+                    return Arc::clone(&cached.contexts);
+                }
+            }
+        }
+        let _flight = self.discovery_flight.lock().await;
+        if !force_refresh {
+            let guard = self.discovery_cache.read().await;
+            if let Some(cached) = guard.as_ref() {
+                if cached.fetched_at.elapsed() < DISCOVERY_CACHE_TTL {
+                    return Arc::clone(&cached.contexts);
                 }
             }
         }
@@ -135,13 +147,20 @@ impl ContainersService {
             locate_docker_cli(self.config.home_dir_override.as_deref()),
         );
         let active = active_endpoint_from_resp(&resp);
+        let resp_arc = Arc::new(resp);
         *self.discovery_cache.write().await = Some(CachedDiscovery {
             fetched_at: Instant::now(),
-            contexts: resp.clone(),
+            contexts: Arc::clone(&resp_arc),
             active,
             docker_cli,
         });
-        resp
+        resp_arc
+    }
+
+    /// Discover available Docker contexts (serving from the short-TTL cache
+    /// unless `force_refresh` is true).
+    pub async fn discover_contexts(&self, force_refresh: bool) -> ContainersContextsResp {
+        (*self.discover_contexts_arc(force_refresh).await).clone()
     }
 
     /// Resolve the active Docker endpoint (cached for [`DISCOVERY_CACHE_TTL`]).
@@ -154,7 +173,7 @@ impl ContainersService {
                 }
             }
         }
-        let resp = self.discover_contexts(true).await;
+        let resp = self.discover_contexts_arc(false).await;
         active_endpoint_from_resp(&resp)
     }
 
@@ -181,8 +200,6 @@ impl ContainersService {
     /// Persist a newly selected context or custom Unix socket path, invalidate
     /// the discovery cache, and return the refreshed context list.
     pub async fn select_context(&self, req: &SelectContextReq) -> Result<ContainersContextsResp> {
-        let current = self.discover_contexts(true).await;
-
         let selection = if let Some(raw_sock) = req
             .socket_path
             .as_deref()
@@ -202,14 +219,23 @@ impl ContainersService {
                 socket_path: normalized.to_string_lossy().into_owned(),
             }
         } else if let Some(name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let found = current
-                .contexts
-                .iter()
-                .find(|c| c.name == name)
-                .ok_or_else(|| Error::NotFound(format!("unknown Docker context `{name}`")))?;
+            // Check cached discovery first; only force-refresh if the named context isn't cached.
+            let cached = self.discover_contexts_arc(false).await;
+            let found = match cached.contexts.iter().find(|c| c.name == name) {
+                Some(c) => Some((c.name.clone(), c.socket_path.clone())),
+                None => {
+                    let refreshed = self.discover_contexts_arc(true).await;
+                    refreshed
+                        .contexts
+                        .iter()
+                        .find(|c| c.name == name)
+                        .map(|c| (c.name.clone(), c.socket_path.clone()))
+                }
+            }
+            .ok_or_else(|| Error::NotFound(format!("unknown Docker context `{name}`")))?;
             SavedContextSelection {
-                name: found.name.clone(),
-                socket_path: found.socket_path.clone(),
+                name: found.0,
+                socket_path: found.1,
             }
         } else {
             return Err(Error::Invalid(

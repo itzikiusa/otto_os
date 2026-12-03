@@ -1,7 +1,7 @@
 <script lang="ts">
   import { rowMenu } from '../../lib/rowMenu';
   import { SvelteSet } from 'svelte/reactivity';
-  import { onDestroy, tick, type Snippet } from 'svelte';
+  import { onDestroy, tick, untrack, type Snippet } from 'svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import type { IconName } from '../../lib/components/Icon.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
@@ -38,7 +38,15 @@
     lsSet(SORT_KEY, next);
   }
 
-  function sortSiblings(nodes: TreeNode[], mode: TreeSort): TreeNode[] {
+  const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const recentRank = $derived.by(() => {
+    const map = new Map<string, number>();
+    const paths = vault.recentPaths;
+    for (let i = 0; i < paths.length; i++) map.set(paths[i], i);
+    return map;
+  });
+
+  function sortSiblings(nodes: TreeNode[], mode: TreeSort, ranks: Map<string, number>): TreeNode[] {
     if (nodes.length <= 1) return nodes;
     return [...nodes].sort((a, b) => {
       const aDir = a.entry.kind === 'dir' ? 0 : 1;
@@ -48,11 +56,11 @@
         const am = (a.entry as typeof a.entry & { mtime?: number }).mtime ?? 0;
         const bm = (b.entry as typeof b.entry & { mtime?: number }).mtime ?? 0;
         if (bm !== am) return bm - am;
-        const ar = vault.recentPaths.indexOf(a.entry.path);
-        const br = vault.recentPaths.indexOf(b.entry.path);
-        if (ar !== br) return (ar < 0 ? 1e9 : ar) - (br < 0 ? 1e9 : br);
+        const ar = ranks.get(a.entry.path) ?? 1e9;
+        const br = ranks.get(b.entry.path) ?? 1e9;
+        if (ar !== br) return ar - br;
       }
-      const cmp = a.entry.name.localeCompare(b.entry.name, undefined, { numeric: true, sensitivity: 'base' });
+      const cmp = NAME_COLLATOR.compare(a.entry.name, b.entry.name);
       return mode === 'name-desc' ? -cmp : cmp;
     });
   }
@@ -60,9 +68,10 @@
   const flat = $derived.by(() => {
     void vault.roots;
     const mode = sortMode;
+    const ranks = recentRank;
     const out: TreeNode[] = [];
     const visit = (nodes: TreeNode[]) => {
-      for (const n of sortSiblings(nodes, mode)) {
+      for (const n of sortSiblings(nodes, mode, ranks)) {
         out.push(n);
         if (n.entry.kind === 'dir' && n.open && n.loaded) visit(n.children);
       }
@@ -81,6 +90,7 @@
   let renaming = $state<string | null>(null);
   let renameValue = $state('');
   let dragOver = $state<string | null>(null);
+  let draggingPath = $state<string | null>(null);
   let rootDropOver = $state(false);
   let expandTimer: ReturnType<typeof setTimeout> | null = null;
   let expandTarget = '';
@@ -117,6 +127,16 @@
     selected.clear();
     anchorSelectPath = null;
   }
+
+  $effect(() => {
+    void vault.current?.id;
+    untrack(() => {
+      clearSelection();
+      renaming = null;
+      draggingPath = null;
+      dragOver = null;
+    });
+  });
 
   let groupPrompt = $state('');
   let groupProvider = $state(defaultAgentProvider());
@@ -174,19 +194,25 @@
 
   function startRename(n: TreeNode): void {
     renaming = n.entry.path;
-    renameValue = n.entry.name;
+    renameValue = n.entry.kind === 'note' ? n.entry.name.replace(/\.md$/i, '') : n.entry.name;
   }
 
   function commitRename(n: TreeNode): void {
     if (renaming !== n.entry.path) return;
-    const name = renameValue.trim();
+    const rawName = renameValue.trim();
     renaming = null;
-    if (!name || name === n.entry.name) return;
+    if (!rawName) return;
+    const name = n.entry.kind === 'note' && !/\.md$/i.test(rawName) ? `${rawName}.md` : rawName;
+    if (name === n.entry.name) return;
     const dir = n.entry.path.includes('/') ? n.entry.path.slice(0, n.entry.path.lastIndexOf('/') + 1) : '';
     void vault.rename(n.entry.path, dir + name);
   }
 
   let treeEl = $state<HTMLElement | null>(null);
+  let treeRtl = false;
+  $effect(() => {
+    treeRtl = treeEl ? getComputedStyle(treeEl).direction === 'rtl' : false;
+  });
   let focusPath = $state<string | null>(null);
   let scrollVer = $state(0);
   const tabStop = $derived.by(() => {
@@ -219,8 +245,12 @@
     if (e.target !== e.currentTarget) return;
     const i = indexByPath.get(n.entry.path) ?? -1;
     const isDir = n.entry.kind === 'dir';
-    const rtl = treeEl ? getComputedStyle(treeEl).direction === 'rtl' : false;
-    const key = rtl && e.key === 'ArrowRight' ? 'ArrowLeft' : rtl && e.key === 'ArrowLeft' ? 'ArrowRight' : e.key;
+    const key = treeRtl && e.key === 'ArrowRight' ? 'ArrowLeft' : treeRtl && e.key === 'ArrowLeft' ? 'ArrowRight' : e.key;
+    if (e.key === 'Escape' && selected.size > 0) {
+      e.preventDefault();
+      clearSelection();
+      return;
+    }
     if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
       e.preventDefault();
       focusRow(key === 'Home' ? 0 : key === 'End' ? flat.length - 1 : i + (key === 'ArrowDown' ? 1 : -1));
@@ -312,12 +342,24 @@
   }
 
   function onDragStart(e: DragEvent, n: TreeNode): void {
+    draggingPath = n.entry.path;
     e.dataTransfer?.setData('text/vault-path', n.entry.path);
     if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
   }
 
+  function onDragEnd(): void {
+    draggingPath = null;
+    dragOver = null;
+    rootDropOver = false;
+    cancelExpandTimer();
+  }
+
   function onRowDragOver(e: DragEvent, n: TreeNode): void {
     if (n.entry.kind !== 'dir') return;
+    if (draggingPath && (draggingPath === n.entry.path || n.entry.path.startsWith(`${draggingPath}/`))) {
+      if (dragOver === n.entry.path) dragOver = null;
+      return;
+    }
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
     rootDropOver = false;
@@ -439,6 +481,7 @@
         onkeydown={(e) => rowKey(e, n)}
         oncontextmenu={(e) => menu(e, n)}
         ondragstart={(e) => onDragStart(e, n)}
+        ondragend={onDragEnd}
         ondragover={(e) => onRowDragOver(e, n)}
         ondragleave={(e) => onRowDragLeave(e, n)}
         ondrop={(e) => onDrop(e, n)}

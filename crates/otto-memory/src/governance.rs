@@ -357,22 +357,36 @@ impl MemoryService {
             .map(|(m, _)| m.id.clone())
             .collect();
 
-        // Mark each as suggested + record the import kind in provenance_json.
+        // Mark all newly imported rows as suggested + record provenance in ONE
+        // batched transaction instead of 3*N individual statements.
         let prov = serde_json::json!({
             "op": "import",
             "kind": req.kind,
             "label": label,
         })
         .to_string();
-        for id in &ids {
-            self.repo().set_state(ws, id, STATE_SUGGESTED).await?;
-            sqlx::query("UPDATE memories SET provenance_json=? WHERE id=? AND workspace_id=?")
-                .bind(&prov)
-                .bind(id)
-                .bind(ws)
-                .execute(self.pool())
+        if !ids.is_empty() {
+            let json_ids = serde_json::to_string(&ids)
+                .map_err(|e| Error::Internal(format!("memory.import ids json: {e}")))?;
+            let mut tx = self
+                .pool()
+                .begin()
                 .await
-                .map_err(|e| Error::Internal(format!("memory.import provenance: {e}")))?;
+                .map_err(|e| Error::Internal(format!("memory.import begin: {e}")))?;
+            sqlx::query(
+                "UPDATE memories SET state = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), provenance_json = ? \
+                 WHERE workspace_id = ? AND id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(STATE_SUGGESTED)
+            .bind(&prov)
+            .bind(ws)
+            .bind(&json_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("memory.import provenance: {e}")))?;
+            tx.commit()
+                .await
+                .map_err(|e| Error::Internal(format!("memory.import commit: {e}")))?;
         }
 
         let gi = self

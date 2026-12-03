@@ -346,6 +346,7 @@ pub fn normalize_events(v: &Value) -> EventsResp {
 
 /// `get-query-results` → `QueryResult`. Columns are the union of field names
 /// in first-seen order, minus the internal `@ptr` pointer.
+/// O(R × C) via a field-name → column-index map instead of per-cell linear scans.
 pub fn normalize_insights(v: &Value) -> InsightsResultsResp {
     let status = s(v, "status").unwrap_or_else(|| "Unknown".into());
     let done = matches!(
@@ -358,29 +359,35 @@ pub fn normalize_insights(v: &Value) -> InsightsResultsResp {
         .map(|arr| arr.iter().filter_map(|r| r.as_array()).collect())
         .unwrap_or_default();
     let mut columns: Vec<String> = Vec::new();
+    let mut col_idx: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for row in &raw_rows {
         for cell in row.iter() {
             if let Some(f) = cell.get("field").and_then(|f| f.as_str()) {
-                if f != "@ptr" && !columns.iter().any(|c| c == f) {
+                if f != "@ptr" && !col_idx.contains_key(f) {
+                    let idx = columns.len();
+                    col_idx.insert(f, idx);
                     columns.push(f.to_string());
                 }
             }
         }
     }
-    let rows: Vec<Vec<Value>> = raw_rows
-        .iter()
-        .map(|row| {
-            columns
-                .iter()
-                .map(|c| {
-                    row.iter()
-                        .find(|cell| cell.get("field").and_then(|f| f.as_str()) == Some(c))
-                        .and_then(|cell| cell.get("value").cloned())
-                        .unwrap_or(Value::Null)
-                })
-                .collect()
-        })
-        .collect();
+    let num_cols = columns.len();
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(raw_rows.len());
+    for row in &raw_rows {
+        let mut out_row = vec![Value::Null; num_cols];
+        for cell in row.iter() {
+            if let Some(f) = cell.get("field").and_then(|f| f.as_str()) {
+                if let Some(&idx) = col_idx.get(f) {
+                    if out_row[idx].is_null() {
+                        if let Some(val) = cell.get("value") {
+                            out_row[idx] = val.clone();
+                        }
+                    }
+                }
+            }
+        }
+        rows.push(out_row);
+    }
     let stat = |k: &str| {
         v.get("statistics")
             .and_then(|st| st.get(k))

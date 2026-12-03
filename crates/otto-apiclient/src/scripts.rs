@@ -107,21 +107,109 @@ const __v = {
   toObject: () => Object.assign({}, __vars),
 };
 function __expect(actual) {
-  const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
-  const eq = (e) => assert(JSON.stringify(actual) === JSON.stringify(e),
-    'expected ' + JSON.stringify(actual) + ' to equal ' + JSON.stringify(e));
-  return {
-    toBe: (e) => assert(actual === e, 'expected ' + JSON.stringify(actual) + ' to be ' + JSON.stringify(e)),
-    toEqual: eq,
-    eql: eq,
-    toContain: (e) => assert(
-      (typeof actual === 'string' && actual.includes(String(e))) || (Array.isArray(actual) && actual.includes(e)),
-      'expected ' + JSON.stringify(actual) + ' to contain ' + JSON.stringify(e)),
-    toBeTruthy: () => assert(!!actual, 'expected ' + JSON.stringify(actual) + ' to be truthy'),
-    toBeFalsy: () => assert(!actual, 'expected ' + JSON.stringify(actual) + ' to be falsy'),
-    above: (n) => assert(Number(actual) > n, 'expected ' + actual + ' to be above ' + n),
-    below: (n) => assert(Number(actual) < n, 'expected ' + actual + ' to be below ' + n),
+  const make = (negated) => {
+    const assert = (cond, msg) => {
+      const ok = negated ? !cond : !!cond;
+      if (!ok) throw new Error(negated ? 'not: ' + msg : msg);
+    };
+    const deepEq = (e) => assert(JSON.stringify(actual) === JSON.stringify(e),
+      'expected ' + JSON.stringify(actual) + ' to equal ' + JSON.stringify(e));
+    const strictEq = (e) => assert(actual === e,
+      'expected ' + JSON.stringify(actual) + ' to equal ' + JSON.stringify(e));
+    const includes = (e) => assert(
+      (typeof actual === 'string' && actual.includes(String(e)))
+        || (Array.isArray(actual) && actual.includes(e))
+        || (actual && typeof actual === 'object' && Object.prototype.hasOwnProperty.call(actual, e)),
+      'expected ' + JSON.stringify(actual) + ' to include ' + JSON.stringify(e));
+    const typeCheck = (t) => {
+      const want = String(t).toLowerCase();
+      const got = actual === null ? 'null' : Array.isArray(actual) ? 'array' : typeof actual;
+      assert(got === want, 'expected ' + JSON.stringify(actual) + ' to be a ' + want);
+    };
+    const obj = {
+      toBe: strictEq,
+      toEqual: deepEq,
+      equal: strictEq,
+      equals: strictEq,
+      eq: strictEq,
+      eql: deepEq,
+      toContain: includes,
+      include: includes,
+      includes: includes,
+      contain: includes,
+      contains: includes,
+      toBeTruthy: () => assert(!!actual, 'expected ' + JSON.stringify(actual) + ' to be truthy'),
+      toBeFalsy: () => assert(!actual, 'expected ' + JSON.stringify(actual) + ' to be falsy'),
+      above: (n) => assert(Number(actual) > n, 'expected ' + actual + ' to be above ' + n),
+      below: (n) => assert(Number(actual) < n, 'expected ' + actual + ' to be below ' + n),
+      least: (n) => assert(Number(actual) >= n, 'expected ' + actual + ' to be at least ' + n),
+      most: (n) => assert(Number(actual) <= n, 'expected ' + actual + ' to be at most ' + n),
+      a: typeCheck,
+      an: typeCheck,
+      status: (code) => {
+        const got = actual && typeof actual === 'object' && 'code' in actual ? actual.code : actual;
+        assert(got === code, 'expected status ' + got + ' to equal ' + code);
+      },
+      header: (name, val) => {
+        const lower = String(name).toLowerCase();
+        const hdrs = actual && typeof actual === 'object' && actual.headers ? actual.headers : {};
+        const got = typeof hdrs.get === 'function' ? hdrs.get(lower) : hdrs[lower];
+        if (val === undefined) {
+          assert(got !== undefined, 'expected header ' + name + ' to exist');
+        } else {
+          assert(got === val, 'expected header ' + name + ' (' + JSON.stringify(got) + ') to equal ' + JSON.stringify(val));
+        }
+      },
+      property: (prop, val) => {
+        const has = actual !== null && actual !== undefined && Object.prototype.hasOwnProperty.call(actual, prop);
+        assert(has, 'expected ' + JSON.stringify(actual) + ' to have property ' + JSON.stringify(prop));
+        if (val !== undefined && !negated) {
+          assert(actual[prop] === val, 'expected property ' + prop + ' (' + JSON.stringify(actual[prop]) + ') to equal ' + JSON.stringify(val));
+        }
+      },
+      lengthOf: (n) => {
+        const len = actual && typeof actual.length === 'number' ? actual.length : undefined;
+        assert(len === n, 'expected length ' + len + ' to equal ' + n);
+      },
+      match: (re) => assert(re instanceof RegExp ? re.test(String(actual)) : new RegExp(String(re)).test(String(actual)),
+        'expected ' + JSON.stringify(actual) + ' to match ' + String(re)),
+    };
+    const chain = () => obj;
+    for (const k of ['to', 'be', 'been', 'is', 'that', 'which', 'and', 'has', 'have', 'with', 'at', 'of', 'same', 'but', 'does', 'still']) {
+      Object.defineProperty(obj, k, { get: chain, enumerable: false });
+    }
+    Object.defineProperty(obj, 'not', { get: () => make(!negated), enumerable: false });
+    Object.defineProperty(obj, 'deep', {
+      get: () => Object.assign(Object.create(obj), { equal: deepEq, equals: deepEq, eq: deepEq }),
+      enumerable: false,
+    });
+    Object.defineProperty(obj, 'ok', {
+      get: () => { assert(!!actual, 'expected ' + JSON.stringify(actual) + ' to be truthy'); return obj; },
+      enumerable: false,
+    });
+    Object.defineProperty(obj, 'true', {
+      get: () => { assert(actual === true, 'expected ' + JSON.stringify(actual) + ' to be true'); return obj; },
+      enumerable: false,
+    });
+    Object.defineProperty(obj, 'false', {
+      get: () => { assert(actual === false, 'expected ' + JSON.stringify(actual) + ' to be false'); return obj; },
+      enumerable: false,
+    });
+    Object.defineProperty(obj, 'null', {
+      get: () => { assert(actual === null, 'expected ' + JSON.stringify(actual) + ' to be null'); return obj; },
+      enumerable: false,
+    });
+    Object.defineProperty(obj, 'undefined', {
+      get: () => { assert(actual === undefined, 'expected ' + JSON.stringify(actual) + ' to be undefined'); return obj; },
+      enumerable: false,
+    });
+    Object.defineProperty(obj, 'exist', {
+      get: () => { assert(actual !== null && actual !== undefined, 'expected value to exist'); return obj; },
+      enumerable: false,
+    });
+    return obj;
   };
+  return make(false);
 }
 "#;
 
@@ -151,16 +239,43 @@ const pm = {
 
 const POST_PM: &str = r#"
 const __resp = __ctx.resp;
+const __respHeaders = Object.assign({}, __resp.headers);
+Object.defineProperties(__respHeaders, {
+  get: {
+    value: (k) => __respHeaders[String(k).toLowerCase()],
+    enumerable: false,
+  },
+  has: {
+    value: (k) => String(k).toLowerCase() in __respHeaders,
+    enumerable: false,
+  },
+});
+let __jsonMemoInit = false;
+let __jsonMemoVal;
+let __jsonMemoErr;
+const __response = {
+  code: __resp.code,
+  status: __resp.status,
+  responseTime: __resp.response_time,
+  headers: __respHeaders,
+  text: () => __resp.body_text,
+  json: () => {
+    if (!__jsonMemoInit) {
+      __jsonMemoInit = true;
+      try { __jsonMemoVal = JSON.parse(__resp.body_text); }
+      catch (e) { __jsonMemoErr = e; }
+    }
+    if (__jsonMemoErr) throw __jsonMemoErr;
+    return __jsonMemoVal;
+  },
+};
+Object.defineProperty(__response, 'to', {
+  get: () => __expect(__response).to,
+  enumerable: false,
+});
 const pm = {
   environment: __v, variables: __v, globals: __v, expect: __expect,
-  response: {
-    code: __resp.code,
-    status: __resp.status,
-    responseTime: __resp.response_time,
-    headers: __resp.headers,
-    text: () => __resp.body_text,
-    json: () => JSON.parse(__resp.body_text),
-  },
+  response: __response,
   test: (name, fn) => {
     try { fn(); __tests.push({ name: name, passed: true }); }
     catch (e) { __tests.push({ name: name, passed: false, error: e instanceof Error ? e.message : String(e) }); }

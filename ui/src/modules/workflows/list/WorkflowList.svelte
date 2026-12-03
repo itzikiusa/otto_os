@@ -21,6 +21,7 @@
   }
   let { workflows, loading, error, onretry, onopen, onrun, menu, onnew }: Props = $props();
 
+  const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   let query = $state('');
   let sortMode = $state<'last-run' | 'name'>('last-run');
   let goalsOpen = $state(false);
@@ -29,12 +30,12 @@
     const q = query.trim().toLowerCase();
     const filtered = q ? workflows.filter((w) => w.name.toLowerCase().includes(q) || (w.description ?? '').toLowerCase().includes(q)) : [...workflows];
     if (sortMode === 'name') {
-      return [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+      return [...filtered].sort((a, b) => NAME_COLLATOR.compare(a.name, b.name));
     }
     return [...filtered].sort((a, b) => {
       const ta = a.last_run?.ended_at ?? a.updated_at ?? '';
       const tb = b.last_run?.ended_at ?? b.updated_at ?? '';
-      return tb.localeCompare(ta) || a.name.localeCompare(b.name);
+      return (ta < tb ? 1 : ta > tb ? -1 : 0) || NAME_COLLATOR.compare(a.name, b.name);
     });
   });
   const split = $derived(splitGoals(shown));

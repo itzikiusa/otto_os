@@ -14,6 +14,7 @@
   import { onDestroy } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { pollWhileVisible } from '../../lib/poll';
   import Terminal from '../../lib/components/Terminal.svelte';
   import { PRIMARY_SCROLLBACK } from '../../lib/components/termFlow';
   import Icon from '../../lib/components/Icon.svelte';
@@ -67,6 +68,32 @@
     return seq === generation && id === sessionId && bearer === token;
   }
 
+  // Role verification state (Codex UX #131): transient whoami failures stay
+  // visible in the header with Retry instead of silently locking an editor out.
+  let roleState = $state<'ok' | 'verifying' | 'error'>('ok');
+
+  function isOlderDaemonWhoamiError(e: unknown): boolean {
+    return e instanceof ApiError && (e.status === 404 || e.status === 405 || e.status === 501);
+  }
+
+  async function verifyRole(): Promise<void> {
+    const t = token;
+    if (!t || roleState === 'verifying') return;
+    const id = sessionId;
+    const seq = generation;
+    roleState = 'verifying';
+    try {
+      const who = await getShareWhoami(t);
+      if (!isCurrent(seq, id, t)) return;
+      isViewer = who.role !== 'editor';
+      roleState = 'ok';
+    } catch (e: unknown) {
+      if (!isCurrent(seq, id, t)) return;
+      isViewer = true;
+      roleState = isOlderDaemonWhoamiError(e) ? 'ok' : 'error';
+    }
+  }
+
   // ── load session (or detect OTP gate) ────────────────────────────────────
   async function loadSession(): Promise<void> {
     const t = token;
@@ -75,39 +102,44 @@
     const seq = ++generation;
     viewState = 'loading';
     isViewer = true;
+    roleState = 'verifying';
     otpBusy = false;
     extendBusy = false;
     loadError = null;
     session = null;
     liveStatus = null;
 
-    try {
-      const loaded = await getSharedSession(id, t);
-      if (!isCurrent(seq, id, t)) return;
-      let viewer = true;
-      // An Editor link may type. A failed / older-daemon whoami keeps the
-      // safe read-only default (the daemon enforces the role either way).
-      try {
-        viewer = (await getShareWhoami(t)).role !== 'editor';
-      } catch {
-        viewer = true;
-      }
-      if (!isCurrent(seq, id, t)) return;
-      session = loaded;
-      isViewer = viewer;
-      viewState = 'ok';
-    } catch (e: unknown) {
-      if (!isCurrent(seq, id, t)) return;
-      if (e instanceof ApiError && e.status === 403 && isOtpPending(e)) {
-        // The share requires email-OTP verification before attaching.
-        viewState = 'otp';
+    // Codex UX #131: fetch session and role in parallel to cut connect latency.
+    const [sessionRes, whoamiRes] = await Promise.allSettled([
+      getSharedSession(id, t),
+      getShareWhoami(t),
+    ]);
+    if (!isCurrent(seq, id, t)) return;
+
+    if (sessionRes.status === 'fulfilled') {
+      session = sessionRes.value;
+      if (whoamiRes.status === 'fulfilled') {
+        isViewer = whoamiRes.value.role !== 'editor';
+        roleState = 'ok';
       } else {
-        loadError = loadErrorText(e);
-        loadCause = shareErrorCause(e);
-        linkDead = isDeadLink(e);
-        if (linkDead) forgetStoredShareToken(id);
-        viewState = 'error';
+        isViewer = true;
+        roleState = isOlderDaemonWhoamiError(whoamiRes.reason) ? 'ok' : 'error';
       }
+      viewState = 'ok';
+      return;
+    }
+
+    roleState = 'ok';
+    const e: unknown = sessionRes.reason;
+    if (e instanceof ApiError && e.status === 403 && isOtpPending(e)) {
+      // The share requires email-OTP verification before attaching.
+      viewState = 'otp';
+    } else {
+      loadError = loadErrorText(e);
+      loadCause = shareErrorCause(e);
+      linkDead = isDeadLink(e);
+      if (linkDead) forgetStoredShareToken(id);
+      viewState = 'error';
     }
   }
 
@@ -186,11 +218,12 @@
   }
   $effect(() => {
     if (viewState !== 'ok') return;
-    const timer = setInterval(() => void recheckAccess(), 60_000);
-    const onFocus = (): void => void recheckAccess();
+    // Pause background rechecks while the tab is hidden; run one catch-up check on return.
+    const poller = pollWhileVisible(() => recheckAccess(), { ms: 60_000, immediate: false });
+    const onFocus = (): void => poller.now({ background: true });
     window.addEventListener('focus', onFocus);
     return () => {
-      clearInterval(timer);
+      poller.stop();
       window.removeEventListener('focus', onFocus);
     };
   });
@@ -394,12 +427,33 @@
       <!-- Read-only is shown once, by the Terminal's own chip (it sits on the
            surface it applies to). An Editor link says the opposite, up here:
            what they type runs on the host. -->
-      {#if session && !isViewer}
+      {#if session && roleState === 'verifying'}
+        <span class="role-status">Verifying access…</span>
+      {:else if session && roleState === 'error'}
+        <span class="role-status warn" use:announceShown={'Couldn’t verify edit access. Viewing read-only.'}>
+          Verifying access failed
+          <button class="role-retry" type="button" onclick={() => void verifyRole()}>Check access</button>
+        </span>
+      {:else if session && !isViewer}
         <span class="role-chip" title="This link lets you type into the shared terminal. What you type runs on the host.">
           <Icon name="edit" size={12} /> You can type
         </span>
       {/if}
+      {#if termEnded}
+        <button class="btn small primary" onclick={() => void loadSession()}>
+          <Icon name="refresh" size={12} /> Reconnect
+        </button>
+      {/if}
     </header>
+
+    <!-- Codex UX #132: ended-session notice lives in a non-blocking header strip
+         so the final terminal scrollback remains readable and selectable. -->
+    {#if termEnded}
+      <div class="ended-strip" use:announceShown={{ text: 'This session has ended. Reconnect to pick it up again if the host restarts it.', assertive: true }}>
+        <Icon name="clock" size={14} />
+        <span class="ended-text">This session has ended. Final output stays readable below — reconnect if the host restarts it.</span>
+      </div>
+    {/if}
 
     <div class="terminal-fill">
       {#if session}
@@ -418,24 +472,6 @@
       {:else}
         <div class="connecting-overlay">
           <span>Connecting…</span>
-        </div>
-      {/if}
-
-      <!-- The shared session's process ended. Its output stays readable
-           underneath; Reconnect re-attaches if the owner restarts it. -->
-      {#if termEnded}
-        <div class="extend-overlay" use:announceShown={{ text: 'This session has ended. Reconnect to pick it up again if the host restarts it.', assertive: true }}>
-          <div class="extend-card">
-            <div class="extend-icon"><Icon name="clock" size={26} /></div>
-            <h3>This session has ended</h3>
-            <p>
-              The shared terminal stopped on the host. If the person who shared it restarts it,
-              reconnect to pick it up again.
-            </p>
-            <button class="btn primary" onclick={() => void loadSession()}>
-              <Icon name="refresh" size={13} /> Reconnect
-            </button>
-          </div>
         </div>
       {/if}
     </div>
@@ -589,6 +625,52 @@
     background: var(--warning-soft);
     color: var(--warning);
   }
+  .role-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    font-size: var(--fs-xs);
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-dim);
+  }
+  .role-status.warn {
+    border-color: color-mix(in srgb, var(--warning) 35%, transparent);
+    background: var(--warning-soft);
+    color: var(--warning);
+  }
+  .role-retry {
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    padding: 0;
+    cursor: pointer;
+    text-decoration: underline;
+  }
+  .ended-strip {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--warning-soft);
+    color: var(--text);
+    font-size: var(--fs-s);
+  }
+  .ended-strip > :global(svg) {
+    color: var(--warning);
+    flex-shrink: 0;
+  }
+  .ended-text {
+    min-width: 0;
+    line-height: 1.4;
+  }
 
   /* Status pill — mirrors the palette chip colours. */
   /* Status: a small dot (the status colour) + a sentence-case label — the
@@ -633,46 +715,5 @@
     color: var(--text-dim);
     font-size: var(--fs-m);
     background: var(--bg);
-  }
-
-  /* ── Extend overlay (shown when terminal session ended) ── */
-  .extend-overlay {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--surface);
-    z-index: var(--z-sticky);
-  }
-  .extend-card {
-    max-width: 360px;
-    width: 92vw;
-    padding: 28px 24px;
-    border-radius: var(--radius-l);
-    background: var(--surface);
-    border: 1px solid var(--border);
-    text-align: center;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    align-items: center;
-  }
-  .extend-icon {
-    display: flex;
-    justify-content: center;
-    color: var(--text-dim);
-  }
-  .extend-card h3 {
-    font-size: var(--fs-l);
-    font-weight: 600;
-    margin: 0;
-    color: var(--text);
-  }
-  .extend-card p {
-    font-size: var(--fs-m);
-    color: var(--text-dim);
-    margin: 0;
-    line-height: 1.5;
   }
 </style>

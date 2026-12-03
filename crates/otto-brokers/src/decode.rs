@@ -118,18 +118,25 @@ fn as_hex(bytes: &[u8]) -> DecodedPayload {
 
 /// Auto: JSON → texty UTF-8 → plausible Protobuf → hex.
 fn auto_decode(bytes: &[u8]) -> DecodedPayload {
-    if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
-        // A bare number/string is valid JSON but rarely what the user wants;
-        // only treat objects/arrays as "json", everything else as a string.
-        if v.is_object() || v.is_array() {
-            return DecodedPayload {
-                format: "json".into(),
-                text: pretty(&v),
-                schema_id: None,
-                raw_base64: raw_for(bytes),
-                truncated: false,
-                notice: None,
-            };
+    // Fast-path JSON sniff: only invoke serde_json when the first non-ASCII-
+    // whitespace byte is `{` or `[` (auto_decode only classifies JSON objects
+    // and arrays as "json" anyway — skipping the full JSON parser on every
+    // plain text, Protobuf, or binary payload).
+    if matches!(
+        bytes.iter().find(|b| !b.is_ascii_whitespace()),
+        Some(b'{' | b'[')
+    ) {
+        if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
+            if v.is_object() || v.is_array() {
+                return DecodedPayload {
+                    format: "json".into(),
+                    text: pretty(&v),
+                    schema_id: None,
+                    raw_base64: raw_for(bytes),
+                    truncated: false,
+                    notice: None,
+                };
+            }
         }
     }
     if let Ok(s) = std::str::from_utf8(bytes) {

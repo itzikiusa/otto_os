@@ -95,15 +95,74 @@ export function evictSingletonIdeState(paths: Iterable<string> | 'all'): void {
 
 // ── Durable Undo/Redo Step Journal (`localStorage['otto.ide.undoJournal.v1']`) ──
 
+/** Aggregate live in-memory budget for the runtime undo journal (`I16`): evicts
+ *  oldest clean entries while strictly preserving all dirty unsaved drafts. */
+export const MAX_LIVE_JOURNAL_CHARS = 2 * 1024 * 1024;
+export const MAX_LIVE_JOURNAL_ENTRIES = 48;
+
 let memJournalMap: Record<string, IdeUndoJournalEntry> | null = null;
+const memJournalSizes = new Map<string, number>();
 let journalDirty = false;
 let journalFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let journalFlushIdle: number | null = null;
 const lastJournalSig = new Map<string, string>();
 
+function estimateJournalEntryChars(entry: IdeUndoJournalEntry, serializedLen?: number): number {
+  const stateChars = serializedLen ?? (typeof entry.stateJson?.doc === 'string' ? entry.stateJson.doc.length * 2 : 0);
+  const baseChars = typeof entry.baseSavedContent === 'string' ? entry.baseSavedContent.length : 0;
+  const draftChars = typeof entry.draftContent === 'string' ? entry.draftContent.length : 0;
+  return stateChars + baseChars + draftChars;
+}
+
 function getRuntimeJournalMap(): Record<string, IdeUndoJournalEntry> {
-  if (!memJournalMap) memJournalMap = readJournalMap();
+  if (!memJournalMap) {
+    memJournalMap = readJournalMap();
+    memJournalSizes.clear();
+    for (const [k, v] of Object.entries(memJournalMap)) {
+      memJournalSizes.set(k, estimateJournalEntryChars(v));
+    }
+  }
   return memJournalMap;
+}
+
+/** Evict oldest clean entries when the live undo journal exceeds its char/entry
+ *  budget, while never dropping unsaved dirty drafts (`I16`). */
+export function enforceLiveJournalBudget(
+  map: Record<string, IdeUndoJournalEntry>,
+  protectPath?: string,
+  maxChars = MAX_LIVE_JOURNAL_CHARS,
+  maxEntries = MAX_LIVE_JOURNAL_ENTRIES,
+): number {
+  let totalChars = 0;
+  let count = 0;
+  for (const [k, v] of Object.entries(map)) {
+    const sz = memJournalSizes.get(k) ?? estimateJournalEntryChars(v);
+    memJournalSizes.set(k, sz);
+    totalChars += sz;
+    count += 1;
+  }
+  let evicted = 0;
+  while (totalChars > maxChars || count > maxEntries) {
+    let victimKey: string | null = null;
+    let oldestAt = Infinity;
+    for (const [k, v] of Object.entries(map)) {
+      if (k === protectPath || v.unsaved) continue;
+      const at = typeof v.updatedAt === 'number' ? v.updatedAt : 0;
+      if (at < oldestAt) {
+        oldestAt = at;
+        victimKey = k;
+      }
+    }
+    if (!victimKey) break; // Remaining entries are all unsaved dirty drafts — preserve them.
+    const sz = memJournalSizes.get(victimKey) ?? estimateJournalEntryChars(map[victimKey]);
+    delete map[victimKey];
+    memJournalSizes.delete(victimKey);
+    lastJournalSig.delete(victimKey);
+    totalChars = Math.max(0, totalChars - sz);
+    count -= 1;
+    evicted += 1;
+  }
+  return evicted;
 }
 
 function cancelScheduledJournalFlush(): void {
@@ -168,7 +227,7 @@ export function persistIdeUndoJournal(
       const sig = `${serialized.length}:${unsaved ? 1 : 0}:${Math.round(scrollTop)}:${serialized.slice(0, 64)}:${serialized.slice(-64)}`;
       if (lastJournalSig.get(filePath) === sig && filePath in map) return;
       lastJournalSig.set(filePath, sig);
-      map[filePath] = {
+      const entry: IdeUndoJournalEntry = {
         stateJson,
         baseSavedContent,
         savedContent: baseSavedContent,
@@ -177,6 +236,9 @@ export function persistIdeUndoJournal(
         scrollTop,
         updatedAt: Date.now(),
       };
+      map[filePath] = entry;
+      memJournalSizes.set(filePath, estimateJournalEntryChars(entry, serialized.length));
+      enforceLiveJournalBudget(map, filePath);
       journalDirty = true;
       scheduleJournalFlush();
       return;
@@ -250,6 +312,7 @@ export function forgetIdeUndoJournal(
     if (!storage) {
       cancelScheduledJournalFlush();
       memJournalMap = {};
+      memJournalSizes.clear();
       journalDirty = false;
       lastJournalSig.clear();
     }
@@ -262,6 +325,7 @@ export function forgetIdeUndoJournal(
   }
   if (!storage) {
     lastJournalSig.delete(filePath);
+    memJournalSizes.delete(filePath);
     const map = getRuntimeJournalMap();
     if (filePath in map) {
       delete map[filePath];

@@ -146,14 +146,21 @@
   // loadAll's synchronous prologue reads (and rewrites) the open tabs, which
   // must not become dependencies of this effect. Same-workspace remounts keep
   // the remembered view (environments / automation / request) intact.
+  // Automations load lazily when the Automations sidebar tab or view is open (P63).
   $effect(() => {
     const wid = ws.currentId;
     if (wid) {
       untrack(() => {
         if (apiPageState.syncWorkspace(wid)) view = { kind: 'request' };
         void apiClient.loadAll();
-        void apiClient.loadAutomations();
       });
+    }
+  });
+  $effect(() => {
+    const wid = ws.currentId;
+    const needsAutomations = side === 'automations' || view.kind === 'automation';
+    if (wid && needsAutomations) {
+      untrack(() => void apiClient.loadAutomations());
     }
   });
 
@@ -413,6 +420,10 @@
     apiPageState.builderTab = 'settings';
     if (viewport.isPhone) void tick().then(() => builderEl?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' }));
   }
+  function showScriptsTab(): void {
+    apiPageState.builderTab = 'scripts';
+    if (viewport.isPhone) void tick().then(() => builderEl?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' }));
+  }
 
   const sideLabel = $derived(SIDES.find((s) => s.id === side)?.label ?? 'Collections');
   // A phone's list page has no room for the page's buttons: its ⋯ carries them.
@@ -538,7 +549,7 @@
                   ></div>
                 {/if}
                 <section bind:this={responsePane} class="resp-pane" aria-label="Response">
-                  <ResponseViewer onsettings={showTimeoutSettings} />
+                  <ResponseViewer onsettings={showTimeoutSettings} onscripts={showScriptsTab} />
                 </section>
               </div>
             {/if}

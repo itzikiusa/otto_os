@@ -39,6 +39,10 @@
   });
 
   const renderedMarkdown = $derived(bundle ? renderMarkdown(bundle.markdown) : '');
+  // Precompute section markdown once per bundle (not inline on every toggle/input).
+  const renderedSections = $derived(
+    (bundle?.sections ?? []).map((s) => renderMarkdown(s.body)),
+  );
 
   async function buildPreview(): Promise<void> {
     if (loading) return;
@@ -163,7 +167,7 @@
                 <span class="sec-heading">{sec.heading}</span>
               </button>
               {#if !collapsed[idx]}
-                <div class="sec-body md-body">{@html renderMarkdown(sec.body)}</div>
+                <div class="sec-body md-body">{@html renderedSections[idx] ?? ''}</div>
               {/if}
             </div>
           {/each}

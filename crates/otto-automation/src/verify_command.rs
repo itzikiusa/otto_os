@@ -154,20 +154,24 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
         .kill_on_drop(true);
     #[cfg(unix)]
     command_spec.process_group(0);
-    let append = |p: &Path| {
-        std::fs::OpenOptions::new()
+    let log = match spec.log_file {
+        Some(p) => match tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(p)
-    };
-    let log = match spec.log_file.map(append).transpose() {
-        Ok(f) => f.map(std::sync::Mutex::new),
-        Err(e) => {
-            return done(
-                End::Failed(format!("failed to open the output log: {e}")),
-                String::new(),
-            )
-        }
+            .await
+        {
+            Ok(f) => Some(tokio::sync::Mutex::new(
+                tokio::io::BufWriter::with_capacity(32 * 1024, f),
+            )),
+            Err(e) => {
+                return done(
+                    End::Failed(format!("failed to open the output log: {e}")),
+                    String::new(),
+                )
+            }
+        },
+        None => None,
     };
     let mut child = match command_spec.spawn() {
         Ok(child) => child,
@@ -193,24 +197,26 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
     // (the 15-minute linger of runs.md §6.3).
     #[cfg(unix)]
     let pgid = _group.as_ref().map(|g| g.0);
-    let (exited, _) = tokio::sync::watch::channel(false);
+    let exited = tokio::sync::Notify::new();
+    let exited_flag = AtomicBool::new(false);
     let status = async {
         let status = child.wait().await;
         #[cfg(unix)]
         if let Some(pgid) = pgid {
             let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
         }
-        exited.send_replace(true);
+        exited_flag.store(true, Ordering::Release);
+        exited.notify_waiters();
         status
     };
     // A child that left the group (its own session, or forked as the kill
     // landed) still holds the pipes: stop reading soon after the shell exits.
-    let orphaned = || {
-        let mut exited = exited.subscribe();
-        async move {
-            let _ = exited.wait_for(|done| *done).await;
-            tokio::time::sleep(PIPE_GRACE).await;
+    let orphaned = || async {
+        let notified = exited.notified();
+        if !exited_flag.load(Ordering::Acquire) {
+            notified.await;
         }
+        tokio::time::sleep(PIPE_GRACE).await;
     };
     let capture = async {
         tokio::try_join!(
@@ -221,9 +227,24 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
     };
     let output = tokio::select! {
         biased;
-        _ = &mut cancel => return done(End::Canceled, String::new()),
+        _ = &mut cancel => {
+            if let Some(log) = log.as_ref() {
+                use tokio::io::AsyncWriteExt;
+                let _ = log.lock().await.flush().await;
+            }
+            return done(End::Canceled, String::new());
+        }
         result = tokio::time::timeout(spec.timeout, capture) => result,
     };
+    if let Some(log) = log.as_ref() {
+        use tokio::io::AsyncWriteExt;
+        if let Err(e) = log.lock().await.flush().await {
+            return done(
+                End::Failed(format!("failed to flush the output log: {e}")),
+                String::new(),
+            );
+        }
+    }
     match output {
         Ok(Ok((status, stdout, stderr))) => {
             let mut text = String::from_utf8_lossy(&stdout).into_owned();

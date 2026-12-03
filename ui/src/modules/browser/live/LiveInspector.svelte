@@ -37,7 +37,23 @@
     onclose,
   }: Props = $props();
 
-  let levelFilter = $state<'all' | 'error' | 'warning'>('all');
+  let levelFilter = $state<'all' | 'error' | 'warning' | 'info' | 'log'>('all');
+  let networkFilter = $state<'all' | 'errors' | 'ok'>('all');
+  let query = $state('');
+
+  // Exit inspect mode cleanly on Escape from anywhere in the window.
+  $effect(() => {
+    if (!inspectPicking) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        ontogglepick();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  });
 
   const tabs = $derived<readonly TabItem<InspectorTab>[]>([
     { id: 'console', label: 'Console', count: consoleEntries.length || undefined },
@@ -45,9 +61,38 @@
     { id: 'element', label: 'Element' },
   ]);
 
+  const trimmedQuery = $derived(query.trim().toLowerCase());
+
   const filteredConsole = $derived.by(() => {
-    if (levelFilter === 'all') return consoleEntries;
-    return consoleEntries.filter((e) => e.level === levelFilter);
+    let list = consoleEntries;
+    if (levelFilter !== 'all') list = list.filter((e) => e.level === levelFilter);
+    if (trimmedQuery) {
+      list = list.filter(
+        (e) =>
+          e.text.toLowerCase().includes(trimmedQuery) ||
+          (e.source?.toLowerCase().includes(trimmedQuery) ?? false),
+      );
+    }
+    return list;
+  });
+
+  const filteredNetwork = $derived.by(() => {
+    let list = networkEntries;
+    if (networkFilter === 'errors') {
+      list = list.filter((n) => n.failed || (n.status !== null && n.status !== undefined && n.status >= 400));
+    } else if (networkFilter === 'ok') {
+      list = list.filter((n) => !n.failed && n.status !== null && n.status !== undefined && n.status < 400);
+    }
+    if (trimmedQuery) {
+      list = list.filter(
+        (n) =>
+          n.url.toLowerCase().includes(trimmedQuery) ||
+          n.method.toLowerCase().includes(trimmedQuery) ||
+          (n.error_text?.toLowerCase().includes(trimmedQuery) ?? false) ||
+          (n.resource_type?.toLowerCase().includes(trimmedQuery) ?? false),
+      );
+    }
+    return list;
   });
 
   function statusTone(entry: BrowserNetworkEntry): 'err' | 'warn' | 'ok' | 'dim' {
@@ -81,11 +126,29 @@
           >
             <Icon name="target" size={13} />
           </button>
+          {#if activeTab !== 'element'}
+            <input
+              type="search"
+              dir="auto"
+              class="insp-search"
+              bind:value={query}
+              placeholder={activeTab === 'console' ? 'Filter logs…' : 'Filter URL / error…'}
+              aria-label={activeTab === 'console' ? 'Filter console messages' : 'Filter network requests'}
+            />
+          {/if}
           {#if activeTab === 'console'}
             <select class="insp-filter" bind:value={levelFilter} aria-label="Filter console level">
               <option value="all">All</option>
               <option value="error">Errors</option>
               <option value="warning">Warnings</option>
+              <option value="info">Info</option>
+              <option value="log">Logs</option>
+            </select>
+          {:else if activeTab === 'network'}
+            <select class="insp-filter" bind:value={networkFilter} aria-label="Filter network status">
+              <option value="all">All</option>
+              <option value="errors">Errors</option>
+              <option value="ok">OK</option>
             </select>
           {/if}
           {#if activeTab !== 'element'}
@@ -137,18 +200,25 @@
         </ul>
       {/if}
     {:else if activeTab === 'network'}
-      {#if networkEntries.length === 0}
-        <p class="insp-empty">No network requests captured yet. Query strings are redacted for safety.</p>
+      {#if filteredNetwork.length === 0}
+        <p class="insp-empty">
+          {networkEntries.length === 0
+            ? 'No network requests captured yet. Query strings are redacted for safety.'
+            : 'No network requests match the current filter.'}
+        </p>
       {:else}
         <ul class="insp-list">
-          {#each networkEntries as net (net.request_id)}
+          {#each filteredNetwork as net (net.request_id)}
             {@const tone = statusTone(net)}
-            <li class="insp-net">
+            <li class="insp-net" class:err={tone === 'err'}>
               <span class="insp-method" dir="ltr">{net.method}</span>
               <span class="insp-status {tone}" dir="ltr">
                 {net.failed ? 'ERR' : (net.status ?? '…')}
               </span>
               <span class="insp-url" dir="ltr" title={net.url}>{net.url}</span>
+              {#if net.error_text}
+                <span class="insp-err-text" dir="ltr" title={net.error_text}>{net.error_text}</span>
+              {/if}
               <span class="insp-type">{net.resource_type}</span>
               <span class="insp-dur" dir="ltr">
                 {net.duration_ms !== null && net.duration_ms !== undefined ? `${Math.round(net.duration_ms)} ms` : '—'}
@@ -236,6 +306,18 @@
     background: var(--accent-soft);
     color: var(--accent-text);
   }
+  .insp-search {
+    height: 24px;
+    width: 140px;
+    min-width: 80px;
+    padding: 0 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-xs);
+  }
   .insp-filter {
     height: 24px;
     padding: 0 6px;
@@ -310,6 +392,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .insp-err-text {
+    flex-shrink: 1;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--danger);
   }
   .insp-src,
   .insp-type,

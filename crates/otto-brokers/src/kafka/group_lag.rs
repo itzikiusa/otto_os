@@ -4,14 +4,189 @@
 //! group whose lag cannot be computed reads as unknown — never a made-up 0.
 
 use super::{group_offset, is_internal, kerr, KafkaClient, GROUP_TIMEOUT, META_TIMEOUT};
-use otto_core::Result;
+use otto_core::{Error, Result};
+use rdkafka::bindings as rd;
 use rdkafka::consumer::Consumer;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+
+/// Outcome of the broker-native `ListConsumerGroupOffsets` (`topics = NULL`)
+/// fast path (G20).
+enum AllOffsetsProbe {
+    /// Broker returned the group's committed non-internal partitions directly.
+    Ok(Vec<(String, i32, i64)>),
+    /// Broker explicitly denied access (ACL error) — propagate without fallback.
+    AuthDenied(Error),
+    /// Broker does not support `ListConsumerGroupOffsets` or returned a
+    /// transient/protocol error — fall back to the per-partition `OffsetFetch`.
+    Fallback,
+}
+
+struct QueueGuard(*mut rd::rd_kafka_queue_t);
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { rd::rd_kafka_queue_destroy(self.0) };
+        }
+    }
+}
+
+struct AdminOptsGuard(*mut rd::rd_kafka_AdminOptions_t);
+impl Drop for AdminOptsGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { rd::rd_kafka_AdminOptions_destroy(self.0) };
+        }
+    }
+}
+
+struct ListGroupOffsetsGuard(*mut rd::rd_kafka_ListConsumerGroupOffsets_t);
+impl Drop for ListGroupOffsetsGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { rd::rd_kafka_ListConsumerGroupOffsets_destroy(self.0) };
+        }
+    }
+}
+
+struct EventGuard(*mut rd::rd_kafka_event_t);
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { rd::rd_kafka_event_destroy(self.0) };
+        }
+    }
+}
+
+fn is_auth_err(code: rd::rd_kafka_resp_err_t) -> bool {
+    matches!(
+        code,
+        rd::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED
+            | rd::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED
+            | rd::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED
+    )
+}
 
 impl KafkaClient {
-    /// Every non-internal `(topic, partition)`: the OffsetFetch request each
-    /// group's lag needs (one metadata pass per list load, not per group).
+    /// Query all committed offsets for `group` using Kafka's `OffsetFetch`
+    /// all-partitions form (`ListConsumerGroupOffsets` with `partitions = NULL`)
+    /// so lag fetches never multiply by `groups × cluster partitions` (G20).
+    fn list_all_committed_offsets(&self, group: &str) -> AllOffsetsProbe {
+        let Ok(c_group) = CString::new(group) else {
+            return AllOffsetsProbe::Fallback;
+        };
+        let rk = self.consumer.client().native_ptr();
+        if rk.is_null() {
+            return AllOffsetsProbe::Fallback;
+        }
+        unsafe {
+            let queue = QueueGuard(rd::rd_kafka_queue_new(rk));
+            if queue.0.is_null() {
+                return AllOffsetsProbe::Fallback;
+            }
+            let opts = AdminOptsGuard(rd::rd_kafka_AdminOptions_new(
+                rk,
+                rd::rd_kafka_admin_op_t::RD_KAFKA_ADMIN_OP_LISTCONSUMERGROUPOFFSETS,
+            ));
+            if opts.0.is_null() {
+                return AllOffsetsProbe::Fallback;
+            }
+            let timeout_ms = GROUP_TIMEOUT.as_millis().min(i32::MAX as u128) as std::ffi::c_int;
+            let mut errbuf = [0 as std::ffi::c_char; 256];
+            let _ = rd::rd_kafka_AdminOptions_set_request_timeout(
+                opts.0,
+                timeout_ms,
+                errbuf.as_mut_ptr(),
+                errbuf.len(),
+            );
+            // Passing NULL for partitions requests ALL committed offsets for this group.
+            let req = ListGroupOffsetsGuard(rd::rd_kafka_ListConsumerGroupOffsets_new(
+                c_group.as_ptr(),
+                std::ptr::null(),
+            ));
+            if req.0.is_null() {
+                return AllOffsetsProbe::Fallback;
+            }
+            let mut reqs = [req.0];
+            rd::rd_kafka_ListConsumerGroupOffsets(rk, reqs.as_mut_ptr(), 1, opts.0, queue.0);
+
+            let event = EventGuard(rd::rd_kafka_queue_poll(queue.0, timeout_ms));
+            if event.0.is_null() {
+                return AllOffsetsProbe::Fallback;
+            }
+            let ev_err = rd::rd_kafka_event_error(event.0);
+            if ev_err != rd::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR {
+                if is_auth_err(ev_err) {
+                    let msg = rd::rd_kafka_event_error_string(event.0);
+                    let text = if msg.is_null() {
+                        format!("Kafka group authorization failed ({ev_err:?})")
+                    } else {
+                        CStr::from_ptr(msg).to_string_lossy().into_owned()
+                    };
+                    return AllOffsetsProbe::AuthDenied(Error::Forbidden(text));
+                }
+                return AllOffsetsProbe::Fallback;
+            }
+            let res = rd::rd_kafka_event_ListConsumerGroupOffsets_result(event.0);
+            if res.is_null() {
+                return AllOffsetsProbe::Fallback;
+            }
+            let mut cnt: usize = 0;
+            let groups_ptr = rd::rd_kafka_ListConsumerGroupOffsets_result_groups(res, &mut cnt);
+            if groups_ptr.is_null() || cnt == 0 {
+                return AllOffsetsProbe::Ok(Vec::new());
+            }
+            let group_res = *groups_ptr;
+            if group_res.is_null() {
+                return AllOffsetsProbe::Fallback;
+            }
+            let g_err = rd::rd_kafka_group_result_error(group_res);
+            if !g_err.is_null() {
+                let code = rd::rd_kafka_error_code(g_err);
+                if code != rd::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR {
+                    if is_auth_err(code) {
+                        let msg = rd::rd_kafka_error_string(g_err);
+                        let text = if msg.is_null() {
+                            format!("Kafka group authorization failed ({code:?})")
+                        } else {
+                            CStr::from_ptr(msg).to_string_lossy().into_owned()
+                        };
+                        return AllOffsetsProbe::AuthDenied(Error::Forbidden(text));
+                    }
+                    return AllOffsetsProbe::Fallback;
+                }
+            }
+            let parts_ptr = rd::rd_kafka_group_result_partitions(group_res);
+            if parts_ptr.is_null() {
+                return AllOffsetsProbe::Ok(Vec::new());
+            }
+            let list = &*parts_ptr;
+            let n = usize::try_from(list.cnt).unwrap_or(0);
+            if n == 0 || list.elems.is_null() {
+                return AllOffsetsProbe::Ok(Vec::new());
+            }
+            let elems = std::slice::from_raw_parts(list.elems, n);
+            let mut out = Vec::with_capacity(n);
+            for e in elems {
+                if e.err != rd::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR || e.offset < 0 {
+                    continue;
+                }
+                if e.topic.is_null() {
+                    continue;
+                }
+                let topic = CStr::from_ptr(e.topic).to_string_lossy();
+                if is_internal(&topic) {
+                    continue;
+                }
+                out.push((topic.into_owned(), e.partition, e.offset));
+            }
+            AllOffsetsProbe::Ok(out)
+        }
+    }
+
+    /// Every non-internal `(topic, partition)`: the OffsetFetch fallback list
+    /// for brokers that do not support all-committed-offsets requests.
     pub fn lag_partitions(&self) -> Result<Vec<(String, i32)>> {
         let md = self
             .consumer
@@ -30,14 +205,20 @@ impl KafkaClient {
             .collect())
     }
 
-    /// Fetch `group`'s committed offsets over `parts` without querying watermarks
-    /// (used by batched sweep-level lag calculation so watermarks are fetched once
-    /// across all groups).
+    /// Fetch `group`'s committed offsets without querying watermarks.
+    /// Prefers Kafka's broker-native all-committed-offsets request (zero
+    /// cluster-partition multiplication) and falls back to explicit-partition
+    /// `OffsetFetch` on older brokers while preserving ACL errors (G20).
     pub fn group_committed_offsets(
         &self,
         group: &str,
         parts: &[(String, i32)],
     ) -> Result<Vec<(String, i32, i64)>> {
+        match self.list_all_committed_offsets(group) {
+            AllOffsetsProbe::Ok(commits) => return Ok(commits),
+            AllOffsetsProbe::AuthDenied(err) => return Err(err),
+            AllOffsetsProbe::Fallback => {}
+        }
         if parts.is_empty() {
             return Ok(Vec::new());
         }

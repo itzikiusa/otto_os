@@ -19,6 +19,10 @@
   let seq = 0;
   let loading = $state(false);
   let lookupError = $state('');
+  let openError = $state<{ hit: VaultSwitchHit; newTab: boolean; message: string } | null>(null);
+  function setOpenError(next: { hit: VaultSwitchHit; newTab: boolean; message: string } | null): void {
+    openError = next;
+  }
   let resolvedQuery = $state<string | null>(null);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let activeAbort: AbortController | null = null;
@@ -32,6 +36,7 @@
       query = '';
       sel = 0;
       lookupError = '';
+      openError = null;
       resolvedQuery = null;
       if (vault.recentPaths.length > 0) {
         hits = orderSwitcherWithRecents([], vault.recentPaths, '');
@@ -87,8 +92,14 @@
 
   async function pick(h: VaultSwitchHit | undefined, newTab = false): Promise<void> {
     if (!h) return;
+    if (typeof setOpenError === 'function') setOpenError(null);
     await (newTab ? vault.open(h.path, { newTab: true }) : vault.open(h.path));
-    if (vault.notePath === h.path) close();
+    if (vault.notePath === h.path) {
+      close();
+    } else if (vault.noteOpenError?.path === h.path && typeof setOpenError === 'function') {
+      setOpenError({ hit: h, newTab, message: vault.noteOpenError.message });
+      if (typeof announce === 'function') announce(`Couldn’t open ${h.title}. ${vault.noteOpenError.message}`, { assertive: true });
+    }
   }
 
   function createFromQuery(explicit = false): void {
@@ -110,7 +121,7 @@
       if (typeof document !== 'undefined') document.getElementById(`vs-opt-${sel}`)?.scrollIntoView({ block: 'nearest' });
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      sel = visibleCount > 1 && sel <= 0 ? visibleCount - 1 : Math.max(sel - 1, 0);
+      sel = Math.max(0, Math.min(sel - 1, visibleCount - 1));
       if (typeof document !== 'undefined') document.getElementById(`vs-opt-${sel}`)?.scrollIntoView({ block: 'nearest' });
     } else if (e.key === 'Home' && visibleCount > 0) {
       e.preventDefault();
@@ -144,9 +155,18 @@
         aria-controls="vs-list"
         aria-expanded={hits.length > 0 || canCreate}
         aria-activedescendant={hits.length > 0 ? `vs-opt-${sel}` : canCreate ? 'vs-opt-create' : undefined}
-        oninput={() => scheduleRefresh(query, 80)}
+        oninput={() => { openError = null; scheduleRefresh(query, 80); }}
         onkeydown={onKey}
       />
+      {#if openError}
+        <LoadState
+          what={openError.hit.title}
+          errorTitle="Couldn’t open note"
+          variant="compact"
+          error={openError.message}
+          onretry={() => { if (openError) void pick(openError.hit, openError.newTab); }}
+        />
+      {/if}
       {#if loading && hits.length === 0}
         <div class="vs-status">Searching notes…</div>
       {:else if lookupError}
@@ -158,7 +178,7 @@
            option (aria-activedescendant); options are clickable too. -->
       <div class="hits" class:refreshing={loading && hits.length > 0} id="vs-list" role="listbox" aria-label="Matching notes">
         {#each shownHits as h, i (h.path + (h.alias ?? ''))}
-          <button type="button" class="hit" class:sel={i === sel} id="vs-opt-{i}" role="option" aria-selected={i === sel} tabindex="-1" onclick={(e) => void pick(h, Boolean(e.metaKey || e.ctrlKey))}>
+          <button type="button" class="hit" class:sel={i === sel} id="vs-opt-{i}" role="option" aria-selected={i === sel} tabindex="-1" onmouseenter={() => (sel = i)} onclick={(e) => void pick(h, Boolean(e.metaKey || e.ctrlKey))}>
             <span class="t">{h.alias ?? h.title}</span>
             {#if !query.trim() && recentSet.has(h.path)}
               <Badge tone="neutral" label="Recent" />

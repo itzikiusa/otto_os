@@ -157,42 +157,33 @@ pub async fn worktree_diff(loop_: &GoalLoop, max_patch_bytes: usize) -> Result<G
             .unwrap_or_else(|| (Vec::new(), false))
     }
 
-    let (stat_bytes, _) = run_git(
-        wt,
-        &safe,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--stat",
-            base,
-            "--",
-        ],
-        64 * 1024,
-    )
-    .await;
-    let (patch_bytes, truncated) = run_git(
-        wt,
-        &safe,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            base,
-            "--",
-        ],
-        max_patch_bytes,
-    )
-    .await;
-    let (untracked_bytes, _) = run_git(
-        wt,
-        &[],
-        &["ls-files", "--others", "--exclude-standard"],
-        64 * 1024,
-    )
-    .await;
+    let stat_args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--stat",
+        base,
+        "--",
+    ];
+    let patch_args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        base,
+        "--",
+    ];
+    let ((stat_bytes, _), (patch_bytes, truncated), (untracked_bytes, _)) = tokio::join!(
+        run_git(wt, &safe, &stat_args, 64 * 1024),
+        run_git(wt, &safe, &patch_args, max_patch_bytes),
+        run_git(
+            wt,
+            &[],
+            &["ls-files", "--others", "--exclude-standard"],
+            64 * 1024,
+        ),
+    );
     let untracked = String::from_utf8_lossy(&untracked_bytes)
         .lines()
         .filter(|l| !l.trim().is_empty())

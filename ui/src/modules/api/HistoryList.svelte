@@ -5,6 +5,8 @@
   import type { Snippet } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import AgentChip from '../../lib/components/AgentChip.svelte';
@@ -36,20 +38,22 @@
   // the url covers domain, path and query string, so "api.foo 404 get" works.
   let search = $state('');
   const tokens = $derived(search.trim().toLowerCase().split(/\s+/).filter(Boolean));
-  function entryMatches(h: ApiHistorySummary): boolean {
-    const hay = `${h.method} ${h.url} ${h.status ?? ''}`.toLowerCase();
-    return tokens.every((t) => hay.includes(t));
-  }
   // The list holds only the newest HISTORY_PAGE summaries. Once it is full, a
   // search also asks the daemon (debounced, aborted on the next keystroke) so
   // older entries are findable; results merge with the local rows and go
   // through the same all-tokens filter below.
   const HISTORY_PAGE = 100;
   let serverRows = $state.raw<ApiHistorySummary[] | null>(null);
+  let serverSearchLoading = $state(false);
+  let serverSearchError = $state<string | null>(null);
+  let serverSearchTick = $state(0);
   $effect(() => {
+    void serverSearchTick;
     const t = tokens;
     const full = apiClient.history.length >= HISTORY_PAGE;
     serverRows = null;
+    serverSearchLoading = false;
+    serverSearchError = null;
     if (!t.length || !full) return;
     // The daemon matches ONE literal against method/URL (or an exact status):
     // send the most selective token; the rest narrow client-side.
@@ -57,9 +61,19 @@
     const params = text ? { q: text } : { status: Number(t[0]) };
     const ctl = new AbortController();
     const timer = setTimeout(() => {
+      serverSearchLoading = true;
       apiClient.searchHistory(params, ctl.signal).then(
-        (rows) => { if (!ctl.signal.aborted) serverRows = rows; },
-        () => { /* aborted / offline: the local rows still filter */ },
+        (rows) => {
+          if (ctl.signal.aborted) return;
+          serverRows = rows;
+          serverSearchLoading = false;
+          serverSearchError = null;
+        },
+        (e: unknown) => {
+          if (ctl.signal.aborted) return;
+          serverSearchLoading = false;
+          serverSearchError = loadErrorText(e);
+        },
       );
     }, 200);
     return () => { clearTimeout(timer); ctl.abort(); };
@@ -73,13 +87,30 @@
       a.executed_at === b.executed_at ? (a.id < b.id ? 1 : -1) : a.executed_at < b.executed_at ? 1 : -1,
     );
   });
-  const filtered = $derived(
-    searchPool.filter(
-      (h) =>
-        (!apiClient.historyAgentOnly || apiClient.historySource(h)?.kind === 'agent') &&
-        (!tokens.length || entryMatches(h)),
-    ),
+  // Precompute lowercase haystacks once per pool update instead of per keystroke × row.
+  const haystacks = $derived(
+    searchPool.map((h) => `${h.method} ${h.url} ${h.status ?? ''}`.toLowerCase()),
   );
+  const filtered = $derived.by(() => {
+    const pool = searchPool;
+    const hays = haystacks;
+    const toks = tokens;
+    const agentOnly = apiClient.historyAgentOnly;
+    if (!agentOnly && toks.length === 0) return pool;
+    const out: ApiHistorySummary[] = [];
+    for (let i = 0; i < pool.length; i++) {
+      const h = pool[i];
+      if (agentOnly && apiClient.historySource(h)?.kind !== 'agent') continue;
+      if (toks.length > 0) {
+        const s = hays[i];
+        let ok = true;
+        for (const t of toks) if (!s.includes(t)) { ok = false; break; }
+        if (!ok) continue;
+      }
+      out.push(h);
+    }
+    return out;
+  });
 
   function open(h: ApiHistorySummary): void {
     void apiClient.selectHistory(h.id);
@@ -212,6 +243,17 @@
 
     {#if apiClient.historyLoadingId}<div class="state"><span class="spinner" style="--spinner-size: 11px" aria-hidden="true"></span> Loading request…</div>{/if}
 
+    {#if serverSearchLoading || serverSearchError}
+      <LoadState
+        what="older history"
+        variant="compact"
+        loading={serverSearchLoading}
+        error={serverSearchError}
+        empty={false}
+        onretry={() => serverSearchTick++}
+      />
+    {/if}
+
     {#if apiClient.history.length === 0}
       <EmptyState icon="clock" title="Nothing sent yet" body="Every request you send appears here, so you can open it again later." />
     {:else if filtered.length === 0}
@@ -220,8 +262,8 @@
       </div>
     {:else}
       <!-- findText: the row's text in DOM order (MethodTag's short word, path,
-           host, source chip, status, age), so ⌘F reaches unmounted rows. -->
-      <VirtualList items={filtered} estimateHeight={44} class="hist-vlist" findText={histFindText}>
+           host, source chip, status, duration, age), so ⌘F reaches unmounted rows. -->
+      <VirtualList items={filtered} estimateHeight={44} class="hist-vlist" key={(h) => h.id} findText={histFindText}>
         {#snippet row(h: ApiHistorySummary)}
           {@const src = apiClient.historySource(h)}
           {@const u = splitUrl(h.url)}
@@ -235,6 +277,7 @@
                 <span class="host" dir="ltr">{u.host || '—'}</span>
                 {#if src?.kind === 'agent'}<AgentChip title="Sent by an agent session" />{/if}
                 <StatusChip status={h.status} small />
+                {#if h.duration_ms != null}<span class="dur">{h.duration_ms} ms</span>{/if}
                 <span class="when">{rel(h.executed_at)}</span>
               </span>
             </button>
@@ -348,6 +391,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .dur,
   .when {
     flex-shrink: 0;
     font-variant-numeric: tabular-nums;

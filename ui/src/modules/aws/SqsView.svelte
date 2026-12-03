@@ -70,10 +70,19 @@
     if ((tab === 'messages' && !canReceive) || (tab === 'send' && !canSend) || (tab === 'redrive' && !canRedrive)) tab = 'attributes';
   });
 
+  let queueSort = $state<'name' | 'messages'>('name');
   const shown = $derived.by(() => {
     const q = filter.trim().toLowerCase();
-    const list = queues ?? [];
-    return q ? list.filter((x) => x.name.toLowerCase().includes(q)) : list;
+    const base = queues ?? [];
+    const filtered = q ? base.filter((x) => x.name.toLowerCase().includes(q)) : base;
+    if (queueSort === 'messages') {
+      return [...filtered].sort((a, b) => {
+        const am = aws.sqsAttrs[a.url]?.approx_messages ?? -1;
+        const bm = aws.sqsAttrs[b.url]?.approx_messages ?? -1;
+        return bm !== am ? bm - am : a.name.localeCompare(b.name);
+      });
+    }
+    return [...filtered].sort((a, b) => a.name.localeCompare(b.name));
   });
 
   // A list/detail page opens on an item, never on an empty "pick one" pane:
@@ -131,9 +140,12 @@
   });
 
   // Load on mount and whenever the region changes (`rq` is the only dep).
+  // Save the current queue's draft before clearing selection so switching
+  // regions and back never wipes an unsent message (Codex UX #107).
   $effect(() => {
     void rq;
     untrack(() => {
+      keepDraft();
       selectedUrl = null;
       if (!queues) void load();
       else autoSelect(queues);
@@ -237,10 +249,14 @@
   let sendDedup = $state('');
   let sendAttrs = $state<{ k: string; v: string }[]>([]);
   let sending = $state(false);
+  const SQS_MAX_BYTES = 262_144; // 256 KiB SQS message payload limit
+  const utf8Encoder = new TextEncoder();
+  const sendBytes = $derived(sendBody ? utf8Encoder.encode(sendBody).length : 0);
+  const bodyTooBig = $derived(sendBytes > SQS_MAX_BYTES);
   const validDelay = $derived(Number.isInteger(sendDelay) && sendDelay >= 0 && sendDelay <= 900);
 
   async function send(): Promise<void> {
-    if (!selected || !sendBody.trim() || !validDelay || sending) return;
+    if (!selected || !sendBody.trim() || !validDelay || bodyTooBig || sending) return;
     const queue = selected;
     // The region the confirm names is the region the send goes to.
     const region = rq;
@@ -338,14 +354,17 @@
     ]);
   }
 
+  const queueNameByUrl = $derived(new Map((queues ?? []).map((q) => [q.url, q.name])));
   const dlqSource = $derived.by(() => {
     // Queues whose RedrivePolicy targets the selected queue (so Redrive knows
-    // this is a DLQ) — best effort from the cached attributes.
+    // this is a DLQ) — O(1) name lookup via Map instead of O(N²) find.
     const arn = attrs?.attributes.QueueArn;
     if (!arn) return [];
-    return Object.entries(aws.sqsAttrs)
-      .filter(([, a]) => a.dlq_target_arn === arn)
-      .map(([url]) => queues?.find((q) => q.url === url)?.name ?? url);
+    const out: string[] = [];
+    for (const [url, a] of Object.entries(aws.sqsAttrs)) {
+      if (a.dlq_target_arn === arn) out.push(queueNameByUrl.get(url) ?? url);
+    }
+    return out;
   });
 
   // Phone: the queues are the page until one is opened ("‹ Queues").
@@ -373,6 +392,13 @@
   onrefresh={() => load({ awaitAttrs: true })}
 >
   <RegionPicker {account} service="sqs" bind:region />
+  <label class="sel">
+    <span class="lbl">Sort</span>
+    <select bind:value={queueSort} aria-label="Sort queues">
+      <option value="name">Name</option>
+      <option value="messages">Messages</option>
+    </select>
+  </label>
 </ViewToolbar>
 
 <ListDetail
@@ -487,7 +513,14 @@
             {/if}
           {:else if tab === 'send'}
             <div class="form">
-              <label class="field"><span>Body</span><textarea dir="ltr" bind:value={sendBody} rows={8} placeholder={'{"event": "…"}'} spellcheck="false"></textarea></label>
+              <label class="field">
+                <span class="field-head">
+                  <span>Body</span>
+                  <span class="mono bytes" class:over={bodyTooBig}>{sendBytes.toLocaleString()} / 262,144 B</span>
+                </span>
+                <textarea dir="ltr" bind:value={sendBody} rows={8} placeholder={'{"event": "…"}'} spellcheck="false" aria-invalid={bodyTooBig}></textarea>
+                {#if bodyTooBig}<span class="err">SQS messages cannot exceed 256 KiB (262,144 UTF-8 bytes).</span>{/if}
+              </label>
               <div class="row3">
                 <label class="field"><span>Delay (s)</span><input type="number" min="0" max="900" bind:value={sendDelay} aria-invalid={!validDelay} />{#if !validDelay}<span class="err">Enter a whole number from 0 to 900.</span>{/if}</label>
                 {#if selected.fifo}
@@ -508,7 +541,7 @@
               </div>
               <div class="bar">
                 <button class="btn small" onclick={() => (sendBody = prettyJson(sendBody))}>Pretty JSON</button>
-                <button class="btn primary small" onclick={() => void send()} disabled={!canSend || sending || !validDelay || !sendBody.trim() || (selected.fifo && !sendGroup.trim())}>{sending ? 'Sending…' : 'Send message'}</button>
+                <button class="btn primary small" onclick={() => void send()} disabled={!canSend || sending || !validDelay || bodyTooBig || !sendBody.trim() || (selected.fifo && !sendGroup.trim())}>{sending ? 'Sending…' : 'Send message'}</button>
               </div>
             </div>
           {:else if tab === 'attributes'}
@@ -571,6 +604,39 @@
     padding: 8px;
     font-size: var(--fs-s);
     color: var(--text-dim);
+  }
+  .sel {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-s);
+  }
+  .sel .lbl {
+    color: var(--text-dim);
+  }
+  .sel select {
+    height: 26px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-m);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
+    padding: 0 4px;
+  }
+  .field-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .bytes {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .bytes.over {
+    color: var(--danger);
+    font-weight: 600;
   }
   .detail {
     flex: 1;
@@ -663,87 +729,17 @@
   .bar select {
     margin-inline-start: 4px;
   }
-  .msgs {
-    list-style: none;
-    margin: 0;
-    padding: 0 12px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .msg {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    overflow: hidden;
-  }
-  .msg-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 8px;
-    font-size: var(--fs-s);
-    flex-wrap: wrap;
-  }
-  .msg-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    cursor: pointer;
-    padding: 0;
-    min-width: 0;
-  }
-  .mid {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 260px;
-    white-space: nowrap;
-  }
-  .msg-preview,
-  .msg-body {
-    margin: 0;
-    padding: 6px 10px 8px;
-    font-family: var(--font-mono);
-    font-size: var(--fs-s);
-    white-space: pre-wrap;
-    word-break: break-word;
-    border-top: 1px solid var(--border);
-    color: var(--text-dim);
-  }
-  .msg-body {
-    color: var(--text);
-    max-height: 50vh;
-    overflow: auto;
-  }
-  .form {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: 12px;
-    max-width: 760px;
-  }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
+  .msgs { list-style: none; margin: 0; padding: 0 12px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); overflow: hidden; }
+  .msg-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: var(--fs-s); flex-wrap: wrap; }
+  .msg-toggle { display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: var(--text); cursor: pointer; padding: 0; min-width: 0; }
+  .mid { overflow: hidden; text-overflow: ellipsis; max-width: 260px; white-space: nowrap; }
+  .msg-preview, .msg-body { margin: 0; padding: 6px 10px 8px; font-family: var(--font-mono); font-size: var(--fs-s); white-space: pre-wrap; word-break: break-word; border-top: 1px solid var(--border); color: var(--text-dim); }
+  .msg-body { color: var(--text); max-height: 50vh; overflow: auto; }
+  .form { display: flex; flex-direction: column; gap: 10px; padding: 12px; max-width: 760px; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-s); color: var(--text-dim); }
   .field em { font-style: normal; }
-  .field input,
-  .field textarea {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--bg);
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-m);
-    padding: 6px 8px;
-    min-width: 0;
-  }
+  .field input, .field textarea { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-m); padding: 6px 8px; min-width: 0; }
   .field textarea { font-family: var(--font-mono); resize: vertical; }
   .row3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
   .kv { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; }

@@ -461,7 +461,7 @@ export class PathResolveCache {
     }
 
     if (toFetch.length > 0) {
-      // Split into chunks of 128 (backend cap).
+      // Split into chunks of 128 (backend cap) and execute with bounded parallelism (concurrency = 3).
       const resolvers = new Map<string, (r: BatchResolveResult) => void>();
       for (const cand of toFetch) {
         const k = this.key(cwd, roots, cand);
@@ -471,31 +471,41 @@ export class PathResolveCache {
         this.inflight.set(k, p);
         waitPromises.push([cand, p]);
       }
+      const chunks: string[][] = [];
       for (let i = 0; i < toFetch.length; i += 128) {
-        const chunk = toFetch.slice(i, i + 128);
-        try {
-          const results = await opts.batchResolve({
-            candidates: chunk,
-            cwd: cwd || undefined,
-            roots,
-          });
-          const byCand = new Map(results.map((r) => [r.candidate, r]));
-          for (const cand of chunk) {
-            const res = byCand.get(cand) ?? { candidate: cand, exists: false, is_dir: false };
-            const k = this.key(cwd, roots, cand);
-            this.put(k, res);
-            this.inflight.delete(k);
-            resolvers.get(cand)?.(res);
-          }
-        } catch {
-          for (const cand of chunk) {
-            const res: BatchResolveResult = { candidate: cand, exists: false, is_dir: false };
-            const k = this.key(cwd, roots, cand);
-            this.inflight.delete(k);
-            resolvers.get(cand)?.(res);
+        chunks.push(toFetch.slice(i, i + 128));
+      }
+      const MAX_PARALLEL_CHUNKS = 3;
+      let cursor = 0;
+      const runWorker = async (): Promise<void> => {
+        while (cursor < chunks.length) {
+          const chunk = chunks[cursor++];
+          try {
+            const results = await opts.batchResolve({
+              candidates: chunk,
+              cwd: cwd || undefined,
+              roots,
+            });
+            const byCand = new Map(results.map((r) => [r.candidate, r]));
+            for (const cand of chunk) {
+              const res = byCand.get(cand) ?? { candidate: cand, exists: false, is_dir: false };
+              const k = this.key(cwd, roots, cand);
+              this.put(k, res);
+              this.inflight.delete(k);
+              resolvers.get(cand)?.(res);
+            }
+          } catch {
+            for (const cand of chunk) {
+              const res: BatchResolveResult = { candidate: cand, exists: false, is_dir: false };
+              const k = this.key(cwd, roots, cand);
+              this.inflight.delete(k);
+              resolvers.get(cand)?.(res);
+            }
           }
         }
-      }
+      };
+      const workerCount = Math.min(MAX_PARALLEL_CHUNKS, chunks.length);
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
     }
 
     if (waitPromises.length > 0) {

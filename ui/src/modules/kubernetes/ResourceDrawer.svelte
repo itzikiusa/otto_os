@@ -37,6 +37,27 @@
   import { clipLongScalars, formatAge, formatBytes, formatMillicores, healthTone, kindDef, podContainers, rowAge } from './k8s-util';
   import { workloadKindFor } from './podHttp';
 
+  /** Split a Kubernetes label selector on top-level commas only so set-based
+   *  expressions like `tier in (front,back)` remain intact as one chip. */
+  function splitSelectorTerms(expr: string): string[] {
+    const out: string[] = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < expr.length; i++) {
+      const ch = expr[i];
+      if (ch === '(') depth++;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (ch === ',' && depth === 0) {
+        const part = expr.slice(start, i).trim();
+        if (part) out.push(part);
+        start = i + 1;
+      }
+    }
+    const tail = expr.slice(start).trim();
+    if (tail) out.push(tail);
+    return out;
+  }
+
   interface Props {
     clusterId: string;
     kind: K8sResourceKind;
@@ -330,6 +351,9 @@
   });
 
   const statusTone = $derived(row ? healthTone(row.health, row.status) : 'neutral');
+  let eventsWarnOnly = $state(false);
+  const warningEventsCount = $derived((detail?.events ?? []).filter((e) => e.type !== 'Normal').length);
+  const visibleEvents = $derived(eventsWarnOnly ? (detail?.events ?? []).filter((e) => e.type !== 'Normal') : (detail?.events ?? []));
 
 </script>
 
@@ -384,14 +408,19 @@
           {#if row.images?.length}
             <div class="sec">
               <div class="sec-title">Images</div>
-              {#each row.images as im, i (i)}<div class="mono small ell" title={im}>{im}</div>{/each}
+              {#each row.images as im, i (i)}
+                <div class="img-row">
+                  <span class="mono small ell" title={im}>{im}</span>
+                  <button type="button" class="icon-btn" onclick={() => void copyOrSay(im, 'image')} aria-label="Copy image {im}" title="Copy image"><Icon name="copy" size={12} /></button>
+                </div>
+              {/each}
             </div>
           {/if}
           {#if selector}
             <div class="sec">
               <div class="sec-title">Selector</div>
               <div class="labels">
-                {#each selector.split(',') as kv (kv)}<span class="chip mono" title={kv}>{kv}</span>{/each}
+                {#each splitSelectorTerms(selector) as kv, i (`${i}:${kv}`)}<button type="button" class="chip chip-btn mono" title="Copy {kv}" onclick={() => void copyOrSay(kv, 'selector')}>{kv}</button>{/each}
               </div>
             </div>
           {/if}
@@ -399,7 +428,7 @@
             <div class="sec">
               <div class="sec-title">Labels</div>
               <div class="labels">
-                {#each Object.entries(row.labels) as [k, v] (k)}<span class="chip mono" title="{k}={v}">{k}={v}</span>{/each}
+                {#each Object.entries(row.labels) as [k, v] (k)}<button type="button" class="chip chip-btn mono" title="Copy {k}={v}" onclick={() => void copyOrSay(`${k}=${v}`, 'label')}>{k}={v}</button>{/each}
               </div>
             </div>
           {/if}
@@ -440,10 +469,19 @@
       {:else if detailError}<div class="pad"><LoadState what="this object" variant="compact" error={detailError} empty={true} onretry={retry} /></div>
       {:else if !detail?.events.length}<div class="dim pad">No events for this object.</div>
       {:else}
+        <div class="code-tools">
+          <span class="dim">{visibleEvents.length} of {detail.events.length} events</span>
+          <button type="button" class="pill-toggle" class:on={eventsWarnOnly} aria-pressed={eventsWarnOnly} onclick={() => (eventsWarnOnly = !eventsWarnOnly)}>
+            Warnings only{#if warningEventsCount} ({warningEventsCount}){/if}
+          </button>
+        </div>
+        {#if !visibleEvents.length}
+          <div class="dim pad">No warning events for this object.</div>
+        {:else}
         <table class="events">
           <thead><tr><th>Type</th><th>Reason</th><th class="num">Count</th><th>Last seen</th><th>Message</th></tr></thead>
           <tbody>
-            {#each detail.events as ev, i (i)}
+            {#each visibleEvents as ev, i (i)}
               <tr class:warn={ev.type !== 'Normal'}>
                 <td>{ev.type}</td>
                 <td class="mono">{ev.reason}</td>
@@ -454,6 +492,7 @@
             {/each}
           </tbody>
         </table>
+        {/if}
       {/if}
     {:else if tab === 'pods'}
       <LazyMount lazy={PodsLazy} what="the pods" variant="panel" props={{ clusterId, ns, selector, canEdit: canExec, onopenpod: (pod: string, t?: K8sDrawerTab) => onopenpod?.(ns, pod, t) }} />
@@ -538,6 +577,27 @@
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .chip-btn {
+    cursor: pointer;
+    font: inherit;
+    text-align: start;
+  }
+  .chip-btn:hover {
+    border-color: var(--accent-text);
+  }
+  .img-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .img-row .ell {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .code-tools {
     display: flex;

@@ -35,7 +35,17 @@
   // `filter`, debounced so typing doesn't re-scan per keystroke.
   let filterInput = $state('');
   let filter = $state('');
+  interface LogLine {
+    id: number;
+    raw: string;
+    lower: string;
+    html: string;
+  }
+  let nextLineId = 1;
+
   let content = $state('');
+  let lines = $state.raw<LogLine[]>([]);
+  let endsWithNewline = false;
   let nextOffset = $state(0);
   // The file Live follows with `mode=since`: the selected file, or for "All
   // log files" the newest one (the only one still being written).
@@ -50,27 +60,47 @@
   let loadError = $state('');
   let wrap = $state(true);
 
-  const visibleContent = $derived.by(() => {
+  const esc = escapeHtml;
+  const LEVEL_RE = /(^|\s)(ERROR|WARN|WARNING)(?=\s)/g;
+  function makeLogLine(raw: string, id = nextLineId++): LogLine {
+    const html = esc(raw).replace(
+      LEVEL_RE,
+      (_m, pre: string, lvl: string) => `${pre}<span class="lvl ${lvl === 'ERROR' ? 'err' : 'warn'}">${lvl}</span>`,
+    );
+    return { id, raw, lower: raw.toLowerCase(), html };
+  }
+
+  function countNonEmpty(list: LogLine[]): number {
+    let n = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].raw.length > 0) n++;
+    }
+    return n;
+  }
+
+  const visibleLines = $derived.by(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return content;
-    return content
-      .split('\n')
-      .filter((line) => line.toLowerCase().includes(q))
-      .join('\n');
+    if (!q) return lines;
+    const out: LogLine[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].lower.includes(q)) out.push(lines[i]);
+    }
+    return out;
   });
 
-  const lineCount = $derived(content ? content.split('\n').filter(Boolean).length : 0);
-  const shownCount = $derived(visibleContent ? visibleContent.split('\n').filter(Boolean).length : 0);
+  const lineCount = $derived(countNonEmpty(lines));
+  const shownCount = $derived(filter.trim() ? countNonEmpty(visibleLines) : lineCount);
+  const hasVisibleContent = $derived(shownCount > 0);
 
   const status = $derived.by(() => {
     if (!payload) return '';
     const fileCount = payload.files.length;
     const nf = new Intl.NumberFormat();
-    const lines = filter.trim()
+    const linesText = filter.trim()
       ? `${nf.format(shownCount)} of ${nf.format(lineCount)} lines match`
       : `${nf.format(lineCount)} lines`;
     const clip = clipped ? ` (newest ${nf.format(mode === 'tail' ? Math.min(tailLines, MAX_LINES) : MAX_LINES)} kept)` : '';
-    return `${lines}${clip} · ${plural(fileCount, 'file')} in the log folder`;
+    return `${linesText}${clip} · ${plural(fileCount, 'file')} in the log folder`;
   });
 
   $effect(() => {
@@ -95,12 +125,58 @@
     return mode === 'tail' && selected !== ALL_FILES ? Math.min(Math.max(1, tailLines), MAX_LINES) : MAX_LINES;
   }
 
+  function splitIntoLogLines(s: string): { entries: LogLine[]; trailingNewline: boolean } {
+    if (!s) return { entries: [], trailingNewline: false };
+    const trailingNewline = s.endsWith('\n');
+    const trimmed = trailingNewline ? s.slice(0, -1) : s;
+    if (!trimmed) return { entries: [], trailingNewline };
+    const parts = trimmed.split('\n');
+    const entries = new Array<LogLine>(parts.length);
+    for (let i = 0; i < parts.length; i++) entries[i] = makeLogLine(parts[i]);
+    return { entries, trailingNewline };
+  }
+
   /** Compare-before-assign: an unchanged read must not re-derive/re-render. */
   function setContent(next: string, serverTruncated: boolean): void {
     const { text, cut } = capLines(next, lineCap());
-    if (text !== content) content = text;
+    if (text !== content) {
+      content = text;
+      const parsed = splitIntoLogLines(text);
+      lines = parsed.entries;
+      endsWithNewline = parsed.trailingNewline;
+    }
     const c = cut || serverTruncated;
     if (c !== clipped) clipped = c;
+  }
+
+  /** Incremental append for Live ticks: escapes/highlights ONLY the newly arrived lines. */
+  function appendContent(chunk: string): void {
+    if (!chunk) return;
+    const cap = lineCap();
+    const prev = lines;
+    const nextLines = prev.slice();
+    const chunkEndsNewline = chunk.endsWith('\n');
+    const body = chunkEndsNewline ? chunk.slice(0, -1) : chunk;
+    const parts = body.length > 0 ? body.split('\n') : [];
+    let startIdx = 0;
+    if (!endsWithNewline && nextLines.length > 0 && parts.length > 0) {
+      const tail = nextLines[nextLines.length - 1];
+      nextLines[nextLines.length - 1] = makeLogLine(tail.raw + parts[0], tail.id);
+      startIdx = 1;
+    }
+    for (let i = startIdx; i < parts.length; i++) {
+      nextLines.push(makeLogLine(parts[i]));
+    }
+    let cut = clipped;
+    if (nextLines.length > cap) {
+      nextLines.splice(0, nextLines.length - cap);
+      cut = true;
+    }
+    lines = nextLines;
+    endsWithNewline = chunkEndsNewline || (parts.length === 0 && endsWithNewline);
+    const { text } = capLines(content + chunk, cap);
+    content = text;
+    if (cut !== clipped) clipped = cut;
   }
 
   function sameFiles(a: DaemonLogs | null, b: DaemonLogs): boolean {
@@ -112,16 +188,8 @@
     return data.selected === ALL_FILES ? (data.files.at(-1)?.name ?? '') : data.selected;
   }
 
-  // Severity markers: the level word on each line gets a tone (ERROR/WARN),
-  // never the whole line (patterns.md → Logs). Escaped first, so log text can
-  // never inject markup.
-  const esc = escapeHtml;
-  const highlighted = $derived(
-    esc(visibleContent).replace(
-      /(^|\s)(ERROR|WARN|WARNING)(?=\s)/gm,
-      (_m, pre: string, lvl: string) => `${pre}<span class="lvl ${lvl === 'ERROR' ? 'err' : 'warn'}">${lvl}</span>`,
-    ),
-  );
+  // M23: keyed rows over the bounded `visibleLines` ring avoid rebuilding and
+  // replacing a giant joined innerHTML string on every Live append.
 
   // Follow tails the log until the user scrolls up; "Jump to latest" resumes.
   function onLogScroll(): void {
@@ -135,7 +203,8 @@
     if (logEl) logEl.scrollTop = logEl.scrollHeight;
   }
   async function copyLog(): Promise<void> {
-    const ok = await copyText(visibleContent);
+    const text = visibleLines.map((l) => l.raw).join('\n');
+    const ok = await copyText(text);
     if (ok) toasts.success(filter.trim() ? 'Matching lines copied' : 'Log copied');
     else toasts.error('Couldn’t copy the log', COPY_FAILED_BODY);
   }
@@ -217,7 +286,7 @@
       } else {
         if (!sameFiles(payload, data)) payload = { ...data, selected, mode };
         if (data.truncated) setContent(data.content, true);
-        else if (data.content) setContent(content + data.content, clipped);
+        else if (data.content) appendContent(data.content);
         nextOffset = data.next_offset;
         if (data.content) await maybeFollow();
       }
@@ -270,7 +339,7 @@
 <div class="settings-section logs-section">
   <PageHeader title={sectionLabel('logs')} subtitle={payload?.log_dir ?? '~/Library/Logs/Otto'}>
     {#snippet actions()}
-      <button class="btn small" data-icon="copy" data-overflow="-1" disabled={loading || !visibleContent} onclick={() => void copyLog()}>
+      <button class="btn small" data-icon="copy" data-overflow="-1" disabled={loading || !hasVisibleContent} onclick={() => void copyLog()}>
         <Icon name="copy" size={12} /> Copy
       </button>
       <button class="btn small" data-icon="refresh" disabled={refreshing || loading} onclick={() => (loadError ? void loadInitial() : void refreshFull())}>
@@ -357,7 +426,7 @@
     </div>
 
     <div class="log-wrap">
-      {#if filter.trim() && !visibleContent}
+      {#if filter.trim() && !hasVisibleContent}
         <div class="no-match">
           No lines match “{filter.trim()}”.
           <button class="btn small ghost" onclick={() => (filterInput = filter = '')}>Clear filter</button>
@@ -370,9 +439,13 @@
           {autoRefresh ? 'New lines appear here as the daemon writes them.' : 'Turn on Live to watch for new lines.'}
         </div>
       {/if}
-      <!-- eslint-disable-next-line svelte/no-at-html-tags -- escaped in `highlighted` -->
-      <div class="log-view" class:nowrap={!wrap} bind:this={logEl} onscroll={onLogScroll} role="textbox" aria-readonly="true" aria-multiline="true" tabindex="0" aria-label="Daemon log">{@html highlighted}</div>
-      {#if !follow && visibleContent}
+      <div class="log-view" class:nowrap={!wrap} bind:this={logEl} onscroll={onLogScroll} role="textbox" aria-readonly="true" aria-multiline="true" tabindex="0" aria-label="Daemon log">
+        {#each visibleLines as line (line.id)}
+          <!-- eslint-disable-next-line svelte/no-at-html-tags -- escaped in `makeLogLine` -->
+          <div class="log-line">{@html line.html || '\u200b'}</div>
+        {/each}
+      </div>
+      {#if !follow && hasVisibleContent}
         <button class="btn small jump" onclick={jumpToLatest}><Icon name="arrowDown" size={12} /> Jump to latest</button>
       {/if}
     </div>
@@ -491,6 +564,9 @@
   .log-view.nowrap {
     white-space: pre;
     overflow-wrap: normal;
+  }
+  .log-line {
+    min-height: 1.45em;
   }
   .log-view :global(.lvl) {
     font-weight: 600;

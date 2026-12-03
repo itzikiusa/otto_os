@@ -213,7 +213,11 @@ fn client() -> Result<&'static reqwest::Client> {
 }
 
 async fn read_bytes_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
+    let cap_hint = resp
+        .content_length()
+        .map(|n| (n as usize).min(max))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap_hint);
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -231,7 +235,8 @@ async fn read_bytes_capped(mut resp: reqwest::Response, max: usize) -> Result<Ve
 
 async fn read_body_capped(resp: reqwest::Response, max: usize) -> Result<String> {
     let buf = read_bytes_capped(resp, max).await?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +307,36 @@ pub(crate) fn authorization_with_query(
     service: &str,
     now: DateTime<Utc>,
 ) -> String {
+    let payload_hash = sha256_hex(body);
+    authorization_with_payload_hash(
+        method,
+        path,
+        canonical_query,
+        headers,
+        &payload_hash,
+        access_key_id,
+        secret_access_key,
+        region,
+        service,
+        now,
+    )
+}
+
+/// SigV4 `Authorization` header accepting a precomputed SHA-256 hex digest of
+/// the request body so callers that also set `x-amz-content-sha256` hash once.
+#[allow(clippy::too_many_arguments)]
+fn authorization_with_payload_hash(
+    method: &str,
+    path: &str,
+    canonical_query: &str,
+    headers: &[(String, String)],
+    payload_hash: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    region: &str,
+    service: &str,
+    now: DateTime<Utc>,
+) -> String {
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date = &amz_date[..8];
     let mut hs: Vec<(String, String)> = headers
@@ -316,8 +351,7 @@ pub(crate) fn authorization_with_query(
         .collect::<Vec<_>>()
         .join(";");
     let canonical_request = format!(
-        "{method}\n{path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{}",
-        sha256_hex(body)
+        "{method}\n{path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     );
     let scope = format!("{date}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
@@ -387,6 +421,7 @@ async fn signed_request(
         )));
     }
     let now = Utc::now();
+    let payload_hash = sha256_hex(&body);
     let mut headers: Vec<(String, String)> = Vec::with_capacity(extra_headers.len() + 4);
     headers.push(("host".into(), host));
     headers.push((
@@ -394,7 +429,7 @@ async fn signed_request(
         now.format("%Y%m%dT%H%M%SZ").to_string(),
     ));
     if include_content_sha256 {
-        headers.push(("x-amz-content-sha256".into(), sha256_hex(&body)));
+        headers.push(("x-amz-content-sha256".into(), payload_hash.clone()));
     }
     if let Some(tok) = &t.session_token {
         headers.push(("x-amz-security-token".into(), tok.clone()));
@@ -402,12 +437,12 @@ async fn signed_request(
     for (k, v) in extra_headers {
         headers.push((k.to_ascii_lowercase(), v.clone()));
     }
-    let auth = authorization_with_query(
+    let auth = authorization_with_payload_hash(
         method,
         path,
         &canonical_query,
         &headers,
-        &body,
+        &payload_hash,
         &t.access_key_id,
         &t.secret_access_key,
         region,
@@ -704,12 +739,13 @@ pub async fn describe_instances(t: &Target, state: Option<&str>, ids: &[&str]) -
 }
 
 fn form_enc(s: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(&mut out, "%{b:02X}");
         }
     }
     out

@@ -17,11 +17,14 @@
 //! dropped also retires its pump), which keeps every `ServerCtx` constructor
 //! as it is.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use axum::extract::ws::Utf8Bytes;
 use otto_core::event::Event;
-use tokio::sync::broadcast;
+use otto_core::Id;
+use tokio::sync::{broadcast, mpsc};
 
 /// Same depth as the daemon bus (ottod `broadcast::channel::<Event>(256)`).
 const FANOUT_CAPACITY: usize = 256;
@@ -93,9 +96,63 @@ pub enum FanItem {
     Lagged(u64),
 }
 
+struct SubEntry {
+    tx: mpsc::Sender<FanItem>,
+    topics: Arc<RwLock<Option<HashSet<String>>>>,
+    user_id: Id,
+    is_root: bool,
+    lagged: Arc<AtomicU64>,
+}
+
+/// Per-socket filtered event subscription: topic and pure user-audience
+/// filtering run BEFORE events enter this socket's bounded queue, so bursts of
+/// unrelated streaming events never consume this socket's receive budget.
+pub struct FanSubscription {
+    rx: mpsc::Receiver<FanItem>,
+    topics: Arc<RwLock<Option<HashSet<String>>>>,
+    lagged: Arc<AtomicU64>,
+}
+
+impl FanSubscription {
+    pub fn set_topics(&self, filter: Option<HashSet<String>>) {
+        *self.topics.write().unwrap_or_else(|e| e.into_inner()) = filter;
+    }
+
+    pub async fn recv(&mut self) -> Option<FanItem> {
+        let skipped = self.lagged.swap(0, Ordering::AcqRel);
+        if skipped > 0 {
+            return Some(FanItem::Lagged(skipped));
+        }
+        match self.rx.recv().await {
+            Some(FanItem::Lagged(n)) => {
+                let extra = self.lagged.swap(0, Ordering::AcqRel);
+                Some(FanItem::Lagged(n.saturating_add(extra)))
+            }
+            other => other,
+        }
+    }
+}
+
+/// Pure audience pre-filter (no I/O): rejects events statically bound to
+/// another user before queuing onto a socket's bounded channel.
+fn pre_eligible(event: &Event, user_id: &Id, is_root: bool) -> bool {
+    match event {
+        Event::UiControlRequested { user_id: u, .. }
+        | Event::SecretRequestUpdated { user_id: u, .. }
+        | Event::NotificationsChanged { user_id: u }
+        | Event::IdeFsChanged { user_id: u, .. }
+        | Event::IdeDbWatchCheckpoint { user_id: u, .. } => u == user_id,
+        Event::Notification {
+            user_id: Some(u), ..
+        } => is_root || u == user_id,
+        _ => true,
+    }
+}
+
 struct Hub {
     bus: broadcast::WeakSender<Event>,
     tx: broadcast::Sender<FanItem>,
+    subs: Arc<Mutex<Vec<SubEntry>>>,
 }
 
 fn hubs() -> &'static Mutex<Vec<Hub>> {
@@ -103,74 +160,149 @@ fn hubs() -> &'static Mutex<Vec<Hub>> {
     HUBS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Subscribe to `bus` through its shared fan-out (started on first use).
-/// Must be called inside a tokio runtime (it may spawn the pump).
-pub fn subscribe(bus: &broadcast::Sender<Event>) -> broadcast::Receiver<FanItem> {
+fn ensure_hub(
+    bus: &broadcast::Sender<Event>,
+) -> (broadcast::Sender<FanItem>, Arc<Mutex<Vec<SubEntry>>>) {
     let mut hubs = hubs().lock().unwrap_or_else(|e| e.into_inner());
-    // Retire hubs whose bus is gone (a test context that was dropped).
     hubs.retain(|h| h.bus.upgrade().is_some());
     if let Some(h) = hubs
         .iter()
         .find(|h| h.bus.upgrade().is_some_and(|b| b.same_channel(bus)))
     {
-        return h.tx.subscribe();
+        return (h.tx.clone(), Arc::clone(&h.subs));
     }
-    let (tx, rx) = broadcast::channel(FANOUT_CAPACITY);
-    otto_core::supervise::spawn_boxed(pump(bus.subscribe(), tx.clone()));
+    let (tx, _rx) = broadcast::channel(FANOUT_CAPACITY);
+    let subs: Arc<Mutex<Vec<SubEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    otto_core::supervise::spawn_boxed(pump(bus.subscribe(), tx.clone(), Arc::clone(&subs)));
     hubs.push(Hub {
         bus: bus.downgrade(),
-        tx,
+        tx: tx.clone(),
+        subs: Arc::clone(&subs),
     });
-    rx
+    (tx, subs)
+}
+
+/// Subscribe to `bus` through its shared fan-out (started on first use).
+/// Must be called inside a tokio runtime (it may spawn the pump).
+pub fn subscribe(bus: &broadcast::Sender<Event>) -> broadcast::Receiver<FanItem> {
+    let (tx, _) = ensure_hub(bus);
+    tx.subscribe()
+}
+
+/// Subscribe a WebSocket connection with per-socket topic & audience routing.
+pub fn subscribe_filtered(
+    bus: &broadcast::Sender<Event>,
+    user_id: Id,
+    is_root: bool,
+) -> FanSubscription {
+    let (_, subs) = ensure_hub(bus);
+    let (tx, rx) = mpsc::channel(FANOUT_CAPACITY);
+    let topics = Arc::new(RwLock::new(None));
+    let lagged = Arc::new(AtomicU64::new(0));
+    let mut guard = subs.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|s| !s.tx.is_closed());
+    guard.push(SubEntry {
+        tx,
+        topics: Arc::clone(&topics),
+        user_id,
+        is_root,
+        lagged: Arc::clone(&lagged),
+    });
+    FanSubscription { rx, topics, lagged }
+}
+
+fn dispatch_event(tx: &broadcast::Sender<FanItem>, subs: &Mutex<Vec<SubEntry>>, event: Event) {
+    let has_broadcast = tx.receiver_count() > 0;
+    let mut guard = subs.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|s| !s.tx.is_closed());
+    if !has_broadcast && guard.is_empty() {
+        return;
+    }
+    let type_name = event.type_name();
+    let mut frame: Option<Arc<EventFrame>> = None;
+    let mut ev_opt = Some(event);
+    for sub in guard.iter() {
+        let ev_ref = frame
+            .as_ref()
+            .map(|f| &f.event)
+            .or(ev_opt.as_ref())
+            .expect("event present");
+        if !pre_eligible(ev_ref, &sub.user_id, sub.is_root) {
+            continue;
+        }
+        let topic_ok = sub
+            .topics
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(|t| t.contains(type_name));
+        if !topic_ok {
+            continue;
+        }
+        let f = Arc::clone(frame.get_or_insert_with(|| {
+            Arc::new(EventFrame::new(ev_opt.take().expect("event present")))
+        }));
+        if let Err(mpsc::error::TrySendError::Full(_)) = sub.tx.try_send(FanItem::Event(f)) {
+            sub.lagged.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    drop(guard);
+    if has_broadcast {
+        let f = frame
+            .unwrap_or_else(|| Arc::new(EventFrame::new(ev_opt.take().expect("event present"))));
+        let _ = tx.send(FanItem::Event(f));
+    }
+}
+
+fn dispatch_lagged(tx: &broadcast::Sender<FanItem>, subs: &Mutex<Vec<SubEntry>>, n: u64) {
+    let mut guard = subs.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|s| !s.tx.is_closed());
+    for sub in guard.iter() {
+        if let Err(mpsc::error::TrySendError::Full(_)) = sub.tx.try_send(FanItem::Lagged(n)) {
+            sub.lagged.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+    drop(guard);
+    if tx.receiver_count() > 0 {
+        let _ = tx.send(FanItem::Lagged(n));
+    }
 }
 
 /// Publish a STREAMING event (`Event::is_streaming`: `transcript_live`,
 /// `transcript_appended`) straight into `bus`'s socket fan-out, without the
-/// bus (perf2/03 N6). Those are the bus's hottest variants — one per ~700 ms
-/// per streaming session — and only WebSocket clients consume them; on the
-/// bus they woke all ~13 internal subscribers, each cloning and discarding
-/// them. No socket hub (nobody ever connected) or no socket listening → the
-/// event is dropped, exactly as the pump drops it. Relative order among
-/// streaming events is kept (same `tx`); a streaming event may overtake a
-/// bus event still in the pump's hop, which no client relies on (the
-/// transcript cursor, not arrival order, orders turns). Any other event (a
-/// structured thread's attention notice) goes onto the bus as usual.
+/// bus (perf2/03 N6).
 pub fn publish_stream(bus: &broadcast::Sender<Event>, event: Event) {
     if !event.is_streaming() {
         let _ = bus.send(event);
         return;
     }
-    let tx = {
+    let found = {
         let hubs = hubs().lock().unwrap_or_else(|e| e.into_inner());
         hubs.iter()
             .find(|h| h.bus.upgrade().is_some_and(|b| b.same_channel(bus)))
-            .map(|h| h.tx.clone())
+            .map(|h| (h.tx.clone(), Arc::clone(&h.subs)))
     };
-    if let Some(tx) = tx {
-        if tx.receiver_count() > 0 {
-            let _ = tx.send(FanItem::Event(Arc::new(EventFrame::new(event))));
-        }
+    if let Some((tx, subs)) = found {
+        dispatch_event(&tx, &subs, event);
     }
 }
 
-async fn pump(mut rx: broadcast::Receiver<Event>, tx: broadcast::Sender<FanItem>) {
+async fn pump(
+    mut rx: broadcast::Receiver<Event>,
+    tx: broadcast::Sender<FanItem>,
+    subs: Arc<Mutex<Vec<SubEntry>>>,
+) {
     loop {
         match rx.recv().await {
-            Ok(event) => {
-                // No socket listening: nothing to wrap (a send would fail).
-                if tx.receiver_count() == 0 {
-                    continue;
-                }
-                let _ = tx.send(FanItem::Event(Arc::new(EventFrame::new(event))));
-            }
+            Ok(event) => dispatch_event(&tx, &subs, event),
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 tracing::warn!(
                     "events fan-out lagged, skipped {n} events — resyncing every socket"
                 );
-                let _ = tx.send(FanItem::Lagged(n));
+                dispatch_lagged(&tx, &subs, n);
             }
             Err(broadcast::error::RecvError::Closed) => {
-                // The bus is gone: drop our hub so the sockets see `Closed`.
+                subs.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 let mut hubs = hubs().lock().unwrap_or_else(|e| e.into_inner());
                 hubs.retain(|h| !h.tx.same_channel(&tx));
                 return;

@@ -20,12 +20,17 @@ use otto_context::Library;
 use otto_core::paths::safe_component;
 
 pub mod blender;
+pub mod forma;
 pub mod http;
 pub mod product;
 pub mod review_static;
 
 pub use blender::{
     blender_skills_prompt_section, bundled_blender_skill_names, stage_blender_skills,
+};
+pub use forma::{
+    detect_three_d_engine, forma_skills_prompt_section, stage_forma_skill,
+    three_d_skills_prompt_section, ThreeDEngineIntent, FORMA_SKILL_NAME,
 };
 
 /// The embedded skill tree: `assets/skills/<category>/<name>/{SKILL.md,…}`.
@@ -49,8 +54,8 @@ pub struct BundledSkill {
 pub enum InstallState {
     /// Not present in the Library.
     NotInstalled,
-    /// Installed at the same version as the bundle.
-    UpToDate,
+    /// Installed at the same version/content as the bundle.
+    UpToDate { installed: u32 },
     /// Installed, but the bundle is newer (`installed` → `bundled`).
     UpdateAvailable { installed: u32, bundled: u32 },
     /// Installed at a version >= the bundle (user-edited / ahead). Never auto-touch.
@@ -252,7 +257,7 @@ pub fn install_state(library: &Library, name: &str) -> Option<InstallState> {
     let dir = library.root.join("skills").join(safe_component(name)?);
     let on_disk = tree_hash(&dir).ok();
     if on_disk.is_some() && on_disk == bundled_tree_hash(name) {
-        return Some(InstallState::UpToDate);
+        return Some(InstallState::UpToDate { installed });
     }
     if let (Some(recorded), Some(now)) = (recorded_hash(library, name), on_disk) {
         if recorded != now {
@@ -260,7 +265,7 @@ pub fn install_state(library: &Library, name: &str) -> Option<InstallState> {
         }
     }
     Some(if installed == bundled {
-        InstallState::UpToDate
+        InstallState::UpToDate { installed }
     } else if installed < bundled {
         InstallState::UpdateAvailable { installed, bundled }
     } else {
@@ -369,9 +374,13 @@ pub fn install_into(library: &Library, name: &str) -> io::Result<bool> {
     };
     let dest = library.root.join("skills").join(name);
     replace_tree(&dest, |tmp| seed_dir(skill_dir, tmp))?;
-    // Record what Otto wrote, so a later edit reads as "modified" even when
-    // the person did not bump `version:`.
-    record_hash(library, name, &tree_hash(&dest)?)?;
+    // Record what Otto wrote, reusing the cached bundled tree hash instead of
+    // re-walking and re-hashing the freshly copied directory on disk.
+    let hash = match bundled_tree_hash(name) {
+        Some(h) => h,
+        None => tree_hash(&dest)?,
+    };
+    record_hash(library, name, &hash)?;
     Ok(true)
 }
 
@@ -810,7 +819,11 @@ mod tests {
             assert!(std::fs::metadata(&script).unwrap().permissions().mode() & 0o111 != 0);
         }
 
-        assert_eq!(install_state(&lib, "grill"), Some(InstallState::UpToDate));
+        let v = bundled_version("grill").unwrap();
+        assert_eq!(
+            install_state(&lib, "grill"),
+            Some(InstallState::UpToDate { installed: v })
+        );
         assert!(!install_into(&lib, "not-a-skill").unwrap());
     }
 
@@ -820,12 +833,15 @@ mod tests {
     fn edit_without_version_bump_reads_as_modified() {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::new(dir.path());
+        let v = bundled_version("grill").unwrap();
         assert!(install_into(&lib, "grill").unwrap());
-        assert_eq!(install_state(&lib, "grill"), Some(InstallState::UpToDate));
+        assert_eq!(
+            install_state(&lib, "grill"),
+            Some(InstallState::UpToDate { installed: v })
+        );
         let md = dir.path().join("skills/grill/SKILL.md");
         let original = std::fs::read_to_string(&md).unwrap();
         std::fs::write(&md, format!("{original}\nMy own house rule.\n")).unwrap();
-        let v = bundled_version("grill").unwrap();
         assert_eq!(
             install_state(&lib, "grill"),
             Some(InstallState::Modified {
@@ -835,9 +851,15 @@ mod tests {
         );
         // A new file counts too; editor temp files (hidden) do not.
         std::fs::write(&md, &original).unwrap();
-        assert_eq!(install_state(&lib, "grill"), Some(InstallState::UpToDate));
+        assert_eq!(
+            install_state(&lib, "grill"),
+            Some(InstallState::UpToDate { installed: v })
+        );
         std::fs::write(dir.path().join("skills/grill/.SKILL.md.otto-tmp-1"), "x").unwrap();
-        assert_eq!(install_state(&lib, "grill"), Some(InstallState::UpToDate));
+        assert_eq!(
+            install_state(&lib, "grill"),
+            Some(InstallState::UpToDate { installed: v })
+        );
         std::fs::write(dir.path().join("skills/grill/extra.md"), "x").unwrap();
         assert!(matches!(
             install_state(&lib, "grill"),

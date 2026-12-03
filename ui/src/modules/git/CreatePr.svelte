@@ -182,9 +182,11 @@
       toasts.warn('Pick a target branch first');
       return;
     }
-    // The draft describes THIS head; the reply never re-points Source (the
-    // daemon used to diff the checked-out branch and the UI adopted it).
+    // The draft describes THIS (source, target) pair; snapshot both before the
+    // request so changing either branch mid-draft never applies text written for
+    // the wrong diff.
     const head = source;
+    const base = target;
     drafting = true;
     draftElapsed = 0;
     const ctl = (draftCtl = new AbortController());
@@ -194,9 +196,18 @@
       draftTick = tick;
     }
     try {
-      const d = await api.post<DraftPrResp>(`/repos/${repoId}/pr/draft`, { base: target, head: head || undefined }, ctl.signal);
+      const d = await api.post<DraftPrResp>(`/repos/${repoId}/pr/draft`, { base, head: head || undefined }, ctl.signal);
       if (!alive) return;
-      // A daemon that drafted another branch (or a Source changed mid-draft):
+      // If the user switched Source or Target while drafting, refuse to apply
+      // text generated against the superseded branch pair.
+      if (head !== source || base !== target) {
+        toasts.warn(
+          'Draft discarded — branches changed',
+          `The agent described ${head} → ${base}, but this PR is now ${source} → ${target}. Draft again for the new branch pair.`,
+        );
+        return;
+      }
+      // A daemon that drafted another branch (without the user changing Source):
       // say so instead of silently swapping the PR's head.
       const draftedBranch = d.source_branch || head;
       if (draftedBranch !== source) {
@@ -258,6 +269,14 @@
     }
     // Commit any uncommitted reviewer text typed without pressing Enter so it isn't silently dropped.
     if (revQuery.trim() !== '') addReviewer(revQuery);
+    // Snapshot the submitted PR fields before pushing so changing Source/Target
+    // during a slow push never opens a PR for a different branch than was pushed.
+    const pushedSource = source;
+    const targetBranch = target;
+    const prTitle = title.trim();
+    const prDescription = description;
+    const prDraft = openAsDraft;
+    const prReviewers = [...reviewers];
     busy = true;
     try {
       // Push the SELECTED source branch first (sets upstream for a fresh
@@ -269,7 +288,7 @@
         // with the push (a raw POST left both stale until the next poll). Not
         // `runPush` — its rejected-push "Pull" acts on the CHECKED-OUT branch,
         // which may not be this PR's source.
-        await git.push(repoId, { branch: source });
+        await git.push(repoId, { branch: pushedSource });
       } catch (e) {
         // "Everything up-to-date" surfaces as a normal push; a real failure
         // (e.g. auth) should stop us before trying to open the PR.
@@ -278,12 +297,12 @@
       }
       phase = 'creating';
       const pr = await api.post<PrSummary>(`/repos/${repoId}/prs`, {
-        title: title.trim(),
-        description,
-        source_branch: source,
-        target_branch: target,
-        ...(openAsDraft ? { draft: true } : {}),
-        ...(reviewers.length > 0 ? { reviewers } : {}),
+        title: prTitle,
+        description: prDescription,
+        source_branch: pushedSource,
+        target_branch: targetBranch,
+        ...(prDraft ? { draft: true } : {}),
+        ...(prReviewers.length > 0 ? { reviewers: prReviewers } : {}),
       });
       invalidateFocusPrs();
       // Every entry point gets a way into Otto's PR detail (review / post).
@@ -340,7 +359,7 @@
   <div class="row branch-row" style="gap: 12px; margin-bottom: 12px">
     <div class="field grow" style="margin: 0">
       <label for="pr-src">Source</label>
-      <select id="pr-src" class="input" bind:value={source}>
+      <select id="pr-src" class="input" bind:value={source} disabled={busy}>
         {#each branches as b (b.name)}<option value={b.name}>{b.name}</option>{/each}
       </select>
     </div>
@@ -355,7 +374,7 @@
     ><Icon name="swap" size={14} /></button>
     <div class="field grow" style="margin: 0">
       <label for="pr-tgt">Target</label>
-      <select id="pr-tgt" class="input" bind:value={target}>
+      <select id="pr-tgt" class="input" bind:value={target} disabled={busy}>
         {#each targetNames as n (n)}<option value={n}>{n}</option>{/each}
       </select>
     </div>

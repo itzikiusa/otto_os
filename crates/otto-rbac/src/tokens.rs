@@ -26,10 +26,13 @@
 //! - The cache is disabled entirely (all paths hit the DB) when
 //!   `AUTH_CACHE_ENABLED` is `false`.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Duration, Utc};
 use otto_core::api::{ApiTokenInfo, McpTokenInfo, ShareInfo};
 use otto_core::auth::{AuthContext, McpScope, SessionScope};
 use otto_core::domain::{User, WorkspaceRole};
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{new_id, Error, Id, Result};
 use otto_state::DbPool;
 use rand::rand_core::UnwrapErr;
@@ -172,6 +175,9 @@ pub struct AuthRepo {
     pool: DbPool,
     /// `None` = caching disabled for this instance (all paths hit the DB).
     cache: Option<AuthCache>,
+    /// Per-token single-flight locks so concurrent misses on an expired cache
+    /// entry coalesce onto one DB fill instead of stampeding SQLite.
+    inflight: Arc<KeyedLocks<String>>,
 }
 
 impl AuthRepo {
@@ -179,7 +185,11 @@ impl AuthRepo {
     /// unit tests and any context where caching is not desired.
     pub fn new(pool: impl Into<DbPool>) -> Self {
         let pool: DbPool = pool.into();
-        Self { pool, cache: None }
+        Self {
+            pool,
+            cache: None,
+            inflight: Arc::new(KeyedLocks::new()),
+        }
     }
 
     /// Construct with an attached [`AuthCache`]. The cache is shared via
@@ -189,6 +199,7 @@ impl AuthRepo {
         Self {
             pool,
             cache: Some(cache),
+            inflight: Arc::new(KeyedLocks::new()),
         }
     }
 
@@ -251,8 +262,31 @@ impl AuthRepo {
     /// `impersonation` tokens are NEVER served from cache — they always hit the
     /// DB. On a DB miss (or for non-cacheable kinds) the result is inserted into
     /// the cache (for `login`/`api` only) before returning.
+    async fn verify_cached_hit(&self, hash: &str, ctx: AuthContext) -> Result<AuthContext> {
+        if let Some(sid) = &ctx.managed_session_id {
+            let exists: bool = sqlx::query_scalar(MANAGED_SESSION_EXISTS)
+                .bind(sid)
+                .bind(&ctx.real_user.id)
+                .bind(sid)
+                .bind(&ctx.real_user.id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| Error::Internal(format!("managed token session: {e}")))?;
+            if !exists {
+                self.evict_hash(hash);
+                return Err(Error::Unauthorized);
+            }
+        }
+        Ok(ctx)
+    }
+
     pub async fn authenticate(&self, token: &str) -> Result<AuthContext> {
         let hash = token_hash(token);
+        // Recognized phone device credentials skip the auth_sessions miss path
+        // and go straight to the single phone_devices JOIN users lookup.
+        if crate::devices::is_device_token(token) {
+            return self.authenticate_device_by_hash(&hash).await;
+        }
 
         // Cache fast-path: populated for login/api/mcp and managed-session
         // tokens (never for share or impersonation). A managed-session hit
@@ -260,23 +294,24 @@ impl AuthRepo {
         // verifies only session liveness (`MANAGED_SESSION_EXISTS`).
         if let Some(cache) = &self.cache {
             if let Some(ctx) = cache.get(&hash) {
-                if let Some(sid) = &ctx.managed_session_id {
-                    let exists: bool = sqlx::query_scalar(MANAGED_SESSION_EXISTS)
-                        .bind(sid)
-                        .bind(&ctx.real_user.id)
-                        .bind(sid)
-                        .bind(&ctx.real_user.id)
-                        .fetch_one(&self.pool)
-                        .await
-                        .map_err(|e| Error::Internal(format!("managed token session: {e}")))?;
-                    if !exists {
-                        self.evict_hash(&hash);
-                        return Err(Error::Unauthorized);
-                    }
-                }
-                return Ok(ctx);
+                return self.verify_cached_hit(&hash, ctx).await;
             }
         }
+
+        // Single-flight concurrent cache fills for the same bearer hash so one
+        // expired cache entry does not stampede SQLite or repeat hourly touches.
+        let _flight_lock = if self.cache.is_some() {
+            Some(self.inflight.lock(hash.as_str()).await)
+        } else {
+            None
+        };
+        if let Some(cache) = &self.cache {
+            if let Some(ctx) = cache.get(&hash) {
+                drop(_flight_lock);
+                return self.verify_cached_hit(&hash, ctx).await;
+            }
+        }
+
         let cache_generation = self.cache.as_ref().map(AuthCache::generation);
         let rev_gen = revocation_generation();
         // Resolve the row's own fields (kind/expiry/target) plus the REAL user
@@ -295,8 +330,9 @@ impl AuthRepo {
         .await
         .map_err(|e| Error::Internal(format!("authenticate: {e}")))?;
         let Some(row) = row else {
-            // Not an `auth_sessions` token: maybe a paired phone's device token.
-            return self.authenticate_device(token).await;
+            // Not an `auth_sessions` token: maybe a legacy unprefixed paired phone token.
+            drop(_flight_lock);
+            return self.authenticate_device_by_hash(&hash).await;
         };
 
         let now = Utc::now();
@@ -343,7 +379,8 @@ impl AuthRepo {
             }
         }
 
-        let last_seen = parse_ts(&row.get::<String, _>("last_seen_at"))?;
+        let last_seen_raw: String = row.get("last_seen_at");
+        let last_seen = parse_ts(&last_seen_raw)?;
         // Share tokens have a SHORT, FIXED TTL: never touch/slide them. Skipping
         // the touch entirely (not just the slide) keeps their expiry verifiably
         // immutable — `authenticate` is a pure read for kind='share'.
@@ -351,25 +388,32 @@ impl AuthRepo {
             // Always record "last used"; only SLIDE the expiry for interactive
             // session tokens. API tokens keep their long fixed lifetime and
             // impersonation tokens have a SHORT FIXED TTL — neither is ever slid
-            // (impersonation must time out predictably).
+            // (impersonation must time out predictably). Condition on the observed
+            // stored timestamp so concurrent callers cannot repeat the write.
             let slide = !is_impersonation && kind != "api" && kind != "mcp" && kind != "agent_mcp";
             if slide {
                 sqlx::query(
-                    "UPDATE auth_sessions SET last_seen_at = ?, expires_at = ? WHERE token_hash = ?",
+                    "UPDATE auth_sessions SET last_seen_at = ?, expires_at = ? \
+                     WHERE token_hash = ? AND (last_seen_at IS NULL OR last_seen_at = ?)",
                 )
                 .bind(now.to_rfc3339())
                 .bind((now + Duration::days(TOKEN_TTL_DAYS)).to_rfc3339())
                 .bind(&hash)
+                .bind(&last_seen_raw)
                 .execute(&self.pool)
                 .await
                 .map_err(|e| Error::Internal(format!("touch token: {e}")))?;
             } else {
-                sqlx::query("UPDATE auth_sessions SET last_seen_at = ? WHERE token_hash = ?")
-                    .bind(now.to_rfc3339())
-                    .bind(&hash)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| Error::Internal(format!("touch token: {e}")))?;
+                sqlx::query(
+                    "UPDATE auth_sessions SET last_seen_at = ? \
+                     WHERE token_hash = ? AND (last_seen_at IS NULL OR last_seen_at = ?)",
+                )
+                .bind(now.to_rfc3339())
+                .bind(&hash)
+                .bind(&last_seen_raw)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| Error::Internal(format!("touch token: {e}")))?;
             }
         }
 
@@ -603,37 +647,18 @@ impl AuthRepo {
     /// identity with `device_id` set. Never cached; refused from a peer that is
     /// neither the tailnet nor this Mac whenever the request's peer is known
     /// (`otto_core::auth::request_peer`, stamped by the host guard).
-    async fn authenticate_device(&self, token: &str) -> Result<AuthContext> {
+    async fn authenticate_device_by_hash(&self, hash: &str) -> Result<AuthContext> {
         let peer = otto_core::auth::request_peer();
         if peer.as_ref().is_some_and(|p| !p.trusted_for_devices()) {
             return Err(Error::Unauthorized);
         }
         let ip = peer.map(|p| p.ip.to_string());
-        let dev = crate::devices::DevicesRepo::new(self.pool.clone())
-            .authenticate(token, ip.as_deref())
+        let (device_id, user) = crate::devices::DevicesRepo::new(self.pool.clone())
+            .authenticate_with_user_by_hash(hash, ip.as_deref())
             .await?
             .ok_or(Error::Unauthorized)?;
-        let row = sqlx::query(
-            "SELECT id, username, display_name, is_root, disabled, created_at FROM users WHERE id = ?",
-        )
-        .bind(&dev.user_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| Error::Internal(format!("device user: {e}")))?
-        .ok_or(Error::Unauthorized)?;
-        if row.get::<i64, _>("disabled") != 0 {
-            return Err(Error::Unauthorized);
-        }
-        let user = User {
-            id: row.get("id"),
-            username: row.get("username"),
-            display_name: row.get("display_name"),
-            is_root: row.get::<i64, _>("is_root") != 0,
-            disabled: false,
-            created_at: parse_ts(&row.get::<String, _>("created_at"))?,
-        };
         let mut ctx = AuthContext::automation(&user, "device");
-        ctx.device_id = Some(dev.device_id);
+        ctx.device_id = Some(device_id);
         Ok(ctx)
     }
 

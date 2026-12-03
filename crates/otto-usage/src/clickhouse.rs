@@ -444,24 +444,31 @@ impl ClickHouse {
         true
     }
 
-    /// POST `sql` (with `settings`) and return the raw response body, erroring on
-    /// a non-2xx (ClickHouse returns a readable message in the body). `timeout`
-    /// bounds the request — short for queries, long for DDL/OPTIMIZE.
-    async fn post(&self, sql: String, settings: &str, timeout: Duration) -> Result<String> {
+    /// POST `sql` (with `settings`) and return the raw response bytes, erroring
+    /// on a non-2xx (ClickHouse returns a readable message in the body).
+    /// `timeout` bounds the request — short for queries, long for DDL/OPTIMIZE.
+    async fn post_bytes(
+        &self,
+        sql: String,
+        settings: &str,
+        timeout: Duration,
+    ) -> Result<impl AsRef<[u8]>> {
         let (busy, base_url) = self.begin(&sql).await?;
-        self.post_on(busy, &base_url, sql, settings, timeout).await
+        self.post_bytes_on(busy, &base_url, sql, settings, timeout)
+            .await
     }
 
-    /// [`Self::post`] on an already-marked in-flight request; `_busy` is held
-    /// until the reply is in.
-    async fn post_on(
+    /// [`Self::post_bytes`] on an already-marked in-flight request; `_busy` is
+    /// held until the reply is in. Returns raw response bytes directly so
+    /// `JSONEachRow` parsers deserialize from `&[u8]` with no extra UTF-8 copy.
+    async fn post_bytes_on(
         &self,
         _busy: Busy<'_>,
         base_url: &str,
         sql: String,
         settings: &str,
         timeout: Duration,
-    ) -> Result<String> {
+    ) -> Result<impl AsRef<[u8]>> {
         let url = if settings.is_empty() {
             format!("{base_url}/")
         } else {
@@ -488,15 +495,16 @@ impl ClickHouse {
         }
         let ok = resp.status().is_success();
         let body = resp
-            .text()
+            .bytes()
             .await
             .map_err(|e| Error::Internal(format!("clickhouse response body: {e}")))?;
         if ok {
             Ok(body)
         } else {
+            let msg = String::from_utf8_lossy(&body);
             Err(Error::Internal(format!(
                 "clickhouse query failed: {}",
-                body.trim()
+                msg.trim()
             )))
         }
     }
@@ -536,7 +544,7 @@ impl ClickHouse {
         for stmt in split_statements(sql) {
             // Buffer the (normally empty) result until execution finishes. A
             // streamed HTTP 200 can otherwise precede a server-side failure.
-            self.post(stmt, "wait_end_of_query=1", Duration::from_secs(1800))
+            self.post_bytes(stmt, "wait_end_of_query=1", Duration::from_secs(1800))
                 .await?;
         }
         Ok(())
@@ -548,16 +556,16 @@ impl ClickHouse {
     }
 
     /// Run a `SELECT` and deserialize each `JSONEachRow` line directly into `T`
-    /// without allocating an intermediate `serde_json::Value` DOM.
+    /// without allocating an intermediate `serde_json::Value` DOM or extra UTF-8 copy.
     pub async fn query_typed<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
-        let post = self.post(
+        let post = self.post_bytes(
             format!("{sql}\nFORMAT JSONEachRow"),
             QUERY_SETTINGS,
             Duration::from_secs(120),
         );
         // A request's ClickHouse read (incl. an unpark): its own span, no SQL.
         let body = otto_telemetry::context::measure_result("clickhouse.query", post).await?;
-        parse_typed_rows(&body)
+        parse_typed_rows(body.as_ref())
     }
 
     /// [`Self::query_rows`] for BACKGROUND readers (S9-303: the budget
@@ -595,7 +603,7 @@ impl ClickHouse {
             base_url
         };
         let body = self
-            .post_on(
+            .post_bytes_on(
                 busy,
                 &base_url,
                 format!("{sql}\nFORMAT JSONEachRow"),
@@ -603,7 +611,7 @@ impl ClickHouse {
                 Duration::from_secs(120),
             )
             .await?;
-        parse_rows(&body).map(Some)
+        parse_rows(body.as_ref()).map(Some)
     }
 
     /// Run several queries and return their row sets in order — CONCURRENT
@@ -684,13 +692,14 @@ impl ClickHouse {
             .await
             .map_err(|e| Error::Internal(format!("clickhouse insert http: {e}")))?;
         let ok = resp.status().is_success();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.bytes().await.unwrap_or_default();
         if ok {
             Ok(())
         } else {
+            let msg = String::from_utf8_lossy(&body);
             Err(Error::Internal(format!(
                 "clickhouse insert failed: {}",
-                body.trim()
+                msg.trim()
             )))
         }
     }
@@ -813,7 +822,10 @@ async fn spawn_server(
         // The API client's allow-local mode must not reach the usage store
         // (Otto's own client above is a plain loopback client, not the guard).
         otto_netguard::register_daemon_port(port);
-        let cfg = write_server_config(data_dir, port)?;
+        let dir = data_dir.to_path_buf();
+        let cfg = tokio::task::spawn_blocking(move || write_server_config(&dir, port))
+            .await
+            .map_err(|e| Error::Internal(format!("write config task: {e}")))??;
         let base_url = format!("http://127.0.0.1:{port}");
         tracing::info!(
             "usage: starting clickhouse server (binary {}, data {}, port {})",
@@ -976,25 +988,99 @@ fn free_loopback_port() -> std::io::Result<u16> {
     Ok(port)
 }
 
-/// Parse a `JSONEachRow` body directly into typed rows with zero intermediate
-/// `serde_json::Value` DOM allocation.
-fn parse_typed_rows<T: serde::de::DeserializeOwned>(body: &str) -> Result<Vec<T>> {
+/// Parse a `JSONEachRow` byte slice directly into typed rows with zero
+/// intermediate `serde_json::Value` DOM or extra UTF-8 `String` allocation.
+fn parse_typed_rows<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<Vec<T>> {
     let mut rows = Vec::new();
-    for line in body.lines() {
-        let line = line.trim();
+    for line in body.split(|&b| b == b'\n') {
+        let line = line.trim_ascii();
         if line.is_empty() {
             continue;
         }
-        let row: T = serde_json::from_slice(line.as_bytes())
+        let row: T = serde_json::from_slice(line)
             .map_err(|e| Error::Internal(format!("parse clickhouse row: {e}")))?;
         rows.push(row);
     }
     Ok(rows)
 }
 
-/// Parse a `JSONEachRow` body into one JSON object per non-blank line.
-fn parse_rows(body: &str) -> Result<Vec<serde_json::Value>> {
+/// Parse a `JSONEachRow` byte slice into one JSON object per non-blank line.
+fn parse_rows(body: &[u8]) -> Result<Vec<serde_json::Value>> {
     parse_typed_rows(body)
+}
+
+/// Adaptive ClickHouse server memory ceilings by on-disk store size.
+/// A 1.5 GB shared store (K8s tables + telemetry + usage_events_durable) with a
+/// 512 MiB cap hit Code 241 MEMORY_LIMIT_EXCEEDED on every usage/budget query.
+const CH_MEM_FLOOR: u64 = 1_073_741_824; // 1 GiB
+const CH_MEM_MEDIUM: u64 = 1_610_612_736; // 1.5 GiB
+const CH_MEM_LARGE: u64 = 2_147_483_648; // 2 GiB
+const CH_STORE_MEDIUM_THRESHOLD: u64 = 256 * 1024 * 1024; // 256 MiB
+const CH_STORE_LARGE_THRESHOLD: u64 = 1024 * 1024 * 1024; // 1 GiB
+const CH_STORE_SCAN_MAX_DEPTH: usize = 6;
+const CH_STORE_SCAN_MAX_ENTRIES: usize = 50_000;
+
+fn adaptive_max_server_memory_usage(store_bytes: u64) -> u64 {
+    if store_bytes > CH_STORE_LARGE_THRESHOLD {
+        CH_MEM_LARGE
+    } else if store_bytes > CH_STORE_MEDIUM_THRESHOLD {
+        CH_MEM_MEDIUM
+    } else {
+        CH_MEM_FLOOR
+    }
+}
+
+/// Fast bounded estimate of the ClickHouse store size on disk (bytes).
+/// Walks `store/` (or `data/` if `store/` is absent), never follows symlinks,
+/// bounds depth and entry count, and short-circuits once past 1 GiB.
+#[allow(clippy::disallowed_methods)] // sync by contract: async callers invoke write_server_config via spawn_blocking
+fn store_disk_bytes_bounded(data_dir: &Path) -> u64 {
+    let root = {
+        let store = data_dir.join("store");
+        if store.is_dir() {
+            store
+        } else {
+            let legacy = data_dir.join("data");
+            if legacy.is_dir() {
+                legacy
+            } else {
+                return 0;
+            }
+        }
+    };
+    let mut stack = vec![(root, 0usize)];
+    let mut total: u64 = 0;
+    let mut visited: usize = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > CH_STORE_SCAN_MAX_ENTRIES {
+                return total;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < CH_STORE_SCAN_MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file() {
+                total = total.saturating_add(meta.len());
+                if total > CH_STORE_LARGE_THRESHOLD {
+                    return total;
+                }
+            }
+        }
+    }
+    total
 }
 
 /// Generate the minimal server config and return its path. Loopback-only, empty
@@ -1053,6 +1139,15 @@ fn parse_rows(body: &str) -> Result<Vec<serde_json::Value>> {
 /// idle threads 70 → 58, idle CPU 0.47 % → 0.40 %, restart to `/ping` ~0.5 s.
 /// Idle-stop ([`ClickHouse::maybe_park`]) takes it to 0 when nothing reads.
 fn write_server_config(data_dir: &Path, port: u16) -> Result<PathBuf> {
+    let store_bytes = store_disk_bytes_bounded(data_dir);
+    write_server_config_with_store_bytes(data_dir, port, store_bytes)
+}
+
+fn write_server_config_with_store_bytes(
+    data_dir: &Path,
+    port: u16,
+    store_bytes: u64,
+) -> Result<PathBuf> {
     // A relative (or empty) dir resolves against the test process's cwd —
     // the crate directory — and leaked `server/config.xml` into the source
     // tree on every run. Every fixture must own a temp dir.
@@ -1068,6 +1163,7 @@ fn write_server_config(data_dir: &Path, port: u16) -> Result<PathBuf> {
         .map_err(|e| Error::Internal(format!("create tmp dir: {e}")))?;
     let path = xml_escape(&format!("{}/", data_dir.to_string_lossy()));
     let tmp = xml_escape(&format!("{}/tmp/", data_dir.to_string_lossy()));
+    let max_server_memory_usage = adaptive_max_server_memory_usage(store_bytes);
     // Console-only logging: Poco's FileChannel never recovers from ENOSPC —
     // once the disk filled, every log call threw from
     // RotateBySizeStrategy::mustRotate and the two AsyncLogger threads spun at
@@ -1089,10 +1185,10 @@ fn write_server_config(data_dir: &Path, port: u16) -> Result<PathBuf> {
          <disable_internal_dns_cache>1</disable_internal_dns_cache>\n\
          <path>{path}</path>\n\
          <tmp_path>{tmp}</tmp_path>\n\
-         <mark_cache_size>8388608</mark_cache_size>\n\
-         <uncompressed_cache_size>8388608</uncompressed_cache_size>\n\
+         <mark_cache_size>16777216</mark_cache_size>\n\
+         <uncompressed_cache_size>16777216</uncompressed_cache_size>\n\
          <max_server_memory_usage_to_ram_ratio>0.3</max_server_memory_usage_to_ram_ratio>\n\
-         <max_server_memory_usage>536870912</max_server_memory_usage>\n\
+         <max_server_memory_usage>{max_server_memory_usage}</max_server_memory_usage>\n\
          <max_thread_pool_free_size>4</max_thread_pool_free_size>\n\
          <background_schedule_pool_size>4</background_schedule_pool_size>\n\
          <background_common_pool_size>2</background_common_pool_size>\n\
@@ -1109,7 +1205,9 @@ fn write_server_config(data_dir: &Path, port: u16) -> Result<PathBuf> {
          <tables_loader_background_pool_size>2</tables_loader_background_pool_size>\n\
          <background_pool_size>4</background_pool_size>\n\
          <background_merges_mutations_concurrency_ratio>2</background_merges_mutations_concurrency_ratio>\n\
-         <merge_tree><merge_selecting_sleep_ms>30000</merge_selecting_sleep_ms>\
+         <merge_tree><primary_key_lazy_load>1</primary_key_lazy_load>\
+<max_bytes_to_merge_at_max_space_in_pool>134217728</max_bytes_to_merge_at_max_space_in_pool>\
+<merge_selecting_sleep_ms>30000</merge_selecting_sleep_ms>\
 <max_merge_selecting_sleep_ms>300000</max_merge_selecting_sleep_ms>\
 <number_of_free_entries_in_pool_to_execute_mutation>2</number_of_free_entries_in_pool_to_execute_mutation>\
 <number_of_free_entries_in_pool_to_lower_max_size_of_merge>2</number_of_free_entries_in_pool_to_lower_max_size_of_merge>\
@@ -1122,7 +1220,13 @@ fn write_server_config(data_dir: &Path, port: u16) -> Result<PathBuf> {
          <asynchronous_metrics_update_period_s>60</asynchronous_metrics_update_period_s>\n\
          <users><default><password/><networks><ip>127.0.0.1</ip></networks>\
          <profile>default</profile><quota>default</quota></default></users>\n\
-         <profiles><default><compile_expressions>0</compile_expressions><max_threads>2</max_threads></default></profiles><quotas><default/></quotas>\n\
+         <profiles><default><compile_expressions>0</compile_expressions><max_threads>2</max_threads>\
+<max_final_threads>2</max_final_threads>\
+<do_not_merge_across_partitions_select_final>1</do_not_merge_across_partitions_select_final>\
+<optimize_aggregation_in_order>1</optimize_aggregation_in_order>\
+<max_bytes_before_external_group_by>134217728</max_bytes_before_external_group_by>\
+<max_bytes_before_external_sort>134217728</max_bytes_before_external_sort>\
+<max_memory_usage>536870912</max_memory_usage></default></profiles><quotas><default/></quotas>\n\
          </clickhouse>\n"
     );
     let cfg = server_dir.join("config.xml");
@@ -1431,12 +1535,28 @@ mod tests {
         // No 5 s self-hostname DNS stall at boot / shutdown.
         assert!(xml.contains("<disable_internal_dns_cache>1</disable_internal_dns_cache>"));
         assert!(xml.contains("max_server_memory_usage_to_ram_ratio"));
-        assert!(xml.contains("<max_server_memory_usage>536870912</max_server_memory_usage>"));
-        assert!(xml.contains("<mark_cache_size>8388608</mark_cache_size>"));
-        assert!(xml.contains("<uncompressed_cache_size>8388608</uncompressed_cache_size>"));
+        assert!(xml.contains("<max_server_memory_usage>1073741824</max_server_memory_usage>"));
+        assert!(xml.contains("<mark_cache_size>16777216</mark_cache_size>"));
+        assert!(xml.contains("<uncompressed_cache_size>16777216</uncompressed_cache_size>"));
+        assert!(xml.contains("<primary_key_lazy_load>1</primary_key_lazy_load>"));
+        assert!(xml.contains(
+            "<max_bytes_to_merge_at_max_space_in_pool>134217728</max_bytes_to_merge_at_max_space_in_pool>"
+        ));
         assert!(xml.contains("<compile_expressions>0</compile_expressions>"));
         assert!(xml.contains("<max_threads>2</max_threads>"));
-        // S12-304: the 256 MiB cap tracks the server's OWN RSS, not its cgroup's.
+        assert!(xml.contains("<max_final_threads>2</max_final_threads>"));
+        assert!(xml.contains(
+            "<do_not_merge_across_partitions_select_final>1</do_not_merge_across_partitions_select_final>"
+        ));
+        assert!(xml.contains("<optimize_aggregation_in_order>1</optimize_aggregation_in_order>"));
+        assert!(xml.contains(
+            "<max_bytes_before_external_group_by>134217728</max_bytes_before_external_group_by>"
+        ));
+        assert!(xml.contains(
+            "<max_bytes_before_external_sort>134217728</max_bytes_before_external_sort>"
+        ));
+        assert!(xml.contains("<max_memory_usage>536870912</max_memory_usage>"));
+        // S12-304: the server cap tracks the server's OWN RSS, not its cgroup's.
         assert!(xml.contains("<memory_worker_use_cgroup>0</memory_worker_use_cgroup>"));
         assert!(xml.contains("<background_schedule_pool_size>4</background_schedule_pool_size>"));
         // The merge pool is lowered ONLY with every MergeTree free-entry
@@ -1586,5 +1706,90 @@ mod tests {
         ));
         // Non-clickhouse process must NOT match
         assert!(!cmd_matches_data_dir("python3 /tmp/otto/ch/script.py", dir));
+    }
+
+    #[test]
+    fn adaptive_server_memory_config_scales_with_store_size() {
+        let dir = tempfile::tempdir().unwrap();
+        // Floor: empty / <= 256 MiB gets 1 GiB.
+        assert_eq!(adaptive_max_server_memory_usage(0), CH_MEM_FLOOR);
+        assert_eq!(
+            adaptive_max_server_memory_usage(CH_STORE_MEDIUM_THRESHOLD),
+            CH_MEM_FLOOR
+        );
+        // > 256 MiB gets 1.5 GiB.
+        assert_eq!(
+            adaptive_max_server_memory_usage(CH_STORE_MEDIUM_THRESHOLD + 1),
+            CH_MEM_MEDIUM
+        );
+        assert_eq!(
+            adaptive_max_server_memory_usage(CH_STORE_LARGE_THRESHOLD),
+            CH_MEM_MEDIUM
+        );
+        // > 1 GiB (e.g. 1.5 GiB shared store) gets 2 GiB.
+        assert_eq!(
+            adaptive_max_server_memory_usage(CH_STORE_LARGE_THRESHOLD + 1),
+            CH_MEM_LARGE
+        );
+
+        let cfg_med =
+            write_server_config_with_store_bytes(dir.path(), 19001, 512 * 1024 * 1024).unwrap();
+        let xml_med = std::fs::read_to_string(cfg_med).unwrap();
+        assert!(xml_med.contains("<max_server_memory_usage>1610612736</max_server_memory_usage>"));
+        assert!(xml_med.contains(
+            "<max_server_memory_usage_to_ram_ratio>0.3</max_server_memory_usage_to_ram_ratio>"
+        ));
+
+        let cfg_large =
+            write_server_config_with_store_bytes(dir.path(), 19002, 1_600_000_000).unwrap();
+        let xml_large = std::fs::read_to_string(cfg_large).unwrap();
+        assert!(xml_large.contains("<max_server_memory_usage>2147483648</max_server_memory_usage>"));
+        assert!(xml_large.contains("<primary_key_lazy_load>1</primary_key_lazy_load>"));
+        assert!(xml_large.contains(
+            "<do_not_merge_across_partitions_select_final>1</do_not_merge_across_partitions_select_final>"
+        ));
+        assert!(xml_large.contains(
+            "<max_bytes_before_external_group_by>134217728</max_bytes_before_external_group_by>"
+        ));
+        assert!(xml_large.contains(
+            "<max_bytes_before_external_sort>134217728</max_bytes_before_external_sort>"
+        ));
+    }
+
+    #[test]
+    fn store_disk_bytes_bounded_counts_store_files_and_skips_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(store_disk_bytes_bounded(dir.path()), 0);
+        let part = dir.path().join("store/abc/table-uuid/part_1");
+        std::fs::create_dir_all(&part).unwrap();
+        std::fs::write(part.join("data.bin"), vec![0u8; 4096]).unwrap();
+        std::fs::write(part.join("primary.idx"), vec![0u8; 1024]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(part.join("data.bin"), part.join("link.bin")).unwrap();
+        assert_eq!(store_disk_bytes_bounded(dir.path()), 5120);
+    }
+
+    #[test]
+    fn parse_typed_rows_decodes_directly_from_bytes() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Row {
+            name: String,
+            n: u64,
+        }
+        let body = b"\r\n{\"name\":\"alpha\",\"n\":1}\r\n  \n{\"name\":\"caf\xC3\xA9\",\"n\":2}\n";
+        let rows: Vec<Row> = parse_typed_rows(body).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                Row {
+                    name: "alpha".into(),
+                    n: 1
+                },
+                Row {
+                    name: "café".into(),
+                    n: 2
+                },
+            ]
+        );
     }
 }

@@ -1,6 +1,21 @@
 use crate::term::BufWrite as _;
 use alloc::{string::String, vec::Vec};
 
+const SPACES_64: &str =
+    "                                                                ";
+
+#[inline]
+fn push_spaces(buf: &mut String, mut count: usize) {
+    buf.reserve(count);
+    while count >= SPACES_64.len() {
+        buf.push_str(SPACES_64);
+        count -= SPACES_64.len();
+    }
+    if count > 0 {
+        buf.push_str(&SPACES_64[..count]);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Row {
     cells: Vec<crate::Cell>,
@@ -354,9 +369,7 @@ impl Row {
                         && prev_pos.col >= self.cols()
                     {
                         if new_pos.col > 0 {
-                            contents.push_str(
-                                &" ".repeat(usize::from(new_pos.col)),
-                            );
+                            push_spaces(contents, usize::from(new_pos.col));
                         } else {
                             contents.push(' ');
                             crate::term::Backspace.write_buf(contents);
@@ -427,7 +440,7 @@ impl Row {
                 && prev_pos.col >= self.cols()
             {
                 if new_pos.col > 0 {
-                    contents.push_str(&" ".repeat(usize::from(new_pos.col)));
+                    push_spaces(contents, usize::from(new_pos.col));
                 } else {
                     contents.push(' ');
                     crate::term::Backspace.write_buf(contents);
@@ -558,9 +571,7 @@ impl Row {
                         && prev_pos.col >= self.cols()
                     {
                         if new_pos.col > 0 {
-                            contents.push_str(
-                                &" ".repeat(usize::from(new_pos.col)),
-                            );
+                            push_spaces(contents, usize::from(new_pos.col));
                         } else {
                             contents.push(' ');
                             crate::term::Backspace.write_buf(contents);
@@ -615,7 +626,7 @@ impl Row {
                 && prev_pos.col >= self.cols()
             {
                 if new_pos.col > 0 {
-                    contents.push_str(&" ".repeat(usize::from(new_pos.col)));
+                    push_spaces(contents, usize::from(new_pos.col));
                 } else {
                     contents.push(' ');
                     crate::term::Backspace.write_buf(contents);

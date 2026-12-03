@@ -33,10 +33,19 @@ pub struct OriginNames {
     pub permalink: Option<String>,
 }
 
+/// Hard cap on cached origin-name entries; LRU eviction keeps memory bounded
+/// even under sustained bursts of unique messages/channels within TTL.
+const MAX_CACHE_ENTRIES: usize = 4_096;
+
 type Cell = Arc<OnceCell<(Instant, Option<String>)>>;
 
-fn cache() -> &'static Mutex<HashMap<String, Cell>> {
-    static C: OnceLock<Mutex<HashMap<String, Cell>>> = OnceLock::new();
+struct CacheEntry {
+    last_used: Instant,
+    cell: Cell,
+}
+
+fn cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
+    static C: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
@@ -51,18 +60,44 @@ async fn cached<F: std::future::Future<Output = Option<String>>>(
     key: String,
     fetch: F,
 ) -> Option<String> {
+    let now = Instant::now();
     let cell = {
         let mut m = cache().lock().unwrap_or_else(|p| p.into_inner());
-        if m.len() > 10_000 {
-            m.retain(|_, c| !expired(c));
-        }
-        match m.get(&key) {
-            Some(c) if !expired(c) => c.clone(),
-            _ => {
+        if let Some(entry) = m.get_mut(&key) {
+            if !expired(&entry.cell) {
+                entry.last_used = now;
+                entry.cell.clone()
+            } else {
                 let c = Cell::default();
-                m.insert(key, c.clone());
+                entry.last_used = now;
+                entry.cell = c.clone();
                 c
             }
+        } else {
+            if m.len() >= MAX_CACHE_ENTRIES {
+                m.retain(|_, e| !expired(&e.cell));
+            }
+            if m.len() >= MAX_CACHE_ENTRIES {
+                // Evict least-recently-used entries down to 90% of cap so
+                // bursts don't pay an O(n) eviction scan on every insert.
+                let target = (MAX_CACHE_ENTRIES * 9) / 10;
+                let to_drop = m.len().saturating_sub(target).max(1);
+                let mut by_age: Vec<(Instant, String)> =
+                    m.iter().map(|(k, e)| (e.last_used, k.clone())).collect();
+                by_age.sort_unstable_by_key(|(t, _)| *t);
+                for (_, old_key) in by_age.into_iter().take(to_drop) {
+                    m.remove(&old_key);
+                }
+            }
+            let c = Cell::default();
+            m.insert(
+                key,
+                CacheEntry {
+                    last_used: now,
+                    cell: c.clone(),
+                },
+            );
+            c
         }
     };
     cell.get_or_init(|| async { (Instant::now(), fetch.await) })

@@ -803,10 +803,17 @@ impl Driver for MongoDriver {
         // per-collection field lists and first-db probes go too (DB2-07).
         self.completions.sweep();
         let evicted = self.clients.take_idle(idle);
-        for (key, _) in &evicted {
-            // An evicted client's cached completions are as cold as it is.
-            self.completions.invalidate(key);
-            self.samples.invalidate_where(|(k, _, _)| k == key);
+        if !evicted.is_empty() {
+            let mut versions = self
+                .server_versions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (key, _) in &evicted {
+                // An evicted client's cached completions are as cold as it is.
+                self.completions.invalidate(key);
+                self.samples.invalidate_where(|(k, _, _)| k == key);
+                versions.remove(key);
+            }
         }
         evicted.len()
     }

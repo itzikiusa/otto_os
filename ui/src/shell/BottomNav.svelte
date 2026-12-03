@@ -63,16 +63,19 @@
   const unread = $derived(notifications.unreadRows);
 
   // Badges on spilled modules (a session waiting on you must not hide in More).
+  // Keep waiting (needs attention) and running counts separate so active sessions
+  // are never announced or summed as "need you".
   const moreBadge = $derived.by(() => {
-    let count = 0;
-    let needs = false;
+    let waiting = 0;
+    let running = 0;
     for (const m of overflow) {
       const b = navBadge(m.id);
       if (!b) continue;
-      count += b.count;
-      needs ||= b.tone === 'needs';
+      if (b.tone === 'needs') waiting += b.count;
+      else running += b.count;
     }
-    return count > 0 ? { count, needs } : null;
+    if (waiting === 0 && running === 0) return null;
+    return { waiting, running };
   });
 
   function go(id: string): void {
@@ -82,13 +85,21 @@
   // "Menu" is the active tab while the drawer is open, or when the current
   // module has no tab of its own (a spilled module, Settings, Help).
   const menuActive = $derived(ui.navDrawerOpen || !primary.some((m) => m.id === current));
-  const menuLabel = $derived(
-    moreBadge
-      ? `Menu, ${moreBadge.count} ${moreBadge.needs ? 'need you' : 'active'}`
-      : unread > 0
-        ? `Menu, ${plural(unread, 'unread notification')}`
-        : 'Menu',
-  );
+  const menuSummary = $derived.by(() => {
+    const parts: string[] = [];
+    if (moreBadge?.waiting) {
+      parts.push(`${moreBadge.waiting} ${moreBadge.waiting === 1 ? 'needs' : 'need'} you`);
+    }
+    if (moreBadge?.running) {
+      parts.push(`${moreBadge.running} running`);
+    }
+    if (unread > 0) {
+      parts.push(plural(unread, 'unread notification'));
+    }
+    return parts.join(', ');
+  });
+  const menuLabel = $derived(menuSummary ? `Menu, ${menuSummary}` : 'Menu');
+  const menuTitle = $derived(menuSummary ? `Menu — ${menuSummary}` : 'Menu');
 </script>
 
 <nav class="bottomnav" aria-label="Primary">
@@ -108,10 +119,11 @@
   <!-- Always present: the drawer holds every other module, the workspaces,
        Commands (the phone's palette entry), the bell, Help and Settings. In
        the light version it is a narrow glyph beside the five tabs. -->
-  <button class="bn-btn" class:bn-compact={light} class:active={menuActive} aria-haspopup="dialog" aria-expanded={ui.navDrawerOpen} aria-label={menuLabel} title="Menu" data-testid="bottomnav-menu" onclick={() => (ui.navDrawerOpen = true)}>
+  <button class="bn-btn" class:bn-compact={light} class:active={menuActive} aria-haspopup="dialog" aria-expanded={ui.navDrawerOpen} aria-label={menuLabel} title={menuTitle} data-testid="bottomnav-menu" onclick={() => (ui.navDrawerOpen = true)}>
     <span class="bn-icon">
       <Icon name="sidebar" size={20} />
-      {#if moreBadge}<span class="bn-badge" class:needs={moreBadge.needs}>{moreBadge.count}</span>
+      {#if moreBadge && moreBadge.waiting > 0}<span class="bn-badge needs" aria-hidden="true">{moreBadge.waiting}</span>
+      {:else if moreBadge && moreBadge.running > 0}<span class="bn-badge" aria-hidden="true">{moreBadge.running}</span>
       {:else if unread > 0}<span class="bn-dot" aria-hidden="true"></span>{/if}
     </span>
     {#if !light}<span class="bn-label">Menu</span>{/if}

@@ -2,6 +2,39 @@
 
 use super::*;
 
+/// Serialize a response for history without cloning `body_base64` (up to 6.7 MB)
+/// or >64 KB response bodies: truncates `body` to [`HISTORY_BODY_MAX`] BEFORE
+/// `serde_json::to_value` + secret scrubbing, then restores `resp` in place.
+pub(crate) fn history_response_value(
+    resp: &mut ApiResponse,
+    secret_values: &[String],
+    scrub: bool,
+) -> Value {
+    let body_base64 = std::mem::take(&mut resp.body_base64);
+    let orig_truncated = resp.truncated;
+    let orig_body = if resp.body.len() > HISTORY_BODY_MAX {
+        let mut end = HISTORY_BODY_MAX;
+        while !resp.body.is_char_boundary(end) {
+            end -= 1;
+        }
+        let preview = resp.body[..end].to_string();
+        resp.truncated = true;
+        Some(std::mem::replace(&mut resp.body, preview))
+    } else {
+        None
+    };
+    let mut stored = serde_json::to_value(&*resp).unwrap_or(Value::Null);
+    if let Some(full_body) = orig_body {
+        resp.body = full_body;
+    }
+    resp.truncated = orig_truncated;
+    resp.body_base64 = body_base64;
+    if scrub {
+        api_secrets::scrub_response_json(&mut stored, secret_values);
+    }
+    stored
+}
+
 /// Run the saved request `id` (HTTP transport only) the way an agent or tool
 /// replays it: its stored scripts, settings and GraphQL variables, the
 /// environment (+ `vars` overrides), the confirmations (`confirm` for an
@@ -18,7 +51,10 @@ pub async fn run_saved(
     req: RunSavedRequestReq,
 ) -> EngineResult<RunSavedRequestResp> {
     let repo = ctx.repo();
-    let request = repo.get_request(id).await?;
+    let (request, (mut vars, environment, env_blob)) = tokio::try_join!(
+        async { repo.get_request(id).await.map_err(EngineError::from) },
+        resolve_environment(ctx, &repo, wid, req.environment_id.as_ref()),
+    )?;
     ensure_in_workspace(&request.workspace_id, wid)?;
     let extras = request.extras.clone().unwrap_or(Value::Null);
     let transport = extras
@@ -42,8 +78,6 @@ pub async fn run_saved(
         .timeout_ms
         .or(exec.timeout_ms)
         .map(|timeout| timeout.clamp(1, 60_000));
-    let (mut vars, environment, env_blob) =
-        resolve_environment(ctx, &repo, wid, req.environment_id.as_ref()).await?;
     let env_vars = vars.clone();
     if let Some(overrides) = &req.vars {
         let overrides = overrides
@@ -131,7 +165,7 @@ pub async fn run_saved(
     // needs a PERSON's confirmation here too — the agent-authored new-host
     // speed bump above is self-confirmable and does not cover secrets.
     let agent = is_agent_caller(headers, auth);
-    let unbound = find_unbound_secret_as(
+    let checked = inspect_secret_bindings(
         agent,
         &repo,
         Some(ctx.secrets()),
@@ -144,28 +178,28 @@ pub async fn run_saved(
         None,
     )
     .await?;
-    if let Some(unbound) = &unbound {
+    if let Some(unbound) = &checked.unbound {
         if agent || !req.confirm_new_host {
             return Err(unbound_secret_conflict(unbound, agent));
         }
     }
     if !agent {
-        let confirmed = unbound.as_ref().map(|_| exec.url.as_str());
-        record_person_bindings(
-            &repo,
+        let confirmed = checked.unbound.as_ref().map(|_| exec.url.as_str());
+        record_person_bindings_with(
             ctx.secrets(),
-            wid,
             &exec,
             &vars,
             &env_vars,
             confirmed,
+            &checked.marker_owners,
         )
         .await;
     }
 
-    exec = resolve_exec_auth(&repo, ctx.secrets(), wid, &exec)
-        .await
-        .map_err(EngineError::Invalid)?;
+    exec =
+        resolve_exec_auth_with_prefetched(&repo, ctx.secrets(), wid, &exec, &checked.marker_owners)
+            .await
+            .map_err(EngineError::Invalid)?;
     let (secret_names, secret_values) = collect_secrets(
         &env_blob,
         environment
@@ -189,40 +223,41 @@ pub async fn run_saved(
         "ssh_connection_id": exec.ssh_connection_id,
     });
     let (source, session_id) = caller_source(headers);
-    let proxy =
-        match resolve_socks_proxy_leased(ctx, wid, exec.ssh_connection_id.as_ref(), &user.id).await
-        {
-            Ok(proxy) => proxy,
-            Err(error) => {
-                let error = api_secrets::scrub_str(&error, &secret_values);
-                record_history(
-                    ctx,
-                    &repo,
-                    NewApiHistory {
-                        workspace_id: wid.clone(),
-                        method: method.clone(),
-                        url: resolved_url,
-                        status: None,
-                        duration_ms: None,
-                        request: request_snapshot,
-                        response: json!({"error": error}),
-                    },
-                    &source,
-                    session_id,
-                    Some(request.id.clone()),
-                )
-                .await;
-                return Err(EngineError::Upstream(error));
-            }
-        };
-    let allow_local = workspace_allows_local(ctx, wid).await;
+    let (proxy_res, allow_local) = tokio::join!(
+        resolve_socks_proxy_leased(ctx, wid, exec.ssh_connection_id.as_ref(), &user.id),
+        workspace_allows_local(ctx, wid),
+    );
+    let proxy = match proxy_res {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            let error = api_secrets::scrub_str(&error, &secret_values);
+            record_history(
+                ctx,
+                &repo,
+                NewApiHistory {
+                    workspace_id: wid.clone(),
+                    method: method.clone(),
+                    url: resolved_url,
+                    status: None,
+                    duration_ms: None,
+                    request: request_snapshot,
+                    response: json!({"error": error}),
+                },
+                &source,
+                session_id,
+                Some(request.id.clone()),
+            )
+            .await;
+            return Err(EngineError::Upstream(error));
+        }
+    };
     let mut response = match build_and_send_with(
         &jar_scope(wid, &user.id),
         &exec,
         &vars,
         proxy.as_ref().map(LeasedSocksProxy::url),
         allow_local,
-        uses_env_secret(&exec, &vars, &env_blob, &secret_keys),
+        checked.uses_env_secret,
     )
     .await
     {
@@ -320,8 +355,7 @@ pub async fn run_saved(
         }
         claims
     };
-    let mut history_response = response.clone();
-    history_response.body_base64.clear();
+    let stored_resp = history_response_value(&mut response, &[], false);
     let history_id = record_history(
         ctx,
         &repo,
@@ -332,7 +366,7 @@ pub async fn run_saved(
             status: Some(response.status as i64),
             duration_ms: Some(response.duration_ms),
             request: request_snapshot,
-            response: serde_json::to_value(&history_response).unwrap_or(Value::Null),
+            response: stored_resp,
         },
         &source,
         session_id,
@@ -357,6 +391,9 @@ pub async fn run_saved(
         warnings,
         script_tests: Value::Array(tests),
     };
+    if !secret_values.iter().any(|s| s.len() >= 4) {
+        return Ok(result);
+    }
     let mut serialized =
         serde_json::to_value(result).map_err(|e| EngineError::Internal(e.to_string()))?;
     api_secrets::scrub_json(&mut serialized, &secret_values);
@@ -414,7 +451,7 @@ pub async fn execute_service(
         .as_ref()
         .map(|env| env.secret_keys.as_slice())
         .unwrap_or(&[]);
-    let unbound = find_unbound_secret_as(
+    let checked = inspect_secret_bindings(
         agent,
         &repo,
         Some(ctx.secrets()),
@@ -427,18 +464,26 @@ pub async fn execute_service(
         None,
     )
     .await?;
-    if let Some(unbound) = &unbound {
+    if let Some(unbound) = &checked.unbound {
         if agent || !req.confirm_new_host {
             return Err(unbound_secret_conflict(unbound, agent));
         }
     }
     if !agent {
-        let confirmed = unbound.as_ref().map(|_| req.url.as_str());
-        record_person_bindings(&repo, ctx.secrets(), wid, &req, &vars, &env_vars, confirmed).await;
+        let confirmed = checked.unbound.as_ref().map(|_| req.url.as_str());
+        record_person_bindings_with(
+            ctx.secrets(),
+            &req,
+            &vars,
+            &env_vars,
+            confirmed,
+            &checked.marker_owners,
+        )
+        .await;
     }
     // An environment secret may sit in any header or body: a redirect to
     // another host is not followed (see `prepare_request_with`).
-    let credentialed = uses_env_secret(&req, &vars, &env_blob, secret_keys);
+    let credentialed = checked.uses_env_secret;
 
     // Snapshot of the request as executed. Secret auth members are REDACTED —
     // history must never become the plaintext copy that defeats the Keychain.
@@ -463,7 +508,15 @@ pub async fn execute_service(
 
     // Resolve `$secret` auth markers in-memory, immediately before send. The
     // referenced request must live in this workspace.
-    let exec_req = match resolve_exec_auth(&repo, ctx.secrets(), wid, &req).await {
+    let exec_req = match resolve_exec_auth_with_prefetched(
+        &repo,
+        ctx.secrets(),
+        wid,
+        &req,
+        &checked.marker_owners,
+    )
+    .await
+    {
         Ok(r) => Some(r),
         Err(msg) => {
             let secret_values: Vec<String> = env_blob.values().cloned().collect();
@@ -492,23 +545,36 @@ pub async fn execute_service(
         exec_req.follow_redirects = Some(false); // a hop could leave this Mac
     }
 
-    // Resolve the optional SSH tunnel first; a resolution failure flows through
-    // the same error/history path as a network failure below. The leased
-    // `Arc<SshTunnel>` stays alive for the entire duration of `build_and_send_with`.
-    let send = match resolve_socks_proxy_leased(ctx, wid, req.ssh_connection_id.as_ref(), &user.id)
-        .await
-    {
+    // Resolve the optional SSH tunnel and workspace allow-local concurrently;
+    // a tunnel resolution failure flows through the same error/history path as
+    // a network failure below. The leased `Arc<SshTunnel>` stays alive for the
+    // entire duration of `build_and_send_with`.
+    let debug_allows_local = debug.is_some() && !is_agent_credential(auth);
+    let (proxy_res, ws_allow_local) = tokio::join!(
+        resolve_socks_proxy_leased(ctx, wid, req.ssh_connection_id.as_ref(), &user.id),
+        async {
+            if debug_allows_local {
+                true
+            } else {
+                workspace_allows_local(ctx, wid).await
+            }
+        }
+    );
+    let capture = if agent {
+        BodyCapture::PreviewOnly
+    } else {
+        BodyCapture::Full
+    };
+    let send = match proxy_res {
         Ok(proxy) => {
-            // A person confirmed this debug request: loopback for this call only.
-            let allow_local = (debug.is_some() && !is_agent_credential(auth))
-                || workspace_allows_local(ctx, wid).await;
-            build_and_send_with(
+            build_and_send_captured(
                 &jar_scope(wid, &user.id),
                 &exec_req,
                 &vars,
                 proxy.as_ref().map(LeasedSocksProxy::url),
-                allow_local,
+                ws_allow_local,
                 credentialed,
+                capture,
             )
             .await
         }
@@ -524,14 +590,9 @@ pub async fn execute_service(
                     .unwrap_or(&[]),
                 &exec_req.auth,
             );
-            // The history copy never keeps raw bytes: lift them out first so
-            // the copy doesn't carry them only to clear them. One copy only —
-            // straight to the stored JSON, scrubbed in place (perf N7: it was
-            // a typed clone of the ≤512 KB body, then a second copy to JSON).
-            let body_base64 = std::mem::take(&mut resp.body_base64);
-            let mut stored_resp = serde_json::to_value(&resp).unwrap_or(Value::Null);
-            resp.body_base64 = body_base64;
-            api_secrets::scrub_response_json(&mut stored_resp, &secret_values);
+            // Truncate to HISTORY_BODY_MAX (64 KB) BEFORE to_value + scrubbing
+            // so we neither serialize nor scrub up to 512 KB for history.
+            let stored_resp = history_response_value(&mut resp, &secret_values, true);
             // Record success in history (best-effort; do not fail the request).
             record_history(
                 ctx,

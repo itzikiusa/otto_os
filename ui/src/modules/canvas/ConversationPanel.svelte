@@ -6,18 +6,20 @@
   // shows live output regardless of whether the session is in the workspace store.
   import { rel } from '../../lib/stores/now.svelte';
   import { onMount } from 'svelte';
-  import { announce } from '../../lib/announce.svelte';
+  import { announce, announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
+  import { loadErrorText } from '../../lib/loadError';
   import LiveWorkingDot from '../../lib/components/LiveWorkingDot.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
+  import Modal from '../../lib/components/Modal.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import { canvas } from '../../lib/stores/canvas.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import { auth } from '../../lib/stores/auth.svelte';
   import { agentProviders } from '../../lib/providers';
-  import { confirmer, type ChoiceOption } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { interruptSession } from '../../lib/api/interrupt';
+  import type { CanvasSceneVersion } from '../../lib/canvas/types';
 
   // The body of the Canvas Detail pane (CanvasPage: DetailPane "Assistant",
   // which owns the title and Close): the agent row, the shell, the composer.
@@ -30,17 +32,46 @@
   let busy = $state(false);
 
   // Which agent drives this canvas's Ask-AI (single choice; 'shell' isn't an
-  // agent so it's excluded). Changing it persists on the scene.
-  const providers = $derived(
-    agentProviders(),
-  );
+  // agent so it's excluded). Changing it persists on the scene; rejected
+  // switches revert the select and show an inline Retry so Ask never fires on
+  // an unintended provider.
+  const providers = $derived(agentProviders());
+  let providerSelect = $state<HTMLSelectElement | null>(null);
+  let savingProvider = $state(false);
+  let providerError = $state('');
+  let failedProvider = $state<string | null>(null);
+  let providerReqSeq = 0;
+
   async function setProvider(p: string): Promise<void> {
-    if (!canvas.currentId || p === canvas.provider) return;
-    try {
-      await canvas.updateMeta(canvas.currentId, { provider: p });
-    } catch {
-      /* surfaced elsewhere */
+    const id = canvas.currentId;
+    if (!id || p === canvas.provider) {
+      providerError = '';
+      failedProvider = null;
+      return;
     }
+    const seq = ++providerReqSeq;
+    savingProvider = true;
+    providerError = '';
+    failedProvider = p;
+    try {
+      await canvas.updateMeta(id, { provider: p });
+      if (seq === providerReqSeq) {
+        failedProvider = null;
+        providerError = '';
+      }
+    } catch (e) {
+      if (seq === providerReqSeq) {
+        providerError = loadErrorText(e);
+        if (providerSelect) providerSelect.value = canvas.provider;
+      }
+    } finally {
+      if (seq === providerReqSeq) savingProvider = false;
+    }
+  }
+  function dismissProviderError(): void {
+    providerError = '';
+    failedProvider = null;
+    if (providerSelect) providerSelect.value = canvas.provider;
   }
 
   // Make sure the workspace store knows about the canvas session (best-effort —
@@ -66,10 +97,14 @@
       busy = false;
     }
   }
+  function askSend(): void {
+    if (savingProvider || providerError) return;
+    void send();
+  }
   function onKey(e: KeyboardEvent): void {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      void send();
+      askSend();
     }
   }
 
@@ -103,44 +138,55 @@
     }
   }
 
-  // Version history (C5): snapshots taken before each Ask Otto commit, before a
-  // restore, and at most every 10 min across manual saves. Offer the newest few.
+  // Version history (C5): scrollable modal showing ALL stored versions so
+  // older snapshots (past #6) remain reachable.
   const ORIGIN_LABEL: Record<string, string> = {
     agent: 'Before Ask Otto',
     user: 'Manual edit',
     restore: 'Before restore',
   };
-  // The shared relative time (content.md §7), not a local ladder.
   const ago = (iso: string): string => rel(iso);
-  let restoring = $state(false);
-  async function restorePrevious(): Promise<void> {
+  let historyOpen = $state(false);
+  let historyLoading = $state(false);
+  let historyError = $state('');
+  let historyVersions = $state<CanvasSceneVersion[]>([]);
+  let restoringId = $state<string | null>(null);
+
+  async function loadHistory(): Promise<void> {
     const id = canvas.currentId;
-    if (!id || restoring) return;
-    restoring = true;
+    if (!id) return;
+    historyLoading = true;
+    historyError = '';
     try {
       const versions = await canvas.listVersions(id);
-      if (!versions.length) {
-        toasts.info('No previous versions yet', 'A version is kept before each Ask Otto turn and every 10 minutes of editing.');
-        return;
+      if (canvas.currentId === id) historyVersions = versions;
+    } catch (e) {
+      if (canvas.currentId === id) historyError = loadErrorText(e);
+    } finally {
+      historyLoading = false;
+    }
+  }
+
+  function openRestoreModal(): void {
+    if (!canvas.currentId || working) return;
+    historyOpen = true;
+    void loadHistory();
+  }
+
+  async function applyRestore(vid: string): Promise<void> {
+    const id = canvas.currentId;
+    if (!id || restoringId) return;
+    restoringId = vid;
+    try {
+      await canvas.restoreVersion(id, vid);
+      if (canvas.currentId === id) {
+        historyOpen = false;
+        toasts.success('Canvas restored');
       }
-      const picked = await confirmer.choose(
-        'Restore this canvas to an earlier version? The current board is kept as a version too, so you can undo the restore.',
-        {
-          title: 'Restore previous version',
-          options: versions.slice(0, 6).map((v, i): ChoiceOption => ({
-            label: `${ORIGIN_LABEL[v.origin] ?? v.origin} · ${ago(v.created_at)}`,
-            value: v.id,
-            kind: i === 0 ? 'primary' : 'normal',
-          })),
-        },
-      );
-      if (!picked.value || canvas.currentId !== id) return;
-      await canvas.restoreVersion(id, picked.value);
-      toasts.success('Canvas restored');
     } catch (e) {
       toastError('Couldn’t restore the canvas', e);
     } finally {
-      restoring = false;
+      restoringId = null;
     }
   }
 </script>
@@ -150,8 +196,10 @@
     {#if providers.length > 1}
       <select
         class="provider"
+        bind:this={providerSelect}
         value={canvas.provider}
-        onchange={(e) => setProvider(e.currentTarget.value)}
+        disabled={savingProvider || working}
+        onchange={(e) => void setProvider(e.currentTarget.value)}
         aria-label="Canvas agent"
         title="Which agent draws this canvas"
       >
@@ -168,14 +216,22 @@
     {/if}
     <button
       class="hist-btn history"
-      onclick={restorePrevious}
-      disabled={restoring || working || !canvas.currentId}
+      onclick={openRestoreModal}
+      disabled={!!restoringId || working || !canvas.currentId}
       aria-label="Restore previous version"
       title="Restore previous version…"
     >
       <Icon name="undo" size={14} />
     </button>
   </div>
+
+  {#if providerError}
+    <div class="provider-err" use:announceShown={{ text: `Couldn’t switch agent to ${failedProvider}: ${providerError}`, assertive: true }}>
+      <span>Couldn’t switch agent to {failedProvider}: {providerError}</span>
+      <button type="button" class="btn small" disabled={savingProvider} onclick={() => failedProvider && void setProvider(failedProvider)}>Retry</button><!-- ui-guards: allow — retries failed provider switch -->
+      <button type="button" class="btn small" onclick={dismissProviderError}>Keep {canvas.provider}</button>
+    </div>
+  {/if}
 
   <div class="shell">
     {#if canvas.sessionId}
@@ -196,15 +252,56 @@
       bind:value={draft}
       onkeydown={onKey}
       aria-label="Ask the canvas assistant"
-      placeholder="Ask for a diagram or a change…"
+      placeholder={providerError ? 'Resolve the agent switch above before asking…' : 'Ask for a diagram or a change…'}
       rows="2"
-      disabled={busy}
+      disabled={busy || savingProvider || !!providerError}
     ></textarea>
-    <button class="send" onclick={send} disabled={busy || !draft.trim()} aria-label="Send" title="Send" aria-keyshortcuts="Enter">
+    <button class="send" onclick={askSend} disabled={busy || savingProvider || !!providerError || !draft.trim()} aria-label="Send" title="Send" aria-keyshortcuts="Enter">
       <Icon name="arrowUp" size={16} />
     </button>
   </div>
 </div>
+
+{#if historyOpen}
+  <Modal
+    title="Restore previous version"
+    width={480}
+    dismissable={!restoringId}
+    onclose={() => (historyOpen = false)}
+  >
+    <p class="hist-note">
+      Pick an earlier snapshot to restore. The current board is kept as a version too, so you can undo the restore.
+    </p>
+    {#if historyError}
+      <LoadState what="versions" variant="compact" error={historyError} empty={!historyVersions.length} onretry={() => void loadHistory()} />
+    {:else if historyLoading && !historyVersions.length}
+      <LoadState what="versions" variant="compact" loading empty />
+    {:else if !historyVersions.length}
+      <p class="hist-empty">No previous versions yet. A version is kept before each Ask Otto turn and every 10 minutes of editing.</p>
+    {:else}
+      <ul class="hist-list" aria-label="Canvas versions">
+        {#each historyVersions as v, i (v.id)}
+          <li class="hist-row">
+            <div class="hist-meta">
+              <span class="hist-origin">{ORIGIN_LABEL[v.origin] ?? v.origin}</span>
+              <span class="hist-time">{ago(v.created_at)}</span>
+            </div>
+            <button
+              type="button"
+              class="btn small"
+              class:primary={i === 0}
+              disabled={!!restoringId}
+              aria-busy={restoringId === v.id}
+              onclick={() => void applyRestore(v.id)}
+            >
+              {restoringId === v.id ? 'Restoring…' : 'Restore'}
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </Modal>
+{/if}
 
 <style>
   .assistant {
@@ -336,5 +433,66 @@
   }
   @media (pointer: coarse), (max-width: 640px) {
     .hist-btn, .send { min-inline-size: var(--hit-min); min-block-size: var(--hit-min); }
+  }
+  .provider-err {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 12px;
+    border-block-end: 1px solid var(--danger);
+    background: var(--danger-soft);
+    color: var(--text);
+    font-size: var(--fs-xs);
+  }
+  .provider-err span {
+    flex: 1 1 160px;
+    min-width: 0;
+  }
+  .hist-note {
+    margin: 0 0 12px;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+    line-height: 1.45;
+  }
+  .hist-empty {
+    margin: 0;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .hist-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: min(360px, 55vh);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .hist-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface);
+  }
+  .hist-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 2px;
+  }
+  .hist-origin {
+    font-size: var(--fs-s);
+    font-weight: 600;
+    color: var(--text);
+  }
+  .hist-time {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
 </style>

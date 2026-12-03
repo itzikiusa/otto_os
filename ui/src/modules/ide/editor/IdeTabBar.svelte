@@ -63,6 +63,27 @@
     return map;
   });
 
+  // O(N) display label map: bucket by basename so unique tabs format in O(1)
+  // and only colliding basenames run disambiguation.
+  const tabDisplayLabels = $derived.by(() => {
+    const byName = new Map<string, IdeOpenTab[]>();
+    for (const tab of ide.tabs) {
+      let bucket = byName.get(tab.name);
+      if (!bucket) {
+        bucket = [];
+        byName.set(tab.name, bucket);
+      }
+      bucket.push(tab);
+    }
+    const labels = new Map<string, string>();
+    for (const bucket of byName.values()) {
+      for (const tab of bucket) {
+        labels.set(tab.path, formatIdeTabDisplayName(tab, bucket));
+      }
+    }
+    return labels;
+  });
+
   function updateScrollShadows(): void {
     const el = stripEl;
     if (!el) {
@@ -75,14 +96,19 @@
     canScrollRight = maxScroll - el.scrollLeft > 2;
   }
 
+  // Single ResizeObserver per strip element (not recreated on tab count changes).
   $effect(() => {
-    void ide.tabs.length;
     const el = stripEl;
     if (!el) return;
     updateScrollShadows();
     const ro = new ResizeObserver(updateScrollShadows);
     ro.observe(el);
     return () => ro.disconnect();
+  });
+
+  $effect(() => {
+    void ide.tabs.length;
+    updateScrollShadows();
   });
 
   function openNavHistoryMenu(e: MouseEvent, dir: 'back' | 'forward'): void {
@@ -172,6 +198,21 @@
     if (t?.preview) t.preview = false;
   }
 
+  // Codex UX #54: Arrow/Home/End navigation activates tabs while keeping focus
+  // inside the tab strip; Enter/Space (or pointer click) enters the editor.
+  let keepFocusInStrip = false;
+
+  function activateTab(tab: IdeOpenTab, focusEditor: boolean): void {
+    if (ide.activePath && ide.activePath !== tab.path) {
+      flushAutoLocalHistorySnapshot(ide.activePath);
+      pushIdeNavLocation(ide.activePath, ide.cursorInfo.line, ide.cursorInfo.col);
+    }
+    ide.activePath = tab.path;
+    if (focusEditor) {
+      queueMicrotask(() => ide.editorHandleForPath(tab.path)?.focus());
+    }
+  }
+
   function onTabKeydown(e: KeyboardEvent, tab: IdeOpenTab, pinned: boolean): void {
     if ((e.key === 'Delete' || e.key === 'Backspace') && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
@@ -181,7 +222,17 @@
       });
       return;
     }
-    onTabKey(e);
+    if ((e.key === 'Enter' || e.key === ' ') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      activateTab(tab, true);
+      return;
+    }
+    keepFocusInStrip = true;
+    try {
+      onTabKey(e);
+    } finally {
+      keepFocusInStrip = false;
+    }
   }
 
   function openTabMenu(e: MouseEvent, tab: IdeOpenTab): void {
@@ -239,7 +290,7 @@
       {@const isDirty = tab.dirty ?? (tab.content !== tab.savedContent)}
       {@const isActive = tab.path === ide.activePath}
       {@const isPinned = isIdeTabPinned(tab)}
-      {@const displayLabel = formatIdeTabDisplayName(tab, ide.tabs)}
+      {@const displayLabel = tabDisplayLabels.get(tab.path) ?? tab.name}
       {@const diag = diagByPath.get(tab.path)}
       {@const hasErr = Boolean(diag && diag.errors > 0)}
       {@const hasWarn = Boolean(diag && !hasErr && diag.warnings > 0)}
@@ -275,14 +326,7 @@
           aria-selected={isActive}
           tabindex={isActive ? 0 : -1}
           onkeydown={(e) => onTabKeydown(e, tab, isPinned)}
-          onclick={() => {
-            if (ide.activePath && ide.activePath !== tab.path) {
-              flushAutoLocalHistorySnapshot(ide.activePath);
-              pushIdeNavLocation(ide.activePath, ide.cursorInfo.line, ide.cursorInfo.col);
-            }
-            ide.activePath = tab.path;
-            queueMicrotask(() => ide.editorHandleForPath(tab.path)?.focus());
-          }}
+          onclick={() => activateTab(tab, !keepFocusInStrip)}
           ondblclick={() => keepTab(tab.path)}
           title={`${ide.relativePath(tab.path)}${tab.preview ? ' (preview — double-click to keep open)' : ''}${tab.readOnly ? ' (read-only)' : ''}${isDirty ? ' (unsaved)' : ''}${diag ? ` · ${diag.errors ? `${diag.errors} err` : ''}${diag.errors && diag.warnings ? ', ' : ''}${diag.warnings ? `${diag.warnings} warn` : ''}` : ''}`}
         >

@@ -42,12 +42,50 @@ const MEM_FREE: &[&str] = &["redpanda_memory_available_memory"];
 /// Gauge metric names treated as "memory total/limit".
 const MEM_TOTAL: &[&str] = &["jvm_memory_bytes_max", "machine_memory_bytes"];
 
+/// Extra display gauges extracted alongside CPU/memory metrics.
+const EXTRA_GAUGES: &[&str] = &[
+    "redpanda_kafka_partitions",
+    "redpanda_storage_disk_free_bytes",
+    "redpanda_storage_disk_total_bytes",
+    "kafka_server_replicamanager_partitioncount",
+];
+
+fn is_curated_metric(name: &str) -> bool {
+    matches_any(name, CPU_COUNTERS)
+        || matches_any(name, MEM_USED)
+        || matches_any(name, MEM_FREE)
+        || matches_any(name, MEM_TOTAL)
+        || matches_any(name, EXTRA_GAUGES)
+}
+
+/// Extract the bare metric name slice before `{` or whitespace without allocating.
+fn metric_name_prefix(line: &str) -> &str {
+    let end = line
+        .find(|c: char| c == '{' || c.is_whitespace())
+        .unwrap_or(line.len());
+    line[..end].trim()
+}
+
 /// Parse a Prometheus text-exposition document into samples (comments skipped).
 pub fn parse_prometheus(text: &str) -> Vec<Sample> {
+    parse_prometheus_with_filter(text, |_| true)
+}
+
+/// Parse only the curated metrics we aggregate — pre-filters by raw metric
+/// name BEFORE allocating any `String` or parsing any `{labels}` (cuts >99%
+/// of allocations on full Redpanda/Kafka Prometheus scrapes).
+fn parse_prometheus_curated(text: &str) -> Vec<Sample> {
+    parse_prometheus_with_filter(text, is_curated_metric)
+}
+
+fn parse_prometheus_with_filter(text: &str, keep: impl Fn(&str) -> bool) -> Vec<Sample> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !keep(metric_name_prefix(line)) {
             continue;
         }
         let Some((head, rest)) = split_metric(line) else {
@@ -295,7 +333,7 @@ impl ClusterMetricState {
     }
 
     fn brokers_from_prometheus(&mut self, now_ms: i64, text: &str) -> Vec<BrokerResourceMetrics> {
-        let samples = parse_prometheus(text);
+        let samples = parse_prometheus_curated(text);
 
         // Aggregate per instance.
         let mut cpu_counter: HashMap<String, f64> = HashMap::new();

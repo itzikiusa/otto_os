@@ -225,63 +225,54 @@ export function classifySemanticTokens(
   return classifySemanticTokensWithModel(docText, lang, model, visibleRanges);
 }
 
+function scanImportFoldLines(
+  maxLines: number,
+  nextLine: (index: number) => { text: string; from: number; to: number } | null,
+  lang: SemanticLangKind,
+  errorLines?: ReadonlySet<number>,
+): { from: number; to: number; startLine: number; endLine: number } | null {
+  if (lang !== 'go' && lang !== 'java' && lang !== 'ts' && lang !== 'python' && lang !== 'rust') return null;
+  let startLine = -1, endLine = -1, foldFrom = -1, foldTo = -1, inGoParens = false;
+  for (let i = 0; i < maxLines; i++) {
+    const row = nextLine(i);
+    if (!row) break;
+    const trimmed = row.text.trim(), ln = i + 1;
+    if (lang === 'go') {
+      if (startLine < 0 && /^import\s*\(/.test(trimmed)) { startLine = ln; inGoParens = true; foldFrom = row.from + row.text.indexOf('(') + 1; continue; }
+      if (inGoParens) { if (trimmed.startsWith(')')) { endLine = ln; foldTo = row.from; break; } continue; }
+    } else if (lang === 'rust' ? /^use\s+/.test(trimmed) : /^(?:import|from)\s+/.test(trimmed)) {
+      if (startLine < 0) { startLine = ln; foldFrom = row.to; }
+      endLine = ln; foldTo = row.to;
+    } else if (startLine > 0 && trimmed !== '' && !trimmed.startsWith('//') && !trimmed.startsWith('#')) break;
+  }
+  if (startLine < 0 || endLine <= startLine || foldTo <= foldFrom) return null;
+  if (errorLines) for (let ln = startLine; ln <= endLine; ln++) if (errorLines.has(ln)) return null;
+  return { from: foldFrom, to: foldTo, startLine, endLine };
+}
+
+export function computeImportFoldRangeFromDoc(
+  doc: EditorState['doc'],
+  lang: SemanticLangKind,
+  errorLines?: ReadonlySet<number>,
+): { from: number; to: number; startLine: number; endLine: number } | null {
+  return scanImportFoldLines(Math.min(doc.lines, 250), (i) => doc.line(i + 1), lang, errorLines);
+}
+
 export function computeImportFoldRange(
   docText: string,
   lang: SemanticLangKind,
   errorLines?: ReadonlySet<number>,
 ): { from: number; to: number; startLine: number; endLine: number } | null {
-  const lines = docText.split('\n');
   let offset = 0;
-  let startLine = -1;
-  let endLine = -1;
-  let foldFrom = -1;
-  let foldTo = -1;
-  let inGoParens = false;
-
-  for (let i = 0; i < Math.min(lines.length, 250); i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    const ln = i + 1;
-    const lStart = offset;
-    const lEnd = offset + line.length;
-    offset = lEnd + 1;
-
-    if (lang === 'go') {
-      if (startLine < 0 && /^import\s*\(/.test(trimmed)) {
-        startLine = ln;
-        inGoParens = true;
-        foldFrom = lStart + line.indexOf('(') + 1;
-        continue;
-      }
-      if (inGoParens) {
-        if (trimmed.startsWith(')')) {
-          endLine = ln;
-          foldTo = lStart;
-          break;
-        }
-        continue;
-      }
-    } else if (lang === 'java' || lang === 'ts' || lang === 'python' || lang === 'rust') {
-      const isImp = lang === 'rust' ? /^use\s+/.test(trimmed) : /^(?:import|from)\s+/.test(trimmed);
-      if (isImp) {
-        if (startLine < 0) {
-          startLine = ln;
-          foldFrom = lEnd;
-        }
-        endLine = ln;
-        foldTo = lEnd;
-      } else if (startLine > 0 && trimmed !== '' && !trimmed.startsWith('//') && !trimmed.startsWith('#')) {
-        break;
-      }
-    }
-  }
-  if (startLine < 0 || endLine <= startLine || foldTo <= foldFrom) return null;
-  if (errorLines) {
-    for (let ln = startLine; ln <= endLine; ln++) {
-      if (errorLines.has(ln)) return null;
-    }
-  }
-  return { from: foldFrom, to: foldTo, startLine, endLine };
+  const len = docText.length;
+  return scanImportFoldLines(250, () => {
+    if (offset > len) return null;
+    const nl = docText.indexOf('\n', offset);
+    const to = nl === -1 ? len : nl;
+    const from = offset;
+    offset = nl === -1 ? len + 1 : to + 1;
+    return { text: docText.slice(from, to), from, to };
+  }, lang, errorLines);
 }
 
 export interface InlayParamHintItem {
@@ -486,8 +477,7 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
   const importFoldExt = foldService.of((state, lineStart) => {
     const ln = state.doc.lineAt(lineStart).number;
     if (ln > 40) return null;
-    const { docText } = getCachedSemanticDoc(state.doc, lang, undefined, undefined, false, false);
-    const r = computeImportFoldRange(docText, lang);
+    const r = computeImportFoldRangeFromDoc(state.doc, lang);
     return r && r.startLine === ln ? { from: r.from, to: r.to } : null;
   });
 
@@ -566,13 +556,15 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         if (this.didAutoFold || !prefs.autoFoldImports || autoFoldedFilesByView.get(view)?.has(autoFoldKey)) return;
         this.didAutoFold = true;
         markAutoFoldHandled(view, autoFoldKey);
-        const { docText } = getCachedSemanticDoc(view.state.doc, lang, undefined, prefs, false, false);
-        const errLines = new Set<number>(
-          lang === 'java'
-            ? analyzeJavaDiagnostics(docText, prefs).diagnostics.filter((d) => d.severity === 'error').map((d) => d.line)
-            : [],
-        );
-        const r = computeImportFoldRange(docText, lang, errLines);
+        const errLines = lang === 'java'
+          ? new Set<number>(
+              analyzeJavaDiagnostics(
+                getCachedSemanticDoc(view.state.doc, lang, undefined, prefs, false, false).docText,
+                prefs,
+              ).diagnostics.filter((d) => d.severity === 'error').map((d) => d.line),
+            )
+          : undefined;
+        const r = computeImportFoldRangeFromDoc(view.state.doc, lang, errLines);
         if (r && shouldAutoFoldImportRange(r, view.state.selection.main, view.state.doc.length)) {
           view.dispatch({ effects: foldEffect.of({ from: r.from, to: r.to }) });
         }

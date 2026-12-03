@@ -159,12 +159,18 @@ export function githubRef(url: string): { owner: string; repo: string; kind: 'pr
   return m ? { owner: m[1], repo: m[2], kind: m[3].toLowerCase() === 'pull' ? 'pr' : 'issue', n: Number(m[4]) } : null;
 }
 
+const ISSUE_REF_START_RE = /(?<![\w&#/])#\d{1,6}\b/;
+const ISSUE_REF_TOK_RE = /^#(\d{1,6})\b(?![\w-])/;
+const HTML_TAG_RE = /^<\/?([a-z][a-z0-9-]*)/i;
+
 export const chatMarkedExtension: MarkedExtension = {
   extensions: [
     {
       name: 'chatFileRef',
       level: 'inline',
       start(src: string) {
+        // O(1) prefilter: PROSE_PATH requires both a directory slash and a file-extension dot.
+        if (!src.includes('/') || !src.includes('.')) return undefined;
         PROSE_PATH_G.lastIndex = 0;
         for (let m = PROSE_PATH_G.exec(src); m; m = PROSE_PATH_G.exec(src)) {
           const ref = splitLocation(m[0]);
@@ -191,11 +197,12 @@ export const chatMarkedExtension: MarkedExtension = {
       name: 'chatIssueRef',
       level: 'inline',
       start(src: string) {
-        const m = /(?<![\w&#/])#\d{1,6}\b/.exec(src);
+        if (!src.includes('#')) return undefined;
+        const m = ISSUE_REF_START_RE.exec(src);
         return m ? m.index : undefined;
       },
       tokenizer(src: string) {
-        const m = /^#(\d{1,6})\b(?![\w-])/.exec(src);
+        const m = ISSUE_REF_TOK_RE.exec(src);
         if (!m) return undefined;
         return { type: 'chatIssueRef', raw: m[0], n: m[1] };
       },
@@ -211,7 +218,7 @@ export const chatMarkedExtension: MarkedExtension = {
     // and comments stay HTML; anything else is shown as written.
     html({ text }: Tokens.HTML | Tokens.Tag) {
       const t = text.trim();
-      const tag = /^<\/?([a-z][a-z0-9-]*)/i.exec(t)?.[1]?.toLowerCase();
+      const tag = HTML_TAG_RE.exec(t)?.[1]?.toLowerCase();
       return t.startsWith('<!--') || (tag && ALLOWED_TAGS.has(tag)) ? false : esc(text);
     },
     codespan({ text }: Tokens.Codespan) {

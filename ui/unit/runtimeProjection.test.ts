@@ -3,7 +3,14 @@
 // (events and snapshot), the approval lifecycle and interrupt.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyEvents, applyReplay, emptyProjection, type RuntimeProjection } from '../src/modules/threads/runtime/projection.ts';
+import {
+  applyEvents,
+  applyReplay,
+  emptyProjection,
+  getItemsDelta,
+  getItemsTaskRev,
+  type RuntimeProjection,
+} from '../src/modules/threads/runtime/projection.ts';
 import { approvalOutcome, groupSummary, isRunning, pendingApprovals, timelineRows, toolError, workLabel, type TimelineRow } from '../src/modules/threads/runtime/timeline.ts';
 import type { RuntimeEvent, RuntimeEventBody, RuntimeRequest, TurnItem } from '../src/lib/api/types';
 
@@ -299,4 +306,181 @@ test('a failed tool exposes its error text', () => {
   assert.equal(toolError(tool('f', 1, 0, 1, { status: 'failed', error: 'HTTP 403' } as Partial<TurnItem>)), 'HTTP 403');
   assert.equal(toolError(tool('f', 1, 0, 1)), null);
   assert.equal(toolError(user()), null);
+});
+
+test('timelineRows settled turn-prefix memoization reuses historical rows across streaming chunks', () => {
+  const items: TurnItem[] = [];
+  const turns = [];
+  for (let t = 0; t < 120; t++) {
+    const tid = `turn-${t}`;
+    const tIso = new Date(Date.parse(TS) + t * 60_000).toISOString();
+    turns.push({ id: tid, ordinal: t + 1, status: 'completed' as const, started_at: tIso, completed_at: tIso });
+    items.push({ ...base, turn_id: tid, id: `u-${t}`, ordinal: t * 3 + 1, status: 'completed', started_at: tIso, updated_at: tIso, type: 'user_message', text: `prompt ${t}` });
+    items.push({ ...base, turn_id: tid, id: `c-${t}`, ordinal: t * 3 + 2, status: 'completed', started_at: tIso, completed_at: tIso, updated_at: tIso, type: 'command_execution', input: `cmd ${t}` });
+    items.push({ ...base, turn_id: tid, id: `a-${t}`, ordinal: t * 3 + 3, status: 'completed', started_at: tIso, completed_at: tIso, updated_at: tIso, type: 'assistant_message', message_id: `m-${t}`, text: `answer ${t}`, streaming: false });
+  }
+  let p = emptyProjection();
+  let seq = 1;
+  p = fold(
+    [
+      ...turns.map((provider_turn) => ev(seq++, { type: 'provider_turn.updated', provider_turn })),
+      ...items.map((turn_item) => ev(seq++, { type: 'turn_item.updated', turn_item })),
+    ],
+    p,
+  );
+  // Active streaming turn appended at the end.
+  const activeIso = new Date(Date.parse(TS) + 125 * 60_000).toISOString();
+  p = fold(
+    [
+      ev(seq++, { type: 'provider_turn.updated', provider_turn: { id: 'turn-live', ordinal: 121, status: 'running', started_at: activeIso, completed_at: null } }),
+      ev(seq++, { type: 'turn_item.updated', turn_item: { ...base, turn_id: 'turn-live', id: 'u-live', ordinal: 1000, status: 'completed', started_at: activeIso, updated_at: activeIso, type: 'user_message', text: 'live prompt' } }),
+      ev(seq++, { type: 'turn_item.updated', turn_item: { ...base, turn_id: 'turn-live', id: 'a-live', ordinal: 1001, status: 'running', started_at: activeIso, updated_at: activeIso, type: 'assistant_message', message_id: 'm-live', text: 'chunk 1', streaming: true } }),
+    ],
+    p,
+  );
+  const rows1 = timelineRows(p.items, p.turns);
+  // Stream 20 delta updates to the active last assistant message.
+  let rowsPrev = rows1;
+  for (let k = 2; k <= 21; k++) {
+    p = fold(
+      [
+        ev(seq++, {
+          type: 'turn_item.updated',
+          turn_item: { ...base, turn_id: 'turn-live', id: 'a-live', ordinal: 1001, status: 'running', started_at: activeIso, updated_at: activeIso, type: 'assistant_message', message_id: 'm-live', text: `chunk ${k}`, streaming: true },
+        }),
+      ],
+      p,
+    );
+    const rowsNext = timelineRows(p.items, p.turns);
+    assert.equal(rowsNext.length, rowsPrev.length);
+    // Every settled row before the active assistant message keeps strict object identity.
+    for (let i = 0; i < rowsNext.length - 1; i++) {
+      assert.equal(rowsNext[i], rowsPrev[i], `settled row ${i} should retain strict reference`);
+    }
+    const last = rowsNext[rowsNext.length - 1];
+    assert.equal(last.kind === 'message' && last.item.type === 'assistant_message' && last.item.text, `chunk ${k}`);
+    rowsPrev = rowsNext;
+  }
+});
+
+test('T01/T04: streaming items deltas hold no predecessor references and keep taskRev stable across prose updates', async () => {
+  let p = emptyProjection();
+  p = fold(
+    [
+      ev(1, { type: 'turn_item.updated', turn_item: user(1) }),
+      ev(2, { type: 'turn_item.updated', turn_item: assistant('a', true, 2) }),
+    ],
+    p,
+  );
+  const initialTaskRev = getItemsTaskRev(p.items);
+  const refs: WeakRef<readonly TurnItem[]>[] = [];
+  for (let seq = 3; seq <= 202; seq++) {
+    refs.push(new WeakRef(p.items));
+    p = fold(
+      [ev(seq, { type: 'turn_item.updated', turn_item: assistant('x'.repeat((seq - 1) * 64), true, 2) })],
+      p,
+    );
+  }
+  const delta = getItemsDelta(p.items);
+  assert.ok(delta);
+  assert.equal(delta.proseOnly, true);
+  assert.equal(typeof delta.prevRev, 'number');
+  assert.equal(typeof delta.rev, 'number');
+  assert.equal('prev' in delta, false);
+  assert.equal(getItemsTaskRev(p.items), initialTaskRev);
+  const maybeGc = (globalThis as { gc?: () => void }).gc;
+  if (typeof maybeGc === 'function') {
+    await new Promise((r) => setTimeout(r, 0));
+    maybeGc();
+    await new Promise((r) => setTimeout(r, 0));
+    maybeGc();
+    const alive = refs.filter((r) => r.deref() !== undefined).length;
+    assert.equal(alive, 0, `expected 0 retained superseded items arrays, found ${alive}`);
+  }
+});
+
+test('T03: multi-day timelineRows reuses settled prefix and returns identical array for invisible tail updates', () => {
+  const day1 = '2026-11-04T10:00:00Z';
+  const day2 = '2026-11-05T10:00:00Z';
+  let p = emptyProjection();
+  p = fold(
+    [
+      ev(1, { type: 'turn_item.updated', turn_item: { ...base, id: 'u1', ordinal: 1, status: 'completed', started_at: day1, updated_at: day1, type: 'user_message', text: 'day 1' } }),
+      ev(2, { type: 'turn_item.updated', turn_item: { ...base, id: 'a1', ordinal: 2, status: 'completed', started_at: day1, updated_at: day1, type: 'assistant_message', message_id: 'm1', text: 'reply 1', streaming: false } }),
+      ev(3, { type: 'turn_item.updated', turn_item: { ...base, id: 'u2', ordinal: 3, status: 'completed', started_at: day2, updated_at: day2, type: 'user_message', text: 'day 2' } }),
+      ev(4, { type: 'turn_item.updated', turn_item: { ...base, id: 'a2', ordinal: 4, status: 'running', started_at: day2, updated_at: day2, type: 'assistant_message', message_id: 'm2', text: 'stream 1', streaming: true } }),
+    ],
+    p,
+  );
+  const r1 = timelineRows(p.items, p.turns);
+  assert.equal(r1.filter((r) => r.kind === 'day').length, 2);
+  p = fold(
+    [ev(5, { type: 'turn_item.updated', turn_item: { ...base, id: 'a2', ordinal: 4, status: 'running', started_at: day2, updated_at: day2, type: 'assistant_message', message_id: 'm2', text: 'stream 2', streaming: true } })],
+    p,
+  );
+  const r2 = timelineRows(p.items, p.turns);
+  assert.equal(r2.length, r1.length);
+  for (let i = 0; i < r1.length - 1; i++) assert.equal(r2[i], r1[i]);
+  // Updating an invisible subagent child item returns the exact same finalRows array.
+  p = fold(
+    [ev(6, { type: 'turn_item.updated', turn_item: { ...base, id: 'sub1', parent_item_id: 'card1', ordinal: 5, status: 'running', started_at: day2, updated_at: day2, type: 'command_execution', input: 'ls' } })],
+    p,
+  );
+  const r3 = timelineRows(p.items, p.turns);
+  assert.equal(r3, r2);
+});
+
+test('incremental timelineRows retains approval attached across an assistant checkpoint', () => {
+  const approvalItem: TurnItem = {
+    ...base,
+    id: 'ap-cross',
+    ordinal: 1,
+    status: 'completed',
+    type: 'approval_request',
+    request_id: 'req-cross',
+    request_kind: 'command',
+    prompt: 'Run rm?',
+    reason: undefined,
+    tool_item_id: 'cmd-cross',
+    options: [],
+  };
+  const midMsg: TurnItem = {
+    ...base,
+    id: 'msg-mid',
+    ordinal: 2,
+    status: 'completed',
+    type: 'assistant_message',
+    message_id: 'm-mid',
+    text: 'Running command…',
+    streaming: false,
+  };
+  const runningCmd: TurnItem = {
+    ...base,
+    id: 'cmd-cross',
+    ordinal: 3,
+    status: 'running',
+    type: 'command_execution',
+    input: 'ls',
+  };
+  const doneCmd: TurnItem = { ...runningCmd, status: 'completed', completed_at: TS };
+
+  let p = fold([
+    ev(1, { type: 'turn_item.updated', turn_item: approvalItem }),
+    ev(2, { type: 'turn_item.updated', turn_item: midMsg }),
+    ev(3, { type: 'turn_item.updated', turn_item: runningCmd }),
+  ]);
+  const r1 = timelineRows(p.items, p.turns);
+  const w1 = r1.find((r) => r.kind === 'work');
+  assert.ok(w1 && w1.kind === 'work');
+  assert.equal(w1.parts[0].kind === 'item' && w1.parts[0].entry.approval?.id, 'ap-cross');
+
+  // Update the tool after the assistant checkpoint: incremental rebuild MUST retain the approval.
+  p = fold([ev(4, { type: 'turn_item.updated', turn_item: doneCmd })], p);
+  const r2 = timelineRows(p.items, p.turns);
+  const fresh = timelineRows([...p.items], p.turns);
+  const w2 = r2.find((r) => r.kind === 'work');
+  assert.ok(w2 && w2.kind === 'work');
+  assert.equal(w2.parts[0].kind === 'item' && w2.parts[0].entry.approval?.id, 'ap-cross');
+  assert.equal(w2.parts[0].kind === 'item' && w2.parts[0].entry.item.status, 'completed');
+  assert.deepEqual(r2, fresh, 'incremental build must match full rebuild');
 });

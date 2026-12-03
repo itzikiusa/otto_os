@@ -37,10 +37,11 @@
 
   let svgEl = $state<SVGSVGElement | null>(null);
   let dragging = false;
+  let dragRect: DOMRect | null = null;
 
   function centerAt(clientX: number, clientY: number): void {
-    if (!svgEl) return;
-    const r = svgEl.getBoundingClientRect();
+    const r = dragRect ?? svgEl?.getBoundingClientRect();
+    if (!r) return;
     const wx = (clientX - r.left - offX) / scale;
     const wy = (clientY - r.top - offY) / scale;
     onpan(viewW / 2 - wx * zoom, viewH / 2 - wy * zoom);
@@ -50,6 +51,7 @@
     if (e.button !== 0) return;
     e.stopPropagation();
     dragging = true;
+    dragRect = svgEl?.getBoundingClientRect() ?? null;
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
     centerAt(e.clientX, e.clientY);
   }
@@ -62,6 +64,7 @@
     if (!dragging) return;
     e.stopPropagation();
     dragging = false;
+    dragRect = null;
   }
 </script>
 

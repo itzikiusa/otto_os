@@ -10,7 +10,7 @@
 //! bare ids for that part and says which scope to add.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -59,41 +59,50 @@ pub struct SlackDirectory {
     pub truncated: bool,
 }
 
-type Cache = Mutex<HashMap<String, (Instant, SlackDirectory)>>;
+type Cache = Mutex<HashMap<String, (Instant, Arc<SlackDirectory>)>>;
 
 fn cache() -> &'static Cache {
     static C: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
     C.get_or_init(Default::default)
 }
 
-/// The directory for `bot_token`, from the 5-minute cache unless `refresh`.
-pub async fn lookup(bot_token: &str, refresh: bool) -> SlackDirectory {
+/// The shared directory for `bot_token`, from the 5-minute cache unless
+/// `refresh`. Cache keys are SHA-256 hashes of the token so raw secrets never
+/// sit in the cache map.
+pub async fn lookup_shared(bot_token: &str, refresh: bool) -> Arc<SlackDirectory> {
+    let key = otto_core::text::content_sha256(bot_token);
     if !refresh {
         let hit = cache()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(bot_token)
+            .get(&key)
             .filter(|(at, _)| at.elapsed() < TTL)
             .map(|(_, d)| d.clone());
         if let Some(d) = hit {
             return d;
         }
     }
-    let dir = fetch(bot_token).await;
+    let dir = Arc::new(fetch(bot_token).await);
     // Only a complete answer is worth caching — a transient error (rate
     // limit, network) should not stick for five minutes.
     if dir.users_error.is_none() && dir.channels_error.is_none() {
         let mut c = cache().lock().unwrap_or_else(|p| p.into_inner());
         c.retain(|_, (at, _)| at.elapsed() < TTL);
-        c.insert(bot_token.to_string(), (Instant::now(), dir.clone()));
+        c.insert(key, (Instant::now(), dir.clone()));
     }
     dir
 }
 
+/// The directory for `bot_token`, from the 5-minute cache unless `refresh`.
+pub async fn lookup(bot_token: &str, refresh: bool) -> SlackDirectory {
+    (*lookup_shared(bot_token, refresh).await).clone()
+}
+
 async fn fetch(bot_token: &str) -> SlackDirectory {
+    let http = build_http_client();
     let (users, channels) = tokio::join!(
-        walk(bot_token, "users.list", &[], parse_users),
-        channels(bot_token),
+        walk(&http, bot_token, "users.list", &[], parse_users),
+        channels(&http, bot_token),
     );
     let mut dir = SlackDirectory::default();
     match users {
@@ -115,15 +124,25 @@ async fn fetch(bot_token: &str) -> SlackDirectory {
 
 /// Public + private channels; a bot without `groups:read` gets
 /// `missing_scope` for the mixed query, so retry with public ones only.
-async fn channels(bot_token: &str) -> anyhow::Result<(Vec<DirChannel>, bool)> {
+async fn channels(
+    http: &reqwest::Client,
+    bot_token: &str,
+) -> anyhow::Result<(Vec<DirChannel>, bool)> {
     let all = [
         ("types", "public_channel,private_channel"),
         ("exclude_archived", "true"),
     ];
-    match walk(bot_token, "conversations.list", &all, parse_channels).await {
+    match walk(http, bot_token, "conversations.list", &all, parse_channels).await {
         Err(e) if e.to_string().contains("missing_scope") => {
             let public = [("types", "public_channel"), ("exclude_archived", "true")];
-            walk(bot_token, "conversations.list", &public, parse_channels).await
+            walk(
+                http,
+                bot_token,
+                "conversations.list",
+                &public,
+                parse_channels,
+            )
+            .await
         }
         other => other,
     }
@@ -131,12 +150,12 @@ async fn channels(bot_token: &str) -> anyhow::Result<(Vec<DirChannel>, bool)> {
 
 /// Walk a cursor-paginated list method; `(items, stopped_at_cap)`.
 async fn walk<T>(
+    http: &reqwest::Client,
     bot_token: &str,
     method: &str,
     params: &[(&str, &str)],
     parse: fn(&Value) -> Vec<T>,
 ) -> anyhow::Result<(Vec<T>, bool)> {
-    let http = build_http_client();
     let url = format!("https://slack.com/api/{method}");
     let mut out = Vec::new();
     let mut cursor = String::new();

@@ -356,26 +356,36 @@ export class RunSync {
   ): Promise<void> {
     this.cpHydrating = true;
     const updated = base.slice();
+    const idxByNode = new Map<string, number>();
+    for (let i = 0; i < updated.length; i++) idxByNode.set(updated[i].node_id, i);
     let changed = false;
-    try {
-      for (const target of toFetch) {
-        if (this.destroyed || seq !== this.cpLoadSeq || this.run?.id !== runId) return;
+    let cursor = 0;
+    const CONCURRENCY = 4;
+    const isStale = () => this.destroyed || seq !== this.cpLoadSeq || this.run?.id !== runId;
+    const worker = async (): Promise<void> => {
+      while (!isStale()) {
+        const i = cursor++;
+        if (i >= toFetch.length) return;
+        const target = toFetch[i];
         try {
           const detail = (await workflowCheckpointDetail(runId, target.node_id)).body;
-          if (this.destroyed || seq !== this.cpLoadSeq || this.run?.id !== runId) return;
+          if (isStale()) return;
           this.cpCache.set(detail.node_id, detail);
           this.cpPendingDetails.delete(detail.node_id);
-          const idx = updated.findIndex((c) => c.node_id === detail.node_id);
-          if (idx >= 0) {
+          const idx = idxByNode.get(detail.node_id);
+          if (idx !== undefined) {
             updated[idx] = detail;
             changed = true;
           }
         } catch {
           // Keep the summary row and mark this detail for retry on the next refresh (OBS-2).
-          this.cpPendingDetails.add(target.node_id);
+          if (!isStale()) this.cpPendingDetails.add(target.node_id);
         }
       }
-      if (changed && this.cpStamp?.runId === stamp.runId && this.cpStamp?.generation === stamp.generation) {
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, toFetch.length) }, worker));
+      if (!isStale() && changed && this.cpStamp?.runId === stamp.runId && this.cpStamp?.generation === stamp.generation) {
         this.checkpoints = updated;
       }
     } finally {

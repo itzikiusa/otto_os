@@ -1225,7 +1225,45 @@ async fn query_status(
 ) -> ApiResult<Response> {
     let conn = ctx.db().get_connection(&id).await?;
     check_conn_role(&ctx, &user, &conn, WorkspaceRole::Editor).await?;
-    Ok(Json(ctx.db().query_status(&id, &user.id, &req.query_id).await?).into_response())
+    let status = ctx
+        .db()
+        .query_status_shared(&id, &user.id, &req.query_id)
+        .await?;
+    Ok(query_status_response(status).await)
+}
+
+async fn query_status_response(status: crate::service::SharedQueryStatus) -> Response {
+    let cells = status
+        .result
+        .as_deref()
+        .map(|r| {
+            r.rows.len() * r.columns.len().max(1)
+                + r.more_results
+                    .iter()
+                    .map(|m| m.rows.len() * m.columns.len().max(1))
+                    .sum::<usize>()
+        })
+        .unwrap_or(0);
+    if cells < OFF_RUNTIME_SERIALIZE_CELLS {
+        return Json(status).into_response();
+    }
+    match tokio::task::spawn_blocking(move || serde_json::to_vec(&status)).await {
+        Ok(Ok(body)) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            axum::body::Bytes::from(body),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("encode query status: {e}"),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("encode query status task failed: {e}"),
+        )
+            .into_response(),
+    }
 }
 
 /// Request body for the server-side export endpoint.
@@ -1362,6 +1400,10 @@ struct ExportToPathReq {
     /// Optional cap; blank/absent = all rows. Stops the stream early when set.
     #[serde(default)]
     max_rows: Option<usize>,
+    /// When `Some(false)`, refuse to overwrite an already-existing destination
+    /// file and return a `file_exists:` error line so the UI can ask first (#63).
+    #[serde(default)]
+    overwrite: Option<bool>,
 }
 
 /// Expand a leading `~` / `~/` to the daemon user's home — the shared strict
@@ -1412,14 +1454,27 @@ async fn export_to_path(
     // Root-only BEFORE anything touches the host path (resolve creates dirs).
     ctx.db().require_local_path_access(&id, &user.id).await?;
     let dest = resolve_export_dest(&req.local_path, req.format)?;
+    let overwrite = req.overwrite != Some(false);
+    if !overwrite && tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+        let line = ndjson_line(&serde_json::json!({
+            "error": format!("file_exists: '{}' already exists", dest.display())
+        }));
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            axum::body::Body::from(line),
+        )
+            .into_response());
+    }
+    let stage = crate::export::export_staging_path(&dest);
 
     // Stream progress as NDJSON so a large export never idles out the browser
     // fetch, and the user gets a live byte counter instead of a frozen spinner.
-    // The export runs on a spawned task (the service is `Arc`-shared); a ticker
-    // polls the destination file's size for progress, and the final line carries
-    // the exact {rows, bytes, path}. Progress is observed via the on-disk file
-    // size (the driver's blocking-pool drain writes it), leaving the bounded
-    // hand-off untouched.
+    // The export stages into a sibling temp file and atomically promotes onto
+    // `dest` only on success (no-clobber when `overwrite=false`, rename when
+    // `overwrite=true`) so a failed query or racing export never clobbers (#63).
     let db = ctx.db().clone();
     let node = req
         .node
@@ -1433,6 +1488,7 @@ async fn export_to_path(
     let uid = user.id.clone();
     let conn_id = id.clone();
     let dest_task = dest.clone();
+    let stage_task = stage.clone();
 
     // The producer only ever sends Ok — Infallible documents that the stream
     // itself never errors (export failures arrive as a `{error}` data line).
@@ -1441,50 +1497,56 @@ async fn export_to_path(
 
     // Carry the request credential into the task: the export / import
     // re-checks `confirm_write` there (S6-304).
-    tokio::spawn(otto_core::auth::carry_request_credential(async move {
-        let export = db.export_to_path(
-            &conn_id,
-            &uid,
-            &statement,
-            node.as_deref(),
-            format,
-            max_rows,
-            &dest_task,
-        );
-        tokio::pin!(export);
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(300));
-        // If the export stalls the task >300ms, don't fire a burst of catch-up
-        // ticks when it yields — one delayed tick is enough.
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        ticker.tick().await; // consume the immediate first tick
-        loop {
-            tokio::select! {
-                res = &mut export => {
-                    let line = match res {
-                        Ok((counts, duration_ms)) => serde_json::json!({
-                            "done": true,
-                            "local_path": dest_task.to_string_lossy(),
-                            "rows": counts.rows,
-                            "bytes": counts.bytes,
-                            "duration_ms": duration_ms,
-                        }),
-                        Err(e) => serde_json::json!({ "error": e.to_string() }),
-                    };
-                    let _ = tx.send(Ok(ndjson_line(&line))).await;
-                    break;
-                }
-                _ = ticker.tick() => {
-                    let bytes = tokio::fs::metadata(&dest_task).await.map(|m| m.len()).unwrap_or(0);
-                    if tx.send(Ok(ndjson_line(&serde_json::json!({ "bytes": bytes })))).await.is_err() {
-                        // Client disconnected — stop reporting but still finish the
-                        // file (so a closed browser tab doesn't truncate the export).
-                        let _ = (&mut export).await;
+    tokio::spawn(otto_core::auth::carry_request_credential(
+        crate::export::scope_export_overwrite(overwrite, async move {
+            let export = db.export_to_path_staged(
+                &conn_id,
+                &uid,
+                &statement,
+                node.as_deref(),
+                format,
+                max_rows,
+                &dest_task,
+                &stage_task,
+            );
+            tokio::pin!(export);
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(300));
+            // If the export stalls the task >300ms, don't fire a burst of catch-up
+            // ticks when it yields — one delayed tick is enough.
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await; // consume the immediate first tick
+            loop {
+                tokio::select! {
+                    res = &mut export => {
+                        let line = match res {
+                            Ok((counts, duration_ms)) => serde_json::json!({
+                                "done": true,
+                                "local_path": dest_task.to_string_lossy(),
+                                "rows": counts.rows,
+                                "bytes": counts.bytes,
+                                "duration_ms": duration_ms,
+                            }),
+                            Err(Error::Conflict(msg)) if msg.starts_with("file_exists:") => {
+                                serde_json::json!({ "error": msg })
+                            }
+                            Err(e) => serde_json::json!({ "error": e.to_string() }),
+                        };
+                        let _ = tx.send(Ok(ndjson_line(&line))).await;
                         break;
+                    }
+                    _ = ticker.tick() => {
+                        let bytes = tokio::fs::metadata(&stage_task).await.map(|m| m.len()).unwrap_or(0);
+                        if tx.send(Ok(ndjson_line(&serde_json::json!({ "bytes": bytes })))).await.is_err() {
+                            // Client disconnected — stop reporting but still finish the
+                            // file (so a closed browser tab doesn't truncate the export).
+                            let _ = (&mut export).await;
+                            break;
+                        }
                     }
                 }
             }
-        }
-    }));
+        }),
+    ));
 
     let stream =
         futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
@@ -1514,12 +1576,24 @@ struct ImportReq {
     format: crate::import::ImportFormat,
     /// Destination table (must already exist).
     table: String,
+    /// Optional target database/schema scope (same semantics as `QueryRequest.node`).
+    #[serde(default)]
+    node: Option<String>,
     /// Rows per INSERT; clamped 1..=5000 server-side (default 500).
     #[serde(default)]
     batch_size: Option<usize>,
     /// Typed-confirmation acknowledgement for a guarded (Prod/read-only) connection.
     #[serde(default)]
     confirm_write: bool,
+}
+
+/// Cancels a [`tokio_util::sync::CancellationToken`] when dropped so aborting
+/// the HTTP import stream stops the detached daemon-host import task (#62).
+struct CancelOnDrop(tokio_util::sync::CancellationToken);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 /// Import a local file into a SQL table. Gated at `Editor` (global: root). Streams
@@ -1549,6 +1623,12 @@ async fn import_query(
     let db = ctx.db().clone();
     let uid = user.id.clone();
     let conn_id = id.clone();
+    let node = req
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     // An agent credential's `confirm_write` is not a person's (S6-304).
     let (table, format, confirm) = (
         req.table.clone(),
@@ -1556,17 +1636,28 @@ async fn import_query(
         crate::service::person_confirmed(req.confirm_write),
     );
 
-    // The producer only ever sends Ok — Infallible documents that the stream
-    // itself never errors (import failures arrive as an `{error}` data line). v1
-    // runs the import to completion and emits one final line (no progress ticker
-    // — there's no on-disk file to size as with export).
+    // Wire cooperative cancellation from the HTTP response body stream to the
+    // spawned import task so clicking Cancel stops server-side writes (#62).
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_task = cancel.clone();
+    let cancel_guard = CancelOnDrop(cancel);
     let (tx, rx) =
         tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::convert::Infallible>>(4);
     // Carry the request credential into the task: the export / import
     // re-checks `confirm_write` there (S6-304).
     tokio::spawn(otto_core::auth::carry_request_credential(async move {
         let line = match db
-            .import_from_path(&conn_id, &uid, &path, format, &table, batch_size, confirm)
+            .import_from_path(
+                &conn_id,
+                &uid,
+                &path,
+                format,
+                &table,
+                node.as_deref(),
+                batch_size,
+                confirm,
+                Some(cancel_task),
+            )
             .await
         {
             Ok(c) => serde_json::json!({ "done": true, "rows": c.rows, "batches": c.batches }),
@@ -1575,8 +1666,9 @@ async fn import_query(
         let _ = tx.send(Ok(ndjson_line(&line))).await;
     }));
 
-    let stream =
-        futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
+    let stream = futures_util::stream::unfold((rx, cancel_guard), |(mut rx, guard)| async move {
+        rx.recv().await.map(|i| (i, (rx, guard)))
+    });
     Ok((
         [
             (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
@@ -1593,6 +1685,9 @@ struct ImportUploadQuery {
     format: crate::import::ImportFormat,
     /// Destination table (must already exist).
     table: String,
+    /// Optional target database/schema scope (same semantics as `QueryRequest.node`).
+    #[serde(default)]
+    node: Option<String>,
     /// Rows per INSERT for the parsed path; clamped 1..=5000 (default 500).
     #[serde(default)]
     batch_size: Option<usize>,
@@ -1616,6 +1711,7 @@ async fn import_upload(
     if q.table.trim().is_empty() {
         return Err(ApiErr(Error::Invalid("table is required".into())));
     }
+    let node = q.node.as_deref().map(str::trim).filter(|s| !s.is_empty());
     use futures_util::TryStreamExt as _;
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let counts = ctx
@@ -1625,6 +1721,7 @@ async fn import_upload(
             &user.id,
             q.format,
             q.table.trim(),
+            node,
             q.batch_size.unwrap_or(500).clamp(1, 5000),
             // An agent credential's `confirm_write` is not a person's (S6-304).
             crate::service::person_confirmed(q.confirm_write),

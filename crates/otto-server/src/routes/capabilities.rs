@@ -18,18 +18,19 @@
 //! - **Settings redaction**: `otto_core::redact::redact_json` strips secrets before
 //!   they leave the trust boundary
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::header::CONTENT_TYPE;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use axum::Router;
 use otto_core::redact::redact_json;
-use otto_state::{
-    AuditRepo, BrokerClustersRepo, ConnectionsRepo, IntegrationsRepo, McpServersRepo, SettingsRepo,
-};
+use otto_state::{AuditRepo, SettingsRepo};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::auth::{require_root, CurrentUser};
@@ -121,52 +122,130 @@ pub struct SupportBundle {
 // ---------------------------------------------------------------------------
 
 struct CacheEntry {
-    value: Vec<ModuleCapability>,
+    body: Bytes,
     born: Instant,
 }
 
-static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+static CACHE: OnceLock<RwLock<Option<CacheEntry>>> = OnceLock::new();
+static REFRESH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn cache() -> &'static Mutex<Option<CacheEntry>> {
-    CACHE.get_or_init(|| Mutex::new(None))
+fn cached_response() -> Option<Response> {
+    let body = CACHE
+        .get_or_init(|| RwLock::new(None))
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|e| e.born.elapsed() < CACHE_TTL)?
+        .body
+        .clone();
+    Some(([(CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Helpers — shared cached PATH resolver (no `which` subprocess spawns)
 // ---------------------------------------------------------------------------
 
-/// Synchronous PATH check (no subprocess). Returns the resolved path or None.
-fn which_sync(name: &str) -> Option<String> {
-    let path_var = std::env::var("PATH").unwrap_or_default();
-    for dir in path_var.split(':') {
+struct PathCache {
+    path_var: String,
+    born: Instant,
+    entries: HashMap<String, Option<String>>,
+}
+
+fn path_cache() -> &'static std::sync::Mutex<Option<PathCache>> {
+    static PATH_CACHE: OnceLock<std::sync::Mutex<Option<PathCache>>> = OnceLock::new();
+    PATH_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn is_executable_file(p: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_executable_sync(name: &str, path_var: &str) -> Option<String> {
+    if name.contains('/') {
+        let p = std::path::Path::new(name);
+        return is_executable_file(p).then(|| p.to_string_lossy().into_owned());
+    }
+    for dir in path_var.split(':').filter(|d| !d.is_empty()) {
         let candidate = std::path::Path::new(dir).join(name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
         }
     }
     None
 }
 
-async fn which_async_path(name: &str) -> (bool, Option<String>) {
-    if let Some(p) = which_sync(name) {
-        return (true, Some(p));
+fn resolve_provider_batch(
+    specs: Vec<(String, String, String)>,
+) -> Vec<(String, String, bool, Option<String>)> {
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let mut guard = path_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let stale = guard
+        .as_ref()
+        .is_none_or(|c| c.path_var != path_var || c.born.elapsed() >= CACHE_TTL);
+    if stale {
+        *guard = Some(PathCache {
+            path_var: path_var.clone(),
+            born: Instant::now(),
+            entries: HashMap::new(),
+        });
     }
-    let ok = matches!(
-        tokio::time::timeout(Duration::from_secs(2), Command::new("which").arg(name).kill_on_drop(true).output()).await,
-        Ok(Ok(o)) if o.status.success()
-    );
-    (ok, None)
+    let cache = guard.as_mut().expect("path cache initialized");
+    specs
+        .into_iter()
+        .map(|(name, raw_cmd, binary)| {
+            let path = cache
+                .entries
+                .entry(binary.clone())
+                .or_insert_with(|| resolve_executable_sync(&binary, &path_var))
+                .clone();
+            if path.is_some() {
+                return (name, binary, true, path);
+            }
+            let found = otto_sessions::tool_probe::command_resolves_fast(&raw_cmd);
+            let fallback_path =
+                (found && std::path::Path::new(&binary).is_file()).then(|| binary.clone());
+            (name, binary, found, fallback_path)
+        })
+        .collect()
 }
 
-fn status_from_deps(deps: &[CapabilityDep]) -> CapabilityStatus {
-    if deps.iter().all(|d| d.ok) {
+fn module_cap(
+    feature: &str,
+    reasons: Vec<String>,
+    fixes: Vec<String>,
+    deps: Vec<CapabilityDep>,
+) -> ModuleCapability {
+    let status = if deps.is_empty() {
+        CapabilityStatus::MissingSetup
+    } else if deps.iter().all(|d| d.ok) {
         CapabilityStatus::Ready
     } else if deps.iter().any(|d| d.ok) {
         CapabilityStatus::Degraded
     } else {
         CapabilityStatus::MissingSetup
+    };
+    ModuleCapability {
+        feature: feature.into(),
+        status: status.as_str().into(),
+        reasons,
+        fixes,
+        deps,
     }
 }
 
@@ -178,31 +257,22 @@ async fn cap_sessions(ctx: &ServerCtx) -> ModuleCapability {
         reasons.push("No agent providers are registered.".into());
         fixes.push("Add a provider in Settings → Providers.".into());
     }
-    let probed = futures_util::future::join_all(names.into_iter().map(|name| {
-        let raw_cmd = ctx
-            .manager
-            .providers()
-            .program_for(&name)
-            .unwrap_or_else(|| name.clone());
-        let binary = otto_sessions::tool_probe::extract_custom_cmd_executable(&raw_cmd)
-            .unwrap_or_else(|| raw_cmd.clone());
-        async move {
-            let (mut found, mut path) = which_async_path(&binary).await;
-            if !found {
-                let cmd_owned = raw_cmd.clone();
-                found = tokio::task::spawn_blocking(move || {
-                    otto_sessions::tool_probe::command_resolves_fast(&cmd_owned)
-                })
-                .await
-                .unwrap_or(false);
-                if found && std::path::Path::new(&binary).is_file() {
-                    path = Some(binary.clone());
-                }
-            }
-            (name, binary, found, path)
-        }
-    }))
-    .await;
+    let specs: Vec<(String, String, String)> = names
+        .into_iter()
+        .map(|name| {
+            let raw_cmd = ctx
+                .manager
+                .providers()
+                .program_for(&name)
+                .unwrap_or_else(|| name.clone());
+            let binary = otto_sessions::tool_probe::extract_custom_cmd_executable(&raw_cmd)
+                .unwrap_or_else(|| raw_cmd.clone());
+            (name, raw_cmd, binary)
+        })
+        .collect();
+    let probed = tokio::task::spawn_blocking(move || resolve_provider_batch(specs))
+        .await
+        .unwrap_or_default();
     let mut deps = Vec::with_capacity(probed.len());
     for (name, binary, found, path) in probed {
         if !found {
@@ -218,20 +288,7 @@ async fn cap_sessions(ctx: &ServerCtx) -> ModuleCapability {
             detail: path,
         });
     }
-
-    let status = if deps.is_empty() {
-        CapabilityStatus::MissingSetup
-    } else {
-        status_from_deps(&deps)
-    };
-
-    ModuleCapability {
-        feature: "sessions".into(),
-        status: status.as_str().into(),
-        reasons,
-        fixes,
-        deps,
-    }
+    module_cap("sessions", reasons, fixes, deps)
 }
 
 /// **LSP language servers** — cached PATH check offloaded via `spawn_blocking`.
@@ -239,178 +296,108 @@ async fn cap_lsp() -> ModuleCapability {
     let resolved = tokio::task::spawn_blocking(crate::lsp::servers::detect_all)
         .await
         .unwrap_or_default();
-    let mut reasons = Vec::new();
-    let mut fixes = Vec::new();
-    let mut deps: Vec<CapabilityDep> = Vec::new();
-
+    let (mut reasons, mut fixes, mut deps) =
+        (Vec::new(), Vec::new(), Vec::with_capacity(resolved.len()));
     for r in &resolved {
         if !r.available {
             reasons.push(format!("LSP server for '{}' not found on PATH.", r.lang));
-            if let Some(cmd) = &r.install_command {
-                fixes.push(format!("Run: {cmd}"));
-            } else {
-                fixes.push(format!(
+            fixes.push(match &r.install_command {
+                Some(cmd) => format!("Run: {cmd}"),
+                None => format!(
                     "Install a language server for '{}' and add it to PATH.",
                     r.lang
-                ));
-            }
+                ),
+            });
         }
         deps.push(CapabilityDep {
             kind: "lsp".into(),
             name: r.lang.clone(),
             ok: r.available,
-            detail: if r.available {
-                Some(r.command.clone())
-            } else {
-                None
-            },
+            detail: r.available.then(|| r.command.clone()),
         });
     }
-
-    let status = if deps.is_empty() {
-        CapabilityStatus::MissingSetup
-    } else if reasons.is_empty() {
-        CapabilityStatus::Ready
-    } else if deps.iter().any(|d| d.ok) {
-        CapabilityStatus::Degraded
-    } else {
-        CapabilityStatus::MissingSetup
-    };
-
-    ModuleCapability {
-        feature: "lsp".into(),
-        status: status.as_str().into(),
-        reasons,
-        fixes,
-        deps,
-    }
+    module_cap("lsp", reasons, fixes, deps)
 }
 
-/// **MCP servers** — whether any are configured across all workspaces.
+/// **MCP servers** — projected in one query across all workspaces.
 async fn cap_mcp(ctx: &ServerCtx) -> ModuleCapability {
-    let workspaces = ctx.workspaces.list_all().await.unwrap_or_default();
-    let mcp_repo = McpServersRepo::new(ctx.pool.clone());
-    let mut deps: Vec<CapabilityDep> = Vec::new();
-    let mut reasons = Vec::new();
-    let mut fixes = Vec::new();
-
-    for ws in &workspaces {
-        let servers = mcp_repo.list_for_ws(&ws.id).await.unwrap_or_default();
-        for s in servers {
-            // An MCP server is "ok" if it's enabled. We don't spawn it to
-            // verify liveness here — that would be expensive.
-            deps.push(CapabilityDep {
-                kind: "mcp".into(),
-                name: s.name.clone(),
-                ok: s.enabled,
-                detail: Some(format!("workspace:{}", ws.name)),
-            });
-            if !s.enabled {
-                reasons.push(format!(
-                    "MCP server '{}' is configured but disabled.",
-                    s.name
-                ));
-                fixes.push(format!("Enable '{}' in Settings → MCP Servers.", s.name));
-            }
+    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT s.name, s.enabled, w.name \
+         FROM mcp_servers s JOIN workspaces w ON w.id = s.workspace_id \
+         ORDER BY w.id, s.name",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap_or_default();
+    let (mut deps, mut reasons, mut fixes) =
+        (Vec::with_capacity(rows.len()), Vec::new(), Vec::new());
+    for (name, enabled, ws_name) in rows {
+        let ok = enabled != 0;
+        if !ok {
+            reasons.push(format!("MCP server '{name}' is configured but disabled."));
+            fixes.push(format!("Enable '{name}' in Settings → MCP Servers."));
         }
+        deps.push(CapabilityDep {
+            kind: "mcp".into(),
+            name,
+            ok,
+            detail: Some(format!("workspace:{ws_name}")),
+        });
     }
-
-    let status = if deps.is_empty() {
-        // No MCP servers configured — that's fine, it's an optional feature.
-        CapabilityStatus::MissingSetup
-    } else {
-        status_from_deps(&deps)
-    };
-
-    ModuleCapability {
-        feature: "mcp".into(),
-        status: status.as_str().into(),
-        reasons,
-        fixes,
-        deps,
-    }
+    module_cap("mcp", reasons, fixes, deps)
 }
 
-/// **Channels** (Slack / Telegram) — configured & enabled integrations.
+/// **Channels** (Slack / Telegram) — projected in one query across all workspaces.
 async fn cap_channels(ctx: &ServerCtx) -> ModuleCapability {
-    let workspaces = ctx.workspaces.list_all().await.unwrap_or_default();
-    let integrations_repo = IntegrationsRepo::new(ctx.pool.clone());
-    let mut deps: Vec<CapabilityDep> = Vec::new();
-    let mut reasons = Vec::new();
-    let mut fixes = Vec::new();
-
-    for ws in &workspaces {
-        let integrations = integrations_repo.list(&ws.id).await.unwrap_or_default();
-        for integ in integrations {
-            // An integration is "ok" if it's enabled AND has its required token refs.
-            let ok = integ.enabled
-                && integ.has_bot_token
-                && (integ.channel.as_str() != "slack" || integ.has_app_token);
-            let channel_label = format!("{}/{}", integ.channel.as_str(), ws.name);
-
-            if !ok {
-                if !integ.has_bot_token {
-                    reasons.push(format!(
-                        "Channel '{}' in workspace '{}' is missing a bot token.",
-                        integ.channel.as_str(),
-                        ws.name
-                    ));
-                    fixes.push(format!(
-                        "Add a bot token for '{}' in Settings → Channels.",
-                        integ.channel.as_str()
-                    ));
-                } else if !integ.enabled {
-                    reasons.push(format!(
-                        "Channel '{}' in workspace '{}' is disabled.",
-                        integ.channel.as_str(),
-                        ws.name
-                    ));
-                    fixes.push(format!(
-                        "Enable '{}' in Settings → Channels.",
-                        integ.channel.as_str()
-                    ));
-                }
+    let rows: Vec<(String, i64, bool, bool, String)> = sqlx::query_as(
+        "SELECT i.channel, i.enabled, COALESCE(i.bot_token_ref, '') <> '', \
+                COALESCE(i.app_token_ref, '') <> '', w.name \
+         FROM workspace_integrations i JOIN workspaces w ON w.id = i.workspace_id \
+         ORDER BY w.id, i.channel",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap_or_default();
+    let (mut deps, mut reasons, mut fixes) =
+        (Vec::with_capacity(rows.len()), Vec::new(), Vec::new());
+    for (channel, enabled, has_bot, has_app, ws_name) in rows {
+        let enabled = enabled != 0;
+        let ok = enabled && has_bot && (channel != "slack" || has_app);
+        if !ok {
+            if !has_bot {
+                reasons.push(format!(
+                    "Channel '{channel}' in workspace '{ws_name}' is missing a bot token."
+                ));
+                fixes.push(format!(
+                    "Add a bot token for '{channel}' in Settings → Channels."
+                ));
+            } else if !enabled {
+                reasons.push(format!(
+                    "Channel '{channel}' in workspace '{ws_name}' is disabled."
+                ));
+                fixes.push(format!("Enable '{channel}' in Settings → Channels."));
             }
-
-            deps.push(CapabilityDep {
-                kind: "channel".into(),
-                name: channel_label,
-                ok,
-                detail: Some(integ.channel.as_str().to_string()),
-            });
         }
+        deps.push(CapabilityDep {
+            kind: "channel".into(),
+            name: format!("{channel}/{ws_name}"),
+            ok,
+            detail: Some(channel),
+        });
     }
-
-    let status = if deps.is_empty() {
-        CapabilityStatus::MissingSetup
-    } else {
-        status_from_deps(&deps)
-    };
-
-    ModuleCapability {
-        feature: "channels".into(),
-        status: status.as_str().into(),
-        reasons,
-        fixes,
-        deps,
-    }
+    module_cap("channels", reasons, fixes, deps)
 }
 
 /// **Git** — configured git provider accounts.
 async fn cap_git(ctx: &ServerCtx) -> ModuleCapability {
     let accounts = ctx.git_store.list_all_accounts().await.unwrap_or_default();
-    let mut deps: Vec<CapabilityDep> = Vec::new();
-    let mut reasons = Vec::new();
-    let mut fixes = Vec::new();
-
+    let (mut deps, mut reasons, mut fixes) =
+        (Vec::with_capacity(accounts.len()), Vec::new(), Vec::new());
     if accounts.is_empty() {
         reasons.push("No git accounts are configured.".into());
         fixes.push("Add a GitHub or Bitbucket account in Settings → Git.".into());
     }
-
     for acct in &accounts {
-        // Accounts are "ok" when they exist — liveness not re-verified here
-        // (the stored token ref indicates a credential was saved).
         let has_token = !acct.token_ref.is_empty();
         if !has_token {
             reasons.push(format!(
@@ -429,20 +416,7 @@ async fn cap_git(ctx: &ServerCtx) -> ModuleCapability {
             detail: Some(format!("{:?}", acct.provider)),
         });
     }
-
-    let status = if deps.is_empty() {
-        CapabilityStatus::MissingSetup
-    } else {
-        status_from_deps(&deps)
-    };
-
-    ModuleCapability {
-        feature: "git".into(),
-        status: status.as_str().into(),
-        reasons,
-        fixes,
-        deps,
-    }
+    module_cap("git", reasons, fixes, deps)
 }
 
 /// **Issue trackers** (Jira / Confluence) — configured issue accounts.
@@ -452,15 +426,12 @@ async fn cap_issues(ctx: &ServerCtx) -> ModuleCapability {
         .list_all_accounts()
         .await
         .unwrap_or_default();
-    let mut deps: Vec<CapabilityDep> = Vec::new();
-    let mut reasons = Vec::new();
-    let mut fixes = Vec::new();
-
+    let (mut deps, mut reasons, mut fixes) =
+        (Vec::with_capacity(accounts.len()), Vec::new(), Vec::new());
     if accounts.is_empty() {
         reasons.push("No issue-tracker accounts are configured.".into());
         fixes.push("Add a Jira or Confluence account in Settings → Integrations.".into());
     }
-
     for acct in &accounts {
         let has_token = !acct.token_ref.is_empty();
         if !has_token {
@@ -480,117 +451,73 @@ async fn cap_issues(ctx: &ServerCtx) -> ModuleCapability {
             detail: Some(format!("{:?}", acct.provider)),
         });
     }
-
-    let status = if deps.is_empty() {
-        CapabilityStatus::MissingSetup
-    } else {
-        status_from_deps(&deps)
-    };
-
-    ModuleCapability {
-        feature: "issues".into(),
-        status: status.as_str().into(),
-        reasons,
-        fixes,
-        deps,
-    }
+    module_cap("issues", reasons, fixes, deps)
 }
 
-/// **DB connections** — configured database / SSH connection profiles.
+/// **DB connections** — projected in one bulk query across all workspaces + globals.
 async fn cap_db(ctx: &ServerCtx) -> ModuleCapability {
-    let workspaces = ctx.workspaces.list_all().await.unwrap_or_default();
-    let conn_repo = ConnectionsRepo::new(ctx.pool.clone());
-    let mut deps: Vec<CapabilityDep> = Vec::new();
-    let mut reasons = Vec::new();
-    let mut fixes = Vec::new();
-
-    for ws in &workspaces {
-        let conns = conn_repo.list_visible(&ws.id).await.unwrap_or_default();
-        for c in conns {
-            // Connections are "ok" when they exist (we don't ping each one).
-            // Flag those missing a secret ref when the kind typically needs one.
-            let needs_secret = !matches!(c.kind, otto_core::domain::ConnectionKind::Custom);
-            let ok = !needs_secret || c.secret_ref.as_deref().is_some_and(|s| !s.is_empty());
-            if !ok {
-                reasons.push(format!(
-                    "Connection '{}' ({}) may be missing credentials.",
-                    c.name,
-                    c.kind.as_str()
-                ));
-                fixes.push(format!(
-                    "Edit '{}' in Connections and add credentials.",
-                    c.name
-                ));
-            }
-            deps.push(CapabilityDep {
-                kind: "db".into(),
-                name: c.name.clone(),
-                ok,
-                detail: Some(c.kind.as_str().to_string()),
-            });
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT c.name, c.kind, COALESCE(c.secret_ref, '') <> '' \
+         FROM connections c \
+         WHERE c.workspace_id IS NULL \
+            OR EXISTS (SELECT 1 FROM workspaces w WHERE w.id = c.workspace_id) \
+         ORDER BY c.pinned DESC, c.last_opened_at DESC NULLS LAST, c.name",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap_or_default();
+    let (mut deps, mut reasons, mut fixes) =
+        (Vec::with_capacity(rows.len()), Vec::new(), Vec::new());
+    for (name, kind, has_secret) in rows {
+        let ok = kind == "custom" || has_secret;
+        if !ok {
+            reasons.push(format!(
+                "Connection '{name}' ({kind}) may be missing credentials."
+            ));
+            fixes.push(format!("Edit '{name}' in Connections and add credentials."));
         }
+        deps.push(CapabilityDep {
+            kind: "db".into(),
+            name,
+            ok,
+            detail: Some(kind),
+        });
     }
-
-    let status = if deps.is_empty() {
-        CapabilityStatus::MissingSetup
-    } else {
-        status_from_deps(&deps)
-    };
-
-    ModuleCapability {
-        feature: "db".into(),
-        status: status.as_str().into(),
-        reasons,
-        fixes,
-        deps,
-    }
+    module_cap("db", reasons, fixes, deps)
 }
 
-/// **Message brokers** (Kafka) — configured broker cluster profiles.
+/// **Message brokers** (Kafka) — projected in one bulk query across all workspaces + globals.
 async fn cap_brokers(ctx: &ServerCtx) -> ModuleCapability {
-    let workspaces = ctx.workspaces.list_all().await.unwrap_or_default();
-    let broker_repo = BrokerClustersRepo::new(ctx.pool.clone());
-    let mut deps: Vec<CapabilityDep> = Vec::new();
-    let mut reasons = Vec::new();
-    let mut fixes = Vec::new();
-
-    for ws in &workspaces {
-        let clusters = broker_repo.list_visible(&ws.id).await.unwrap_or_default();
-        for c in clusters {
-            // A cluster is "ok" when it has at least one broker address configured.
-            let ok = !c.bootstrap_servers.trim().is_empty();
-            if !ok {
-                reasons.push(format!(
-                    "Broker cluster '{}' has no bootstrap servers configured.",
-                    c.name
-                ));
-                fixes.push(format!(
-                    "Edit '{}' in Brokers and add broker addresses.",
-                    c.name
-                ));
-            }
-            deps.push(CapabilityDep {
-                kind: "broker".into(),
-                name: c.name.clone(),
-                ok,
-                detail: Some(c.security_protocol.clone()),
-            });
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT b.name, b.bootstrap_servers, b.security_protocol \
+         FROM broker_clusters b \
+         WHERE b.workspace_id IS NULL \
+            OR EXISTS (SELECT 1 FROM workspaces w WHERE w.id = b.workspace_id) \
+         ORDER BY b.name",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap_or_default();
+    let (mut deps, mut reasons, mut fixes) =
+        (Vec::with_capacity(rows.len()), Vec::new(), Vec::new());
+    for (name, bootstrap, proto) in rows {
+        let ok = !bootstrap.trim().is_empty();
+        if !ok {
+            reasons.push(format!(
+                "Broker cluster '{name}' has no bootstrap servers configured."
+            ));
+            fixes.push(format!(
+                "Edit '{name}' in Brokers and add broker addresses."
+            ));
         }
+        deps.push(CapabilityDep {
+            kind: "broker".into(),
+            name,
+            ok,
+            detail: Some(proto),
+        });
     }
-
-    let status = if deps.is_empty() {
-        CapabilityStatus::MissingSetup
-    } else {
-        status_from_deps(&deps)
-    };
-
-    ModuleCapability {
-        feature: "brokers".into(),
-        status: status.as_str().into(),
-        reasons,
-        fixes,
-        deps,
-    }
+    module_cap("brokers", reasons, fixes, deps)
 }
 
 // ---------------------------------------------------------------------------
@@ -598,18 +525,16 @@ async fn cap_brokers(ctx: &ServerCtx) -> ModuleCapability {
 // ---------------------------------------------------------------------------
 
 async fn build_capabilities(ctx: &ServerCtx) -> Vec<ModuleCapability> {
-    // Fan-out: the async builders run sequentially here to avoid holding
-    // ctx across a `join!` macro boundary (ctx is &, not Arc inside the fut).
-    // Sub-ms for config-presence checks; no live TCP probes.
-    let sessions = cap_sessions(ctx).await;
-    let lsp = cap_lsp().await;
-    let mcp = cap_mcp(ctx).await;
-    let channels = cap_channels(ctx).await;
-    let git = cap_git(ctx).await;
-    let issues = cap_issues(ctx).await;
-    let db = cap_db(ctx).await;
-    let brokers = cap_brokers(ctx).await;
-
+    let (sessions, lsp, mcp, channels, git, issues, db, brokers) = tokio::join!(
+        cap_sessions(ctx),
+        cap_lsp(),
+        cap_mcp(ctx),
+        cap_channels(ctx),
+        cap_git(ctx),
+        cap_issues(ctx),
+        cap_db(ctx),
+        cap_brokers(ctx),
+    );
     vec![sessions, lsp, mcp, channels, git, issues, db, brokers]
 }
 
@@ -625,22 +550,28 @@ async fn build_capabilities(ctx: &ServerCtx) -> Vec<ModuleCapability> {
 pub async fn get_capabilities(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<Vec<ModuleCapability>>> {
+) -> ApiResult<Response> {
     require_root(&user)?;
-
-    let mut guard = cache().lock().await;
-    if let Some(entry) = guard.as_ref() {
-        if entry.born.elapsed() < CACHE_TTL {
-            return Ok(Json(entry.value.clone()));
-        }
+    if let Some(resp) = cached_response() {
+        return Ok(resp);
     }
-
+    let _refresh = REFRESH_LOCK.get_or_init(|| Mutex::new(())).lock().await;
+    if let Some(resp) = cached_response() {
+        return Ok(resp);
+    }
     let caps = build_capabilities(&ctx).await;
-    *guard = Some(CacheEntry {
-        value: caps.clone(),
+    let body = Bytes::from(
+        serde_json::to_vec(&caps)
+            .map_err(|e| otto_core::Error::Internal(format!("serialize capabilities: {e}")))?,
+    );
+    *CACHE
+        .get_or_init(|| RwLock::new(None))
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(CacheEntry {
+        body: body.clone(),
         born: Instant::now(),
     });
-    Ok(Json(caps))
+    Ok(([(CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 /// `GET /api/v1/support-bundle` (root only)
@@ -660,27 +591,36 @@ pub async fn get_support_bundle(
 ) -> ApiResult<Json<SupportBundle>> {
     require_root(&user)?;
 
-    // ---- settings (redacted) -----------------------------------------------
-    let settings_raw = SettingsRepo::new(ctx.pool.clone())
-        .all()
-        .await
-        .unwrap_or_default();
+    let audit_repo = AuditRepo::new(ctx.pool.clone());
+    let (settings_raw, capabilities, audit_entries, migration_level) = tokio::join!(
+        async {
+            SettingsRepo::new(ctx.pool.clone())
+                .all()
+                .await
+                .unwrap_or_default()
+        },
+        build_capabilities(&ctx),
+        async {
+            audit_repo
+                .list(&otto_core::api::AuditLogQuery {
+                    limit: Some(25),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_default()
+        },
+        async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE success = TRUE",
+            )
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap_or(0)
+        },
+    );
     let settings_value = serde_json::Value::Object(settings_raw);
     let redacted = redact_json(&settings_value);
     let redaction_hits: usize = redacted.hits.iter().map(|h| h.count).sum();
-
-    // ---- capabilities snapshot ---------------------------------------------
-    let capabilities = build_capabilities(&ctx).await;
-
-    // ---- audit log (last 25, newest first) ---------------------------------
-    let audit_repo = AuditRepo::new(ctx.pool.clone());
-    let audit_entries = audit_repo
-        .list(&otto_core::api::AuditLogQuery {
-            limit: Some(25),
-            ..Default::default()
-        })
-        .await
-        .unwrap_or_default();
     let audit_value = serde_json::Value::Array(
         audit_entries
             .into_iter()
@@ -693,14 +633,6 @@ pub async fn get_support_bundle(
         serde_json::Value::Array(rows) => rows,
         _ => Vec::new(),
     };
-
-    // ---- migration level ---------------------------------------------------
-    // Count of applied migrations as a proxy for schema version.
-    let migration_level: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = TRUE")
-            .fetch_one(&ctx.pool)
-            .await
-            .unwrap_or(0);
 
     Ok(Json(SupportBundle {
         version: ctx.version.clone(),

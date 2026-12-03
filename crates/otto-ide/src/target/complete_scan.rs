@@ -9,7 +9,27 @@ mod complete_git;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+fn cached_canonical_home(home: Option<&Path>) -> Option<PathBuf> {
+    type HomeCacheEntry = (PathBuf, Option<PathBuf>);
+    let h = home?;
+    static CACHE: OnceLock<Mutex<Option<HomeCacheEntry>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ref key, ref val)) = *guard {
+            if key == h {
+                return val.clone();
+            }
+        }
+    }
+    let canon = fs::canonicalize(h).ok();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((h.to_path_buf(), canon.clone()));
+    }
+    canon
+}
 
 use crate::types::IdeFsCompleteItem;
 
@@ -108,7 +128,7 @@ pub(super) fn complete_in_dir(
         }
     }
 
-    let home_canon = home.and_then(|h| fs::canonicalize(h).ok());
+    let home_canon = cached_canonical_home(home);
     let dir_canon = fs::canonicalize(dir_prefix).ok();
     let is_broad = otto_core::paths::is_broad_non_project_root(dir_prefix)
         || dir_canon
@@ -343,7 +363,7 @@ fn walk_bounded(
     let Ok(rd) = fs::read_dir(cur) else { return };
     for entry in rd.flatten() {
         *visited += 1;
-        if *visited >= SHALLOW_MAX_VISITED || Instant::now() >= deadline {
+        if *visited >= SHALLOW_MAX_VISITED || ((*visited & 63) == 0 && Instant::now() >= deadline) {
             break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();

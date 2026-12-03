@@ -19,6 +19,7 @@
   import { messagePanes } from '../threadRelay';
   import { threads } from '../threadsStore.svelte';
   import { answerItems, askEverySeat, continueWithAnswer, copyAnswer, judgeChoices, keepSeat, seatNamer, stopSeats, synthesizeWith } from './councilStore.svelte';
+  import { councilOf } from './council';
   import { PANE_STATE_LABEL, stoppable, stripModel, synthGate, type StripChip } from './paneStrip';
   import { runtimeThreads } from './runtimeThreads.svelte';
   import { runtimeViews } from './runtimeView.svelte';
@@ -32,20 +33,51 @@
   }
   let { paneIds, focusedId, phone = false }: Props = $props();
 
-  const model = $derived(
-    stripModel({
+  const EMPTY_MODEL: ReturnType<typeof stripModel> = { council: null, chips: [], tokens: 0 };
+  const model = $derived.by(() => {
+    // Single-pane desktop never renders the strip; skip all store scans & token totals.
+    if (!phone && paneIds.length < 2) return EMPTY_MODEL;
+    // Only scan the full `runtimeThreads.byId` map when at least one pane is in a council.
+    let hasCouncil = false;
+    const direct: import('../../../lib/api/types').RuntimeSession[] = [];
+    for (let i = 0; i < paneIds.length; i++) {
+      const r = runtimeThreads.get(paneIds[i]);
+      if (r) {
+        direct.push(r);
+        if (councilOf(r)) hasCouncil = true;
+      }
+    }
+    if (phone && !hasCouncil) return EMPTY_MODEL;
+    const all = hasCouncil ? Object.values(runtimeThreads.byId) : direct;
+    // Read only the projections for relevant panes so streaming deltas on unrelated
+    // threads don't re-run `stripModel` and recompute token totals.
+    const scopedProjections: Record<string, import('./projection').RuntimeProjection> = {};
+    for (let i = 0; i < paneIds.length; i++) {
+      const p = runtimeViews.projections[paneIds[i]];
+      if (p) scopedProjections[paneIds[i]] = p;
+    }
+    if (hasCouncil) {
+      for (let i = 0; i < all.length; i++) {
+        const id = all[i].id;
+        if (!scopedProjections[id]) {
+          const p = runtimeViews.projections[id];
+          if (p) scopedProjections[id] = p;
+        }
+      }
+    }
+    return stripModel({
       paneIds,
       focusedId,
-      all: Object.values(runtimeThreads.byId),
-      projections: runtimeViews.projections,
+      all,
+      projections: scopedProjections,
       needsYou: (id) => ws.needsYou[id] === true,
       legacy: (id) => {
         const s = ws.getSession(id);
         return s ? { title: s.title, provider: s.provider, stateKey: sessionState(s, ws.statusMap[id] ?? s.status, ws.needsYou[id] === true).key } : null;
       },
       name: seatNamer,
-    }),
-  );
+    });
+  });
   const council = $derived(model.council);
   const gate = $derived(synthGate(model.chips));
   const busy = $derived(stoppable(model.chips));

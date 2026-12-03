@@ -23,6 +23,23 @@ async fn table_exists<'e>(conn: impl Executor<'e, Database = Sqlite>, name: &str
 /// Commit the rescue copy BEFORE running any migration. If this fails, boot
 /// must stop: the ordinary pre-migration file snapshot is only best effort.
 pub(super) async fn prepare(pool: &SqlitePool) -> Result<()> {
+    // Read-only fast path: skip taking a `BEGIN IMMEDIATE` write lock on every
+    // current-schema or virgin boot where migration 13 is already applied (or
+    // no migrations table exists yet) and no rescue table is waiting.
+    if !table_exists(pool, STASH).await? {
+        if !table_exists(pool, "_sqlx_migrations").await? {
+            return Ok(());
+        }
+        let applied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 13 AND success = 1)",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(dberr("pre13 preservation: migration state"))?;
+        if applied {
+            return Ok(());
+        }
+    }
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
@@ -68,6 +85,9 @@ pub(super) async fn prepare(pool: &SqlitePool) -> Result<()> {
 /// Restore and verify the rescue copy in ONE transaction, including its drop.
 /// Any SQL error, absent parent, or differing existing ID leaves it intact.
 pub(super) async fn restore(pool: &SqlitePool) -> Result<()> {
+    if !table_exists(pool, STASH).await? {
+        return Ok(());
+    }
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
         .await

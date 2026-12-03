@@ -7,6 +7,7 @@ import { confirmer } from '../lib/confirm.svelte';
 import { plural } from '../lib/plural';
 import { toasts } from '../lib/toast.svelte';
 import { toastError } from '../lib/toastError';
+import { loadErrorText } from '../lib/loadError';
 import { ws } from '../lib/stores/workspace.svelte';
 import { ui } from '../lib/stores/ui.svelte';
 import { router } from '../lib/router.svelte';
@@ -50,13 +51,13 @@ export async function changeWorkspaceDir(w: WorkspaceWithRole): Promise<void> {
   }
 }
 
-/** Sessions the workspace still has (not archived), or null when the list
- *  couldn't be read — a failed read proves nothing either way. */
-async function liveSessions(id: string): Promise<Session[] | null> {
+/** Sessions the workspace still has (not archived), or the fetch error —
+ *  a failed read proves nothing either way and must fail closed on removal. */
+async function liveSessions(id: string): Promise<{ sessions: Session[] } | { error: unknown }> {
   try {
-    return await api.get<Session[]>(`/workspaces/${id}/sessions?archived=false`);
-  } catch {
-    return null;
+    return { sessions: await api.get<Session[]>(`/workspaces/${id}/sessions?archived=false`) };
+  } catch (error) {
+    return { error };
   }
 }
 
@@ -83,7 +84,19 @@ export async function archiveInBulk(ids: string[]): Promise<number> {
  * "Removed workspaces…").
  */
 export async function removeWorkspace(w: WorkspaceWithRole): Promise<void> {
-  const live = (await liveSessions(w.id)) ?? [];
+  let live: Session[];
+  for (;;) {
+    const res = await liveSessions(w.id);
+    if ('sessions' in res) {
+      live = res.sessions;
+      break;
+    }
+    const retry = await confirmer.ask(
+      `Couldn’t check whether “${w.name}” still has running sessions (${loadErrorText(res.error)}). Retry before removing the workspace so active sessions aren’t hidden.`,
+      { title: 'Couldn’t check sessions', confirmLabel: 'Retry' },
+    );
+    if (!retry) return;
+  }
   let stop = false;
   if (live.length > 0) {
     const running = live.filter((s) => s.status !== 'exited').length;

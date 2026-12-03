@@ -23,6 +23,9 @@ export class RoomRecapCapture {
   private queue: CaptureUploadQueue;
   private status: RecapCaptureStatus = {audioSources: 0, screenSources: 0, gaps: [], speechIssue: null};
   private reported = new Set<string>();
+  // Reused offscreen canvases for screen sampling & 32x18 change fingerprinting.
+  private sampleCanvas: HTMLCanvasElement | null = null;
+  private tinyCanvas: HTMLCanvasElement | null = null;
   private sources: () => ReadonlyMap<string, RoomRecapAudioSource>;
   private streams: () => ReadonlyMap<string, MediaStream>;
   private onStatus: (status: RecapCaptureStatus) => void;
@@ -114,10 +117,14 @@ export class RoomRecapCapture {
     try {
       const video = slot.video;
       const factor = Math.min(1, 1280 / video.videoWidth, 720 / video.videoHeight);
-      const canvas = document.createElement('canvas'); canvas.width = Math.max(1, Math.round(video.videoWidth * factor)); canvas.height = Math.max(1, Math.round(video.videoHeight * factor));
-      const ctx = canvas.getContext('2d')!; ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const tiny = document.createElement('canvas'); tiny.width = 32; tiny.height = 18;
-      const tc = tiny.getContext('2d')!; tc.drawImage(canvas, 0, 0, 32, 18);
+      const canvas = (this.sampleCanvas ??= document.createElement('canvas'));
+      const w = Math.max(1, Math.round(video.videoWidth * factor));
+      const h = Math.max(1, Math.round(video.videoHeight * factor));
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+      const ctx = canvas.getContext('2d')!; ctx.drawImage(video, 0, 0, w, h);
+      const tiny = (this.tinyCanvas ??= Object.assign(document.createElement('canvas'), {width: 32, height: 18}));
+      const tc = tiny.getContext('2d', {willReadFrequently: true})!; tc.drawImage(canvas, 0, 0, 32, 18);
       const pixels = tc.getImageData(0, 0, 32, 18).data; const fingerprint = new Uint8Array(32 * 18);
       for (let i = 0; i < fingerprint.length; i++) fingerprint[i] = Math.round((pixels[i * 4] + pixels[i * 4 + 1] + pixels[i * 4 + 2]) / 3);
       if (!changedFrame(slot.fingerprint, fingerprint)) return;
@@ -168,9 +175,17 @@ export class RoomRecapCapture {
     for (const id of this.audio.keys()) this.stopAudio(id);
     for (const slot of this.screens.values()) { slot.video.pause(); slot.video.srcObject = null; }
     this.screens.clear();
+    if (this.sampleCanvas) { this.sampleCanvas.width = 0; this.sampleCanvas.height = 0; this.sampleCanvas = null; }
+    if (this.tinyCanvas) { this.tinyCanvas.width = 0; this.tinyCanvas.height = 0; this.tinyCanvas = null; }
     if (this.context) { void this.context.close().catch(() => {}); this.context = null; }
     this.status.audioSources = 0; this.status.screenSources = 0; this.emit();
   }
   dispose(): void { if (this.preparedContext) void this.preparedContext.close().catch(() => {}); this.preparedContext = null; this.epoch = -1; this.queue.dispose(); this.reset(); }
 }
-function base64(bytes: Uint8Array): string { let value = ''; for (let i = 0; i < bytes.length; i += 8192) value += String.fromCharCode(...bytes.subarray(i, i + 8192)); return btoa(value); }
+function base64(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += 8192) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+  }
+  return btoa(chunks.join(''));
+}

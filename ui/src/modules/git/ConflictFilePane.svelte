@@ -16,6 +16,7 @@
   import { buildIdeRoute } from './gitQuickJump';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import Icon from '../../lib/components/Icon.svelte';
@@ -47,11 +48,13 @@
 
   // Replaced wholesale on load, never mutated: raw skips deep-proxying every
   // line of a lockfile-sized conflict.
-  let file = $state.raw<ConflictFile | null>(null);
+  type LoadedConflictFile = ConflictFile & { worktree_fingerprint?: string | null };
+  let file = $state.raw<LoadedConflictFile | null>(null);
   let loading = $state(true);
   let loadError = $state<string | null>(null);
   let saving = $state(false);
-  /** Bumped by Retry to re-run the load effect for the same file. */
+  let staleOnDisk = $state(false);
+  /** Bumped by Retry/Reload to re-run the load effect for the same file. */
   let reloadKey = $state(0);
 
   // Per-conflict chosen lines. Indexed by the conflict's ordinal position
@@ -73,12 +76,13 @@
     const saved = untrack(() => initialChoices);
     loading = true;
     loadError = null;
+    staleOnDisk = false;
     file = null;
     choices = [];
     void git
       .getConflictFile(id, p)
       .then((f) => {
-        file = f;
+        file = f as LoadedConflictFile;
         const conflictCount = f.segments.filter((s) => s.kind === 'conflict').length;
         if (saved && saved.length === conflictCount) {
           choices = [...saved];
@@ -248,17 +252,43 @@
     finally { saving = false; }
   }
 
+  function reloadFromDisk(): void {
+    staleOnDisk = false;
+    choices = [];
+    onchoiceschange?.([]);
+    reloadKey++;
+  }
+
   async function markResolved(): Promise<void> {
     if (!file || !canMark || saving) return;
     if (mark === 'keep') return takeSide('keep');
     saving = true;
     try {
       const content = composeContent();
-      await git.resolveConflict(repoId, path, content);
+      const fp = (file as LoadedConflictFile).worktree_fingerprint;
+      if (fp) {
+        await api.post(`/repos/${repoId}/conflict/resolve`, {
+          path,
+          content,
+          expected_fingerprint: fp,
+        });
+      } else {
+        await git.resolveConflict(repoId, path, content);
+      }
+      staleOnDisk = false;
       toasts.success('File resolved', path);
       onresolved(path);
     } catch (e) {
-      toastError('Couldn’t resolve the file', e);
+      if ((e as { status?: number } | null)?.status === 409) {
+        staleOnDisk = true;
+        const reload = await confirmer.ask(
+          `${path} changed on disk (for example in the IDE) since this conflict view opened. Reload it to keep those edits instead of overwriting them?`,
+          { title: 'File changed on disk', confirmLabel: 'Reload file', cancelLabel: 'Keep open', danger: false },
+        );
+        if (reload) reloadFromDisk();
+      } else {
+        toastError('Couldn’t resolve the file', e);
+      }
     } finally {
       saving = false;
     }
@@ -288,7 +318,20 @@
     >
       <Icon name="code" size={13} />
     </button>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={reloadFromDisk}
+      disabled={loading || saving}
+      title="Reload conflict from disk"
+      aria-label="Reload conflict from disk"
+    >
+      <Icon name="refresh" size={13} />
+    </button>
     <span class="grow"></span>
+    {#if staleOnDisk}
+      <span class="stale-warn" use:announceShown={{ text: 'File changed on disk — reload before resolving', assertive: true }}>Changed on disk — reload before resolving</span>
+    {/if}
     {#if conflictCount > 0}
       <span class="progress" class:done={allDecided}>
         {decidedCount}/{conflictCount} resolved
@@ -657,4 +700,5 @@
       min-height: 32px;
     }
   }
+  .stale-warn { color: var(--warning); font-size: var(--fs-xs); font-weight: 500; white-space: nowrap; }
 </style>

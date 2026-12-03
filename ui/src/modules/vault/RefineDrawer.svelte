@@ -170,8 +170,8 @@
           /* summary is best-effort */
         }
       }
-      // Reload the agent's changes — but never clobber in-flight local edits.
-      if (!vault.dirty && !vault.editing && vault.notePath === path) {
+      // Reload the agent's changes — safe even in Edit/Split mode when clean, never clobber dirty local edits.
+      if (!vault.dirty && vault.notePath === path) {
         void vault.open(path);
       }
     } catch (e) {
@@ -196,7 +196,7 @@
       await writeVaultNote(vault.wsId, vault.current.id, { path, content: r.before, if_hash: r.hash });
       result = null;
       toasts.success('Refine undone', 'The note is back to what it was before the agent’s edit.');
-      if (!vault.editing && vault.notePath === path) void vault.open(path);
+      if (!vault.dirty && vault.notePath === path) void vault.open(path);
     } catch (e) {
       toastError('Couldn’t undo the refine', e);
     } finally {

@@ -8,6 +8,7 @@
 mod attachments;
 mod created_dirs;
 pub mod engine;
+mod graph_build;
 pub mod http;
 mod index;
 mod local_graph;

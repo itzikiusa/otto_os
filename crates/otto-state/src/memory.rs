@@ -420,6 +420,7 @@ impl MemoriesRepo {
         let mut tx = self.pool.begin().await.map_err(dberr("memory.create"))?;
         let id = new_id();
         insert_conn(&mut tx, &id, ws, by, &nm).await?;
+        fts_state_mark_dirty_conn(&mut tx).await;
         let m = get_conn(&mut tx, ws, &id).await?;
         tx.commit().await.map_err(dberr("memory.create"))?;
         Ok(m)
@@ -499,8 +500,10 @@ impl MemoriesRepo {
             }
         };
         let m = get_conn(&mut tx, ws, &id).await?;
-        if fts {
-            fts_put_guarded(&mut tx, &m.id, &m.workspace_id, &m.title, &m.body).await;
+        if fts && fts_put_guarded(&mut tx, &m.id, &m.workspace_id, &m.title, &m.body).await {
+            fts_state_advance_if_clean_conn(&mut tx).await;
+        } else {
+            fts_state_mark_dirty_conn(&mut tx).await;
         }
         tx.commit().await.map_err(dberr("memory.save"))?;
         Ok((m, outcome))
@@ -538,6 +541,7 @@ impl MemoriesRepo {
             .map_err(dberr("memory.save_batch"))?;
         let mut out = Vec::with_capacity(items.len());
         let mut wrote = false;
+        let mut fts_ok = fts;
         for (nm, hash) in items.into_iter().zip(hashes.iter()) {
             let found: Option<(String, i64, String, String)> = sqlx::query_as(
                 "SELECT id, active, visibility, created_by FROM memories WHERE workspace_id = ? AND collection = ? AND scope = ? \
@@ -591,12 +595,17 @@ impl MemoriesRepo {
                 }
             };
             let m = get_conn(&mut tx, ws, &id).await?;
-            if fts {
-                fts_put_guarded(&mut tx, &m.id, &m.workspace_id, &m.title, &m.body).await;
+            if fts && !fts_put_guarded(&mut tx, &m.id, &m.workspace_id, &m.title, &m.body).await {
+                fts_ok = false;
             }
             out.push((m, outcome));
         }
         if wrote {
+            if fts_ok {
+                fts_state_advance_if_clean_conn(&mut tx).await;
+            } else {
+                fts_state_mark_dirty_conn(&mut tx).await;
+            }
             tx.commit().await.map_err(dberr("memory.save_batch"))?;
         } else {
             tx.rollback().await.map_err(dberr("memory.save_batch"))?;
@@ -845,8 +854,10 @@ impl MemoriesRepo {
         .await
         .map_err(dberr_unique("memory.update", DUPLICATE_MEMORY))?;
         let m = get_conn(&mut tx, ws, id).await?;
-        if fts {
-            fts_put_guarded(&mut tx, &m.id, &m.workspace_id, &m.title, &m.body).await;
+        if fts && fts_put_guarded(&mut tx, &m.id, &m.workspace_id, &m.title, &m.body).await {
+            fts_state_advance_if_clean_conn(&mut tx).await;
+        } else {
+            fts_state_mark_dirty_conn(&mut tx).await;
         }
         tx.commit().await.map_err(dberr("memory.update"))?;
         Ok(m)
@@ -1434,27 +1445,78 @@ async fn fts_del_conn(
 /// the index write commits WITH the memory row, and an index failure rolls
 /// back only itself (the memory still saves; [`MemoriesRepo::reconcile_fts`]
 /// repairs the gap on the next start) instead of failing the user's save.
+/// Returns `true` when the FTS write succeeded.
 async fn fts_put_guarded(
     conn: &mut sqlx::SqliteConnection,
     mid: &str,
     ws: &str,
     title: &str,
     body: &str,
-) {
+) -> bool {
     if sqlx::query("SAVEPOINT memory_fts")
         .execute(&mut *conn)
         .await
         .is_err()
     {
-        return;
+        return false;
     }
-    if let Err(e) = fts_put_conn(conn, mid, ws, title, body).await {
-        tracing::warn!(memory = mid, error = %e, "memory FTS write failed; reconciled on next start");
-        let _ = sqlx::query("ROLLBACK TO memory_fts")
-            .execute(&mut *conn)
-            .await;
-    }
+    let ok = match fts_put_conn(conn, mid, ws, title, body).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(memory = mid, error = %e, "memory FTS write failed; reconciled on next start");
+            let _ = sqlx::query("ROLLBACK TO memory_fts")
+                .execute(&mut *conn)
+                .await;
+            false
+        }
+    };
     let _ = sqlx::query("RELEASE memory_fts").execute(&mut *conn).await;
+    ok
+}
+
+/// Stamp the lightweight persistent FTS sync marker clean (`dirty = 0`) with
+/// the current `memories` row count and `MAX(updated_at)`.
+async fn fts_state_write_clean_conn(
+    conn: &mut sqlx::SqliteConnection,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO memories_fts_state (id, dirty, row_count, max_updated_at)
+         VALUES (
+             1,
+             0,
+             (SELECT COUNT(*) FROM memories),
+             (SELECT IFNULL(MAX(updated_at), '') FROM memories)
+         )
+         ON CONFLICT(id) DO UPDATE SET
+             dirty = 0,
+             row_count = excluded.row_count,
+             max_updated_at = excluded.max_updated_at",
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Advance `(row_count, max_updated_at)` in `memories_fts_state` when the
+/// index is already marked clean (`dirty = 0`). Leaves `dirty = 1` intact if
+/// a prior unindexed write or failed savepoint still needs reconciliation.
+async fn fts_state_advance_if_clean_conn(conn: &mut sqlx::SqliteConnection) {
+    let _ = sqlx::query(
+        "UPDATE memories_fts_state
+         SET row_count = (SELECT COUNT(*) FROM memories),
+             max_updated_at = (SELECT IFNULL(MAX(updated_at), '') FROM memories)
+         WHERE id = 1 AND dirty = 0",
+    )
+    .execute(&mut *conn)
+    .await;
+}
+
+/// Mark the persistent FTS sync state dirty so the next startup warmup falls
+/// back to full corpus reconciliation.
+async fn fts_state_mark_dirty_conn(conn: &mut sqlx::SqliteConnection) {
+    let _ = sqlx::query("UPDATE memories_fts_state SET dirty = 1 WHERE id = 1")
+        .execute(&mut *conn)
+        .await;
 }
 
 impl MemoriesRepo {
@@ -1483,10 +1545,11 @@ impl MemoriesRepo {
         self.ensure_fts_map()
             .await
             .map_err(dberr("memory.ensure_fts_map"))?;
-        // Once per daemon: repair whatever drifted while the index was
-        // written outside the memory's own transaction (older builds), or a
-        // savepointed FTS write failed. A failed repair leaves FTS usable.
-        match self.reconcile_fts().await {
+        // Once per daemon: fast-path clean restarts using the persistent sync
+        // marker (Codex #9), falling back to full corpus reconciliation only
+        // when counts/updated_at/dirty state disagree. A failed repair leaves
+        // FTS usable.
+        match self.reconcile_fts_if_needed().await {
             Ok(0) => {}
             Ok(n) => tracing::info!(repaired = n, "memory FTS index reconciled"),
             Err(e) => tracing::warn!(error = %e, "memory FTS reconcile failed"),
@@ -1499,6 +1562,10 @@ impl MemoriesRepo {
     /// scanned the whole index on every memory upsert (~10 ms at 5k memories,
     /// holding the writer). Derived data, created at runtime like the index.
     ///
+    /// Also maintains the single-row `memories_fts_state` marker so clean
+    /// restarts skip joining and comparing every memory body against FTS5
+    /// (Codex #9).
+    ///
     /// Backfill ONCE: an empty index is bulk-filled from `memories` (a full
     /// O(n) INSERT…SELECT; the old per-row `WHERE NOT EXISTS` was O(n²)); an
     /// index built before the map existed gets its map in one scan, keeping the
@@ -1506,7 +1573,8 @@ impl MemoriesRepo {
     async fn ensure_fts_map(&self) -> std::result::Result<(), sqlx::Error> {
         let ready: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='memories_fts_ids' AND type='table') \
-             AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_memories_fts_ids_rid' AND type='index')",
+             AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_memories_fts_ids_rid' AND type='index') \
+             AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='memories_fts_state' AND type='table')",
         )
         .fetch_one(&self.pool)
         .await?;
@@ -1519,6 +1587,7 @@ impl MemoriesRepo {
         )
         .fetch_one(&mut *tx)
         .await?;
+        let mut backfilled_clean = false;
         if !exists {
             sqlx::query(
                 "CREATE TABLE memories_fts_ids (mid TEXT PRIMARY KEY, rid INTEGER NOT NULL)",
@@ -1535,6 +1604,7 @@ impl MemoriesRepo {
                 )
                 .execute(&mut *tx)
                 .await?;
+                backfilled_clean = true;
             }
             sqlx::query(
                 "INSERT OR REPLACE INTO memories_fts_ids (mid, rid) \
@@ -1551,7 +1621,54 @@ impl MemoriesRepo {
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_memories_fts_ids_rid ON memories_fts_ids(rid)")
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS memories_fts_state (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 dirty INTEGER NOT NULL DEFAULT 1,
+                 row_count INTEGER NOT NULL DEFAULT 0,
+                 max_updated_at TEXT NOT NULL DEFAULT ''
+             )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        if backfilled_clean {
+            fts_state_write_clean_conn(&mut tx).await?;
+        }
         tx.commit().await
+    }
+
+    /// Lightweight read-only clean-restart check (Codex #9): true when the
+    /// persistent `memories_fts_state` marker is clean (`dirty = 0`) and agrees
+    /// with the current `memories`, `memories_fts_ids`, and `memories_fts` row
+    /// counts plus `MAX(memories.updated_at)` — avoiding an O(corpus) join and
+    /// body comparison on every clean daemon boot.
+    pub async fn is_fts_clean_fast(&self) -> std::result::Result<bool, sqlx::Error> {
+        let clean: Option<i64> = sqlx::query_scalar(
+            "SELECT CASE
+                 WHEN s.dirty = 0
+                      AND s.row_count = (SELECT COUNT(*) FROM memories)
+                      AND s.row_count = (SELECT COUNT(*) FROM memories_fts_ids)
+                      AND s.row_count = (SELECT COUNT(*) FROM memories_fts)
+                      AND s.max_updated_at = (SELECT IFNULL(MAX(updated_at), '') FROM memories)
+                 THEN 1
+                 ELSE 0
+             END
+             FROM memories_fts_state s
+             WHERE s.id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(clean == Some(1))
+    }
+
+    /// Startup FTS warmup check: skips full corpus body comparison when the
+    /// persistent sync marker proves a clean restart, otherwise runs
+    /// [`Self::reconcile_fts`].
+    async fn reconcile_fts_if_needed(&self) -> std::result::Result<u64, sqlx::Error> {
+        if self.is_fts_clean_fast().await? {
+            return Ok(0);
+        }
+        self.reconcile_fts().await
     }
 
     /// Upsert a memory's text into the FTS index: an UPDATE by rowid through
@@ -1563,6 +1680,7 @@ impl MemoriesRepo {
         let put = async {
             let mut tx = self.pool.begin().await?;
             fts_put_conn(&mut tx, mid, ws, title, body).await?;
+            fts_state_mark_dirty_conn(&mut tx).await;
             tx.commit().await
         };
         let _: std::result::Result<(), sqlx::Error> = put.await;
@@ -1575,12 +1693,16 @@ impl MemoriesRepo {
         let del = async {
             let mut tx = self.pool.begin().await?;
             fts_del_conn(&mut tx, mid).await?;
+            fts_state_mark_dirty_conn(&mut tx).await;
             tx.commit().await
         };
         let res: std::result::Result<(), sqlx::Error> = del.await;
         if res.is_err() {
             let _ = sqlx::query("DELETE FROM memories_fts WHERE mid = ?")
                 .bind(mid)
+                .execute(&self.pool)
+                .await;
+            let _ = sqlx::query("UPDATE memories_fts_state SET dirty = 1 WHERE id = 1")
                 .execute(&self.pool)
                 .await;
         }
@@ -1597,12 +1719,14 @@ impl MemoriesRepo {
     ///    write left it unindexed — search would silently never find it);
     /// 3. rewrites FTS rows whose text no longer matches the memory.
     ///
-    /// Returns how many rows were repaired. Runs once per daemon from
-    /// [`Self::ensure_fts`]; O(n) over `memories`, cheap at memory-store scale.
+    /// Always runs the full corpus drift check (used as the explicit repair
+    /// path and as the fallback when [`Self::is_fts_clean_fast`] disagrees),
+    /// and stamps `memories_fts_state` clean afterwards. Returns how many rows
+    /// were repaired.
     pub async fn reconcile_fts(&self) -> std::result::Result<u64, sqlx::Error> {
         // Fast read-only drift probe on the reader pool first: when the FTS
-        // index is already in sync (the common case on boot), skip taking
-        // `BEGIN IMMEDIATE` on the writer completely.
+        // index is already in sync, avoid taking `BEGIN IMMEDIATE` for repair
+        // writes (only stamping `memories_fts_state` once if not yet marked clean).
         let has_drift: bool = sqlx::query_scalar(
             "SELECT
                 EXISTS(SELECT 1 FROM memories_fts_ids WHERE rid NOT IN (SELECT rowid FROM memories_fts))
@@ -1619,6 +1743,11 @@ impl MemoriesRepo {
         .fetch_one(&self.pool)
         .await?;
         if !has_drift {
+            if !self.is_fts_clean_fast().await.unwrap_or(false) {
+                let mut tx = self.pool.begin().await?;
+                fts_state_write_clean_conn(&mut tx).await?;
+                tx.commit().await?;
+            }
             return Ok(0);
         }
         let mut tx = self.pool.begin().await?;
@@ -1687,6 +1816,7 @@ impl MemoriesRepo {
                 .await?;
         }
         fixed += stale.len() as u64;
+        fts_state_write_clean_conn(&mut tx).await?;
         tx.commit().await?;
         Ok(fixed)
     }
@@ -1835,6 +1965,103 @@ mod fts_map_tests {
             .await
             .unwrap();
         assert_eq!(mapped, 0);
+    }
+
+    #[tokio::test]
+    async fn clean_restart_fast_path_skips_body_scan_and_falls_back_on_drift_or_repair() {
+        let pool = crate::db::test_pool().await;
+        sqlx::query(
+            "INSERT OR IGNORE INTO workspaces (id, name, root_path, created_at) \
+             VALUES ('ws', 'ws', '/tmp/ws', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let r = MemoriesRepo::new(pool.clone());
+        assert!(r.ensure_fts().await.unwrap());
+        assert!(r.is_fts_clean_fast().await.unwrap());
+
+        let mk = |title: &str, body: &str| NewMemory {
+            collection: "product".into(),
+            record_type: "item".into(),
+            scope: Scope::Workspace,
+            story_id: None,
+            kind: "fact".into(),
+            title: title.into(),
+            body: body.into(),
+            entities: vec![],
+            tags: vec![],
+            source_kind: "manual".into(),
+            source_ref: None,
+            refs: vec![],
+            confidence: None,
+            salience: None,
+            visibility: "shared".into(),
+        };
+
+        // Indexed writes keep the persistent clean marker synchronized.
+        let (m1, _) = r
+            .save_one("ws", "u", mk("Alpha", "first indexed body"), true)
+            .await
+            .unwrap();
+        let batch = r
+            .save_batch(
+                "ws",
+                "u",
+                vec![mk("Beta", "second body"), mk("Gamma", "third body")],
+                true,
+            )
+            .await
+            .unwrap();
+        r.update_indexed(
+            "ws",
+            &m1.id,
+            MemoryPatch {
+                body: Some("updated indexed body".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            r.is_fts_clean_fast().await.unwrap(),
+            "clean restart marker must remain valid after indexed save/batch/update"
+        );
+
+        // Simulated clean restart: `ensure_fts()` succeeds via the fast path.
+        assert!(r.ensure_fts().await.unwrap());
+        assert!(r.is_fts_clean_fast().await.unwrap());
+
+        // An unindexed write invalidates the marker; next `ensure_fts()` falls
+        // back to full reconciliation and repairs the missing row.
+        let unindexed = r
+            .create("ws", "u", mk("Delta", "unindexed drift body"))
+            .await
+            .unwrap();
+        assert!(!r.is_fts_clean_fast().await.unwrap());
+        assert!(r.ensure_fts().await.unwrap());
+        assert!(r.is_fts_clean_fast().await.unwrap());
+        assert!(rows(&r)
+            .await
+            .iter()
+            .any(|(id, body)| id == &unindexed.id && body == "unindexed drift body"));
+
+        // Explicit `reconcile_fts()` always repairs even covert direct-SQL body
+        // corruption that left row count and `updated_at` untouched.
+        let target_id = &batch[0].0.id;
+        sqlx::query("UPDATE memories SET body = 'covertly modified' WHERE id = ?")
+            .bind(target_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(r.is_fts_clean_fast().await.unwrap());
+        let fixed = r.reconcile_fts().await.unwrap();
+        assert_eq!(fixed, 1);
+        assert!(rows(&r)
+            .await
+            .iter()
+            .any(|(id, body)| id == target_id && body == "covertly modified"));
     }
 }
 

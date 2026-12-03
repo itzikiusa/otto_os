@@ -25,7 +25,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use history::{Entry, Kind, PastePlan};
 use objc2::MainThreadMarker;
@@ -42,6 +42,11 @@ const PANEL_H: f64 = 480.0;
 /// What a list row carries of an entry's text (the preview asks for the rest).
 const ROW_TEXT: usize = 300;
 
+/// Debounce window for coalescing rapid `history.json` writes off-lock.
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Upper bound so sustained copying still flushes periodically.
+const SAVE_MAX_WAIT: Duration = Duration::from_millis(2000);
+
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Settings {
     enabled: bool,
@@ -57,13 +62,28 @@ struct Store {
     /// paused, so what was copied meanwhile is never read later.
     change_count: isize,
     /// The app Return pastes into (frontmost when the panel opened).
-    target: Option<String>,
+    target: Option<history::Source>,
+    /// Dirty tracking for the background persistence thread (no disk I/O under `STORE`).
+    history_dirty: bool,
+    settings_dirty: bool,
+    flush_now: bool,
+    save_gen: u64,
+    /// Latest `save_gen` the background saver finished attempting.
+    flushed_gen: u64,
+    /// Latest `save_gen` whose `history.json` / `settings.json` write succeeded.
+    history_ok_gen: u64,
+    settings_ok_gen: u64,
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 /// Wakes the pasteboard watcher when capture is enabled/resumed or stopped so
 /// the watcher thread stays completely parked (0 wakeups) while off or paused.
 static WAKE: Condvar = Condvar::new();
+/// Wakes the background persistence thread when `history.json` or `settings.json`
+/// becomes dirty (0 wakeups when clean).
+static SAVE_WAKE: Condvar = Condvar::new();
+/// Wakes callers waiting for a privacy-sensitive save generation to persist.
+static SAVE_DONE: Condvar = Condvar::new();
 
 fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> Result<R, String> {
     let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
@@ -131,14 +151,141 @@ fn image_path(dir: &Path, id: &str, thumb: bool) -> PathBuf {
     })
 }
 
-fn save(s: &Store) {
-    let ok =
-        serde_json::to_vec(&s.entries).map(|raw| write_private(&s.dir.join("history.json"), &raw));
-    let ok2 = serde_json::to_vec(&s.settings)
-        .map(|raw| write_private(&s.dir.join("settings.json"), &raw));
-    if !matches!((ok, ok2), (Ok(Ok(())), Ok(Ok(())))) {
+/// Mark history and/or settings dirty for background off-lock persistence and
+/// return the generation assigned to this request.
+/// Regular copies coalesce for [`SAVE_DEBOUNCE`]; privacy-sensitive clears and
+/// settings toggles pass `immediate = true` and wait via [`wait_for_save`].
+fn schedule_save(s: &mut Store, history: bool, settings: bool, immediate: bool) -> u64 {
+    if history {
+        s.history_dirty = true;
+    }
+    if settings {
+        s.settings_dirty = true;
+    }
+    if immediate {
+        s.flush_now = true;
+    }
+    s.save_gen += 1;
+    let gen = s.save_gen;
+    SAVE_WAKE.notify_one();
+    gen
+}
+
+fn persist_snapshot(
+    dir: &Path,
+    entries: Option<&[Entry]>,
+    settings: Option<Settings>,
+) -> (bool, bool) {
+    let mut history_ok = true;
+    let mut settings_ok = true;
+    if let Some(entries) = entries {
+        if !matches!(
+            serde_json::to_vec(entries).map(|raw| write_private(&dir.join("history.json"), &raw)),
+            Ok(Ok(()))
+        ) {
+            history_ok = false;
+        }
+    }
+    if let Some(settings) = settings {
+        if !matches!(
+            serde_json::to_vec(&settings)
+                .map(|raw| write_private(&dir.join("settings.json"), &raw)),
+            Ok(Ok(()))
+        ) {
+            settings_ok = false;
+        }
+    }
+    if !history_ok || !settings_ok {
         eprintln!("clipboard history: could not save"); // never the content
     }
+    (history_ok, settings_ok)
+}
+
+/// Wait until the background saver has persisted at least `target_gen` (and
+/// succeeded on every requested file). Ensures Clear / Disable never
+/// acknowledge before deletion is durable on disk.
+fn wait_for_save(target_gen: u64, need_history: bool, need_settings: bool) -> Result<(), String> {
+    let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    loop {
+        let Some(s) = g.as_ref() else {
+            return Err("clipboard history is unavailable".to_string());
+        };
+        if s.flushed_gen >= target_gen {
+            let hist_ok = !need_history || s.history_ok_gen >= target_gen;
+            let sett_ok = !need_settings || s.settings_ok_gen >= target_gen;
+            return if hist_ok && sett_ok {
+                Ok(())
+            } else {
+                Err("could not save clipboard history".to_string())
+            };
+        }
+        g = SAVE_DONE.wait(g).unwrap_or_else(|p| p.into_inner());
+    }
+}
+
+fn spawn_saver() {
+    std::thread::spawn(|| loop {
+        let (dir, entries, settings, target_gen) = {
+            let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                let dirty = g
+                    .as_ref()
+                    .is_some_and(|s| s.history_dirty || s.settings_dirty);
+                if dirty {
+                    break;
+                }
+                g = SAVE_WAKE.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+            // Coalesce bursts of copies for SAVE_DEBOUNCE (bounded by SAVE_MAX_WAIT)
+            // unless an immediate flush was requested (clear / settings toggle).
+            let first_dirty = Instant::now();
+            while let Some(s) = g.as_ref() {
+                if s.flush_now {
+                    break;
+                }
+                let remaining_max = SAVE_MAX_WAIT.saturating_sub(first_dirty.elapsed());
+                if remaining_max.is_zero() {
+                    break;
+                }
+                let gen_before = s.save_gen;
+                let wait = SAVE_DEBOUNCE.min(remaining_max);
+                let (next_g, timeout) = SAVE_WAKE
+                    .wait_timeout(g, wait)
+                    .unwrap_or_else(|p| p.into_inner());
+                g = next_g;
+                if timeout.timed_out()
+                    || g.as_ref()
+                        .is_none_or(|s| s.flush_now || s.save_gen == gen_before)
+                {
+                    break;
+                }
+            }
+            let Some(s) = g.as_mut() else { continue };
+            let dir = s.dir.clone();
+            let entries = s.history_dirty.then(|| s.entries.clone());
+            let settings = s.settings_dirty.then_some(s.settings);
+            let target_gen = s.save_gen;
+            s.history_dirty = false;
+            s.settings_dirty = false;
+            s.flush_now = false;
+            (dir, entries, settings, target_gen)
+        };
+        // Serialize and write completely off-lock.
+        let (hist_ok, sett_ok) = persist_snapshot(&dir, entries.as_deref(), settings);
+        {
+            let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(s) = g.as_mut() {
+                s.flushed_gen = s.flushed_gen.max(target_gen);
+                if entries.is_some() && hist_ok {
+                    s.history_ok_gen = s.history_ok_gen.max(target_gen);
+                }
+                if settings.is_some() && sett_ok {
+                    s.settings_ok_gen = s.settings_ok_gen.max(target_gen);
+                }
+            }
+            SAVE_DONE.notify_all();
+        }
+    });
 }
 
 fn forget_images(dir: &Path, gone: &[Entry]) {
@@ -191,7 +338,15 @@ pub fn init(app: &AppHandle) {
         access: mac::Access::Allowed,
         change_count,
         target: None,
+        history_dirty: false,
+        settings_dirty: false,
+        flush_now: false,
+        save_gen: 0,
+        flushed_gen: 0,
+        history_ok_gen: 0,
+        settings_ok_gen: 0,
     });
+    spawn_saver();
     let app = app.clone();
     std::thread::spawn(move || loop {
         {
@@ -300,13 +455,16 @@ fn capture_snapshot(snap: mac::Snapshot, source: Option<history::Source>) -> Res
     } else {
         return Ok(false); // skipped by policy, or nothing we record
     };
-    with_store(|s| {
+    let (dir_for_forget, gone) = with_store(|s| {
         history::record(&mut s.entries, entry);
         let gone = history::prune(&mut s.entries, now);
-        forget_images(&s.dir, &gone);
-        save(s);
-        true
-    })
+        schedule_save(s, true, false, false);
+        (s.dir.clone(), gone)
+    })?;
+    if !gone.is_empty() {
+        forget_images(&dir_for_forget, &gone);
+    }
+    Ok(true)
 }
 
 // ---- the panel -------------------------------------------------------------
@@ -367,7 +525,7 @@ pub fn show(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         // Non-activating: the app in front stays in front, so Return can
         // paste straight back into it.
-        let target = mac::frontmost().map(|s| s.name);
+        let target = mac::frontmost();
         let _ = with_store(|s| s.target = target);
         crate::panel::show_without_activation(&win);
         let _ = handle.emit_to(LABEL, "otto://clipboard-shown", ());
@@ -417,7 +575,7 @@ fn status() -> Result<Status, String> {
         access: s.access,
         accessibility,
         count: s.entries.len(),
-        target: s.target.clone(),
+        target: s.target.as_ref().map(|t| t.name.clone()),
     })
 }
 
@@ -438,8 +596,9 @@ pub fn clipboard_set(
     enabled: Option<bool>,
     paused: Option<bool>,
 ) -> Result<Status, String> {
-    let became_active = with_store(|s| {
+    let (became_active, save_gen, cleared) = with_store(|s| {
         let was_active = s.settings.enabled && !s.settings.paused;
+        let mut cleared = false;
         if let Some(on) = enabled {
             s.settings = Settings {
                 enabled: on,
@@ -447,15 +606,17 @@ pub fn clipboard_set(
             };
             if !on {
                 clear(s);
+                cleared = true;
             }
         }
         if let Some(p) = paused {
             s.settings.paused = p;
         }
-        save(s);
+        let save_gen = schedule_save(s, cleared, true, true);
         let now_active = s.settings.enabled && !s.settings.paused;
-        !was_active && now_active
+        (!was_active && now_active, save_gen, cleared)
     })?;
+    wait_for_save(save_gen, cleared, true)?;
     if became_active {
         // Snapshot the current pasteboard changeCount before waking the watcher
         // so content copied while disabled or paused is never retroactively captured.
@@ -475,10 +636,11 @@ pub fn clipboard_set(
 
 #[tauri::command]
 pub fn clipboard_clear() -> Result<Status, String> {
-    with_store(|s| {
+    let save_gen = with_store(|s| {
         clear(s);
-        save(s);
+        schedule_save(s, true, false, true)
     })?;
+    wait_for_save(save_gen, true, false)?;
     status()
 }
 
@@ -536,10 +698,11 @@ pub fn clipboard_list(
     kind: Option<Kind>,
 ) -> Result<Vec<Entry>, String> {
     panel_only(&webview)?;
+    let query_lower = query.trim().to_lowercase();
     with_store(|s| {
         s.entries
             .iter()
-            .filter(|e| history::matches(e, &query, kind))
+            .filter(|e| history::matches_normalized(e, &query_lower, kind))
             .map(|e| Entry {
                 text: e.text.chars().take(ROW_TEXT).collect(),
                 ..e.clone()
@@ -632,11 +795,23 @@ pub fn clipboard_paste(
     if plan == PastePlan::CopyOnly {
         return Ok(false);
     }
+    let expected_target = with_store(|s| s.target.clone())?;
+    let current_before_hide = on_main(&app, mac::frontmost).flatten();
+    if !history::target_matches(expected_target.as_ref(), current_before_hide.as_ref()) {
+        hide(&app);
+        return Ok(false);
+    }
     hide(&app);
-    std::thread::spawn(|| {
-        // Let the panel order out so the target window is key again.
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        // Let the panel order out so the target window is key again, then
+        // re-verify the frontmost app still matches the promised destination
+        // before dispatching ⌘V (UX #138).
         std::thread::sleep(Duration::from_millis(150));
-        mac::send_cmd_v();
+        let current = on_main(&app_handle, mac::frontmost).flatten();
+        if history::target_matches(expected_target.as_ref(), current.as_ref()) {
+            mac::send_cmd_v();
+        }
     });
     Ok(true)
 }
@@ -648,21 +823,25 @@ pub fn clipboard_pin(webview: tauri::Webview, id: String, pinned: bool) -> Resul
         if let Some(e) = s.entries.iter_mut().find(|e| e.id == id) {
             e.pinned = pinned;
         }
-        save(s);
+        schedule_save(s, true, false, false);
     })
 }
 
 #[tauri::command]
 pub fn clipboard_delete(webview: tauri::Webview, id: String) -> Result<(), String> {
     panel_only(&webview)?;
-    with_store(|s| {
+    let (dir, gone) = with_store(|s| {
         let (gone, keep): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut s.entries)
             .into_iter()
             .partition(|e| e.id == id);
         s.entries = keep;
-        forget_images(&s.dir, &gone);
-        save(s);
-    })
+        schedule_save(s, true, false, false);
+        (s.dir.clone(), gone)
+    })?;
+    if !gone.is_empty() {
+        forget_images(&dir, &gone);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -702,5 +881,63 @@ mod tests {
         assert!(!windows
             .iter()
             .any(|w| w == LABEL || w == "otto-*" || w == "*"));
+    }
+
+    #[test]
+    fn wait_for_save_blocks_until_generation_persists_and_surfaces_errors() {
+        let dir = std::env::temp_dir().join(format!("otto-clip-dur-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        private_dir(&dir).unwrap();
+        // Seed pre-existing history and enabled settings on disk.
+        write_private(&dir.join("history.json"), br#"[{"id":"old"}]"#).unwrap();
+        write_private(
+            &dir.join("settings.json"),
+            br#"{"enabled":true,"paused":false}"#,
+        )
+        .unwrap();
+
+        {
+            let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
+            *g = Some(Store {
+                dir: dir.clone(),
+                settings: Settings {
+                    enabled: false,
+                    paused: false,
+                },
+                entries: Vec::new(),
+                access: mac::Access::Allowed,
+                change_count: 0,
+                target: None,
+                history_dirty: false,
+                settings_dirty: false,
+                flush_now: false,
+                save_gen: 0,
+                flushed_gen: 0,
+                history_ok_gen: 0,
+                settings_ok_gen: 0,
+            });
+        }
+        spawn_saver();
+
+        let save_gen = with_store(|s| schedule_save(s, true, true, true)).unwrap();
+        wait_for_save(save_gen, true, true).unwrap();
+
+        let saved_history: Vec<Entry> = read_json(&dir.join("history.json"));
+        let saved_settings: Settings = read_json(&dir.join("settings.json"));
+        assert!(saved_history.is_empty(), "cleared history must be on disk");
+        assert!(!saved_settings.enabled, "disabled setting must be on disk");
+
+        // Pointing at a non-existent dir causes persistence to fail and wait_for_save to Err.
+        let bad_gen = with_store(|s| {
+            s.dir = dir.join("missing/nested/dir");
+            schedule_save(s, true, false, true)
+        })
+        .unwrap();
+        assert!(
+            wait_for_save(bad_gen, true, false).is_err(),
+            "failed persistence must not acknowledge success"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

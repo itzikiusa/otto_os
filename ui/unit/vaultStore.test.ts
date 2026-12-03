@@ -394,3 +394,19 @@ test('clearing search invalidates an earlier pending response and busy state', a
   assert.equal(v.searchedQuery, '');
   assert.equal(v.searching, false);
 });
+
+test('rename remaps Back/Forward history and Recent paths without pushing deleted path (#60)', async () => {
+  const v = setup({ renameVaultPath: async () => ({ links_updated: 1 }) });
+  v.dirty = false;
+  v.notePath = 'dir/old.md';
+  v.tabs = [{ kind: 'note', path: 'dir/old.md' }];
+  v.backStack = ['intro.md', 'dir/sub/child.md'];
+  v.forwardStack = ['dir/old.md', 'end.md'];
+  v.recentPaths = ['dir/old.md', 'dir/sub/child.md', 'intro.md'];
+
+  await v.rename('dir', 'moved');
+  assert.equal(v.notePath, 'moved/old.md');
+  assert.deepEqual(v.backStack, ['intro.md', 'moved/sub/child.md'], 'backStack remapped without pushing deleted path');
+  assert.deepEqual(v.forwardStack, ['moved/old.md', 'end.md'], 'forwardStack remapped and preserved');
+  assert.deepEqual(v.recentPaths, ['moved/old.md', 'moved/sub/child.md', 'intro.md'], 'recentPaths remapped');
+});

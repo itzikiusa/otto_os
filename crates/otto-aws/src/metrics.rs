@@ -10,7 +10,7 @@
 //! dimension, range) so the UI's auto-refresh stays cheap.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -583,26 +583,14 @@ struct Stats {
     avg: Option<f64>,
 }
 
-fn stats(values: &[Option<f64>]) -> Stats {
-    let present: Vec<f64> = values.iter().flatten().copied().collect();
-    if present.is_empty() {
-        return Stats::default();
-    }
-    let sum: f64 = present.iter().sum();
-    Stats {
-        current: values.iter().rev().flatten().next().copied(),
-        min: Some(present.iter().copied().fold(f64::INFINITY, f64::min)),
-        max: Some(present.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
-        sum: Some(sum),
-        avg: Some(sum / present.len() as f64),
-    }
-}
-
 /// Parse `get-metric-data` output into one [`Series`] per catalog entry, on
 /// the aligned `[start, end]` grid: every grid slot the API did not return is
 /// a `null` point (a gap), and any off-grid timestamp the API did return is
 /// kept in place so nothing is silently dropped. Catalog entries missing
 /// from the output still get a (fully-null) series.
+///
+/// Uses a linear 2-pointer merge of the sorted grid and sorted series samples
+/// while computing summary stats in a single pass (no per-series BTreeMap rebuild).
 pub fn parse_results(
     v: &Value,
     defs: &[MetricDef],
@@ -640,7 +628,9 @@ pub fn parse_results(
     // Grid: aligned start .. end (inclusive of the last complete bucket).
     let aligned = align(start, period);
     let step = chrono::Duration::seconds(i64::from(period));
-    let mut grid: Vec<DateTime<Utc>> = Vec::new();
+    let span_secs = (end - aligned).num_seconds().max(0);
+    let est_grid = (span_secs / i64::from(period).max(1)) as usize + 1;
+    let mut grid: Vec<DateTime<Utc>> = Vec::with_capacity(est_grid.min(8192));
     let mut t = aligned;
     while t <= end {
         grid.push(t);
@@ -649,22 +639,77 @@ pub fn parse_results(
     defs.iter()
         .map(|d| {
             let data = by_id.get(d.id);
-            let mut slots: BTreeMap<DateTime<Utc>, Option<f64>> =
-                grid.iter().map(|t| (*t, None)).collect();
+            let extra = data.map_or(0, BTreeMap::len);
+            let mut points: Vec<Point> = Vec::with_capacity(grid.len() + extra);
+            let mut min = f64::INFINITY;
+            let mut max = f64::NEG_INFINITY;
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            let mut current: Option<f64> = None;
+
+            let mut record = |pt_t: DateTime<Utc>, pt_v: Option<f64>| {
+                if let Some(val) = pt_v {
+                    if val < min {
+                        min = val;
+                    }
+                    if val > max {
+                        max = val;
+                    }
+                    sum += val;
+                    count += 1;
+                    current = Some(val);
+                }
+                points.push(Point { t: pt_t, v: pt_v });
+            };
+
             if let Some(data) = data {
-                for (t, v) in data {
-                    slots.insert(*t, Some(*v));
+                let mut g_iter = grid.iter().copied().peekable();
+                let mut d_iter = data.iter().map(|(&dt, &dv)| (dt, dv)).peekable();
+                loop {
+                    match (g_iter.peek().copied(), d_iter.peek().copied()) {
+                        (Some(gt), Some((dt, dv))) => match gt.cmp(&dt) {
+                            std::cmp::Ordering::Less => {
+                                g_iter.next();
+                                record(gt, None);
+                            }
+                            std::cmp::Ordering::Equal => {
+                                g_iter.next();
+                                d_iter.next();
+                                record(dt, Some(dv));
+                            }
+                            std::cmp::Ordering::Greater => {
+                                d_iter.next();
+                                record(dt, Some(dv));
+                            }
+                        },
+                        (Some(gt), None) => {
+                            g_iter.next();
+                            record(gt, None);
+                        }
+                        (None, Some((dt, dv))) => {
+                            d_iter.next();
+                            record(dt, Some(dv));
+                        }
+                        (None, None) => break,
+                    }
+                }
+            } else {
+                for &gt in &grid {
+                    points.push(Point { t: gt, v: None });
                 }
             }
-            let points: Vec<Point> = slots.into_iter().map(|(t, v)| Point { t, v }).collect();
-            let values: Vec<Option<f64>> = points.iter().map(|p| p.v).collect();
-            let Stats {
-                current,
-                min,
-                max,
-                sum,
-                avg,
-            } = stats(&values);
+
+            let stats = if count == 0 {
+                Stats::default()
+            } else {
+                Stats {
+                    current,
+                    min: Some(min),
+                    max: Some(max),
+                    sum: Some(sum),
+                    avg: Some(sum / count as f64),
+                }
+            };
             Series {
                 id: d.id.to_string(),
                 metric: d.metric.to_string(),
@@ -672,11 +717,11 @@ pub fn parse_results(
                 unit: d.unit,
                 label: d.label.to_string(),
                 points,
-                current,
-                min,
-                max,
-                sum,
-                avg,
+                current: stats.current,
+                min: stats.min,
+                max: stats.max,
+                sum: stats.sum,
+                avg: stats.avg,
             }
         })
         .collect()
@@ -686,11 +731,99 @@ pub fn parse_results(
 // Cache
 // ---------------------------------------------------------------------------
 
-type Cache = Mutex<HashMap<String, (Instant, MetricsResp)>>;
+const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+struct MetricsCacheEntry {
+    created_at: Instant,
+    last_used: Instant,
+    bytes: usize,
+    resp: Arc<MetricsResp>,
+}
+
+#[derive(Default)]
+struct MetricsCache {
+    entries: HashMap<String, MetricsCacheEntry>,
+    total_bytes: usize,
+}
+
+fn estimate_metrics_bytes(key: &str, resp: &MetricsResp) -> usize {
+    let series_bytes: usize = resp
+        .series
+        .iter()
+        .map(|s| {
+            std::mem::size_of::<Series>()
+                + s.id.len()
+                + s.metric.len()
+                + s.stat.len()
+                + s.label.len()
+                + s.points.len() * std::mem::size_of::<Point>()
+        })
+        .sum();
+    std::mem::size_of::<MetricsResp>()
+        + key.len()
+        + resp.namespace.len()
+        + resp.dim_name.len()
+        + resp.dim_value.len()
+        + series_bytes
+}
+
+impl MetricsCache {
+    fn prune_expired(&mut self) {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, e| e.created_at.elapsed() < CACHE_TTL);
+        if self.entries.len() != before {
+            self.total_bytes = self.entries.values().map(|e| e.bytes).sum();
+        }
+    }
+
+    fn remove_key(&mut self, key: &str) {
+        if let Some(old) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+    }
+
+    fn insert_capped(&mut self, key: String, resp: Arc<MetricsResp>, cap: usize, max_bytes: usize) {
+        self.prune_expired();
+        self.remove_key(&key);
+        let bytes = estimate_metrics_bytes(&key, &resp);
+        if bytes > max_bytes {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= cap || self.total_bytes.saturating_add(bytes) > max_bytes)
+        {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.remove_key(&lru_key);
+            } else {
+                break;
+            }
+        }
+        let now = Instant::now();
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            MetricsCacheEntry {
+                created_at: now,
+                last_used: now,
+                bytes,
+                resp,
+            },
+        );
+    }
+}
+
+type Cache = Mutex<MetricsCache>;
 
 fn cache() -> &'static Cache {
     static C: OnceLock<Cache> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(HashMap::new()))
+    C.get_or_init(|| Mutex::new(MetricsCache::default()))
 }
 
 fn cache_key(account_id: &str, region: Option<&str>, q: &MetricsQuery, range: Range) -> String {
@@ -704,23 +837,32 @@ fn cache_key(account_id: &str, region: Option<&str>, q: &MetricsQuery, range: Ra
     )
 }
 
-fn cache_get(key: &str) -> Option<MetricsResp> {
-    let c = cache().lock().ok()?;
-    let (at, resp) = c.get(key)?;
-    (at.elapsed() < CACHE_TTL).then(|| resp.clone())
+fn cache_get(key: &str) -> Option<Arc<MetricsResp>> {
+    let mut c = cache().lock().ok()?;
+    let expired = c
+        .entries
+        .get(key)
+        .is_some_and(|e| e.created_at.elapsed() >= CACHE_TTL);
+    if expired {
+        c.remove_key(key);
+        return None;
+    }
+    let entry = c.entries.get_mut(key)?;
+    entry.last_used = Instant::now();
+    Some(Arc::clone(&entry.resp))
 }
 
-fn cache_put(key: String, resp: MetricsResp) {
+fn cache_put(key: String, resp: Arc<MetricsResp>) {
     if let Ok(mut c) = cache().lock() {
-        c.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-        c.insert(key, (Instant::now(), resp));
+        c.insert_capped(key, resp, MAX_CACHE_ENTRIES, MAX_CACHE_BYTES);
     }
 }
 
 /// Test hook: drop every cached answer.
 pub fn cache_clear() {
     if let Ok(mut c) = cache().lock() {
-        c.clear();
+        c.entries.clear();
+        c.total_bytes = 0;
     }
 }
 
@@ -759,7 +901,7 @@ pub async fn get_metrics(
     svc: &AwsService,
     a: &AwsAccountRow,
     q: &MetricsQuery,
-) -> Result<MetricsResp> {
+) -> Result<Arc<MetricsResp>> {
     let (ns, range) = resolve(q)?;
     let region = q.region.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let key = cache_key(&a.id, region, q, range);
@@ -780,7 +922,8 @@ pub async fn get_metrics(
         return Err(Error::Internal("scratch path contains '..'".into()));
     }
     let tmp = std::path::PathBuf::from(&tmp_s);
-    std::fs::write(&tmp, serde_json::to_vec(&queries)?)
+    tokio::fs::write(&tmp, serde_json::to_vec(&queries)?)
+        .await
         .map_err(|e| Error::Internal(format!("write metric queries: {e}")))?;
     let file_arg = format!("file://{tmp_s}");
     let start_s = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -803,9 +946,9 @@ pub async fn get_metrics(
             ],
         )
         .await;
-    let _ = std::fs::remove_file(&tmp);
+    let _ = tokio::fs::remove_file(&tmp).await;
     let v = res?;
-    let resp = MetricsResp {
+    let resp = Arc::new(MetricsResp {
         namespace: ns.as_str().to_string(),
         dim_name: ns.dimension().to_string(),
         dim_value: q.dim_value.clone(),
@@ -814,8 +957,8 @@ pub async fn get_metrics(
         start,
         end,
         series: parse_results(&v, &defs, start, end, period),
-    };
-    cache_put(key, resp.clone());
+    });
+    cache_put(key, Arc::clone(&resp));
     Ok(resp)
 }
 
@@ -1041,6 +1184,7 @@ mod tests {
             end: Utc::now(),
             series: vec![],
         };
+        let resp = Arc::new(resp);
         cache_put(key.clone(), resp.clone());
         assert_eq!(cache_get(&key), Some(resp));
         // Different range / region → different key.
@@ -1048,5 +1192,52 @@ mod tests {
         assert_ne!(key, cache_key("acct", Some("us-east-1"), &q, Range::H1));
         cache_clear();
         assert!(cache_get(&key).is_none());
+    }
+
+    #[test]
+    fn metrics_cache_enforces_byte_budget_and_prunes_expired() {
+        let mut c = MetricsCache::default();
+        let mk = |n_points: usize| {
+            Arc::new(MetricsResp {
+                namespace: "AWS/EC2".into(),
+                dim_name: "InstanceId".into(),
+                dim_value: "i-1".into(),
+                range: Range::H1,
+                period_seconds: 60,
+                start: Utc::now(),
+                end: Utc::now(),
+                series: vec![Series {
+                    id: "cpu".into(),
+                    metric: "CPUUtilization".into(),
+                    stat: "Average".into(),
+                    unit: Unit::Percent,
+                    label: "CPU".into(),
+                    points: vec![
+                        Point {
+                            t: Utc::now(),
+                            v: Some(1.0)
+                        };
+                        n_points
+                    ],
+                    current: Some(1.0),
+                    min: Some(1.0),
+                    max: Some(1.0),
+                    sum: Some(1.0),
+                    avg: Some(1.0),
+                }],
+            })
+        };
+        let r1 = mk(40);
+        let one_size = estimate_metrics_bytes("k1", &r1);
+        let cap_bytes = one_size * 2 + 16;
+        c.insert_capped("k1".into(), r1.clone(), 16, cap_bytes);
+        c.entries.get_mut("k1").unwrap().last_used = Instant::now() - Duration::from_secs(5);
+        c.insert_capped("k2".into(), r1.clone(), 16, cap_bytes);
+        assert_eq!(c.entries.len(), 2);
+        c.insert_capped("k3".into(), r1, 16, cap_bytes);
+        assert!(!c.entries.contains_key("k1"), "LRU entry evicted");
+        assert!(c.entries.contains_key("k2"));
+        assert!(c.entries.contains_key("k3"));
+        assert!(c.total_bytes <= cap_bytes);
     }
 }

@@ -42,10 +42,13 @@ test('Athena history keeps its response region and rejects a late foreign histor
   const historyCalls: ReturnType<typeof deferred<any>>[] = [];
   const statusCalls: any[][] = [], cancelCalls: any[][] = [];
   const c = functions('modules/aws/AthenaView.svelte', ['loadHistory', 'openExecution', 'poll', 'cancel'], {
-    historyGeneration: 0, executionGeneration: 0, history: [], historyRegion: '', historyLoading: false, historyError: '',
+    historyGeneration: 0, executionGeneration: 0, history: [], historyRegion: '', historyWorkgroup: '', historyLoading: false, historyError: '',
     account: { id: 'account' }, workgroup: 'primary', rq: 'eu-west-1', qRegion: '', qid: null,
-    qstate: null, sql: '', submitting: false, result: null, resultError: null, scanned: 0, execMs: 0, ranSql: '', tab: 'history', pollN: 0,
+    qstate: null, sql: '', submitting: false, running: false, result: null, resultError: null, scanned: 0, execMs: 0, ranSql: '', tab: 'history', pollN: 0,
     pollFails: 0, statusUnknown: '', qreason: '', MAX_POLL_FAILS: 5,
+    awsLoadText: (e: unknown) => String(e),
+    confirmer: { ask: async () => true },
+    toastError() {},
     stopPoll() {}, schedulePoll() {}, nextPollMs: () => 1000,
     awsApi: { athenaHistory: () => { const r = deferred<any>(); historyCalls.push(r); return r.promise; },
       athenaStatus: async (...args: any[]) => { statusCalls.push(args); return { state: 'RUNNING' }; },
@@ -54,15 +57,15 @@ test('Athena history keeps its response region and rejects a late foreign histor
   });
   const eu = { id: 'eu-query', query: 'select 1', state: 'RUNNING' };
   const first = c.loadHistory(); historyCalls[0].resolve({ executions: [eu] }); await first;
-  c.openExecution(eu); await c.poll(); await c.cancel();
+  await c.openExecution(eu); await c.poll(); await c.cancel();
   assert.equal(statusCalls[0][4], 'eu-west-1'); assert.equal(cancelCalls[0][2], 'eu-west-1');
   const stale = c.loadHistory(); c.rq = 'ap-south-1'; const current = c.loadHistory();
   const ap = { ...eu, id: 'ap-query' };
   historyCalls[2].resolve({ executions: [ap] }); await current;
   historyCalls[1].resolve({ executions: [eu] }); await stale;
   assert.equal(c.history[0].id, 'ap-query');
-  c.openExecution(eu); assert.equal(c.qid, 'eu-query');
-  c.openExecution(ap); await c.poll(); assert.equal(statusCalls[1][4], 'ap-south-1');
+  await c.openExecution(eu); assert.equal(c.qid, 'eu-query');
+  await c.openExecution(ap); await c.poll(); assert.equal(statusCalls[1][4], 'ap-south-1');
 });
 
 for (const [file, globals] of [

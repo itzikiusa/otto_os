@@ -81,20 +81,25 @@
   // status at all — once any status exists, a later failure keeps the stale one.
   const statusError = $derived(status ? null : (git.statusErrorById[repo.id] ?? null));
   let statusLoading = $state(false);
+  let statusGen = 0;
   /** Decoupled fast-path load: read `/status` directly (never blocking on slow
    *  optional overview sub-parts like worktrees/submodules/stashes), while still
-   *  accepting an already-in-flight overview if it lands first. */
+   *  accepting an already-in-flight overview ONLY if it lands before direct status
+   *  for the same generation (fenced by `statusGen`). */
   function loadStatus(id: string, retry = false): void {
+    const gen = ++statusGen;
+    let directSettled = false;
     statusLoading = true;
     const direct = git.refreshStatus(id, retry ? { force: true } : undefined);
     const cachedOv = retry ? null : recentOverview(id);
     if (cachedOv) {
       void cachedOv.then((o) => {
-        if (id === repo.id && o?.status) git.setStatus(id, o.status);
+        if (gen === statusGen && !directSettled && id === repo.id && o?.status) git.setStatus(id, o.status);
       }).catch(() => {});
     }
     void direct.finally(() => {
-      if (id === repo.id) statusLoading = false;
+      directSettled = true;
+      if (gen === statusGen && id === repo.id) statusLoading = false;
     });
   }
 
@@ -161,6 +166,7 @@
   });
 
   function setStatus(s: RepoStatusResp): void {
+    statusGen += 1;
     git.setStatus(repo.id, s);
   }
 
@@ -204,6 +210,7 @@
   }
 
   function setStatusFromDaemon(): void {
+    statusGen += 1;
     void git.refreshStatus(repo.id);
   }
 

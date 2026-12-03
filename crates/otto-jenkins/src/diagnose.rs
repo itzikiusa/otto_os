@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::builds::{self, Stage, StageSource};
-use crate::client::{job_path, JResult, JenkinsClient};
+use crate::client::JenkinsClient;
 use crate::console::keep_tail;
 use crate::controllers;
 use crate::http::ApiResult;
@@ -172,39 +172,18 @@ fn redacted(mut ctx: DiagnoseContext) -> DiagnoseContext {
     ctx
 }
 
-/// The remotes of the job's own checkout: the LAST `BuildData` (libraries come first).
-async fn own_remotes(c: &JenkinsClient, job: &str, number: u64) -> JResult<Vec<String>> {
-    let v: Value = c
-        .get_json(&format!(
-            "{}{number}/api/json?tree=actions[remoteUrls]",
-            job_path(job)
-        ))
-        .await?;
-    Ok(v.get("actions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|a| a.get("remoteUrls").and_then(Value::as_array))
-        .next_back()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(without_userinfo)
-        .collect())
-}
-
 pub async fn diagnose_context(
     c: &JenkinsClient,
     job: &str,
     number: u64,
 ) -> otto_core::Result<DiagnoseContext> {
-    let (detail, stages, tests, remotes) = tokio::join!(
-        builds::build_detail(c, job, number),
+    let (detail_and_remotes, stages, tests) = tokio::join!(
+        builds::build_detail_with_remotes(c, job, number),
         builds::stages(c, job, number),
         builds::test_summary(c, job, number),
-        own_remotes(c, job, number),
     );
-    let (detail, stages, tests) = (detail?, stages?, tests?);
+    let ((detail, raw_remotes), stages, tests) = (detail_and_remotes?, stages?, tests?);
+    let remotes: Vec<String> = raw_remotes.iter().map(|u| without_userinfo(u)).collect();
     let failing = failing_stage(&stages.stages).cloned();
     let (raw_log, log_source, dropped) = match &failing {
         Some(st) if stages.source == StageSource::GraphView => {
@@ -264,7 +243,7 @@ pub async fn diagnose_context(
         causes: detail.causes.clone(),
         revision: detail.revision.clone(),
         branch: detail.branch.clone(),
-        remotes: remotes.unwrap_or_default(),
+        remotes,
         parameters,
         stages: lines,
         failing_stage: failing.map(|s| s.name),

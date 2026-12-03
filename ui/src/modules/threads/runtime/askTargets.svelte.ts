@@ -49,24 +49,34 @@ export async function askFromComposer(parentId: string, draft: RuntimeComposerDr
     return;
   }
   const pics = draft.images.filter((f) => f.mime.startsWith('image/'));
+  const submittedText = draft.text;
+  const submittedPics = new Set(pics);
+  const submittedCtx = new Set(draft.context);
+  const submittedTargets = [...targets];
+  const submittedToMeOnly = Boolean(askTargets.toMeOnly[parentId]);
   draft.sending = true;
   try {
     await runtimeThreads.askChildren(parentId, {
       prompt: text,
-      targets,
-      ...(askTargets.toMeOnly[parentId] ? { to_me_only: true } : {}),
+      targets: submittedTargets,
+      ...(submittedToMeOnly ? { to_me_only: true } : {}),
       // Omitted = this thread's own mode; a wider pick is refused (400) in words.
       ...(access ? { access_mode: access } : {}),
       ...(pics.length
         ? { images: pics.map(({ name, mime, data_base64 }) => ({ ...(name ? { name } : {}), mime, data_base64 })) }
         : {}),
     });
-    draft.text = '';
-    draft.images = [];
-    draft.context = [];
+    // Clear only what was actually submitted so edits/attachments typed while
+    // the delegation request was pending are never erased (#34).
+    if (draft.text === submittedText) draft.text = '';
+    draft.images = draft.images.filter((img) => !submittedPics.has(img));
+    draft.context = draft.context.filter((ctx) => !submittedCtx.has(ctx));
     draft.startError = null;
     draft.flushSave();
-    askTargets.clear(parentId);
+    const submittedSet = new Set(submittedTargets);
+    const remainingTargets = askTargets.for(parentId).filter((t) => !submittedSet.has(t));
+    if (remainingTargets.length === 0) askTargets.clear(parentId);
+    else askTargets.byThread = { ...askTargets.byThread, [parentId]: remainingTargets };
   } catch (e) {
     if (e instanceof ApiError && (e.status === 400 || e.status === 409)) draft.startError = e.message;
     else toastError('Couldn’t delegate', e);

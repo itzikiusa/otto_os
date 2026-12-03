@@ -332,15 +332,21 @@ fn build_window_with_init(
     Ok(win)
 }
 
-/// Startup: restore the main window's frame and recreate every secondary
-/// window recorded in the registry (clamped back on-screen if displays changed).
+/// Delay before recreating secondary WebViews after primary launch so they
+/// never contend with the primary window's first paint and daemon handshake.
+const SECONDARY_RESTORE_DELAY: Duration = Duration::from_millis(120);
+
+/// Startup: restore the main window's frame immediately and defer secondary
+/// windows recorded in the registry (clamped back on-screen if displays
+/// changed) so secondary WebViews never block primary launch.
 pub fn restore(app: &tauri::AppHandle) {
     let monitors = monitors_of(app);
     let entries = with_registry(|reg| reg.windows.clone());
+    let mut secondary = Vec::new();
     for mut frame in entries {
+        clamp_frame(&mut frame, &monitors);
         if frame.label == "main" {
             if let Some(main) = app.get_window("main") {
-                clamp_frame(&mut frame, &monitors);
                 let _ = main.set_position(PhysicalPosition::new(frame.x, frame.y));
                 let _ = main.set_size(PhysicalSize::new(frame.w, frame.h));
                 if frame.fullscreen {
@@ -349,11 +355,7 @@ pub fn restore(app: &tauri::AppHandle) {
             }
             continue;
         }
-        clamp_frame(&mut frame, &monitors);
-        if let Err(e) = build_window(app, &frame) {
-            eprintln!("could not restore window {}: {e}", frame.label);
-            with_registry(|reg| reg.windows.retain(|w| w.label != frame.label));
-        }
+        secondary.push(frame);
     }
     // Make sure the registry knows main (first launch has no file at all).
     if let Some(main) = app.get_window("main") {
@@ -369,6 +371,32 @@ pub fn restore(app: &tauri::AppHandle) {
         }
     }
     persist();
+    if !secondary.is_empty() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(SECONDARY_RESTORE_DELAY).await;
+            if is_quitting() {
+                return;
+            }
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if is_quitting() {
+                    return;
+                }
+                let mut dropped = false;
+                for frame in secondary {
+                    if let Err(e) = build_window(&handle, &frame) {
+                        eprintln!("could not restore window {}: {e}", frame.label);
+                        with_registry(|reg| reg.windows.retain(|w| w.label != frame.label));
+                        dropped = true;
+                    }
+                }
+                if dropped {
+                    persist();
+                }
+            });
+        });
+    }
 }
 
 /// `File → New Window`: mint the next label, cascade from the focused window,

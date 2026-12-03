@@ -1,0 +1,162 @@
+// Audio blob LRU cache, provider readiness checks, and batch synthesis runner for TtsStudioPage.
+import * as mapi from '../../../lib/api/media';
+import { loadErrorText } from '../../../lib/loadError';
+import type { TtsClip, TtsFormat, TtsProvider } from '../../../lib/api/types';
+import { matchPresetByCharacter, parseDialogueScript, type CharacterVoicePreset } from './ttsPresets';
+
+export const CLIP_PAGE = 50;
+export const MAX_CLIPS = 500;
+export const MAX_AUDIO_CACHE = 12;
+
+export type DialogueLine = ReturnType<typeof parseDialogueScript>[number];
+export interface FailedBatchLine {
+  line: DialogueLine;
+  error: string;
+}
+
+export interface AudioCacheEntry {
+  url: string;
+  blob: Blob;
+}
+
+/** Small LRU cache of object URLs for TTS clip audio blobs. */
+export class TtsAudioCache {
+  private map = new Map<string, AudioCacheEntry>();
+
+  get(clipId: string): AudioCacheEntry | undefined {
+    const cached = this.map.get(clipId);
+    if (!cached) return undefined;
+    // Touch LRU order.
+    this.map.delete(clipId);
+    this.map.set(clipId, cached);
+    return cached;
+  }
+
+  put(clipId: string, blob: Blob, pinnedId: string | null): AudioCacheEntry {
+    const existing = this.map.get(clipId);
+    if (existing) {
+      this.map.delete(clipId);
+      URL.revokeObjectURL(existing.url);
+    }
+    const entry: AudioCacheEntry = { url: URL.createObjectURL(blob), blob };
+    this.map.set(clipId, entry);
+    if (this.map.size > MAX_AUDIO_CACHE) {
+      for (const [k, v] of this.map) {
+        if (this.map.size <= MAX_AUDIO_CACHE) break;
+        if (k === clipId || k === pinnedId) continue;
+        URL.revokeObjectURL(v.url);
+        this.map.delete(k);
+      }
+    }
+    return entry;
+  }
+
+  delete(clipId: string): void {
+    const cached = this.map.get(clipId);
+    if (!cached) return;
+    URL.revokeObjectURL(cached.url);
+    this.map.delete(clipId);
+  }
+
+  clear(): void {
+    for (const entry of this.map.values()) {
+      URL.revokeObjectURL(entry.url);
+    }
+    this.map.clear();
+  }
+}
+
+export function getActiveProviderIssue(activeProvider: TtsProvider | null, providerCount: number): string | null {
+  if (!activeProvider) return providerCount ? 'Select a TTS provider.' : null;
+  if (!activeProvider.enabled) return `${activeProvider.name} is disabled. Enable it in Providers.`;
+  if (!activeProvider.ready) return `${activeProvider.name} isn’t ready${activeProvider.status_detail ? `: ${activeProvider.status_detail}` : ''}.`;
+  return null;
+}
+
+export function getBatchProviderIssues(
+  lines: DialogueLine[],
+  presets: CharacterVoicePreset[],
+  defaultProviderId: string,
+  providerById: Map<string, TtsProvider>,
+): string[] {
+  if (lines.length === 0) return [];
+  const issues = new Set<string>();
+  for (const line of lines) {
+    const matched = matchPresetByCharacter(presets, line.character);
+    const pid = matched?.provider_id ?? defaultProviderId;
+    const pr = providerById.get(pid);
+    if (!pr) {
+      issues.add(`${matched ? `Preset “${matched.name}”` : 'Active voice'} uses unavailable provider “${pid}”.`);
+    } else if (!pr.enabled) {
+      issues.add(`${matched ? `Preset “${matched.name}”` : pr.name} uses disabled provider “${pr.name}”.`);
+    } else if (!pr.ready) {
+      issues.add(`${matched ? `Preset “${matched.name}”` : pr.name} provider “${pr.name}” isn’t ready.`);
+    }
+  }
+  return [...issues];
+}
+
+export async function executeBatchSynthesis(opts: {
+  workspaceId: string;
+  lines: DialogueLine[];
+  presets: CharacterVoicePreset[];
+  providerId: string;
+  voiceId: string;
+  speed: number;
+  format: TtsFormat;
+  characterName: string;
+  providerById: Map<string, TtsProvider>;
+  isCurrentWorkspace: () => boolean;
+  onClip: (clip: TtsClip) => void;
+  onProgress: (done: number, total: number) => void;
+}): Promise<{ okCount: number; failed: FailedBatchLine[]; last: TtsClip | null }> {
+  const { workspaceId, lines, presets, providerId, voiceId, speed, format, characterName, providerById, isCurrentWorkspace, onClip, onProgress } = opts;
+  let done = 0;
+  let last: TtsClip | null = null;
+  let okCount = 0;
+  const failed: FailedBatchLine[] = [];
+  onProgress(0, lines.length);
+
+  for (const line of lines) {
+    // A workspace switch mid-script stops it: the rest would land in the other workspace.
+    if (!isCurrentWorkspace()) break;
+    const matched = matchPresetByCharacter(presets, line.character);
+    const pid = matched?.provider_id ?? providerId;
+    const pr = providerById.get(pid);
+    if (!pr || !pr.enabled || !pr.ready) {
+      failed.push({
+        line,
+        error: !pr
+          ? `Provider “${pid}” is unavailable.`
+          : !pr.enabled
+            ? `Provider “${pr.name}” is disabled.`
+            : `Provider “${pr.name}” isn’t ready.`,
+      });
+      done += 1;
+      onProgress(done, lines.length);
+      continue;
+    }
+    try {
+      const clip = await mapi.synthesizeTts({
+        workspace_id: workspaceId,
+        provider_id: pid,
+        voice_id: matched?.voice_id ?? voiceId,
+        text: line.text,
+        speed: matched?.speed ?? speed,
+        format: matched?.format ?? format,
+        title: line.suggestedTitle,
+        character_name: line.character ?? (characterName.trim() || null),
+      });
+      if (!isCurrentWorkspace()) break;
+      onClip(clip);
+      last = clip;
+      okCount++;
+    } catch (e) {
+      if (!isCurrentWorkspace()) break;
+      failed.push({ line, error: loadErrorText(e) });
+    }
+    done += 1;
+    onProgress(done, lines.length);
+  }
+  return { okCount, failed, last };
+}

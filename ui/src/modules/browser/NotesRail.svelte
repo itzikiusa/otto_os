@@ -28,13 +28,21 @@
   } = $props();
 
   let railEl = $state<HTMLDivElement | null>(null);
+  let editAreaEl = $state<HTMLTextAreaElement | null>(null);
   let editingId = $state<string | null>(null);
   let editText = $state('');
   let savingEdit = $state(false);
 
-  function startEdit(a: BrowserAnnotation): void {
+  async function startEdit(a: BrowserAnnotation): Promise<void> {
     editingId = a.id;
     editText = a.comment;
+    await tick();
+    editAreaEl?.focus({ preventScroll: true });
+  }
+
+  async function focusEditButtonFor(id: string): Promise<void> {
+    await tick();
+    railEl?.querySelector<HTMLButtonElement>(`li[data-mark-id="${CSS.escape(id)}"] .edit-btn`)?.focus();
   }
 
   async function saveEdit(id: string): Promise<void> {
@@ -43,6 +51,7 @@
     try {
       await browser.updateAnnotationComment(id, editText);
       editingId = null;
+      await focusEditButtonFor(id);
     } catch (e) {
       toastError('Couldn’t update note', e);
     } finally {
@@ -51,7 +60,9 @@
   }
 
   function cancelEdit(): void {
+    const id = editingId;
     editingId = null;
+    if (id) void focusEditButtonFor(id);
   }
 
   async function remove(id: string): Promise<boolean> {
@@ -71,9 +82,10 @@
     const deleted = await remove(id);
     if (!deleted) return;
     await tick();
-    const btns = railEl?.querySelectorAll<HTMLButtonElement>('.row .actions button');
-    if (btns && btns.length > 0) {
-      btns[Math.min(idx, btns.length - 1)]?.focus();
+    const rows = railEl?.querySelectorAll<HTMLLIElement>('.row');
+    if (rows && rows.length > 0) {
+      const targetRow = rows[Math.min(idx, rows.length - 1)];
+      targetRow?.querySelector<HTMLButtonElement>('.actions button')?.focus();
     } else {
       void focusAppContent();
     }
@@ -93,7 +105,7 @@
   {:else}
     <ul class="list">
       {#each annotations as a, idx (a.id)}
-        <li class="row">
+        <li class="row" data-mark-id={a.id}>
           <span class="swatch" style:background={a.color || 'var(--warning)'}></span>
           <div class="body">
             {#if onfocusmark}
@@ -109,6 +121,7 @@
             {#if editingId === a.id}
               <div class="edit">
                 <textarea dir="auto"
+                  bind:this={editAreaEl}
                   bind:value={editText}
                   placeholder="Check this claim against the spec"
                   aria-label="Note for this mark"
@@ -132,7 +145,7 @@
           </div>
           <div class="actions">
             {#if editingId !== a.id}
-              <button class="icon-btn" title="Edit note" aria-label="Edit note" onclick={() => startEdit(a)}>
+              <button class="icon-btn edit-btn" title="Edit note" aria-label="Edit note" onclick={() => void startEdit(a)}>
                 <Icon name="edit" size={12} />
               </button>
             {/if}

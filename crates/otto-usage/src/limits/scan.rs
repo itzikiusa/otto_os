@@ -35,6 +35,9 @@ const TAIL_BYTES: u64 = 1024 * 1024;
 const MAX_BYTES: u64 = 16 * TAIL_BYTES;
 /// How long one root's answer is reused without re-statting rollouts.
 const CACHE_TTL: Duration = Duration::from_secs(90);
+/// Bounded set of most recently modified rollout files stat-validated on cache
+/// hits so appending to a concurrent session's rollout immediately busts TTL.
+const WATCHED_ROLLOUTS_MAX: usize = 8;
 
 /// What one root's newest rollouts say.
 #[derive(Debug, Clone, Default)]
@@ -62,39 +65,117 @@ pub(crate) struct LimitHit {
 #[derive(Clone)]
 struct CacheEntry {
     at: Instant,
-    /// `(path, mtime, len)` of the newest rollout at scan time; on TTL expiry
-    /// we re-stat before reading any rollout bytes so an idle root hits cache.
-    newest: Option<(PathBuf, SystemTime, u64)>,
+    /// Top [`WATCHED_ROLLOUTS_MAX`] most recently modified rollouts
+    /// `(path, mtime, len)` at scan time; checked on every read so an append
+    /// to ANY active concurrent rollout bypasses the TTL immediately.
+    watched_files: Vec<(PathBuf, SystemTime, u64)>,
+    /// `(dir, mtime)` of the watched rollouts' ancestor dirs up to `root`
+    /// (day/month/year/root, deduplicated). Checked on every read so a newly
+    /// created rollout or new day dir bypasses the TTL immediately.
+    watched_dirs: Vec<(PathBuf, Option<SystemTime>)>,
     found: Arc<Found>,
 }
 
-/// [`scan_root`] behind a [`CACHE_TTL`] per-root cache with newest-rollout
-/// `(path, mtime, len)` revalidation on expiry.
-pub(crate) fn latest_cached(root: &Path) -> Arc<Found> {
-    type Cache = Mutex<HashMap<PathBuf, CacheEntry>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let stale_entry = {
-        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(root) {
-            if entry.at.elapsed() < CACHE_TTL {
-                return entry.found.clone();
+type Cache = Mutex<HashMap<PathBuf, CacheEntry>>;
+static CACHE: OnceLock<Cache> = OnceLock::new();
+
+fn cache() -> &'static Cache {
+    CACHE.get_or_init(Default::default)
+}
+
+/// Clear every cached rollout scan so the next read rescans disk unconditionally.
+pub(crate) fn invalidate_cache() {
+    cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn dir_mtime(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).ok().and_then(|m| m.modified().ok())
+}
+
+fn watched_dirs_for(
+    root: &Path,
+    watched_files: &[(PathBuf, SystemTime, u64)],
+) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let mut dirs = Vec::with_capacity(8);
+    for (file, _, _) in watched_files {
+        if let Some(mut cur) = file.parent() {
+            for _ in 0..4 {
+                if !cur.starts_with(root) {
+                    break;
+                }
+                if !dirs.iter().any(|p: &PathBuf| p.as_path() == cur) {
+                    dirs.push(cur.to_path_buf());
+                }
+                if cur == root {
+                    break;
+                }
+                match cur.parent() {
+                    Some(p) => cur = p,
+                    None => break,
+                }
             }
-            Some((entry.newest.clone(), entry.found.clone()))
-        } else {
-            None
         }
+    }
+    if !dirs.iter().any(|p| p.as_path() == root) {
+        dirs.push(root.to_path_buf());
+    }
+    dirs.into_iter()
+        .map(|d| {
+            let m = dir_mtime(&d);
+            (d, m)
+        })
+        .collect()
+}
+
+fn entry_still_fresh(entry: &CacheEntry) -> bool {
+    for (path, mtime, len) in &entry.watched_files {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let cur_mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if cur_mtime != *mtime || meta.len() != *len {
+            return false;
+        }
+    }
+    for (dir, prev_mtime) in &entry.watched_dirs {
+        if dir_mtime(dir) != *prev_mtime {
+            return false;
+        }
+    }
+    true
+}
+
+/// [`scan_root`] behind a [`CACHE_TTL`] per-root cache with cheap stat
+/// validation on the newest rollouts and their day/ancestor dirs (so live
+/// updates in concurrent sessions or newly created rollouts bypass TTL immediately).
+pub(crate) fn latest_cached(root: &Path) -> Arc<Found> {
+    let cached = {
+        let map = cache().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(root).cloned()
+    };
+    let stale_entry = if let Some(entry) = cached {
+        let stats_match = entry_still_fresh(&entry);
+        if stats_match && entry.at.elapsed() < CACHE_TTL {
+            return entry.found;
+        }
+        // Only allow TTL-expiry reuse when no watched stat changed.
+        stats_match.then_some((entry.watched_files, entry.found))
+    } else {
+        None
     };
     let files = newest_rollouts(root);
-    let newest = files.first().cloned();
-    if let Some((prev_newest, prev_found)) = stale_entry {
-        if prev_newest == newest {
-            let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let watched_files: Vec<(PathBuf, SystemTime, u64)> =
+        files.iter().take(WATCHED_ROLLOUTS_MAX).cloned().collect();
+    let watched_dirs = watched_dirs_for(root, &watched_files);
+    if let Some((prev_watched, prev_found)) = stale_entry {
+        if prev_watched == watched_files {
+            let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
             map.insert(
                 root.to_path_buf(),
                 CacheEntry {
                     at: Instant::now(),
-                    newest,
+                    watched_files,
+                    watched_dirs,
                     found: prev_found.clone(),
                 },
             );
@@ -102,7 +183,7 @@ pub(crate) fn latest_cached(root: &Path) -> Arc<Found> {
         }
     }
     let found = Arc::new(scan_rollouts(&files));
-    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
     if map.len() > 64 {
         map.retain(|_, entry| entry.at.elapsed() < CACHE_TTL);
     }
@@ -110,7 +191,8 @@ pub(crate) fn latest_cached(root: &Path) -> Arc<Found> {
         root.to_path_buf(),
         CacheEntry {
             at: Instant::now(),
-            newest,
+            watched_files,
+            watched_dirs,
             found: found.clone(),
         },
     );
@@ -394,5 +476,149 @@ mod tests {
         write(&dir.path().join("rollout-flat.jsonl"), &lines);
         let main = scan_root(dir.path()).main.unwrap();
         assert_eq!(main.windows[0].used_percent, 7.0);
+    }
+
+    #[test]
+    fn latest_cached_detects_updated_and_newly_created_rollouts_within_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("2026/11/12/rollout-a.jsonl");
+        write(&first, &[token_line("2026-11-12T10:00:00Z", "codex", 15.0)]);
+        // Set mtime slightly in the past so subsequent writes move both mtime and len.
+        let past = SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&first)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        let snap1 = latest_cached(dir.path());
+        assert_eq!(snap1.main.as_ref().unwrap().windows[0].used_percent, 15.0);
+
+        // 1. Append a newer token_count line to the same rollout file within the 90s TTL.
+        write(
+            &first,
+            &[
+                token_line("2026-11-12T10:00:00Z", "codex", 15.0),
+                token_line("2026-11-12T10:05:00Z", "codex", 42.0),
+            ],
+        );
+        let snap2 = latest_cached(dir.path());
+        assert_eq!(
+            snap2.main.as_ref().unwrap().windows[0].used_percent,
+            42.0,
+            "updated rollout must bypass 90s TTL immediately"
+        );
+
+        // 2. Create a brand-new rollout file in the same day dir within the 90s TTL.
+        let second = dir.path().join("2026/11/12/rollout-b.jsonl");
+        write(
+            &second,
+            &[token_line("2026-11-12T10:10:00Z", "codex", 73.0)],
+        );
+        let snap3 = latest_cached(dir.path());
+        assert_eq!(
+            snap3.main.as_ref().unwrap().windows[0].used_percent,
+            73.0,
+            "newly created rollout in same day dir must bypass 90s TTL immediately"
+        );
+
+        // 3. Create a brand-new day directory within the 90s TTL.
+        let next_day = dir.path().join("2026/11/13/rollout-c.jsonl");
+        write(
+            &next_day,
+            &[token_line("2026-11-13T00:05:00Z", "codex", 5.0)],
+        );
+        let snap4 = latest_cached(dir.path());
+        assert_eq!(
+            snap4.main.as_ref().unwrap().windows[0].used_percent,
+            5.0,
+            "new day directory must bypass 90s TTL immediately"
+        );
+    }
+
+    #[test]
+    fn invalidate_cache_clears_stale_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("2026/11/12/rollout-inv.jsonl");
+        write(&file, &[token_line("2026-11-12T10:00:00Z", "codex", 22.0)]);
+        let before = latest_cached(dir.path());
+        assert_eq!(before.main.as_ref().unwrap().windows[0].used_percent, 22.0);
+        assert!(cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(dir.path()));
+
+        invalidate_cache();
+        assert!(
+            !cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(dir.path()),
+            "invalidate_cache must remove cached root entries"
+        );
+
+        // Rewrite with identical byte length & restored mtime: only cache invalidation catches it.
+        let meta = std::fs::metadata(&file).unwrap();
+        let orig_mtime = meta.modified().unwrap();
+        write(&file, &[token_line("2026-11-12T10:00:00Z", "codex", 88.0)]);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        let after = latest_cached(dir.path());
+        assert_eq!(after.main.as_ref().unwrap().windows[0].used_percent, 88.0);
+    }
+
+    #[test]
+    fn latest_cached_detects_append_to_concurrent_rollout_within_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let rollout_a = dir.path().join("2026/11/12/rollout-a.jsonl");
+        let rollout_b = dir.path().join("2026/11/12/rollout-b.jsonl");
+        write(
+            &rollout_b,
+            &[token_line("2026-11-12T10:00:00Z", "codex", 10.0)],
+        );
+        write(
+            &rollout_a,
+            &[token_line("2026-11-12T10:05:00Z", "codex", 20.0)],
+        );
+        let t_old = SystemTime::now() - Duration::from_secs(120);
+        let t_mid = SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&rollout_b)
+            .unwrap()
+            .set_modified(t_old)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&rollout_a)
+            .unwrap()
+            .set_modified(t_mid)
+            .unwrap();
+
+        // Warm the 90s cache: rollout A is newest (20%).
+        let warm = latest_cached(dir.path());
+        assert_eq!(warm.main.as_ref().unwrap().windows[0].used_percent, 20.0);
+
+        // Append a fresh limit snapshot to existing concurrent rollout B without
+        // touching rollout A or creating/deleting any directory entries.
+        use std::io::Write;
+        let mut fb = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout_b)
+            .unwrap();
+        writeln!(fb, "{}", token_line("2026-11-12T10:06:00Z", "codex", 65.0)).unwrap();
+        drop(fb);
+
+        let updated = latest_cached(dir.path());
+        assert_eq!(
+            updated.main.as_ref().unwrap().windows[0].used_percent,
+            65.0,
+            "appending to concurrent rollout B while A is unchanged must bust 90s cache immediately"
+        );
     }
 }

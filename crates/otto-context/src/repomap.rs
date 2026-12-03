@@ -376,13 +376,13 @@ fn git_ls_files_candidates(
         let Ok(rel) = std::str::from_utf8(raw) else {
             continue;
         };
-        let path = root.join(rel);
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        let Some(ext) = Path::new(rel).extension().and_then(|e| e.to_str()) else {
             continue;
         };
         let Some(kind) = LangKind::from_ext(ext) else {
             continue;
         };
+        let path = root.join(rel);
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
@@ -551,12 +551,65 @@ pub fn build_repo_map(root: &Path, opts: &RepoMapOptions) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Cache: building the map walks + parses the repo, so memoize per root keyed by
-// the repo's git HEAD (falls back to no-cache when HEAD can't be read, which is
-// safe because the build is bounded).
+// Cache: building the map walks + parses the repo, so memoize per (root, opts)
+// keyed by the repo's resolved git HEAD SHA (including packed-refs), bounded to
+// 64 LRU entries (falls back to no-cache when HEAD can't be read, which is safe
+// because the build is bounded).
 // ---------------------------------------------------------------------------
 
-static CACHE: Mutex<Option<HashMap<String, (String, String)>>> = Mutex::new(None);
+const REPO_MAP_CACHE_CAP: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    root: String,
+    max_files: usize,
+    max_file_bytes: u64,
+    max_lines: usize,
+}
+
+struct RepoMapLru {
+    entries: HashMap<CacheKey, (u64, String, String)>,
+    tick: u64,
+}
+
+impl RepoMapLru {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, key: &CacheKey, sig: &str) -> Option<String> {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        let (last, cached_sig, cached_map) = self.entries.get_mut(key)?;
+        if cached_sig == sig {
+            *last = t;
+            Some(cached_map.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: CacheKey, sig: String, map: String) {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if !self.entries.contains_key(&key) && self.entries.len() >= REPO_MAP_CACHE_CAP {
+            if let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (last, _, _))| *last)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict);
+            }
+        }
+        self.entries.insert(key, (t, sig, map));
+    }
+}
+
+static CACHE: Mutex<Option<RepoMapLru>> = Mutex::new(None);
 
 /// Resolve `(git_dir, common_dir)` for both normal repos (`.git/` directory)
 /// and linked git worktrees (`.git` file containing `gitdir: ...`).
@@ -589,8 +642,26 @@ fn resolve_git_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-/// A cheap signature of the repo's current state — the git HEAD commit. `None`
-/// (→ recompute, no caching) when it can't be determined.
+/// Resolve a symbolic ref inside `<common_dir>/packed-refs`.
+fn resolve_packed_ref(common_dir: &Path, refname: &str) -> Option<String> {
+    let content = std::fs::read_to_string(common_dir.join("packed-refs")).ok()?;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        if let Some((oid, name)) = line.split_once(' ') {
+            if name.trim() == refname && !oid.is_empty() {
+                return Some(oid.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// A cheap signature of the repo's current state — the git HEAD commit (loose
+/// ref, `packed-refs`, or detached OID). `None` (→ recompute, no caching) when
+/// it can't be determined.
 fn repo_signature(root: &Path) -> Option<String> {
     let (git_dir, common_dir) = resolve_git_dir(root)?;
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
@@ -601,24 +672,29 @@ fn repo_signature(root: &Path) -> Option<String> {
         {
             return Some(oid.trim().to_string());
         }
-        // Packed ref — fall back to the raw HEAD pointer string.
-        return Some(refname.to_string());
+        if let Some(oid) = resolve_packed_ref(&common_dir, refname) {
+            return Some(oid);
+        }
+        return None;
     }
     Some(head.to_string()) // detached HEAD = the oid itself
 }
 
-/// Cached [`build_repo_map`]: returns the memoized map when the repo HEAD is
-/// unchanged, else rebuilds and stores it.
+/// Cached [`build_repo_map`]: returns the memoized map when the repo HEAD and
+/// options are unchanged, else rebuilds and stores it (LRU 64).
 pub fn repo_map_cached(root: &Path, opts: &RepoMapOptions) -> Option<String> {
-    let key = root.to_string_lossy().to_string();
+    let key = CacheKey {
+        root: root.to_string_lossy().into_owned(),
+        max_files: opts.max_files,
+        max_file_bytes: opts.max_file_bytes,
+        max_lines: opts.max_lines,
+    };
     let sig = repo_signature(root);
     if let Some(sig) = &sig {
-        if let Ok(guard) = CACHE.lock() {
-            if let Some(map) = guard.as_ref() {
-                if let Some((cached_sig, cached_map)) = map.get(&key) {
-                    if cached_sig == sig {
-                        return Some(cached_map.clone());
-                    }
+        if let Ok(mut guard) = CACHE.lock() {
+            if let Some(lru) = guard.as_mut() {
+                if let Some(hit) = lru.get(&key, sig) {
+                    return Some(hit);
                 }
             }
         }
@@ -627,8 +703,8 @@ pub fn repo_map_cached(root: &Path, opts: &RepoMapOptions) -> Option<String> {
     if let Some(sig) = sig {
         if let Ok(mut guard) = CACHE.lock() {
             guard
-                .get_or_insert_with(HashMap::new)
-                .insert(key, (sig, map.clone()));
+                .get_or_insert_with(RepoMapLru::new)
+                .insert(key, sig, map.clone());
         }
     }
     Some(map)

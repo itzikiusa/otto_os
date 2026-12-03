@@ -12,7 +12,7 @@ use tokio::time::timeout;
 
 /// Cold-cache inline wait budget on `/meta` before serving fast filesystem
 /// presence and letting the spawned version probe finish in the background.
-const COLD_INLINE_BUDGET: Duration = Duration::from_millis(300);
+const COLD_INLINE_BUDGET: Duration = Duration::from_millis(60);
 
 /// Expand a leading `~` or `~/…` against `$HOME`.
 pub(crate) fn expand_tilde(raw: &str) -> String {

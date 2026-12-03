@@ -118,12 +118,41 @@ fn sha_key(parts: &[&str]) -> String {
 /// measurability hook for the cache tests.
 static PROTO_COMPILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
+fn proto_compile_counts() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Single-flight gates for descriptor pool loading (proto compilation and
+/// server reflection) so concurrent cold callers share one compile/reflect
+/// instead of duplicating work.
+fn pool_gates() -> &'static otto_core::keyed_lock::KeyedLocks<String> {
+    static G: std::sync::OnceLock<otto_core::keyed_lock::KeyedLocks<String>> =
+        std::sync::OnceLock::new();
+    G.get_or_init(otto_core::keyed_lock::KeyedLocks::new)
+}
+
 /// [`pool_from_proto`] through the pool cache, compiling on the blocking pool
-/// (protox + a tempdir write are synchronous file I/O and CPU).
+/// (protox + a tempdir write are synchronous file I/O and CPU), coalesced by
+/// descriptor key via [`pool_gates`].
 async fn pool_from_proto_cached(proto: &str) -> Result<DescriptorPool, Error> {
     let key = format!("proto:{}", sha_key(&[proto]));
     if let Some(pool) = lock(pool_cache()).get(&key) {
         return Ok(pool);
+    }
+    let _guard = pool_gates().lock(&key).await;
+    if let Some(pool) = lock(pool_cache()).get(&key) {
+        return Ok(pool);
+    }
+    #[cfg(test)]
+    {
+        *proto_compile_counts()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key.clone())
+            .or_insert(0) += 1;
     }
     let src = proto.to_string();
     let pool = tokio::task::spawn_blocking(move || pool_from_proto(&src))
@@ -133,9 +162,22 @@ async fn pool_from_proto_cached(proto: &str) -> Result<DescriptorPool, Error> {
     Ok(pool)
 }
 
-/// A channel to `url`, reused from [`channel_cache`] when one is live.
+/// Single-flight gates for channel creation so concurrent calls to the same
+/// `(url, allow_local)` dial once instead of racing multiple TCP+TLS handshakes.
+fn channel_gates() -> &'static otto_core::keyed_lock::KeyedLocks<String> {
+    static G: std::sync::OnceLock<otto_core::keyed_lock::KeyedLocks<String>> =
+        std::sync::OnceLock::new();
+    G.get_or_init(otto_core::keyed_lock::KeyedLocks::new)
+}
+
+/// A channel to `url`, reused from [`channel_cache`] when one is live, with
+/// single-flight deduplication on cache misses.
 async fn cached_channel(url: &str, allow_local: bool) -> Result<Channel, Error> {
     let key = format!("{allow_local}\n{url}");
+    if let Some(ch) = lock(channel_cache()).get(&key) {
+        return Ok(ch);
+    }
+    let _guard = channel_gates().lock(&key).await;
     if let Some(ch) = lock(channel_cache()).get(&key) {
         return Ok(ch);
     }
@@ -158,8 +200,9 @@ fn reflect_key(url: &str, headers: &[KV], allow_local: bool) -> String {
     format!("reflect:{}", sha_key(&parts))
 }
 
-/// [`reflect_pool`] through the pool cache. `fresh` (the explicit "list
-/// services" action) re-reflects and refreshes the entry.
+/// [`reflect_pool`] through the pool cache, coalesced by descriptor key via
+/// [`pool_gates`]. `fresh` (the explicit "list services" action) always
+/// re-reflects and refreshes the entry.
 async fn reflect_pool_cached(
     url: &str,
     headers: &[KV],
@@ -167,6 +210,12 @@ async fn reflect_pool_cached(
     fresh: bool,
 ) -> Result<DescriptorPool, Error> {
     let key = reflect_key(url, headers, allow_local);
+    if !fresh {
+        if let Some(pool) = lock(pool_cache()).get(&key) {
+            return Ok(pool);
+        }
+    }
+    let _guard = pool_gates().lock(&key).await;
     if !fresh {
         if let Some(pool) = lock(pool_cache()).get(&key) {
             return Ok(pool);
@@ -364,26 +413,57 @@ fn deadline_status(timeout: Duration) -> Status {
     Status::deadline_exceeded(format!("no response within {label}"))
 }
 
-/// Bounded accumulator for server-streamed messages.
+/// Bounded single-pass accumulator for server-streamed messages: serializes
+/// each message once directly into a JSON array string instead of building an
+/// intermediate `Vec<Value>`, measuring `msg.to_string().len()`, and
+/// re-serializing the entire array a third time.
 #[derive(Default)]
 struct StreamCollector {
-    msgs: Vec<Value>,
+    buf: String,
+    count: usize,
     bytes: usize,
     truncated: bool,
 }
 
 impl StreamCollector {
-    /// Keep `msg` unless a cap is reached; `false` (and `truncated`) once the
-    /// stream should stop being read.
-    fn push(&mut self, msg: Value) -> bool {
-        let size = msg.to_string().len();
-        if self.msgs.len() >= GRPC_STREAM_MAX_MSGS || self.bytes + size > GRPC_STREAM_MAX_BYTES {
+    /// Keep one pre-serialized JSON message unless a cap is reached; `false`
+    /// (and `truncated`) once the stream should stop being read.
+    fn push_serialized(&mut self, encoded: &str) -> bool {
+        if self.count >= GRPC_STREAM_MAX_MSGS || self.bytes + encoded.len() > GRPC_STREAM_MAX_BYTES
+        {
             self.truncated = true;
             return false;
         }
-        self.bytes += size;
-        self.msgs.push(msg);
+        if self.count == 0 {
+            self.buf.push_str("[\n");
+        } else {
+            self.buf.push_str(",\n");
+        }
+        self.buf.push_str(encoded);
+        self.bytes += encoded.len();
+        self.count += 1;
         true
+    }
+
+    /// Serialize and append a dynamic protobuf message in one pass.
+    fn push_dynamic(&mut self, msg: &DynamicMessage) -> bool {
+        let encoded = dynamic_to_json(msg);
+        self.push_serialized(&encoded)
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, msg: Value) -> bool {
+        let encoded = serde_json::to_string(&msg).unwrap_or_else(|_| "null".into());
+        self.push_serialized(&encoded)
+    }
+
+    fn finish(mut self) -> String {
+        if self.count == 0 {
+            "[]".to_string()
+        } else {
+            self.buf.push_str("\n]");
+            self.buf
+        }
     }
 }
 
@@ -554,7 +634,7 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
                             break;
                         }
                         Ok(Ok(Some(m))) => {
-                            if !collected.push(dynamic_to_value(&m)) {
+                            if !collected.push_dynamic(&m) {
                                 break;
                             }
                         }
@@ -567,12 +647,10 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
                 }
                 match err {
                     Some(s) => Err(s),
-                    None => Ok((
-                        meta,
-                        serde_json::to_string_pretty(&Value::Array(collected.msgs))
-                            .unwrap_or_else(|_| "[]".into()),
-                        collected.truncated,
-                    )),
+                    None => {
+                        let truncated = collected.truncated;
+                        Ok((meta, collected.finish(), truncated))
+                    }
                 }
             }
             Err(s) => Err(s),
@@ -635,6 +713,9 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
         }
         Err(status) => {
             let code = status.code();
+            if code == tonic::Code::Unavailable {
+                forget_channel(&req.url, allow_local);
+            }
             trace.push(TraceStep {
                 label: "Completed".into(),
                 detail: format!("grpc-status {} {:?}", code as i32, code),
@@ -647,12 +728,18 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
                 "message": status.message(),
             })
             .to_string();
+            let mut err_headers = meta_to_json(status.metadata());
+            if !err_headers.iter().any(|h| {
+                h.get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.eq_ignore_ascii_case("grpc-status"))
+            }) {
+                err_headers.push(json!({"key":"grpc-status","value": (code as i32).to_string()}));
+            }
             Ok(ApiResponse {
                 status: 500,
                 status_text: format!("gRPC {code:?}"),
-                headers: Value::Array(vec![
-                    json!({"key":"grpc-status","value": (code as i32).to_string()}),
-                ]),
+                headers: Value::Array(err_headers),
                 body_base64: String::new(),
                 body_id: None,
                 size_bytes: body.len() as i64,
@@ -694,9 +781,11 @@ pub async fn invoke_and_record(
     let (source, session_id) = crate::engine::caller_source(http_headers);
     let repo = ctx.repo();
     match invoke(req, allow_local).await {
-        Ok(resp) => {
-            let mut stored_resp = serde_json::to_value(&resp).unwrap_or(Value::Null);
-            crate::secrets::scrub_response_json(&mut stored_resp, secrets);
+        Ok(mut resp) => {
+            // Truncate history copy to 64 KB BEFORE to_value + secret scrubbing
+            // so large server-stream responses (up to 5 MB) are never serialized
+            // or scrubbed in full for history storage.
+            let stored_resp = crate::engine::history_response_value(&mut resp, secrets, true);
             crate::engine::record_history(
                 ctx,
                 &repo,
@@ -752,14 +841,10 @@ fn meta_to_json(meta: &tonic::metadata::MetadataMap) -> Vec<Value> {
         .collect()
 }
 
-fn dynamic_to_value(msg: &DynamicMessage) -> Value {
-    serde_json::to_value(msg).unwrap_or(Value::Null)
-}
-
 // ── server reflection ────────────────────────────────────────────────────────
 
-/// Minimal gRPC server-reflection proto (v1alpha) — compiled at runtime so we
-/// can call the reflection service dynamically without generated stubs.
+/// Minimal gRPC server-reflection proto (v1alpha) — compiled once in `OnceLock`
+/// so we can call the reflection service dynamically without generated stubs.
 const REFLECTION_PROTO: &str = r#"
 syntax = "proto3";
 package grpc.reflection.v1alpha;
@@ -788,6 +873,51 @@ message ListServiceResponse { repeated ServiceResponse service = 1; }
 message ServiceResponse { string name = 1; }
 message ErrorResponse { int32 error_code = 1; string error_message = 2; }
 "#;
+
+/// Standard gRPC server-reflection v1 proto (wire-compatible with v1alpha,
+/// different package/service path); probed first with `v1alpha` fallback.
+const REFLECTION_V1_PROTO: &str = r#"
+syntax = "proto3";
+package grpc.reflection.v1;
+service ServerReflection {
+  rpc ServerReflectionInfo(stream ServerReflectionRequest) returns (stream ServerReflectionResponse);
+}
+message ServerReflectionRequest {
+  string host = 1;
+  oneof message_request {
+    string file_by_filename = 3;
+    string file_containing_symbol = 4;
+    string list_services = 7;
+  }
+}
+message ServerReflectionResponse {
+  string valid_host = 1;
+  ServerReflectionRequest original_request = 2;
+  oneof message_response {
+    FileDescriptorResponse file_descriptor_response = 4;
+    ListServiceResponse list_services_response = 6;
+    ErrorResponse error_response = 7;
+  }
+}
+message FileDescriptorResponse { repeated bytes file_descriptor_proto = 1; }
+message ListServiceResponse { repeated ServiceResponse service = 1; }
+message ServiceResponse { string name = 1; }
+message ErrorResponse { int32 error_code = 1; string error_message = 2; }
+"#;
+
+fn reflection_pool_v1() -> Result<&'static DescriptorPool, Error> {
+    static POOL: std::sync::OnceLock<Result<DescriptorPool, String>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| pool_from_proto(REFLECTION_V1_PROTO).map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| upstream(e.clone()))
+}
+
+fn reflection_pool_v1alpha() -> Result<&'static DescriptorPool, Error> {
+    static POOL: std::sync::OnceLock<Result<DescriptorPool, String>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| pool_from_proto(REFLECTION_PROTO).map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| upstream(e.clone()))
+}
 
 /// Build the tonic endpoint for `url` (TLS for `https`/`grpcs`).
 ///
@@ -852,16 +982,33 @@ fn client_tls_config(domain: Option<&str>, native: bool) -> ClientTlsConfig {
     }
 }
 
-/// Layer [`client_tls_config`] on `endpoint`. tonic refuses a native-roots
-/// config when the OS store yields no certificate (a bare Linux container), so
-/// that one case retries with the bundled roots alone instead of failing.
+/// Cached base TLS root configuration (OS trust store + bundled Mozilla roots,
+/// falling back to bundled roots only when the OS store is unreadable), built
+/// once per process in `OnceLock` so every dial avoids probing the fallback.
+fn cached_base_tls() -> &'static (ClientTlsConfig, bool) {
+    static BASE: std::sync::OnceLock<(ClientTlsConfig, bool)> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let probe = Endpoint::from_static("https://127.0.0.1:443");
+        let native_cfg = client_tls_config(None, true);
+        if probe.tls_config(native_cfg.clone()).is_ok() {
+            (native_cfg, true)
+        } else {
+            (client_tls_config(None, false), false)
+        }
+    })
+}
+
+/// Layer [`client_tls_config`] on `endpoint` using the process-cached root
+/// config ([`cached_base_tls`]).
 fn with_client_tls(endpoint: Endpoint, domain: Option<&str>) -> Result<Endpoint, Error> {
-    match endpoint.clone().tls_config(client_tls_config(domain, true)) {
-        Ok(ep) => Ok(ep),
-        Err(_) => endpoint
-            .tls_config(client_tls_config(domain, false))
-            .map_err(|e| upstream(format!("tls config: {e}"))),
-    }
+    let (base, _) = cached_base_tls();
+    let cfg = match domain {
+        Some(d) => base.clone().domain_name(d),
+        None => base.clone(),
+    };
+    endpoint
+        .tls_config(cfg)
+        .map_err(|e| upstream(format!("tls config: {e}")))
 }
 
 async fn connect_channel(url: &str, allow_local: bool) -> Result<Channel, Error> {
@@ -938,30 +1085,99 @@ impl ReflectionBudget {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReflectionVersion {
+    V1,
+    V1Alpha,
+}
+
+impl ReflectionVersion {
+    fn pool(self) -> Result<&'static DescriptorPool, Error> {
+        match self {
+            Self::V1 => reflection_pool_v1(),
+            Self::V1Alpha => reflection_pool_v1alpha(),
+        }
+    }
+
+    fn pkg(self) -> &'static str {
+        match self {
+            Self::V1 => "grpc.reflection.v1",
+            Self::V1Alpha => "grpc.reflection.v1alpha",
+        }
+    }
+
+    fn path(self) -> PathAndQuery {
+        match self {
+            Self::V1 => PathAndQuery::from_static(
+                "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+            ),
+            Self::V1Alpha => PathAndQuery::from_static(
+                "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
+            ),
+        }
+    }
+}
+
+enum ReflectAttemptErr {
+    Unimplemented,
+    Other(Error),
+}
+
 async fn reflect_pool_inner(
     url: &str,
     headers: &[KV],
     allow_local: bool,
 ) -> Result<DescriptorPool, Error> {
+    // Probe standard reflection v1 first; fall back to v1alpha on UNIMPLEMENTED.
+    match reflect_pool_version(url, headers, allow_local, ReflectionVersion::V1).await {
+        Ok(pool) => Ok(pool),
+        Err(ReflectAttemptErr::Unimplemented) => {
+            match reflect_pool_version(url, headers, allow_local, ReflectionVersion::V1Alpha).await
+            {
+                Ok(pool) => Ok(pool),
+                Err(ReflectAttemptErr::Unimplemented) => Err(upstream(
+                    "reflection unavailable: server does not implement v1 or v1alpha reflection",
+                )),
+                Err(ReflectAttemptErr::Other(e)) => Err(e),
+            }
+        }
+        Err(ReflectAttemptErr::Other(e)) => Err(e),
+    }
+}
+
+async fn reflect_pool_version(
+    url: &str,
+    headers: &[KV],
+    allow_local: bool,
+    version: ReflectionVersion,
+) -> Result<DescriptorPool, ReflectAttemptErr> {
     use futures_util::stream;
     use prost::Message as _;
     use prost_reflect::Value as PValue;
 
-    let refl = pool_from_proto_cached(REFLECTION_PROTO).await?;
+    let refl = version.pool().map_err(ReflectAttemptErr::Other)?;
+    let pkg = version.pkg();
     let req_desc = refl
-        .get_message_by_name("grpc.reflection.v1alpha.ServerReflectionRequest")
-        .ok_or_else(|| upstream("reflection request descriptor missing"))?;
+        .get_message_by_name(&format!("{pkg}.ServerReflectionRequest"))
+        .ok_or_else(|| {
+            ReflectAttemptErr::Other(upstream("reflection request descriptor missing"))
+        })?;
     let resp_desc = refl
-        .get_message_by_name("grpc.reflection.v1alpha.ServerReflectionResponse")
-        .ok_or_else(|| upstream("reflection response descriptor missing"))?;
-    let path =
-        PathAndQuery::from_static("/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo");
+        .get_message_by_name(&format!("{pkg}.ServerReflectionResponse"))
+        .ok_or_else(|| {
+            ReflectAttemptErr::Other(upstream("reflection response descriptor missing"))
+        })?;
+    let path = version.path();
 
-    let channel = cached_channel(url, allow_local).await?;
+    let channel = cached_channel(url, allow_local)
+        .await
+        .map_err(ReflectAttemptErr::Other)?;
     let mut client = tonic::client::Grpc::new(channel);
     if let Err(e) = client.ready().await {
         forget_channel(url, allow_local);
-        return Err(upstream(format!("not ready: {e}")));
+        return Err(ReflectAttemptErr::Other(upstream(format!(
+            "not ready: {e}"
+        ))));
     }
     let md = metadata_from(headers);
 
@@ -969,6 +1185,16 @@ async fn reflect_pool_inner(
         let mut m = DynamicMessage::new(req_desc.clone());
         m.set_field_by_name(field, PValue::String(value.to_string()));
         m
+    };
+
+    let map_status = |ctx_msg: &str, s: Status| -> ReflectAttemptErr {
+        if s.code() == tonic::Code::Unimplemented {
+            return ReflectAttemptErr::Unimplemented;
+        }
+        if s.code() == tonic::Code::Unavailable {
+            forget_channel(url, allow_local);
+        }
+        ReflectAttemptErr::Other(upstream(format!("{ctx_msg}: {}", s.message())))
     };
 
     // 1. list services
@@ -983,7 +1209,7 @@ async fn reflect_pool_inner(
             },
         )
         .await
-        .map_err(|s| upstream(format!("reflection unavailable: {}", s.message())))?;
+        .map_err(|s| map_status("reflection unavailable", s))?;
     let mut s1 = resp1.into_inner();
     let mut services: Vec<String> = Vec::new();
     let mut service_names = std::collections::HashSet::new();
@@ -991,9 +1217,9 @@ async fn reflect_pool_inner(
     while let Some(m) = s1
         .message()
         .await
-        .map_err(|s| upstream(format!("reflection listing failed: {}", s.message())))?
+        .map_err(|s| map_status("reflection listing failed", s))?
     {
-        budget.account(&m)?;
+        budget.account(&m).map_err(ReflectAttemptErr::Other)?;
         if let Some(lsr) = m.get_field_by_name("list_services_response") {
             if let Some(list) = lsr
                 .as_message()
@@ -1011,9 +1237,9 @@ async fn reflect_pool_inner(
                                 && service_names.insert(name.clone())
                             {
                                 if services.len() >= 1024 {
-                                    return Err(upstream(
+                                    return Err(ReflectAttemptErr::Other(upstream(
                                         "reflection service limit exceeded (1024 services)",
-                                    ));
+                                    )));
                                 }
                                 services.push(name);
                             }
@@ -1024,10 +1250,14 @@ async fn reflect_pool_inner(
         }
     }
     if services.is_empty() {
-        return Err(upstream(
+        return Err(ReflectAttemptErr::Other(upstream(
             "server returned no services (reflection may be disabled)",
-        ));
+        )));
     }
+
+    // Helper to collect `FileDescriptorProto`s from a reflection stream.
+    let mut files: Vec<prost_types::FileDescriptorProto> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // 2. fetch the file descriptors containing each service
     let reqs: Vec<DynamicMessage> = services
@@ -1035,45 +1265,116 @@ async fn reflect_pool_inner(
         .map(|s| make_req("file_containing_symbol", s))
         .collect();
     let mut req2 = tonic::Request::new(stream::iter(reqs));
-    *req2.metadata_mut() = md;
+    *req2.metadata_mut() = md.clone();
     // Each RPC consumes tonic's readiness reservation. Reserve again before
     // the second call; otherwise a healthy reflection server can panic here.
     client
         .ready()
         .await
-        .map_err(|e| upstream(format!("reflection not ready: {e}")))?;
+        .map_err(|e| ReflectAttemptErr::Other(upstream(format!("reflection not ready: {e}"))))?;
     let resp2 = client
-        .streaming(req2, path, DynamicCodec { output: resp_desc })
+        .streaming(
+            req2,
+            path.clone(),
+            DynamicCodec {
+                output: resp_desc.clone(),
+            },
+        )
         .await
-        .map_err(|s| upstream(format!("reflection fetch failed: {}", s.message())))?;
+        .map_err(|s| map_status("reflection fetch failed", s))?;
     let mut s2 = resp2.into_inner();
-    let mut files: Vec<prost_types::FileDescriptorProto> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     while let Some(m) = s2
         .message()
         .await
-        .map_err(|s| upstream(format!("reflection descriptors failed: {}", s.message())))?
+        .map_err(|s| map_status("reflection descriptors failed", s))?
     {
-        budget.account(&m)?;
-        if let Some(fdr) = m.get_field_by_name("file_descriptor_response") {
-            if let Some(list) = fdr
-                .as_message()
-                .and_then(|x| x.get_field_by_name("file_descriptor_proto"))
-            {
-                if let Some(arr) = list.as_list() {
-                    for b in arr {
-                        if let Some(bytes) = b.as_bytes() {
-                            if let Ok(fdp) = prost_types::FileDescriptorProto::decode(bytes.clone())
-                            {
-                                let name = fdp.name.clone().unwrap_or_default();
-                                if seen.insert(name) {
-                                    if files.len() >= 4096 {
-                                        return Err(upstream(
-                                            "reflection file limit exceeded (4096 descriptors)",
-                                        ));
-                                    }
-                                    files.push(fdp);
+        budget.account(&m).map_err(ReflectAttemptErr::Other)?;
+        collect_descriptor_protos(&m, &mut files, &mut seen).map_err(ReflectAttemptErr::Other)?;
+    }
+
+    // 3. fetch transitive `fdp.dependency` protos via `file_by_filename`
+    let mut requested_deps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        let missing: Vec<String> = files
+            .iter()
+            .flat_map(|f| f.dependency.iter())
+            .filter(|dep| !seen.contains(*dep) && requested_deps.insert((*dep).clone()))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        let dep_reqs: Vec<DynamicMessage> = missing
+            .iter()
+            .map(|dep| make_req("file_by_filename", dep))
+            .collect();
+        let mut dep_req = tonic::Request::new(stream::iter(dep_reqs));
+        *dep_req.metadata_mut() = md.clone();
+        client.ready().await.map_err(|e| {
+            ReflectAttemptErr::Other(upstream(format!("reflection not ready: {e}")))
+        })?;
+        let dep_resp = client
+            .streaming(
+                dep_req,
+                path.clone(),
+                DynamicCodec {
+                    output: resp_desc.clone(),
+                },
+            )
+            .await
+            .map_err(|s| map_status("reflection dependency fetch failed", s))?;
+        let mut s_dep = dep_resp.into_inner();
+        let before = files.len();
+        while let Some(m) = s_dep
+            .message()
+            .await
+            .map_err(|s| map_status("reflection dependency descriptors failed", s))?
+        {
+            budget.account(&m).map_err(ReflectAttemptErr::Other)?;
+            collect_descriptor_protos(&m, &mut files, &mut seen)
+                .map_err(ReflectAttemptErr::Other)?;
+        }
+        if files.len() == before {
+            break;
+        }
+    }
+
+    if files.is_empty() {
+        return Err(ReflectAttemptErr::Other(upstream(
+            "no file descriptors returned by reflection",
+        )));
+    }
+    let fds = prost_types::FileDescriptorSet { file: files };
+    let mut buf = Vec::new();
+    fds.encode(&mut buf)
+        .map_err(|e| ReflectAttemptErr::Other(upstream(format!("encode descriptors: {e}"))))?;
+    DescriptorPool::decode(buf.as_slice())
+        .map_err(|e| ReflectAttemptErr::Other(invalid(format!("descriptor build: {e}"))))
+}
+
+fn collect_descriptor_protos(
+    m: &DynamicMessage,
+    files: &mut Vec<prost_types::FileDescriptorProto>,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<(), Error> {
+    use prost::Message as _;
+    if let Some(fdr) = m.get_field_by_name("file_descriptor_response") {
+        if let Some(list) = fdr
+            .as_message()
+            .and_then(|x| x.get_field_by_name("file_descriptor_proto"))
+        {
+            if let Some(arr) = list.as_list() {
+                for b in arr {
+                    if let Some(bytes) = b.as_bytes() {
+                        if let Ok(fdp) = prost_types::FileDescriptorProto::decode(bytes.clone()) {
+                            let name = fdp.name.clone().unwrap_or_default();
+                            if seen.insert(name) {
+                                if files.len() >= 4096 {
+                                    return Err(upstream(
+                                        "reflection file limit exceeded (4096 descriptors)",
+                                    ));
                                 }
+                                files.push(fdp);
                             }
                         }
                     }
@@ -1081,14 +1382,7 @@ async fn reflect_pool_inner(
             }
         }
     }
-    if files.is_empty() {
-        return Err(upstream("no file descriptors returned by reflection"));
-    }
-    let fds = prost_types::FileDescriptorSet { file: files };
-    let mut buf = Vec::new();
-    fds.encode(&mut buf)
-        .map_err(|e| upstream(format!("encode descriptors: {e}")))?;
-    DescriptorPool::decode(buf.as_slice()).map_err(|e| invalid(format!("descriptor build: {e}")))
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1130,7 +1424,9 @@ mod tests {
         assert!(!c.truncated);
         assert!(!c.push(json!({ "i": "one too many" })));
         assert!(c.truncated);
-        assert_eq!(c.msgs.len(), GRPC_STREAM_MAX_MSGS);
+        assert_eq!(c.count, GRPC_STREAM_MAX_MSGS);
+        let parsed: Value = serde_json::from_str(&c.finish()).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), GRPC_STREAM_MAX_MSGS);
 
         let mut c = StreamCollector::default();
         let big = "x".repeat(GRPC_STREAM_MAX_BYTES / 2);
@@ -1140,7 +1436,7 @@ mod tests {
             "second half-cap message overflows the byte cap"
         );
         assert!(c.truncated);
-        assert_eq!(c.msgs.len(), 1);
+        assert_eq!(c.count, 1);
     }
 
     const SAMPLE: &str = r#"
@@ -1547,5 +1843,29 @@ mod tests {
             "expected DeadlineExceeded body, got {}",
             resp.body
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_proto_compiles_coalesce_to_one() {
+        let src = format!("{SAMPLE}\n// single-flight-test {}", otto_core::new_id());
+        let key = format!("proto:{}", sha_key(&[&src]));
+        lock(pool_cache()).remove(&key);
+        let (r1, r2, r3, r4) = tokio::join!(
+            pool_from_proto_cached(&src),
+            pool_from_proto_cached(&src),
+            pool_from_proto_cached(&src),
+            pool_from_proto_cached(&src),
+        );
+        assert_eq!(r1.unwrap().services().count(), 1);
+        assert_eq!(r2.unwrap().services().count(), 1);
+        assert_eq!(r3.unwrap().services().count(), 1);
+        assert_eq!(r4.unwrap().services().count(), 1);
+        let count = proto_compile_counts()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(count, 1, "4 concurrent cold calls must compile once");
     }
 }

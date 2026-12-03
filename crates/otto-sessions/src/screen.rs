@@ -59,11 +59,39 @@ fn clip_lines(mut rows: Vec<String>) -> Vec<String> {
     let skip = rows.len().saturating_sub(MAX_ROWS);
     rows.into_iter()
         .skip(skip)
-        .map(|r| match r.char_indices().nth(MAX_COLS) {
-            Some((cut, _)) => r[..cut].to_string(),
-            None => r,
+        .map(|mut r| {
+            if let Some((cut, _)) = r.char_indices().nth(MAX_COLS) {
+                r.truncate(cut);
+            }
+            r
         })
         .collect()
+}
+
+/// Zero-allocation ASCII case-insensitive substring match (`needle` must be
+/// lowercase ASCII).
+#[inline]
+fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    let limit = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// True when the bottom of an agent PTY screen holds an interactive
@@ -71,22 +99,22 @@ fn clip_lines(mut rows: Vec<String>) -> Vec<String> {
 /// Shared by the status task (an agent blocked on approval is not working,
 /// whatever its turn record says) and the needs-you monitor.
 pub fn awaits_approval(rows: &[String]) -> bool {
-    const NEEDLES: &[&str] = &[
-        "do you want to ",
-        "would you like to run",
-        "approve and run",
-        "allow once",
-        "allow for this session",
-        "enter to confirm",
-        "esc to cancel",
+    const NEEDLES: &[&[u8]] = &[
+        b"do you want to ",
+        b"would you like to run",
+        b"approve and run",
+        b"allow once",
+        b"allow for this session",
+        b"enter to confirm",
+        b"esc to cancel",
     ];
     rows.iter()
         .rev()
         .filter(|r| !r.trim().is_empty())
         .take(16)
         .any(|r| {
-            let low = r.to_ascii_lowercase();
-            NEEDLES.iter().any(|n| low.contains(n))
+            let bytes = r.as_bytes();
+            NEEDLES.iter().any(|n| contains_ascii_icase(bytes, n))
         })
 }
 

@@ -34,29 +34,53 @@ enum Style {
 }
 
 impl Dialect {
-    fn esc(self, s: &str) -> String {
+    #[inline]
+    fn push_char(self, out: &mut String, c: char) {
         match self {
-            Dialect::Slack => s.to_string(),
-            Dialect::TelegramHtml => html_escape(s),
+            Dialect::Slack => out.push(c),
+            Dialect::TelegramHtml => match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                _ => out.push(c),
+            },
         }
     }
-    fn wrap(self, style: Style, inner: &str) -> String {
+    fn open_style(self, style: Style) -> &'static str {
         match (self, style) {
-            (Dialect::Slack, Style::Bold) => format!("*{inner}*"),
-            (Dialect::Slack, Style::Italic) => format!("_{inner}_"),
-            (Dialect::Slack, Style::Strike) => format!("~{inner}~"),
-            (Dialect::TelegramHtml, Style::Bold) => format!("<b>{inner}</b>"),
-            (Dialect::TelegramHtml, Style::Italic) => format!("<i>{inner}</i>"),
-            (Dialect::TelegramHtml, Style::Strike) => format!("<s>{inner}</s>"),
+            (Dialect::Slack, Style::Bold) => "*",
+            (Dialect::Slack, Style::Italic) => "_",
+            (Dialect::Slack, Style::Strike) => "~",
+            (Dialect::TelegramHtml, Style::Bold) => "<b>",
+            (Dialect::TelegramHtml, Style::Italic) => "<i>",
+            (Dialect::TelegramHtml, Style::Strike) => "<s>",
         }
     }
-    fn code(self, code: &str) -> String {
+    fn close_style(self, style: Style) -> &'static str {
+        match (self, style) {
+            (Dialect::Slack, Style::Bold) => "*",
+            (Dialect::Slack, Style::Italic) => "_",
+            (Dialect::Slack, Style::Strike) => "~",
+            (Dialect::TelegramHtml, Style::Bold) => "</b>",
+            (Dialect::TelegramHtml, Style::Italic) => "</i>",
+            (Dialect::TelegramHtml, Style::Strike) => "</s>",
+        }
+    }
+    fn push_code(self, out: &mut String, code: &str) {
         match self {
-            Dialect::Slack => format!("`{code}`"),
-            Dialect::TelegramHtml => format!("<code>{}</code>", html_escape(code)),
+            Dialect::Slack => {
+                out.push('`');
+                out.push_str(code);
+                out.push('`');
+            }
+            Dialect::TelegramHtml => {
+                out.push_str("<code>");
+                push_html_escaped(out, code, false);
+                out.push_str("</code>");
+            }
         }
     }
-    fn link(self, url: &str, label: &[char]) -> String {
+    fn push_link(self, out: &mut String, url: &str, label: &[char]) {
         match self {
             // Slack can't format inside a link label, and `|` / `>` would end
             // the `<url|label>` token early.
@@ -65,39 +89,74 @@ impl Dialect {
                     .iter()
                     .filter(|c| !matches!(c, '*' | '`' | '|' | '<' | '>'))
                     .collect();
-                if label.trim().is_empty() || label == url {
-                    format!("<{url}>")
-                } else {
-                    format!("<{url}|{label}>")
+                out.push('<');
+                out.push_str(url);
+                if !label.trim().is_empty() && label != url {
+                    out.push('|');
+                    out.push_str(&label);
                 }
+                out.push('>');
             }
-            Dialect::TelegramHtml => format!(
-                "<a href=\"{}\">{}</a>",
-                html_escape(url).replace('"', "&quot;"),
-                inline(self, label)
-            ),
+            Dialect::TelegramHtml => {
+                out.push_str("<a href=\"");
+                push_html_escaped(out, url, true);
+                out.push_str("\">");
+                inline_into(self, label, out);
+                out.push_str("</a>");
+            }
         }
     }
-    fn block(self, lines: &[String]) -> String {
-        let body = lines.join("\n");
+    fn push_block(self, out: &mut String, lines: &[&str]) {
         match self {
-            Dialect::Slack => format!("```\n{body}\n```"),
-            Dialect::TelegramHtml => format!("<pre>{}</pre>", html_escape(&body)),
+            Dialect::Slack => {
+                out.push_str("```\n");
+                for (idx, line) in lines.iter().enumerate() {
+                    if idx > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(line);
+                }
+                out.push_str("\n```");
+            }
+            Dialect::TelegramHtml => {
+                out.push_str("<pre>");
+                for (idx, line) in lines.iter().enumerate() {
+                    if idx > 0 {
+                        out.push('\n');
+                    }
+                    push_html_escaped(out, line, false);
+                }
+                out.push_str("</pre>");
+            }
         }
+    }
+    fn push_block_owned(self, out: &mut String, lines: &[String]) {
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        self.push_block(out, &refs);
     }
 }
 
-fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            c => out.push(c),
+/// Stream-write HTML-escaped slices directly into `out`, bulk-copying clean
+/// byte spans between special characters.
+fn push_html_escaped(out: &mut String, s: &str, escape_quotes: bool) {
+    let mut last = 0;
+    for (idx, b) in s.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' if escape_quotes => "&quot;",
+            _ => continue,
+        };
+        if idx > last {
+            out.push_str(&s[last..idx]);
         }
+        out.push_str(esc);
+        last = idx + 1;
     }
-    out
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
 }
 
 /// GFM → Slack mrkdwn (for `chat.postMessage` with `mrkdwn: true`).
@@ -112,22 +171,27 @@ pub fn to_telegram_html(md: &str) -> String {
 
 fn convert(d: Dialect, md: &str) -> String {
     let lines: Vec<&str> = md.lines().collect();
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out = String::with_capacity(md.len() + md.len() / 8);
     let mut i = 0;
+    let mut first = true;
     while i < lines.len() {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
         let t = lines[i].trim_start();
         // Fenced code block: verbatim (the language tag is dropped — Slack
         // would print it as the first line).
         if t.starts_with("```") || t.starts_with("~~~") {
             let fence = &t[..3];
-            let mut body = Vec::new();
+            let mut body: Vec<&str> = Vec::new();
             i += 1;
             while i < lines.len() && !lines[i].trim_start().starts_with(fence) {
-                body.push(lines[i].to_string());
+                body.push(lines[i]);
                 i += 1;
             }
             i += 1; // the closing fence (absent at EOF is fine)
-            out.push(d.block(&body));
+            d.push_block(&mut out, &body);
             continue;
         }
         // Pipe table: a header row followed by a `|---|` separator row.
@@ -137,13 +201,13 @@ fn convert(d: Dialect, md: &str) -> String {
                 rows.push(lines[i]);
                 i += 1;
             }
-            out.push(d.block(&render_table(&rows)));
+            d.push_block_owned(&mut out, &render_table(&rows));
             continue;
         }
-        out.push(convert_line(d, lines[i]));
+        convert_line_into(d, lines[i], &mut out);
         i += 1;
     }
-    out.join("\n")
+    out
 }
 
 fn is_table_sep(t: &str) -> bool {
@@ -200,7 +264,7 @@ fn render_table(rows: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn convert_line(d: Dialect, line: &str) -> String {
+fn convert_line_into(d: Dialect, line: &str, out: &mut String) {
     let t = line.trim_start();
     let indent = &line[..line.len() - t.len()];
     // ATX heading → a bold line.
@@ -212,33 +276,51 @@ fn convert_line(d: Dialect, line: &str) -> String {
             .trim()
             .replace("**", "");
         if text.is_empty() {
-            return String::new();
+            return;
         }
         let chars: Vec<char> = text.chars().collect();
-        return d.wrap(Style::Bold, &inline(d, &chars));
+        out.push_str(d.open_style(Style::Bold));
+        inline_into(d, &chars, out);
+        out.push_str(d.close_style(Style::Bold));
+        return;
     }
     // Thematic break.
-    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.len() >= 3
-        && (compact.chars().all(|c| c == '-')
-            || compact.chars().all(|c| c == '*')
-            || compact.chars().all(|c| c == '_'))
-    {
-        return "──────────".into();
+    let mut non_ws = 0usize;
+    let mut break_char: Option<char> = None;
+    let mut is_break = true;
+    for c in t.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        match break_char {
+            None if matches!(c, '-' | '*' | '_') => break_char = Some(c),
+            Some(prev) if prev == c => {}
+            _ => {
+                is_break = false;
+                break;
+            }
+        }
+    }
+    if is_break && non_ws >= 3 {
+        out.push_str("──────────");
+        return;
     }
     // Bullet → `•` (a leading `* ` would otherwise read as emphasis).
     for marker in ["- ", "* ", "+ "] {
         if let Some(rest) = t.strip_prefix(marker) {
             let chars: Vec<char> = rest.chars().collect();
-            return format!("{indent}• {}", inline(d, &chars));
+            out.push_str(indent);
+            out.push_str("• ");
+            inline_into(d, &chars, out);
+            return;
         }
     }
     let chars: Vec<char> = line.chars().collect();
-    inline(d, &chars)
+    inline_into(d, &chars, out);
 }
 
-fn inline(d: Dialect, s: &[char]) -> String {
-    let mut out = String::new();
+fn inline_into(d: Dialect, s: &[char], out: &mut String) {
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
@@ -246,10 +328,12 @@ fn inline(d: Dialect, s: &[char]) -> String {
             let run = s[i..].iter().take_while(|c| **c == '`').count();
             if let Some(end) = find_backtick_close(s, i + run, run) {
                 let code: String = s[i + run..end].iter().collect();
-                out.push_str(&d.code(code.trim()));
+                d.push_code(out, code.trim());
                 i = end + run;
             } else {
-                out.push_str(&"`".repeat(run));
+                for _ in 0..run {
+                    out.push('`');
+                }
                 i += run;
             }
             continue;
@@ -257,27 +341,29 @@ fn inline(d: Dialect, s: &[char]) -> String {
         if c == '[' || (c == '!' && s.get(i + 1) == Some(&'[')) {
             let start = if c == '!' { i + 1 } else { i };
             if let Some((label, url, next)) = parse_link(s, start) {
-                out.push_str(&d.link(&url, label));
+                d.push_link(out, &url, label);
                 i = next;
                 continue;
             }
         }
         if let Some((style, dl)) = delim_at(s, i) {
             if let Some(end) = find_close(s, i, dl) {
-                let inner = inline(d, &s[i + dl.len()..end]);
-                out.push_str(&d.wrap(style, &inner));
+                out.push_str(d.open_style(style));
+                inline_into(d, &s[i + dl.len()..end], out);
+                out.push_str(d.close_style(style));
                 i = end + dl.len();
                 continue;
             }
             // Unmatched: emit the whole delimiter literally.
-            out.push_str(&d.esc(&dl.iter().collect::<String>()));
+            for &dc in dl {
+                d.push_char(out, dc);
+            }
             i += dl.len();
             continue;
         }
-        out.push_str(&d.esc(c.encode_utf8(&mut [0; 4])));
+        d.push_char(out, c);
         i += 1;
     }
-    out
 }
 
 const BOLD: &[char] = &['*', '*'];

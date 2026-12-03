@@ -85,15 +85,25 @@
 
   /** The routine form: null = closed, 'new', or the routine being edited. */
   let form = $state<'new' | PersonalAgentSchedule | null>(null);
+  let formAgentId = '';
+  $effect(() => {
+    const id = agent.id;
+    untrack(() => {
+      // UX #117: never carry one agent's open routine form onto another agent.
+      if (formAgentId && formAgentId !== id) form = null;
+      formAgentId = id;
+    });
+  });
   $effect(() => {
     if (personalAgents.routineFormFor !== agent.id) return;
     personalAgents.routineFormFor = null;
     form = 'new';
   });
 
-  // --- Instruction proposals --------------------------------------------------
+  // --- Instruction proposals & permissions ------------------------------------
   const myRole = $derived(ws.workspaces.find((w) => w.id === agent.workspace_id)?.my_role ?? 'viewer');
-  const isOwner = $derived(auth.isRoot || myRole === 'admin' || !agent.created_by || agent.created_by === auth.me?.id);
+  const canEdit = $derived(auth.can('scheduled_tasks', 'edit') && (auth.isRoot || ['editor', 'admin'].includes(myRole)));
+  const isOwner = $derived(canEdit && (auth.isRoot || myRole === 'admin' || !agent.created_by || agent.created_by === auth.me?.id));
   let prop = $state<PersonalAgentInstructionsProposal | null>(null);
   let editText = $state<string | null>(null);
   $effect(() => {
@@ -142,8 +152,19 @@
       toasts.error(s.enabled ? 'Couldn’t pause the routine' : 'Couldn’t resume the routine', loadErrorText(e));
     }
   }
+  function effectiveDelivery(s: PersonalAgentSchedule): Record<string, unknown> | null | undefined {
+    const r = routines.find((x) => x.id === s.id);
+    if (r?.deliver?.type === 'slack') {
+      return { type: 'slack', chat_id: r.deliver.channel ?? '' };
+    }
+    const override = (s as PersonalAgentSchedule & { delivery?: Record<string, unknown> | null }).delivery;
+    if (override && typeof override === 'object') return override;
+    return agent.delivery;
+  }
+
   async function runRoutine(s: PersonalAgentSchedule): Promise<void> {
-    if (!(await confirmRunAndDeliver(agent.name, agent.delivery))) return;
+    if (!canEdit) return;
+    if (!(await confirmRunAndDeliver(`${agent.name} · ${routineLabel(s.directive)}`, effectiveDelivery(s)))) return;
     try {
       await personalAgents.runNow(agent.id, s.id);
       toasts.success(`${routineLabel(s.directive)} is running`, 'Its result is posted into the chat when it finishes.');
@@ -265,7 +286,9 @@
     <section class="sp-sec" data-testid="pa-routines">
       <div class="sp-sec-head">
         <h3>Routines</h3>
-        <button type="button" class="btn small" data-testid="pa-add-routine" onclick={() => (form = 'new')}><Icon name="plus" size={12} />Add routine</button>
+        {#if canEdit}
+          <button type="button" class="btn small" data-testid="pa-add-routine" onclick={() => (form = 'new')}><Icon name="plus" size={12} />Add routine</button>
+        {/if}
       </div>
       {#if personalAgents.schedulesLoading[agent.id] && schedules.length === 0}
         <Skeleton rows={2} height={40} label="routines" />
@@ -275,7 +298,7 @@
           <LoadState what="this agent’s routines" variant="compact" error={personalAgents.schedulesError[agent.id]} empty={schedules.length === 0} onretry={() => void personalAgents.loadSchedules(agent.id)} />
         {/if}
         {#if schedules.length === 0 && !personalAgents.schedulesError[agent.id]}
-          {@const draft = personalAgents.routineDrafts[agent.id]}
+          {@const draft = canEdit ? personalAgents.routineDrafts[agent.id] : undefined}
           {#if draft}
             <div class="sp-suggest" data-testid="pa-routine-suggestion">
               <span class="sp-item-t"><span class="sp-dim">Suggested</span><strong class="ellipsis" dir="auto">{draft.name}</strong><span class="sp-dim ellipsis">{routineWhen({ schedule: scheduleForDays(workdays(), '09:00'), timezone: browserTz() })}</span></span>
@@ -283,7 +306,7 @@
               <button type="button" class="icon-btn" aria-label="Dismiss the suggested routine" title="Dismiss" onclick={dismissDraft}><Icon name="x" size={12} /></button>
             </div>
           {:else}
-            <p class="sp-dim">Nothing scheduled yet — add one, or ask {agent.name} in chat.</p>
+            <p class="sp-dim">{canEdit ? `Nothing scheduled yet — add one, or ask ${agent.name} in chat.` : 'Nothing scheduled yet.'}</p>
           {/if}
         {/if}
         {#if routinesError && schedules.length > 0}
@@ -295,12 +318,20 @@
             {@const r = routines.find((x) => x.id === s.id)}
             {@const warn = warnLine(s)}
             <li class="sp-routine" class:off={!s.enabled || !agent.enabled} data-schedule-id={s.id}>
-              <button type="button" class="sp-routine-main" title="Edit this routine" onclick={() => (form = s)}>
-                <span class="sp-routine-t"><strong class="ellipsis" dir="auto" title={s.directive}>{routineLabel(s.directive)}</strong>{#if s.permission === 'read_only'}<span class="sp-tag" title="This routine only reads — it can’t send, post, write or change anything">read-only</span>{/if}</span>
-                <span class="sp-dim ellipsis">{whenLine(s)}{r?.deliver.type === 'slack' ? ` · to Slack${r.deliver.as === 'me' ? ' as you' : ''}` : ''}</span>
-                {#if warn}<span class="sp-next" class:warn={s.enabled && !agent.enabled}>{warn}</span>{/if}
-              </button>
-              <button type="button" class="icon-btn" aria-label="Actions for {routineLabel(s.directive)}" title="Run now, pause, edit or delete" onclick={(e) => routineMenu(e, s)}><Icon name="more" size={14} /></button>
+              {#if canEdit}
+                <button type="button" class="sp-routine-main" title="Edit this routine" onclick={() => (form = s)}>
+                  <span class="sp-routine-t"><strong class="ellipsis" dir="auto" title={s.directive}>{routineLabel(s.directive)}</strong>{#if s.permission === 'read_only'}<span class="sp-tag" title="This routine only reads — it can’t send, post, write or change anything">read-only</span>{/if}</span>
+                  <span class="sp-dim ellipsis">{whenLine(s)}{r?.deliver.type === 'slack' ? ` · to Slack${r.deliver.as === 'me' ? ' as you' : ''}` : ''}</span>
+                  {#if warn}<span class="sp-next" class:warn={s.enabled && !agent.enabled}>{warn}</span>{/if}
+                </button>
+                <button type="button" class="icon-btn" aria-label="Actions for {routineLabel(s.directive)}" title="Run now, pause, edit or delete" onclick={(e) => routineMenu(e, s)}><Icon name="more" size={14} /></button>
+              {:else}
+                <div class="sp-routine-main static">
+                  <span class="sp-routine-t"><strong class="ellipsis" dir="auto" title={s.directive}>{routineLabel(s.directive)}</strong>{#if s.permission === 'read_only'}<span class="sp-tag" title="This routine only reads — it can’t send, post, write or change anything">read-only</span>{/if}</span>
+                  <span class="sp-dim ellipsis">{whenLine(s)}{r?.deliver.type === 'slack' ? ` · to Slack${r.deliver.as === 'me' ? ' as you' : ''}` : ''}</span>
+                  {#if warn}<span class="sp-next" class:warn={s.enabled && !agent.enabled}>{warn}</span>{/if}
+                </div>
+              {/if}
             </li>
           {/each}
         </ul>
@@ -321,7 +352,7 @@
           {#each running as r (r.id)}
             <li class="sp-item">
               <span class="sp-item-main static"><span class="spinner" aria-hidden="true"></span><span class="sp-item-t"><span class="ellipsis">{runName(r)}</span><span class="sp-dim">started <RelTime iso={r.started_at} /></span></span></span>
-              <button type="button" class="btn small" onclick={() => void stopRun(r)}>Stop</button>
+              {#if canEdit}<button type="button" class="btn small" onclick={() => void stopRun(r)}>Stop</button>{/if}
             </li>
           {/each}
           {#each busyThreads as t (t.id)}
@@ -343,7 +374,9 @@
 </section>
 
 {#if form}
-  <RoutineForm {agent} routine={form === 'new' ? null : form} onclose={() => (form = null)} />
+  {#key `${agent.id}:${form === 'new' ? 'new' : form.id}`}
+    <RoutineForm {agent} routine={form === 'new' ? null : form} onclose={() => (form = null)} />
+  {/key}
 {/if}
 
 <style>
@@ -362,7 +395,8 @@
     padding: 2px 4px; margin: -2px -4px; border: 0; border-radius: var(--radius-m); background: transparent;
     color: inherit; font-family: inherit; text-align: start; cursor: pointer;
   }
-  .sp-routine-main:hover { background: var(--hover); }
+  .sp-routine-main.static { cursor: default; }
+  .sp-routine-main:not(.static):hover { background: var(--hover); }
   .sp-routine-main:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .sp-next { font-size: var(--fs-s); color: var(--text); }
   .sp-next.warn { color: var(--warning); }

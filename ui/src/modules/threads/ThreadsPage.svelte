@@ -41,7 +41,6 @@
   import { threadsPageMenu } from './threadsPageMenu';
   import { threadPrefs } from './runtime/threadPrefs.svelte';
   import { prepareDeepLink } from '../../lib/deepLinkOpen';
-  import { runtimeThreadMenu } from './runtime/runtimeMenu';
   import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { mcpServersSheet } from './runtime/mcpServersSheet.svelte';
   import { isThreadSession, projectName } from './threadsHelpers';
@@ -87,12 +86,20 @@
 
   // Newest activity first, so the page opens on the most recent thread (not
   // an agent's routine run or another module's helper).
-  const liveThreadIds = $derived(
-    [...ws.sessions.filter((s) => !s.archived && isThreadSession(s)), ...runtimeThreads.rows()]
-      .filter((s) => threadOrigin(s) === 'main')
-      .sort((a, b) => b.last_active_at.localeCompare(a.last_active_at))
-      .map((s) => s.id),
-  );
+  const liveThreadIds = $derived.by(() => {
+    const items: Array<{ id: string; last_active_at: string }> = [];
+    for (let i = 0; i < ws.sessions.length; i++) {
+      const s = ws.sessions[i];
+      if (!s.archived && isThreadSession(s) && threadOrigin(s) === 'main') items.push(s);
+    }
+    const rtRows = runtimeThreads.rows();
+    for (let i = 0; i < rtRows.length; i++) {
+      const r = rtRows[i];
+      if (threadOrigin(r) === 'main') items.push(r);
+    }
+    items.sort((a, b) => b.last_active_at.localeCompare(a.last_active_at));
+    return items.map((s) => s.id);
+  });
   // The focused thread is read: clear a runtime thread's unread dot.
   $effect(() => {
     const id = threads.focusedSessionId;
@@ -205,12 +212,19 @@
   // Keep paneIds clean when sessions are loaded; pick an initial thread or show NewThreadStage.
   $effect(() => {
     // Closed runtime threads stay open read-only (their History row opens them).
-    const knownThreads = new Set([...liveThreadIds, ...Object.keys(runtimeThreads.byId)]);
+    const rtById = runtimeThreads.byId;
+    const liveIds = liveThreadIds;
     const anyLoaded = ws.sessions.some((s) => !s.archived);
     if ((!ws.listSettled || ws.sessionsLoading) && !anyLoaded) return;
     if (ws.currentId && !runtimeThreads.loaded[ws.currentId]) return;
     untrack(() => {
-      const valid = threads.paneIds.filter((id) => knownThreads.has(id));
+      let liveSet: Set<string> | null = null;
+      const isKnown = (id: string): boolean => {
+        if (id in rtById) return true;
+        if (!liveSet) liveSet = new Set(liveIds);
+        return liveSet.has(id);
+      };
+      const valid = threads.paneIds.filter(isKnown);
       if (valid.length !== threads.paneIds.length) {
         threads.paneIds = valid;
         if (valid.length === 0) {
@@ -221,8 +235,8 @@
         threads.save(); // the pruned ids leave the saved panes too
       }
       if (threads.paneIds.length === 0 && !threads.newDraftMode) {
-        if (liveThreadIds.length > 0 && !router.parts[1]) {
-          threads.selectThread(initialThreadId(liveThreadIds) ?? liveThreadIds[0], { syncRoute: false });
+        if (liveIds.length > 0 && !router.parts[1]) {
+          threads.selectThread(initialThreadId(liveIds) ?? liveIds[0], { syncRoute: false });
         } else {
           threads.newDraftMode = true;
         }
@@ -420,17 +434,21 @@
 
   // The toolbar's one ⋯: the focused thread's actions, then the view toggles
   // that used to be their own toolbar buttons (threadsPageMenu.ts).
-  function openThreadMenu(e: MouseEvent): void {
-    const threadItems: MenuItem[] = !focused ? []
-      : isRuntimeThread(focused) ? runtimeThreadMenu(focused.id)
-      : buildThreadMenu(focused);
-    ctxMenu.show(e, threadsPageMenu(
+  async function openThreadMenu(e: MouseEvent): Promise<void> {
+    const ev = { preventDefault() {}, stopPropagation() {}, currentTarget: e.currentTarget, type: e.type, detail: e.detail, clientX: e.clientX, clientY: e.clientY } as unknown as MouseEvent;
+    e.preventDefault();
+    e.stopPropagation();
+    const target = focused;
+    const threadItems: MenuItem[] = !target ? []
+      : isRuntimeThread(target) ? (await import('./runtime/runtimeMenu')).runtimeThreadMenu(target.id)
+      : buildThreadMenu(target);
+    ctxMenu.show(ev, threadsPageMenu(
       {
         threadItems,
         layout: threads.layoutMode,
         terminalOpen: threadsChrome.terminalOpen,
         cardOn: cardRoom ? threadsChrome.cardVisible : null,
-        threadId: focused?.id ?? null,
+        threadId: target?.id ?? null,
         compact, touch: isTouchFirst(),
         // A phone on its side is tablet-wide but still the phone: no hand-off to itself.
         phone: viewport.isPhone || viewport.isShort,
@@ -444,6 +462,7 @@
         toggleCard: () => threadsChrome.toggleCard(),
         layout: pickLayout,
         toggleTerminal: () => threadsChrome.setTerminal(!threadsChrome.terminalOpen),
+        toggleSidebar: !viewport.navDrawer && pageNav.toggle ? () => pageNav.toggle?.() : undefined,
         setMidTurn: (m) => threadPrefs.setMidTurn(m),
         setTools: (t) => threadPrefs.setTools(t),
         jump: focused && isRuntimeThread(focused) ? () => window.dispatchEvent(new CustomEvent('otto:thread-jump', { detail: { sessionId: focused.id } })) : undefined,
@@ -552,7 +571,7 @@
         name="Threads"
         open={phoneOpen}
         onback={backToList}
-        empty={listEmpty}
+        empty={viewport.navDrawer ? listEmpty : false}
         legacy={{ w: 'threads.sidebarW', hidden: () => (threads.sidebarOpen ? null : true) }}
       >
         {#snippet list()}

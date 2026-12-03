@@ -48,12 +48,15 @@
   let next = $state<string | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
+  let moreError = $state<string | null>(null);
   let loadingMore = $state(false);
   let loadedMore = $state(false);
   let reload = $state(0);
   let searchEl = $state<HTMLInputElement | null>(null);
-  let focusedIdx = $state(-1);
+  let focusedRunId = $state<string | null>(null);
   let moreSeq = 0;
+  let moreAc: AbortController | null = null;
+  onDestroy(() => moreAc?.abort());
 
   $effect(() => {
     const v = query.trim();
@@ -77,10 +80,13 @@
     const key = params();
     void reload;
     moreSeq++;
+    moreAc?.abort();
+    moreAc = null;
     loading = true;
     loadedMore = false;
     loadingMore = false;
     error = null;
+    moreError = null;
     let firstFetch = true;
     const poller = liveQuery({
       on: ['workflow_run_updated'],
@@ -115,17 +121,21 @@
     const filterKey = params();
     const cursor = next;
     const seq = ++moreSeq;
+    moreAc?.abort();
+    const ac = new AbortController();
+    moreAc = ac;
     loadingMore = true;
+    moreError = null;
     try {
-      const page = await api.get<RunListPage>(`/workspaces/${wid}/workflow-runs?${params(cursor)}`);
+      const page = await api.get<RunListPage>(`/workspaces/${wid}/workflow-runs?${params(cursor)}`, ac.signal);
       // Drop reply if workspace, filter, or cursor moved while in flight.
-      if (seq !== moreSeq || workspaceId !== wid || params() !== filterKey || next !== cursor) return;
+      if (ac.signal.aborted || seq !== moreSeq || workspaceId !== wid || params() !== filterKey || next !== cursor) return;
       const existingIds = new Set(recent.map((x) => x.id));
       recent = [...recent, ...page.items.map(fromHistory).filter((i) => !existingIds.has(i.id))];
       next = page.next_cursor ?? null;
       loadedMore = true;
     } catch (e) {
-      if (seq === moreSeq) error = loadErrorText(e);
+      if (!ac.signal.aborted && seq === moreSeq) moreError = loadErrorText(e);
     } finally {
       if (seq === moreSeq) loadingMore = false;
     }
@@ -138,7 +148,7 @@
     return inboxFolds([...live, ...filteredRecent], isUnread);
   });
   const allRows = $derived([...folds.needs, ...folds.running, ...folds.recent]);
-  const focusedRunId = $derived(focusedIdx >= 0 && focusedIdx < allRows.length ? allRows[focusedIdx].id : null);
+  const focusedIdx = $derived(focusedRunId ? allRows.findIndex((r) => r.id === focusedRunId) : -1);
   const filtered = $derived(!!q || statusFilter !== 'all' || !!workflowFilter);
   const filterName = $derived(workflows.find((w) => w.id === workflowFilter)?.name ?? 'All workflows');
   const nothing = $derived(!loading && !error && !filtered && folds.needs.length + folds.running.length + folds.recent.length === 0);
@@ -152,7 +162,7 @@
     q = '';
     statusFilter = 'all';
     workflowFilter = null;
-    focusedIdx = -1;
+    focusedRunId = null;
   }
 
   function pickWorkflow(e: MouseEvent): void {
@@ -175,17 +185,19 @@
       searchEl?.select();
     } else if (e.key === 'j' && allRows.length > 0) {
       e.preventDefault();
-      focusedIdx = Math.min(allRows.length - 1, focusedIdx + 1);
-      document.querySelector(`[data-run-id="${CSS.escape(allRows[focusedIdx].id)}"]`)?.scrollIntoView({ block: 'nearest' });
+      const nextIdx = Math.min(allRows.length - 1, focusedIdx + 1);
+      focusedRunId = allRows[nextIdx].id;
+      document.querySelector(`[data-run-id="${CSS.escape(focusedRunId)}"]`)?.scrollIntoView({ block: 'nearest' });
     } else if (e.key === 'k' && allRows.length > 0) {
       e.preventDefault();
-      focusedIdx = Math.max(0, focusedIdx <= 0 ? 0 : focusedIdx - 1);
-      document.querySelector(`[data-run-id="${CSS.escape(allRows[focusedIdx].id)}"]`)?.scrollIntoView({ block: 'nearest' });
+      const prevIdx = Math.max(0, focusedIdx <= 0 ? 0 : focusedIdx - 1);
+      focusedRunId = allRows[prevIdx].id;
+      document.querySelector(`[data-run-id="${CSS.escape(focusedRunId)}"]`)?.scrollIntoView({ block: 'nearest' });
     } else if (e.key === 'Enter' && focusedIdx >= 0 && focusedIdx < allRows.length) {
       e.preventDefault();
       openRow(allRows[focusedIdx]);
-    } else if (e.key === 'Escape' && focusedIdx >= 0) {
-      focusedIdx = -1;
+    } else if (e.key === 'Escape' && focusedRunId) {
+      focusedRunId = null;
     }
   }
 </script>
@@ -264,6 +276,9 @@
             </p>
           {/snippet}
           {#each folds.recent as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} onopen={openRow} {menu} />{/each}
+          {#if moreError}
+            <LoadState what="more runs" variant="compact" error={moreError} onretry={() => void more()} />
+          {/if}
           {#if next}
             <div class="more"><button type="button" class="btn" disabled={loadingMore} onclick={more}>{loadingMore ? 'Loading more…' : 'Show more'}</button></div>
           {/if}

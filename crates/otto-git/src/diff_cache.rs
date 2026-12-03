@@ -68,16 +68,25 @@ impl<V: Clone> ByteLru<V> {
     pub(crate) fn get(&mut self, key: &str) -> Option<V> {
         self.tick += 1;
         let tick = self.tick;
-        let s = self.entries.get(key)?;
-        let expired = s.ttl.or(self.ttl).is_some_and(|t| s.at.elapsed() > t);
+        let default_ttl = self.ttl;
+        let expired = {
+            let slot = self.entries.get_mut(key)?;
+            if slot
+                .ttl
+                .or(default_ttl)
+                .is_some_and(|t| slot.at.elapsed() > t)
+            {
+                true
+            } else {
+                slot.used = tick;
+                slot.last = Instant::now();
+                return Some(slot.value.clone());
+            }
+        };
         if expired {
             self.remove(key);
-            return None;
         }
-        let slot = self.entries.get_mut(key)?;
-        slot.used = tick;
-        slot.last = Instant::now();
-        Some(slot.value.clone())
+        None
     }
 
     /// Drop every entry past its TTL or unused for `idle`, WITHOUT waiting for

@@ -1,10 +1,10 @@
 <script module lang="ts">
   // ── GPU renderer budget (shared by every Terminal in this window) ─────────
   // WebKit keeps at most 16 live WebGL contexts per page and silently LOSES
-  // the oldest past that. A tiled grid (15 live tiles) plus the primary pane
-  // and a few embeds would cycle contexts forever, so at most this many
-  // terminals render on the GPU; the rest use xterm's DOM renderer.
-  export const MAX_WEBGL_TERMINALS = 4;
+  // the oldest past that. 8 keeps split panes and visible terminals on the GPU
+  // without evicting active panes onto the slower DOM renderer, while leaving
+  // headroom below WebKit's 16-context ceiling for tiled grids and embeds.
+  export const MAX_WEBGL_TERMINALS = 8;
   let liveWebgl = 0;
   /** Escape hatch: `localStorage['otto.term.renderer'] = 'dom'` forces the
    *  DOM renderer everywhere (read once per load). */
@@ -135,26 +135,13 @@
     }
   }
 
-  /** Estimated heap of a parked xterm (~48 B/cell), for the lot's byte
-   *  budget so parked terminals stay within 32 MiB total. */
+  const PARK_SCROLLBACK_CAP = Math.min(RUNTIME_PARK_SCROLLBACK, 500);
+  const PARK_BUDGET_CAP_BYTES = Math.min(RUNTIME_PARK_BUDGET_BYTES, 16 * 1024 * 1024);
+  /** Estimated heap of a parked xterm (~48 B/cell), capped at 16 MiB total. */
   function parkedBytes(e: ParkedEngine): number {
-    try {
-      return e.term.cols * e.term.buffer.active.length * RUNTIME_PARK_CELL_BYTES;
-    } catch {
-      return 0;
-    }
+    try { return e.term.cols * e.term.buffer.active.length * RUNTIME_PARK_CELL_BYTES; } catch { return 0; }
   }
-
-  const termPark = new TermPark<ParkedEngine>(
-    disposeParked,
-    RUNTIME_PARK_CAP,
-    undefined,
-    undefined,
-    undefined,
-    parkedBytes,
-    RUNTIME_PARK_BUDGET_BYTES,
-    (e) => e.lastFocus,
-  );
+  const termPark = new TermPark<ParkedEngine>(disposeParked, RUNTIME_PARK_CAP, undefined, undefined, undefined, parkedBytes, PARK_BUDGET_CAP_BYTES, (e) => e.lastFocus);
 
   /** While parked the engine keeps up with its session on its own: bytes
    *  parse (the renderer is paused while detached), credit acks flow, snapshots
@@ -244,7 +231,7 @@
   import type { CompactClient } from './termCompactQueue';
   import { createTerminalTouch } from './termTouch';
   import { TermGridSync, resizeSendStep, shouldDeferLocalResize } from './termGridSync';
-  import { EMBED_SCROLLBACK, QuietRepaint, TermFlow, WEBGL_HIDE_GRACE_MS, WriteQueue, hasCursorOrErase, inspectPasteSafety, resizeDecision } from './termFlow';
+  import { EMBED_SCROLLBACK, QuietRepaint, RowLinkCache, TermFlow, WEBGL_HIDE_GRACE_MS, WriteQueue, hasCursorOrErase, inspectPasteSafety, resizeDecision } from './termFlow';
   import { reconnectDelay } from './guestReconnect';
   import { KeyLatency, ProbeClock, fmtMs, fmtPair, loopMonitor, termLatencyEnabled, type EchoStats } from './termLatency';
   import { textToBase64, bytesToBase64 } from '../b64';
@@ -260,7 +247,7 @@
   import { confirmer } from '../confirm.svelte';
   import { keyContext, registerFindOwner } from '../keys';
   import { parkFind, takeFind } from './termFindMemo';
-  import { copyText, copyWithToast } from '../clipboard';
+  import { copyText, copyWithToast } from '../clipboard'; import { ctxMenu, type MenuItem } from '../contextmenu.svelte';
   import { snipApi } from '../snip';
   import { toasts } from '../toast.svelte';
   import { noteTerminalKey, OPTION_META_HINT_KEY } from '../optionMetaHint';
@@ -568,30 +555,32 @@
   let serverMatches = $state<TermSearchMatch[]>([]);
   /** Index of the currently highlighted server match (−1 = none). */
   let serverMatchIdx = $state(-1);
-  /** True while the server search round-trip is in flight. */
   let serverSearchPending = $state(false);
-  /** Debounce timer id for server searches. */
   let serverSearchTimer: ReturnType<typeof setTimeout> | null = null;
+  let serverSearchQueue: { query: string; caseSensitive: boolean; regex: boolean }[] = [];
 
   /** Send the current query to the daemon ring-buffer search. */
   function sendServerSearch(query: string): void {
-    if (!query) {
-      serverMatches = [];
-      serverMatchIdx = -1;
-      serverSearchPending = false;
+    if (!query.trim()) {
+      serverMatches = []; serverMatchIdx = -1; serverSearchPending = false; serverSearchQueue = [];
       return;
     }
+    const cs = findCaseSensitive, rx = findRegex;
+    serverSearchQueue.push({ query, caseSensitive: cs, regex: rx });
+    if (serverSearchQueue.length > 32) serverSearchQueue.splice(0, serverSearchQueue.length - 32);
     serverSearchPending = true;
-    sendJson({ type: 'search', query });
+    sendJson({ type: 'search', query, case_sensitive: cs, regex: rx });
   }
 
   /** Debounced wrapper so we don't flood the WS on every keystroke. */
   function scheduleServerSearch(query: string): void {
     if (serverSearchTimer !== null) clearTimeout(serverSearchTimer);
-    serverSearchTimer = setTimeout(() => {
-      serverSearchTimer = null;
-      sendServerSearch(query);
-    }, 300);
+    serverSearchTimer = setTimeout(() => { serverSearchTimer = null; sendServerSearch(query); }, 300);
+  }
+
+  function onFindModeToggle(): void {
+    serverMatches = []; serverMatchIdx = -1; serverSearchPending = !!findQuery.trim();
+    scheduleLocalFind(); scheduleServerSearch(findQuery);
   }
 
   /** Jump the xterm viewport to the server match at `idx`. */
@@ -618,7 +607,10 @@
     const needle = m.text.trim();
     if (needle && search) {
       term.select(0, row, 1);
-      search.findNext(needle);
+      // Re-anchor on the server hit's exact literal text (never parsing hit text as regex)
+      // while preserving case sensitivity so case-sensitive hits never jump to a wrong-case row.
+      const exact = search.findNext(needle, { caseSensitive: true, regex: false });
+      if (!exact && !findCaseSensitive) search.findNext(needle, { caseSensitive: false, regex: false });
     }
     // Keep the stepped-to row visible in the results list.
     queueMicrotask(() =>
@@ -641,7 +633,7 @@
   };
   const canSendNow = (): boolean => sock?.readyState === WebSocket.OPEN;
   let flow = new TermFlow(flowSink);
-  let writes = new WriteQueue(writeSink, flow, canSendNow, queueMicrotask);
+  let writes = new WriteQueue(writeSink, flow, canSendNow, (fn) => queueMicrotask(fn));
   /** A `resync` is in flight: don't ask again until its snapshot lands. */
   let resyncPending = false;
   function resyncOnInput(): void {
@@ -757,6 +749,7 @@
     flow.resetStream();
     writes.dropQueued();
     resyncPending = false;
+    serverSearchQueue = [];
     viewAttach = opts.view ?? !resumeOnOpen;
     dormantView = false;
     // Every bearer — the guest's share token AND the owner's login token —
@@ -871,19 +864,19 @@
         echoStats = f.echo ?? null;
         break;
       case 'search_result': {
-        // Server-side ring-buffer search result. Populate the find-bar's
-        // match list (next/prev navigation) and forward to any parent listener.
-        serverSearchPending = false;
-        // Only apply if the result matches the current query (avoid a stale
-        // response overwriting results from a newer, faster one).
-        if (f.query === findQuery) {
+        // Match server reply by (query, caseSensitive, regex) so toggling search modes
+        // never accepts a stale in-flight reply for the same query string.
+        const rf = f as typeof f & { case_sensitive?: boolean; regex?: boolean };
+        const qIdx = serverSearchQueue.findIndex(
+          (e) => e.query === rf.query && (rf.case_sensitive === undefined || e.caseSensitive === rf.case_sensitive) && (rf.regex === undefined || e.regex === rf.regex),
+        );
+        const sent = qIdx >= 0 ? serverSearchQueue.splice(0, qIdx + 1)[qIdx] : undefined;
+        const rCase = rf.case_sensitive ?? sent?.caseSensitive;
+        const rRegex = rf.regex ?? sent?.regex;
+        serverSearchPending = serverSearchTimer !== null || serverSearchQueue.some((e) => e.query === findQuery && e.caseSensitive === findCaseSensitive && e.regex === findRegex);
+        if (rf.query === findQuery && (rCase === undefined || rCase === findCaseSensitive) && (rRegex === undefined || rRegex === findRegex)) {
           serverMatches = f.matches;
           serverMatchIdx = -1;
-          // Jump only when the client buffer has no hit of its own (the
-          // newest ring-buffer match): auto-jumping to match 0 — the OLDEST
-          // line of history — yanked the viewport off the local hit a beat
-          // after every keystroke. A local pass still pending makes that call
-          // itself when it lands (scheduleLocalFind).
           if (f.matches.length > 0 && localMiss && localFindTimer === null) goToServerMatch(f.matches.length - 1);
         }
         onsearchresult?.(f);
@@ -1213,12 +1206,13 @@
   // (which reflows) and pushes the real grid to the PTY (only when it changed,
   // so claude/codex don't get spurious SIGWINCH flicker).
   let verifyTimers: ReturnType<typeof setTimeout>[] = [];
-  let lastFitBoxW = 0, lastFitBoxH = 0, lastFitFont = 0;
+  let lastFitBoxW = 0, lastFitBoxH = 0, lastFitFont = 0, lastFitZoom = 0, lastFitPhone = false;
+  const invalidateFitCache = (): void => { lastFitBoxW = 0; lastFitBoxH = 0; };
   function verifyFitSoon(): void {
     for (const t of verifyTimers) clearTimeout(t);
     verifyTimers = [200, 650].map((ms) => setTimeout(() => {
       if (!term || !connected || !container) return;
-      if (measuredGrid && container.clientWidth === lastFitBoxW && container.clientHeight === lastFitBoxH && (term.options.fontSize ?? effFontSize) === lastFitFont) return;
+      if (measuredGrid && container.clientWidth === lastFitBoxW && container.clientHeight === lastFitBoxH && (term.options.fontSize ?? effFontSize) === lastFitFont && ui.termFontSize === lastFitZoom && viewport.isPhone === lastFitPhone) return;
       if (safeFit(!deferLocalResize())) sendResize();
     }, ms));
   }
@@ -1264,7 +1258,13 @@
 
   function safeFit(apply = true): boolean {
     if (!term || !fit || !container) return false;
-    if (container.clientWidth < 1 || container.clientHeight < 1) return false;
+    const boxW = container.clientWidth, boxH = container.clientHeight;
+    if (boxW < 1 || boxH < 1) return false;
+    const curFont = term.options.fontSize ?? effFontSize;
+    if (measuredGrid && boxW === lastFitBoxW && boxH === lastFitBoxH && curFont === lastFitFont && ui.termFontSize === lastFitZoom && viewport.isPhone === lastFitPhone) {
+      if (apply && (term.cols !== measuredGrid.cols || term.rows !== measuredGrid.rows)) applyGrid(measuredGrid, 'fit');
+      return true;
+    }
     let dims: { cols: number; rows: number } | undefined;
     try {
       dims = fit.proposeDimensions();
@@ -1319,7 +1319,7 @@
         fitCols: dims.cols,
         cellWidth: cell.width,
       };
-      measuredGrid = grid; lastFitBoxW = container.clientWidth; lastFitBoxH = container.clientHeight; lastFitFont = target;
+      measuredGrid = grid; lastFitBoxW = boxW; lastFitBoxH = boxH; lastFitFont = target; lastFitZoom = ui.termFontSize; lastFitPhone = viewport.isPhone;
       if (apply) applyGrid(grid, 'fit');
     } catch {
       return false; // detached mid-fit
@@ -1452,8 +1452,10 @@
     }
   }
 
-  /** Keep WebGL2 contexts alive across brief Cmd+Tab / tab switches (30 s
-   *  grace timer) so returning never wipes the texture atlas or flashes. */
+  /** Keep WebGL2 contexts alive across brief Cmd+Tab / tab switches (15 s
+   *  grace timer) so returning never flashes while releasing GPU textures
+   *  promptly when hidden. */
+  const WEBGL_HIDDEN_DISPOSE_MS = Math.min(WEBGL_HIDE_GRACE_MS, 15_000);
   function disposeWebglAfterIdle(): void {
     if (!webglAddon || webglIdleTimer !== null) return;
     webglIdleTimer = setTimeout(() => {
@@ -1461,7 +1463,7 @@
       if (webglAddon && (!onScreen || document.visibilityState !== 'visible')) {
         dropWebgl();
       }
-    }, WEBGL_HIDE_GRACE_MS);
+    }, WEBGL_HIDDEN_DISPOSE_MS);
   }
 
   /** Dispose the WebGL renderer (xterm falls back to DOM) and release its
@@ -1632,9 +1634,7 @@
     localCount = 0;
     localMiss = false;
     // Clear server-side results so they don't linger on next open.
-    serverMatches = [];
-    serverMatchIdx = -1;
-    serverSearchPending = false;
+    serverMatches = []; serverMatchIdx = -1; serverSearchPending = false; serverSearchQueue = [];
     if (serverSearchTimer !== null) clearTimeout(serverSearchTimer);
     serverSearchTimer = null;
   }
@@ -1692,9 +1692,7 @@
     localIdx = -1;
     localCount = 0;
     localMiss = false;
-    serverMatches = [];
-    serverMatchIdx = -1;
-    serverSearchPending = false;
+    serverMatches = []; serverMatchIdx = -1; serverSearchPending = false; serverSearchQueue = [];
     findInput?.focus();
   }
 
@@ -1721,6 +1719,7 @@
     return { target: { sessionId, cwd: session?.cwd, workspaceId: session?.workspace_id }, allowed: !shareToken && !socketFactory && session?.kind === 'agent' };
   }
   type VerifiedTerminalLink = TerminalLink & { resolvedPath?: string; isDir?: boolean };
+  const rowLinkCache = new RowLinkCache<(TerminalLink & { startX: number; endX: number })[]>(256);
   let hoveredLink: VerifiedTerminalLink | null = null; // the right-click target (onLinkMenu)
   let hoverProbeTimer: ReturnType<typeof setTimeout> | null = null;
   let provideLinkTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1730,83 +1729,123 @@
     provideLinkSeq++;
     if (provideLinkTimer !== null) { clearTimeout(provideLinkTimer); provideLinkTimer = null; }
   };
+  function cachedLinksForRow(buffer: Terminal['buffer']['active'], row: number, allowFiles: boolean) {
+    const idx = row - 1, line = buffer.getLine(idx);
+    if (!line) return [];
+    const nextLine = buffer.getLine(idx + 1), lineText = line.translateToString(true), nextText = nextLine ? nextLine.translateToString(true) : '';
+    if (!line.isWrapped && !nextLine?.isWrapped && lineText.length < Math.max(16, (term?.cols ?? 80) - 4) && !/^[ \t]/.test(lineText) && !/^[ \t]/.test(nextText)) {
+      const key = `${allowFiles ? 1 : 0}\0${lineText}`, cached = rowLinkCache.get(key);
+      if (cached) return cached.map((h) => ({ ...h, range: { start: { x: h.startX, y: row }, end: { x: h.endX, y: row } } }));
+      const hits = terminalLinksForRow(buffer, row, allowFiles);
+      if (hits.every((h) => h.range.start.y === row && h.range.end.y === row)) rowLinkCache.set(key, hits.map((h) => ({ ...h, startX: h.range.start.x, endX: h.range.end.x })));
+      return hits;
+    }
+    return terminalLinksForRow(buffer, row, allowFiles);
+  }
   function activateLink(event: MouseEvent, link: VerifiedTerminalLink): void {
     event.preventDefault();
     if (event.button !== 0) return;
-    if (link.kind === 'url') {
-      if (socketFactory) { void copyWithToast(link.text, 'the link'); return; }
-      void openExternal(link.text);
-    } else if (!event.ctrlKey && localFileContext().allowed) void activatePathLink(link, localFileContext().target);
+    if (link.kind === 'url') { if (socketFactory) { void copyWithToast(link.text, 'the link'); return; } void openExternal(link.text); }
+    else if (!event.ctrlKey && localFileContext().allowed) void activatePathLink(link, localFileContext().target);
   }
-  const onLinkMenu = (e: MouseEvent) => { if (hoveredLink?.kind === 'file' && localFileContext().allowed) showPathLinkMenu(e, hoveredLink, localFileContext().target); else if (hoveredLink?.kind === 'url' && e.ctrlKey) e.preventDefault(); };
+  function pasteTextWithGuard(
+    pastedText: string,
+    targetTerminal: XTerm | null,
+    targetSession: string,
+    targetSocket: WebSocket | null,
+    targetTransform: typeof transformFrame,
+  ): void {
+    const canDeliver = () =>
+      !readOnly && term === targetTerminal && sessionId === targetSession &&
+      sock === targetSocket && targetSocket?.readyState === WebSocket.OPEN &&
+      transformFrame === targetTransform;
+    const check = inspectPasteSafety(pastedText);
+    if (!check.needsConfirm) { if (canDeliver()) targetTerminal?.paste(pastedText); return; }
+    void confirmer
+      .ask(check.preview, {
+        title: check.dangerous
+          ? `Paste potentially destructive command (${plural(check.lineCount, 'line')})?`
+          : `Paste ${plural(check.lineCount, 'line')} into terminal?`,
+        confirmLabel: 'Paste',
+        danger: check.dangerous,
+      })
+      .then((ok) => { if (ok && canDeliver()) targetTerminal?.paste(pastedText); });
+  }
+  function pasteFromClipboard(hintOnDeny: boolean): void {
+    if (readOnly) return;
+    const targetTerminal = term, targetSession = sessionId, targetSocket = sock, targetTransform = transformFrame;
+    const read = navigator.clipboard?.readText;
+    if (!read) { if (hintOnDeny) toasts.info('Paste with ⌘V', 'Clipboard read isn’t available in this browser context.'); return; }
+    read.call(navigator.clipboard).then((t) => {
+      if (t) pasteTextWithGuard(t, targetTerminal, targetSession, targetSocket, targetTransform);
+    }).catch(() => { if (hintOnDeny) toasts.info('Paste with ⌘V', 'Allow clipboard access or press ⌘V to paste.'); });
+  }
+  function onLinkMenu(e: MouseEvent): void {
+    if (hoveredLink?.kind === 'file' && localFileContext().allowed) { showPathLinkMenu(e, hoveredLink, localFileContext().target); return; }
+    if (hoveredLink?.kind === 'url' && e.ctrlKey) { e.preventDefault(); return; }
+    const hasSel = !!term?.hasSelection();
+    const url = hoveredLink?.kind === 'url' ? hoveredLink.text : null;
+    const items: MenuItem[] = [
+      ...(url ? [{ label: 'Open link', icon: 'external', action: () => { if (socketFactory) void copyWithToast(url, 'the link'); else void openExternal(url); } }, { label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'the link') }, { separator: true }] : []),
+      { label: 'Copy', icon: 'copy', hint: '⌘C', disabled: !hasSel, action: () => { const s = term?.getSelection(); if (s) void copyText(s); } },
+      ...(!readOnly ? [{ label: 'Paste', icon: 'note', hint: '⌘V', action: () => pasteFromClipboard(true) }] : []),
+      { separator: true },
+      { label: 'Select all', hint: '⌘A', action: () => term?.selectAll() },
+      ...(hasSel ? [{ label: 'Clear selection', icon: 'x', action: () => term?.clearSelection() }] : []),
+      { label: 'Find in terminal', icon: 'search', hint: '⌘F', action: () => openFind() },
+    ];
+    ctxMenu.show(e, items);
+  }
 
   function makeLinkProvider(): LinkProvider {
     const toXtermLink = (hit: VerifiedTerminalLink & { range: { start: { x: number; y: number }; end: { x: number; y: number } } }, target: PathLinkTarget) => ({
-      text: hit.text,
-      range: hit.range,
-      decorations: { pointerCursor: true, underline: true },
+      text: hit.text, range: hit.range, decorations: { pointerCursor: true, underline: true },
       activate: (event: MouseEvent) => activateLink(event, hit),
       hover: () => {
-        hoveredLink = hit;
-        cancelHoverProbe();
-        if (hit.resolvedPath) {
-          term?.element?.setAttribute('title', `${hit.resolvedPath}${hit.isDir ? ' (folder)' : ''} — right-click for more`);
-        } else if (hit.path) {
+        hoveredLink = hit; cancelHoverProbe();
+        if (hit.resolvedPath) term?.element?.setAttribute('title', `${hit.resolvedPath}${hit.isDir ? ' (folder)' : ''} — right-click for more`);
+        else if (hit.path) {
           term?.element?.setAttribute('title', hit.path);
-          hoverProbeTimer = setTimeout(() => {
-            hoverProbeTimer = null;
-            if (hoveredLink === hit) hoverPathLink(hit, target, (title) => { if (hoveredLink === hit) term?.element?.setAttribute('title', title); });
-          }, 200);
+          hoverProbeTimer = setTimeout(() => { hoverProbeTimer = null; if (hoveredLink === hit && writes.backlog === 0) hoverPathLink(hit, target, (title) => { if (hoveredLink === hit) term?.element?.setAttribute('title', title); }); }, 200);
         } else term?.element?.setAttribute('title', hit.text);
       },
       leave: () => { cancelHoverProbe(); hoveredLink = null; term?.element?.removeAttribute('title'); },
     });
-
+    const runProvide = (row: number, callback: Parameters<LinkProvider['provideLinks']>[1], seq: number) => {
+      const buffer = seq === provideLinkSeq ? term?.buffer.active : undefined;
+      if (!buffer) return callback(undefined);
+      const context = localFileContext(), hits = cachedLinksForRow(buffer, row, context.allowed);
+      if (hits.length === 0) return callback(undefined);
+      const fileHits = hits.filter((h) => h.kind === 'file' && h.path);
+      if (fileHits.length === 0) return callback(hits.map((h) => toXtermLink(h, context.target)));
+      const uncached: string[] = [], cachedMap = new Map<string, { exists: boolean; path?: string; is_dir: boolean }>();
+      for (const h of fileHits) { const c = getCachedPathLink(h.path!, context.target); if (c) cachedMap.set(h.path!, c); else uncached.push(h.path!); }
+      const buildVerified = (lookup: Map<string, { exists: boolean; path?: string; is_dir: boolean }>) => {
+        const out = hits.flatMap((h) => {
+          if (h.kind === 'url') return [toXtermLink(h, context.target)];
+          const res = h.path ? lookup.get(h.path) : undefined;
+          return res?.exists && res.path ? [toXtermLink({ ...h, resolvedPath: res.path, isDir: res.is_dir }, context.target)] : [];
+        });
+        callback(out.length > 0 ? out : undefined);
+      };
+      if (uncached.length === 0) return buildVerified(cachedMap);
+      let waits = 0;
+      const resolveUncached = () => {
+        provideLinkTimer = null;
+        if (seq !== provideLinkSeq) return callback(undefined);
+        if (writes.backlog > 0 && ++waits < 40) { provideLinkTimer = setTimeout(resolveUncached, 50); return; }
+        void resolvePathLinksBatch(uncached, context.target).then((fetched) => {
+          if (seq !== provideLinkSeq) return callback(undefined);
+          for (const [k, v] of fetched) cachedMap.set(k, v);
+          buildVerified(cachedMap);
+        });
+      };
+      provideLinkTimer = setTimeout(resolveUncached, writes.backlog > 0 ? 50 : 25);
+    };
     return {
       provideLinks(row, callback) {
-        const buffer = term?.buffer.active;
-        if (!buffer) { callback(undefined); return; }
-        const context = localFileContext();
-        const hits = terminalLinksForRow(buffer, row, context.allowed);
-        if (hits.length === 0) { callback(undefined); return; }
-        const fileHits = hits.filter((h) => h.kind === 'file' && h.path);
-        if (fileHits.length === 0) {
-          callback(hits.map((h) => toXtermLink(h, context.target)));
-          return;
-        }
-        // Fast 0 ms path when every file candidate on this row is already cached.
-        const uncached: string[] = [];
-        const cachedMap = new Map<string, { exists: boolean; path?: string; is_dir: boolean }>();
-        for (const h of fileHits) {
-          const cached = getCachedPathLink(h.path!, context.target);
-          if (cached) cachedMap.set(h.path!, cached);
-          else uncached.push(h.path!);
-        }
-        const buildVerified = (lookup: Map<string, { exists: boolean; path?: string; is_dir: boolean }>) => {
-          const out = hits.flatMap((h) => {
-            if (h.kind === 'url') return [toXtermLink(h, context.target)];
-            const res = h.path ? lookup.get(h.path) : undefined;
-            if (!res?.exists || !res.path) return [];
-            return [toXtermLink({ ...h, resolvedPath: res.path, isDir: res.is_dir }, context.target)];
-          });
-          callback(out.length > 0 ? out : undefined);
-        };
-        if (uncached.length === 0) {
-          buildVerified(cachedMap);
-          return;
-        }
-        // Debounce 25 ms so rapid mouse sweeps across rows send zero wasted requests.
         cancelProvideLink();
-        const seq = provideLinkSeq;
-        provideLinkTimer = setTimeout(() => {
-          provideLinkTimer = null;
-          if (seq !== provideLinkSeq) { callback(undefined); return; }
-          void resolvePathLinksBatch(uncached, context.target).then((fetched) => {
-            if (seq !== provideLinkSeq) { callback(undefined); return; }
-            for (const [k, v] of fetched) cachedMap.set(k, v);
-            buildVerified(cachedMap);
-          });
-        }, 25);
+        runProvide(row, callback, provideLinkSeq);
       },
     };
   }
@@ -1848,6 +1887,8 @@
       lineHeight: 1.0,
       letterSpacing: 0,
       scrollback: untrack(() => scrollback),
+      smoothScrollDuration: 0,
+      fastScrollSensitivity: 5,
       theme: untrack(() => terminalTheme(ui.theme, untrack(() => effScheme))),
       macOptionIsMeta: untrack(() => ui.termOptionAsMeta),
       screenReaderMode: untrack(() => ui.termScreenReader),
@@ -1955,32 +1996,10 @@
     }
 
     // Paste (Ctrl+Shift+V): programmatic clipboard read (⌘V uses native paste event).
-    if (
-      e.type === 'keydown' &&
-      e.key.toLowerCase() === 'v' &&
-      e.ctrlKey &&
-      e.shiftKey &&
-      !e.metaKey &&
-      !e.altKey
-    ) {
+    if (e.type === 'keydown' && e.key.toLowerCase() === 'v' && e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       e.stopPropagation();
-      if (!readOnly) {
-        const targetTerminal = term;
-        const targetSession = sessionId;
-        const targetSocket = sock;
-        const targetTransform = transformFrame;
-        navigator.clipboard
-          ?.readText?.()
-          .then((t) => {
-            if (t && !readOnly && term === targetTerminal && sessionId === targetSession &&
-                sock === targetSocket && targetSocket?.readyState === WebSocket.OPEN &&
-                transformFrame === targetTransform) {
-              targetTerminal?.paste(t);
-            }
-          })
-          .catch(() => {/* no permission — ⌘V still works */});
-      }
+      pasteFromClipboard(false);
       return false;
     }
     return true;
@@ -2125,7 +2144,7 @@
     const t = term!;
     const key = connectedSid!;
     dropWebgl();
-    if ((t.options.scrollback ?? 0) > RUNTIME_PARK_SCROLLBACK) t.options.scrollback = RUNTIME_PARK_SCROLLBACK;
+    if ((t.options.scrollback ?? 0) > PARK_SCROLLBACK_CAP) t.options.scrollback = PARK_SCROLLBACK_CAP;
     // Park at the PTY's grid, not at whatever passing size the leaving layout
     // measured: a parked engine keeps parsing the TUI's cursor moves for
     // minutes, and at the wrong size they land on the wrong cells (G1).
@@ -2150,6 +2169,7 @@
     }
     localReflowed = false;
     onTermBlur();
+    t.clearSelection(); if (t.textarea) t.textarea.value = ''; onselection?.('');
     // Out of the document entirely: xterm's IntersectionObserver pauses the
     // renderer, nothing lays it out, and no page query (or e2e locator) can
     // find a second `.xterm` for the same pane.
@@ -2180,7 +2200,8 @@
     connected = false;
     connectedSid = null;
     flow = new TermFlow(flowSink);
-    writes = new WriteQueue(writeSink, flow, canSendNow, queueMicrotask);
+    writes = new WriteQueue(writeSink, flow, canSendNow, (fn) => queueMicrotask(fn));
+    invalidateFitCache();
   }
 
   /** Take over the engine parked for `sid`, if any: same socket, same flow
@@ -2192,6 +2213,8 @@
       disposeParked(e);
       return false;
     }
+    invalidateFitCache();
+    rowLinkCache.clear();
     term = e.term;
     fit = e.fit;
     search = e.search;
@@ -2225,6 +2248,7 @@
     disconnected = false;
     reconnecting = false;
     reconnectAttempts = 0;
+    e.term.clearSelection(); if (e.term.textarea) e.term.textarea.value = '';
     container.appendChild(e.term.element);
     // Host options may differ from the parker's (tile ↔ pane depth, theme
     // or font changed while parked).
@@ -2427,33 +2451,10 @@
         return;
       }
       const pastedText = e.clipboardData?.getData('text/plain') ?? '';
-      const check = inspectPasteSafety(pastedText);
-      if (!check.needsConfirm) return;
+      if (!inspectPasteSafety(pastedText).needsConfirm) return;
       e.preventDefault();
       e.stopPropagation();
-      const targetTerminal = term;
-      const targetSession = sessionId;
-      const targetSocket = sock;
-      void confirmer
-        .ask(check.preview, {
-          title: check.dangerous
-            ? `Paste potentially destructive command (${plural(check.lineCount, 'line')})?`
-            : `Paste ${plural(check.lineCount, 'line')} into terminal?`,
-          confirmLabel: 'Paste',
-          danger: check.dangerous,
-        })
-        .then((ok) => {
-          if (
-            ok &&
-            !readOnly &&
-            term === targetTerminal &&
-            sessionId === targetSession &&
-            sock === targetSocket &&
-            targetSocket?.readyState === WebSocket.OPEN
-          ) {
-            targetTerminal?.paste(pastedText);
-          }
-        });
+      pasteTextWithGuard(pastedText, term, sessionId, sock, transformFrame);
     };
     container.addEventListener('paste', onPaste, true);
 
@@ -2471,22 +2472,12 @@
         untrack(connect);
       }
     };
-    // Defer term.resize() until splitter/window drag settles (rAF + 60 ms
-    // debounce) so continuous drags don't spam 60 SIGWINCH + Grid::set_size/s.
+    // Coalesce ResizeObserver bursts via rAF and defer steady-state resize 60 ms + rAF.
     const ro = new ResizeObserver(() => {
+      if (!didFirstFit) { if (refitRaf === null) refitRaf = requestAnimationFrame(refit); return; }
       if (refitTimer !== null) clearTimeout(refitTimer);
-      if (refitRaf !== null) {
-        cancelAnimationFrame(refitRaf);
-        refitRaf = null;
-      }
-      if (!didFirstFit) {
-        refit();
-        return;
-      }
-      refitTimer = setTimeout(() => {
-        refitTimer = null;
-        refitRaf = requestAnimationFrame(refit);
-      }, 60);
+      if (refitRaf !== null) { cancelAnimationFrame(refitRaf); refitRaf = null; }
+      refitTimer = setTimeout(() => { refitTimer = null; refitRaf = requestAnimationFrame(refit); }, 60);
     });
     ro.observe(container);
     // Belt-and-suspenders for environments where the box is already sized at
@@ -2622,11 +2613,11 @@
     connect();
   });
 
-  // Recover immediately (skip backoff) when the network or app window comes
-  // back, if we're sitting disconnected.
+  // Recover immediately (skip backoff) when the daemon, network, or app window
+  // comes back, if we're sitting disconnected or probing after an exit.
   $effect(() => {
     const retryNow = (): void => {
-      if (closedByUs || exitCode !== null || connected) return;
+      if (closedByUs || (exitCode !== null && !probingAfterExit) || connected) return;
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -2638,9 +2629,11 @@
       if (document.visibilityState === 'visible') retryNow();
     };
     window.addEventListener('online', retryNow);
+    window.addEventListener('otto:daemon-ready', retryNow);
     document.addEventListener('visibilitychange', onVis);
     return () => {
       window.removeEventListener('online', retryNow);
+      window.removeEventListener('otto:daemon-ready', retryNow);
       document.removeEventListener('visibilitychange', onVis);
     };
   });
@@ -2676,30 +2669,16 @@
   // react to terminal font-family choice (live, no rebuild needed)
   $effect(() => {
     const family = ui.termFontStack;
-    if (term && term.options.fontFamily !== family) {
-      term.options.fontFamily = family;
-      clearWebglAtlas();
-      if (safeFit()) sendResize();
-      forceViewportRefresh();
-    }
+    if (term && term.options.fontFamily !== family) { term.options.fontFamily = family; invalidateFitCache(); clearWebglAtlas(); if (safeFit()) sendResize(); forceViewportRefresh(); }
   });
-
-  // A web font finishing its load AFTER the terminal measured its cell with a
-  // fallback face leaves wrong metrics and fallback glyphs in the WebGL atlas.
-  // Re-measure, drop the atlas, refit and repaint — only on a real font load.
+  // A web font finishing its load AFTER measuring with a fallback face leaves wrong metrics/glyphs.
   $effect(() => {
     const fonts = typeof document !== 'undefined' ? document.fonts : undefined;
     if (!fonts?.addEventListener) return;
     const onLoaded = (): void => {
       if (!term) return;
-      try {
-        (term as unknown as { _core?: { _charSizeService?: { measure?: () => void } } })._core?._charSizeService?.measure?.();
-      } catch {
-        /* private API moved — the refresh below still helps */
-      }
-      clearWebglAtlas();
-      if (safeFit()) sendResize();
-      forceViewportRefresh();
+      try { (term as unknown as { _core?: { _charSizeService?: { measure?: () => void } } })._core?._charSizeService?.measure?.(); } catch { /* private API moved */ }
+      invalidateFitCache(); clearWebglAtlas(); if (safeFit()) sendResize(); forceViewportRefresh();
     };
     fonts.addEventListener('loadingdone', onLoaded);
     return () => fonts.removeEventListener('loadingdone', onLoaded);
@@ -2830,7 +2809,7 @@
           class="btn small ghost find-opt"
           class:active={findCaseSensitive}
           aria-pressed={findCaseSensitive}
-          onclick={() => { findCaseSensitive = !findCaseSensitive; scheduleLocalFind(); }}
+          onclick={() => { findCaseSensitive = !findCaseSensitive; onFindModeToggle(); }}
           title="Match case"
           aria-label="Match case"
         >Aa</button>
@@ -2838,7 +2817,7 @@
           class="btn small ghost find-opt"
           class:active={findRegex}
           aria-pressed={findRegex}
-          onclick={() => { findRegex = !findRegex; scheduleLocalFind(); }}
+          onclick={() => { findRegex = !findRegex; onFindModeToggle(); }}
           title="Use regular expression"
           aria-label="Use regular expression"
         >.*</button>

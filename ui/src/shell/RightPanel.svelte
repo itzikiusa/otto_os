@@ -5,7 +5,7 @@
   import { toastError } from '../lib/toastError';
   import { announce } from '../lib/announce.svelte';
   import LoadState from '../lib/components/LoadState.svelte';
-  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+  import { SvelteMap } from 'svelte/reactivity';
   import { ui as uiStore, RIGHT_MIN, RIGHT_MAX } from '../lib/stores/ui.svelte';
   import { paneResizer, pxWide, RESIZE_TITLE } from '../lib/paneResizer';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -23,7 +23,11 @@
     api: () => import('../modules/api/ApiPanel.svelte'),
   };
   const panels = new SvelteMap<PanelKey, PanelComponent>();
-  const failedPanels = new SvelteSet<PanelKey>();
+  const failedPanels = new SvelteMap<PanelKey, string>();
+  const failedNotesDrafts = new Map<string, { text: string; error: string; token: string | null; rev: number }>();
+  const lastSavedNotesRev = new Map<string, number>();
+  let notesSaveSeq = 0;
+  const notesKey = (wsId: string, token: string | null) => `${token ?? ''}\0${wsId}`;
   const inflight = new Map<PanelKey, Promise<void>>();
   function loadPanel(key: PanelKey): Promise<void> {
     let p = inflight.get(key);
@@ -31,9 +35,9 @@
       failedPanels.delete(key);
       p = PANEL_LOADERS[key]().then(
         (m) => void panels.set(key, m.default),
-        () => {
+        (e: unknown) => {
           inflight.delete(key);
-          failedPanels.add(key);
+          failedPanels.set(key, loadErrorText(e));
           reloadForStaleChunk();
         },
       );
@@ -350,7 +354,7 @@
   let notesError = $state('');
   let notesRevision = 0;
   let notesQueue: Promise<void> = Promise.resolve();
-  let pendingNotes: { wsId: string; text: string; token: string | null } | null = null;
+  let pendingNotes: { wsId: string; text: string; token: string | null; saveRev: number } | null = null;
   const canEditNotes = $derived(ws.myRole === 'admin');
   const hasNotes = $derived(notes.trim().length > 0);
 
@@ -359,10 +363,19 @@
     if (w && notesLoadedFor !== w.id) {
       untrack(() => void flushNotes());
       notesLoadedFor = w.id;
-      notes = typeof w.settings?.notes === 'string' ? (w.settings.notes as string) : '';
-      notesRevision++;
-      notesError = '';
-      saveState = 'idle';
+      const failed = failedNotesDrafts.get(notesKey(w.id, getToken()));
+      if (failed) {
+        notes = failed.text;
+        pendingNotes = { wsId: w.id, text: failed.text, token: failed.token, saveRev: failed.rev };
+        notesRevision++;
+        notesError = failed.error;
+        saveState = 'error';
+      } else {
+        notes = typeof w.settings?.notes === 'string' ? (w.settings.notes as string) : '';
+        notesRevision++;
+        notesError = '';
+        saveState = 'idle';
+      }
     }
   });
 
@@ -375,23 +388,37 @@
     const revision = notesRevision;
     saveState = 'saving';
     notesError = '';
+    let ran = false;
     const saving = notesQueue.then(() => {
-      if (p.token === getToken()) return ws.saveNotes(p.text, p.wsId);
+      if (p.token === getToken()) {
+        ran = true;
+        return ws.saveNotes(p.text, p.wsId);
+      }
     });
     notesQueue = saving.catch(() => {});
+    const k = notesKey(p.wsId, p.token);
     try {
       await saving;
+      if (!ran) return;
+      if (p.saveRev > (lastSavedNotesRev.get(k) ?? 0)) lastSavedNotesRev.set(k, p.saveRev);
+      const prev = failedNotesDrafts.get(k);
+      if (prev && p.saveRev >= prev.rev) failedNotesDrafts.delete(k);
       if (p.token !== getToken() || p.wsId !== notesLoadedFor || revision !== notesRevision) return;
       saveState = 'saved';
     } catch (e) {
       if (p.token !== getToken()) return;
+      const msg = loadErrorText(e);
+      if (p.saveRev > (lastSavedNotesRev.get(k) ?? 0)) {
+        const prev = failedNotesDrafts.get(k);
+        if (!prev || p.saveRev >= prev.rev) failedNotesDrafts.set(k, { text: p.text, error: msg, token: p.token, rev: p.saveRev });
+      }
       if (p.wsId !== notesLoadedFor) {
         toastError('Couldn’t save the notes', e);
         return;
       }
       if (revision !== notesRevision) return;
       pendingNotes = p;
-      notesError = loadErrorText(e);
+      notesError = msg;
       saveState = 'error';
     }
   }
@@ -399,7 +426,7 @@
   function onNotesInput(): void {
     if (!notesLoadedFor) return;
     if (saveTimer) clearTimeout(saveTimer);
-    pendingNotes = { wsId: notesLoadedFor, text: notes, token: getToken() };
+    pendingNotes = { wsId: notesLoadedFor, text: notes, token: getToken(), saveRev: ++notesSaveSeq };
     notesRevision++;
     notesError = '';
     saveState = 'saving';
@@ -440,7 +467,7 @@
   {#if Panel}
     <Panel {...props} />
   {:else if failedPanels.has(key)}
-    <LoadState what="this panel" variant="compact" error="Couldn’t load this panel." empty onretry={() => void loadPanel(key)} />
+    <LoadState what="this panel" variant="compact" error={failedPanels.get(key) ?? 'Couldn’t load this panel.'} empty onretry={() => void loadPanel(key)} />
   {:else}
     <div class="rp-loading"><Skeleton rows={4} /></div>
   {/if}

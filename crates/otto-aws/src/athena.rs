@@ -276,17 +276,21 @@ pub fn normalize_tables(v: &Value) -> Vec<Table> {
 }
 
 fn exec_from(e: &Value) -> Option<Execution> {
-    let status = e.get("Status").cloned().unwrap_or(Value::Null);
-    let stats = e.get("Statistics").cloned().unwrap_or(Value::Null);
+    let status = e.get("Status");
+    let stats = e.get("Statistics");
     Some(Execution {
         id: s(e, "QueryExecutionId")?,
         query: s(e, "Query").unwrap_or_default(),
-        state: s(&status, "State").unwrap_or_else(|| "UNKNOWN".into()),
-        submitted_at: s(&status, "SubmissionDateTime"),
-        completed_at: s(&status, "CompletionDateTime"),
-        data_scanned_bytes: stats.get("DataScannedInBytes").and_then(|x| x.as_u64()),
+        state: status
+            .and_then(|st| s(st, "State"))
+            .unwrap_or_else(|| "UNKNOWN".into()),
+        submitted_at: status.and_then(|st| s(st, "SubmissionDateTime")),
+        completed_at: status.and_then(|st| s(st, "CompletionDateTime")),
+        data_scanned_bytes: stats
+            .and_then(|st| st.get("DataScannedInBytes"))
+            .and_then(|x| x.as_u64()),
         execution_ms: stats
-            .get("TotalExecutionTimeInMillis")
+            .and_then(|st| st.get("TotalExecutionTimeInMillis"))
             .and_then(|x| x.as_u64()),
     })
 }
@@ -302,19 +306,21 @@ pub fn normalize_executions(v: &Value) -> Vec<Execution> {
 
 /// `get-query-execution` → state / reason / stats.
 pub fn normalize_status(v: &Value) -> AthenaQueryStatus {
-    let e = v.get("QueryExecution").cloned().unwrap_or(Value::Null);
-    let status = e.get("Status").cloned().unwrap_or(Value::Null);
-    let stats = e.get("Statistics").cloned().unwrap_or(Value::Null);
+    let e = v.get("QueryExecution");
+    let status = e.and_then(|q| q.get("Status"));
+    let stats = e.and_then(|q| q.get("Statistics"));
     AthenaQueryStatus {
-        state: s(&status, "State").unwrap_or_else(|| "UNKNOWN".into()),
-        reason: s(&status, "StateChangeReason"),
+        state: status
+            .and_then(|st| s(st, "State"))
+            .unwrap_or_else(|| "UNKNOWN".into()),
+        reason: status.and_then(|st| s(st, "StateChangeReason")),
         stats: ExecStats {
             data_scanned_bytes: stats
-                .get("DataScannedInBytes")
+                .and_then(|st| st.get("DataScannedInBytes"))
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0),
             execution_ms: stats
-                .get("TotalExecutionTimeInMillis")
+                .and_then(|st| st.get("TotalExecutionTimeInMillis"))
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0),
         },
@@ -332,9 +338,9 @@ pub fn results_to_query_result(
     duration_ms: u64,
     bytes_read: u64,
 ) -> (QueryResult, Option<String>) {
-    let rs = v.get("ResultSet").cloned().unwrap_or(Value::Null);
+    let rs = v.get("ResultSet");
     let columns: Vec<Column> = rs
-        .get("ResultSetMetadata")
+        .and_then(|r| r.get("ResultSetMetadata"))
         .and_then(|m| m.get("ColumnInfo"))
         .and_then(|c| c.as_array())
         .map(|arr| {
@@ -347,7 +353,7 @@ pub fn results_to_query_result(
         })
         .unwrap_or_default();
     let mut rows: Vec<Vec<Value>> = rs
-        .get("Rows")
+        .and_then(|r| r.get("Rows"))
         .and_then(|r| r.as_array())
         .map(|arr| {
             arr.iter()
@@ -448,9 +454,14 @@ pub async fn workgroups(
     )
     .await?;
     let mut wgs = normalize_workgroups(&v);
-    let detail_futs = wgs.iter().take(WORKGROUP_DETAIL_CAP).map(|wg| {
-        let name = wg.name.clone();
-        async move {
+    let names: Vec<String> = wgs
+        .iter()
+        .take(WORKGROUP_DETAIL_CAP)
+        .map(|wg| wg.name.clone())
+        .collect();
+    use futures_util::StreamExt as _;
+    let locations: Vec<Option<String>> = futures_util::stream::iter(names)
+        .map(|name| async move {
             athena_read_call(
                 svc,
                 a,
@@ -462,9 +473,10 @@ pub async fn workgroups(
             .await
             .ok()
             .and_then(|d| workgroup_output_location(&d))
-        }
-    });
-    let locations = futures_util::future::join_all(detail_futs).await;
+        })
+        .buffered(6)
+        .collect()
+        .await;
     for (wg, loc) in wgs.iter_mut().zip(locations) {
         if loc.is_some() {
             wg.output_location = loc;

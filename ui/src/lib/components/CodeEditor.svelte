@@ -26,7 +26,7 @@
   // CodeMirror 6 editor with LSP, multi-cursor, 1-click gutter breakpoints, 6 IDE color schemes & durable ⌘Z undo.
   import { onDestroy, untrack } from 'svelte';
   import { EditorView, lineNumbers, keymap, drawSelection, placeholder as cmPlaceholder } from '@codemirror/view';
-  import { EditorSelection, EditorState, Compartment, Prec, Text, type StateEffect, type Extension } from '@codemirror/state';
+  import { EditorSelection, EditorState, Compartment, Prec, type Text, type StateEffect, type Extension } from '@codemirror/state';
   import { defaultKeymap, selectAll } from '@codemirror/commands';
   import { registerLiveParker, PERSIST_MAX_BYTES } from '../editor-history';
   import { search, searchKeymap, openSearchPanel } from '@codemirror/search';
@@ -271,10 +271,14 @@
       }
     }
   });
-  let lastEmitted: string | null = null;
+  let lastEmitted: string | null = null, lastEmittedDoc: Text | null = null;
+  // Revision-identity caches (`I15`): skip rope flatten, long-line scans, and unchanged undo serialization on cached tab switches.
+  // WeakMap keyed by CM6 Text rope so evicted/closed tabs never retain document ropes or saved strings outside the bounded stateCache LRU.
+  const knownDocText = new WeakMap<Text, string>(), knownDocPlain = new WeakMap<Text, { limit: number; plain: boolean }>();
+  let lastParkedRev = new WeakMap<Text, { path: string; saved: string | null | undefined }>();
   const changes = createChangeEmitter({
     threshold: 32 * 1024, delayMs: 120,
-    read: () => view?.state.doc.toString() ?? null,
+    read: () => { if (!view) return null; const d = view.state.doc, s = d.toString(); lastEmittedDoc = d; knownDocText.set(d, s); return s; },
     emit: (value) => { lastEmitted = value; onchange?.(value); },
   });
   const changeListener = EditorView.updateListener.of((u) => { if (u.docChanged && onchange) changes.changed(u.state.doc.length); });
@@ -409,9 +413,17 @@
   let skipDestroyPark = false;
 
   export function evictPaths(paths: Iterable<string> | 'all'): void {
+    if (paths !== 'all') {
+      for (const p of paths) {
+        const kept = stateCache.keptStates.get(p);
+        if (kept) lastParkedRev.delete(kept.state.doc);
+        if (p === livePath && view) lastParkedRev.delete(view.state.doc);
+      }
+    }
     stateCache.evict(paths, historyKey);
     if (paths === 'all') {
       skipDestroyPark = true;
+      lastParkedRev = new WeakMap();
       coreHistMod?.evictSingletonIdeState('all');
       coreHistMod?.forgetIdeUndoJournal('all');
       ideMod?.disposePooledLspClients({ forceAll: true });
@@ -427,9 +439,12 @@
   export function notifyDidSave(): void {
     if (view && ideMod) ideMod.notifyLspDidSave(view);
     if (view && ideMode && !readOnly && livePath) {
-      const savedDoc = view.state.doc.toString();
+      const d = view.state.doc;
+      const savedDoc = knownDocText.get(d) ?? d.toString();
+      knownDocText.set(d, savedDoc);
       liveSavedContent = savedDoc;
       coreHistMod?.persistIdeUndoJournal(livePath, view.state, savedDoc, view.scrollDOM.scrollTop);
+      lastParkedRev.set(d, { path: livePath, saved: savedDoc });
     }
   }
 
@@ -452,12 +467,26 @@
   const readOnlyExt = (ro: boolean, hk?: { key: string; persist: boolean } | null): Extension =>
     buildReadOnlyExtension(ro, ideMode, hk, splitSelectionToLines);
 
+  function hasLongLineStr(text: string, limit: number): boolean {
+    if (limit <= 0 || text.length <= limit) return false;
+    for (let start = 0, len = text.length; start < len; ) {
+      const nl = text.indexOf('\n', start), rawEnd = nl === -1 ? len : nl;
+      const end = rawEnd > start && text.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+      if (end - start > limit) {
+        let s = start, cr = text.indexOf('\r', s);
+        if (cr === -1 || cr >= end) return true;
+        while (s < end) { const e = cr !== -1 && cr < end ? cr : end; if (e - s > limit) return true; s = e + 1; cr = s < end ? text.indexOf('\r', s) : -1; }
+      }
+      start = rawEnd + 1;
+    }
+    return false;
+  }
+
   let appliedSecurityKey = '', appliedCoverage: CoverageLines | null = null;
   function createState(filePath: string, fileContent: string): EditorState {
     appliedDialect = sqlDialect; appliedReadOnly = readOnly; appliedSecurityKey = securityFindingsKey(securityFindings); appliedCoverage = coverage;
-    const hk = readOnly ? null : (historyKey?.(filePath) ?? null), limit = highlightLineLimit;
-    const doc = limit > 0 ? Text.of(fileContent.split(/\r\n?|\n/)) : null;
-    appliedPlain = !!doc && hasLongLine(doc, limit);
+    const hk = readOnly ? null : (historyKey?.(filePath) ?? null), limit = highlightLineLimit, doc = null;
+    appliedPlain = limit > 0 && hasLongLineStr(fileContent, limit);
     appliedLanguage = language; appliedThemeKey = untrack(() => `${ui.resolvedScheme}|${effectiveIdeScheme}`);
     appliedAriaLabel = editorAriaLabel(filePath, readOnly);
     const langExt = cmLangFor(filePath, language);
@@ -492,21 +521,28 @@
     ];
     ideSent = ideMounted ? untrack(idePropVals) : null;
 
+    let restoredDraftFlag = false;
     const restored = restoreOrCreateEditorState({
       filePath, fileContent, doc, savedContent, baseExtensions, ideMode, readOnly, hk, coreHistMod,
-      onRestoredDraft: (draft) => queueMicrotask(() => { lastEmitted = draft; onchange?.(draft); }),
+      onRestoredDraft: (draft) => { restoredDraftFlag = true; queueMicrotask(() => { lastEmitted = draft; onchange?.(draft); }); },
     });
+    if (!restoredDraftFlag) {
+      knownDocText.set(restored.state.doc, fileContent);
+      knownDocPlain.set(restored.state.doc, { limit, plain: appliedPlain });
+      if (savedContent === undefined || savedContent === fileContent) lastParkedRev.set(restored.state.doc, { path: filePath, saved: savedContent });
+    }
     if (restored.scrollTop != null) pendingScrollTop = restored.scrollTop;
     return restored.state;
   }
 
-  function parkHistory(forPath: string, state: EditorState, scrollTop: number, diskSaved?: string | null): void {
+  function parkHistory(forPath: string, state: EditorState, scrollTop: number, diskSaved?: string | null, force = false): void {
     const resolvedSaved = diskSaved !== undefined ? diskSaved : (forPath === livePath ? liveSavedContent : null);
-    parkEditorHistory({
-      forPath, state, scrollTop, readOnly, ideMode,
-      diskSaved: resolvedSaved, langReady: appliedLangReady, language: appliedLanguage,
-      coreHistMod, historyKey,
-    });
+    const prev = !force ? lastParkedRev.get(state.doc) : undefined;
+    if (prev && prev.path === forPath && prev.saved === resolvedSaved) return;
+    parkEditorHistory({ forPath, state, scrollTop, readOnly, ideMode, diskSaved: resolvedSaved, langReady: appliedLangReady, language: appliedLanguage, coreHistMod, historyKey });
+    if (forPath === livePath || stateCache.keptStates.has(forPath)) {
+      lastParkedRev.set(state.doc, { path: forPath, saved: resolvedSaved });
+    }
   }
 
   function parkLive(): void {
@@ -515,7 +551,7 @@
     if (!view) return; // Svelte drops the DOM before onDestroy: a detached scroller reads 0, so keep the tracked position
     const main = view.state.selection.main, top = view.scrollDOM.isConnected ? view.scrollDOM.scrollTop : (coreSmartMod?.getIdeViewPosition(root, livePath)?.scrollTop ?? 0);
     coreSmartMod?.saveIdeViewPosition(root, livePath, { anchor: main.anchor, head: main.head, scrollTop: top }, { immediate: true });
-    parkHistory(livePath, view.state, top, liveSavedContent);
+    parkHistory(livePath, view.state, top, liveSavedContent, true);
   }
 
   function applyPendingScroll(): void {
@@ -558,6 +594,7 @@
   function buildEditor(el: HTMLDivElement, filePath: string, fileContent: string, rootPath: string, connId?: string | null): void {
     parkLive();
     stateCache.drainAndClear((p, st, evSaved) => parkHistory(p, st, 0, evSaved));
+    lastParkedRev = new WeakMap();
     teardownEditor();
     lspCompartment = new Compartment(); ideBpCompartment = new Compartment(); indentCompartment = new Compartment();
     ideCompartment = new Compartment(); ideDepsCompartment = new Compartment(); ariaCompartment = new Compartment();
@@ -602,31 +639,17 @@
     stateCache.stashOutgoing(
       fromPath,
       {
-        state: view.state,
-        scroll: view.scrollSnapshot(),
-        chars: view.state.doc.length,
-        dialect: appliedDialect,
-        langReady: appliedLangReady,
-        language: appliedLanguage,
-        savedContent: outgoingSaved,
+        state: view.state, scroll: view.scrollSnapshot(), chars: view.state.doc.length,
+        dialect: appliedDialect, langReady: appliedLangReady, language: appliedLanguage, savedContent: outgoingSaved,
         meta: {
-          readOnly: appliedReadOnly,
-          placeholder: appliedPlaceholder,
-          wrap: appliedWrap,
-          themeKey: appliedThemeKey,
-          plain: appliedPlain,
-          completionSource: prevCompletion,
-          securityKey: appliedSecurityKey,
-          coverage: appliedCoverage,
-          ideKeymapPreset: appliedKeymapPreset,
-          indentKey: currentIndentKey(fromPath),
-          ideMounted,
-          ideProps: ideSent ? { ...ideSent } : null,
-          ariaLabel: appliedAriaLabel,
+          readOnly: appliedReadOnly, placeholder: appliedPlaceholder, wrap: appliedWrap, themeKey: appliedThemeKey,
+          plain: appliedPlain, completionSource: prevCompletion, securityKey: appliedSecurityKey, coverage: appliedCoverage,
+          ideKeymapPreset: appliedKeymapPreset, indentKey: currentIndentKey(fromPath), ideMounted,
+          ideProps: ideSent ? { ...ideSent } : null, ariaLabel: appliedAriaLabel,
         },
       },
       ideMode,
-      (evPath, evState, evSaved) => parkHistory(evPath, evState, 0, evSaved),
+      (evPath, evState, evSaved) => { parkHistory(evPath, evState, 0, evSaved); lastParkedRev.delete(evState.doc); },
     );
 
     skipDestroyPark = false; livePath = toPath; liveSavedContent = savedContent;
@@ -636,71 +659,45 @@
       const savedPos = coreSmartMod?.getIdeViewPosition(root, toPath) ?? stateCache.lightTabMeta.get(toPath) ?? null;
       if (savedPos && pendingScrollTop == null) pendingScrollTop = savedPos.scrollTop;
       view.setState(applySavedSelectionIfDefault(st, savedPos));
-      applyPendingScroll();
-      ensureLang(toPath);
-      mountIdeExtensions(view, toPath);
+      applyPendingScroll(); ensureLang(toPath); mountIdeExtensions(view, toPath);
     } else {
-      view.setState(kept.state);
-      plainWatcher.cancel();
-      const keptDoc = kept.state.doc;
-      const stale = keptDoc.length !== toContent.length || keptDoc.toString() !== toContent;
-      const nextPlain = highlightLineLimit > 0 && (stale ? hasLongLine(Text.of(toContent.split(/\r\n?|\n/)), highlightLineLimit) : hasLongLine(keptDoc, highlightLineLimit));
+      view.setState(kept.state); plainWatcher.cancel();
+      const keptDoc = kept.state.doc, knownStr = knownDocText.get(keptDoc);
+      let keptDocStr: string | null = null;
+      const stale = knownStr !== undefined ? knownStr !== toContent : (keptDoc.length !== toContent.length || (keptDocStr = keptDoc.toString()) !== toContent);
+      if (!stale && knownStr === undefined) knownDocText.set(keptDoc, toContent);
+      let nextPlain = false;
+      if (highlightLineLimit > 0) {
+        if (stale) nextPlain = hasLongLineStr(toContent, highlightLineLimit);
+        else {
+          const kp = knownDocPlain.get(keptDoc);
+          nextPlain = kp && kp.limit === highlightLineLimit ? kp.plain : hasLongLine(keptDoc, highlightLineLimit);
+          if (!kp || kp.limit !== highlightLineLimit) knownDocPlain.set(keptDoc, { limit: highlightLineLimit, plain: nextPlain });
+        }
+      }
       const nextWrap = wrap || Boolean(ideMode && idePrefs?.wordWrap);
       const nextThemeKey = untrack(() => `${ui.resolvedScheme}|${effectiveIdeScheme}`);
-      const nextSecurityKey = securityFindingsKey(securityFindings);
-      const nextIndentKey = currentIndentKey(toPath);
-      const nextAriaLabel = editorAriaLabel(toPath, readOnly);
+      const nextSecurityKey = securityFindingsKey(securityFindings), nextIndentKey = currentIndentKey(toPath), nextAriaLabel = editorAriaLabel(toPath, readOnly);
       const km = kept.meta;
-      appliedPlain = nextPlain;
-      appliedReadOnly = readOnly;
-      appliedPlaceholder = placeholder;
-      appliedWrap = nextWrap;
-      appliedThemeKey = nextThemeKey;
-      appliedAriaLabel = nextAriaLabel;
+      appliedPlain = nextPlain; appliedReadOnly = readOnly; appliedPlaceholder = placeholder; appliedWrap = nextWrap; appliedThemeKey = nextThemeKey; appliedAriaLabel = nextAriaLabel;
 
-      const effects: StateEffect<unknown>[] = [
-        ideDepsCompartment.reconfigure(nextColdDeps),
-        ...(!stale ? [kept.scroll] : []),
-      ];
-      if (!km || km.readOnly !== readOnly) {
-        effects.push(readOnlyCompartment.reconfigure(readOnlyExt(readOnly, readOnly ? null : (historyKey?.(toPath) ?? null))));
-      }
-      if (!km || km.ariaLabel !== nextAriaLabel) {
-        effects.push(ariaCompartment.reconfigure(ariaExt(nextAriaLabel)));
-      }
-      if (!km || km.indentKey !== nextIndentKey) {
-        effects.push(indentCompartment.reconfigure(indentExt(toPath)));
-      }
-      if (!km || km.completionSource !== completionSource) {
-        effects.push(completionCompartment.reconfigure(completionExt()));
-      }
-      if (!km || km.placeholder !== placeholder) {
-        effects.push(placeholderCompartment.reconfigure(placeholderExt(placeholder)));
-      }
-      if (!km || km.wrap !== nextWrap) {
-        effects.push(wrapCompartment.reconfigure(wrapExt(nextWrap)));
-      }
-      if (!km || km.themeKey !== nextThemeKey || km.plain !== nextPlain) {
-        effects.push(themeCompartment.reconfigure(themeExt(ui.resolvedScheme, nextPlain)));
-      }
+      const effects: StateEffect<unknown>[] = [ideDepsCompartment.reconfigure(nextColdDeps), ...(!stale ? [kept.scroll] : [])];
+      if (!km || km.readOnly !== readOnly) effects.push(readOnlyCompartment.reconfigure(readOnlyExt(readOnly, readOnly ? null : (historyKey?.(toPath) ?? null))));
+      if (!km || km.ariaLabel !== nextAriaLabel) effects.push(ariaCompartment.reconfigure(ariaExt(nextAriaLabel)));
+      if (!km || km.indentKey !== nextIndentKey) effects.push(indentCompartment.reconfigure(indentExt(toPath)));
+      if (!km || km.completionSource !== completionSource) effects.push(completionCompartment.reconfigure(completionExt()));
+      if (!km || km.placeholder !== placeholder) effects.push(placeholderCompartment.reconfigure(placeholderExt(placeholder)));
+      if (!km || km.wrap !== nextWrap) effects.push(wrapCompartment.reconfigure(wrapExt(nextWrap)));
+      if (!km || km.themeKey !== nextThemeKey || km.plain !== nextPlain) effects.push(themeCompartment.reconfigure(themeExt(ui.resolvedScheme, nextPlain)));
       if (lsp) effects.push(...[setDiagnostics(kept.state, []).effects ?? []].flat()); // the kept marks belong to the detached LSP plugin
       if (ideMod && isIdeActive()) {
         if (!km || !km.ideMounted || km.ideKeymapPreset !== keymapPreset) {
           effects.push(ideBpCompartment.reconfigure(buildIdeBpExtIfLoaded(toPath)), ideCompartment.reconfigure(buildIdeExtIfLoaded(toPath)));
         } else {
-          ideMounted = true;
-          appliedIdePath = toPath;
-          appliedKeymapPreset = keymapPreset;
-          ideSent = km.ideProps ? { ...km.ideProps } : null;
+          ideMounted = true; appliedIdePath = toPath; appliedKeymapPreset = keymapPreset; ideSent = km.ideProps ? { ...km.ideProps } : null;
         }
-        if (!km || km.securityKey !== nextSecurityKey) {
-          appliedSecurityKey = nextSecurityKey;
-          effects.push(securityCompartment.reconfigure(securityGutter(securityFindings)));
-        }
-        if (!km || km.coverage !== coverage) {
-          appliedCoverage = coverage;
-          effects.push(coverageCompartment.reconfigure(coverageGutter(coverage)));
-        }
+        if (!km || km.securityKey !== nextSecurityKey) { appliedSecurityKey = nextSecurityKey; effects.push(securityCompartment.reconfigure(securityGutter(securityFindings))); }
+        if (!km || km.coverage !== coverage) { appliedCoverage = coverage; effects.push(coverageCompartment.reconfigure(coverageGutter(coverage))); }
       }
       appliedDialect = kept.dialect; appliedLangReady = kept.langReady; appliedLanguage = kept.language;
       if (sqlDialect !== kept.dialect || !kept.langReady || language !== kept.language) {
@@ -710,8 +707,10 @@
         effects.push(langCompartment.reconfigure(langExt ?? []));
       }
       if (stale) {
-        const upd = computeMinimalTextUpdate(keptDoc.toString(), toContent, kept.state.selection.main.anchor, kept.state.selection.main.head);
+        const upd = computeMinimalTextUpdate(keptDocStr ?? keptDoc.toString(), toContent, kept.state.selection.main.anchor, kept.state.selection.main.head);
         view.dispatch({ effects, ...(upd ? { changes: { from: upd.from, to: upd.to, insert: upd.insert }, selection: EditorSelection.range(upd.anchor, upd.head), annotations: outsideText.of(true) } : {}) });
+        knownDocText.set(view.state.doc, toContent);
+        knownDocPlain.set(view.state.doc, { limit: highlightLineLimit, plain: nextPlain });
         pendingScrollTop = (coreSmartMod?.getIdeViewPosition(root, toPath) ?? stateCache.lightTabMeta.get(toPath))?.scrollTop ?? 0;
         applyPendingScroll();
       } else if (effects.length > 0) {
@@ -740,13 +739,21 @@
     } else if (!view || curPath !== prevPath || curRoot !== prevRoot || curConn !== prevConnId) {
       prevPath = curPath; prevRoot = curRoot; prevConnId = curConn; prevContent = curContent;
       untrack(() => buildEditor(el, curPath, curContent, curRoot, curConn));
-    } else if (curContent !== prevContent && !changes.pending && (!contentEchoed || view.state.doc.toString() !== curContent)) {
+    } else if (curContent !== prevContent && !changes.pending) {
       prevContent = curContent;
-      const upd = computeMinimalTextUpdate(view.state.doc.toString(), curContent, view.state.selection.main.anchor, view.state.selection.main.head);
-      if (upd) view.dispatch({ changes: { from: upd.from, to: upd.to, insert: upd.insert }, selection: EditorSelection.range(upd.anchor, upd.head), annotations: outsideText.of(true) }); // outside text: breakpoints keep their lines
-    } else if (curContent !== prevContent) {
-      prevContent = curContent;
-    }
+      const curDoc = view.state.doc;
+      if (contentEchoed && curDoc === lastEmittedDoc) return;
+      let docStr: string | null = null;
+      if (curDoc.length !== curContent.length || (docStr = curDoc.toString()) !== curContent) {
+        const upd = computeMinimalTextUpdate(docStr ?? curDoc.toString(), curContent, view.state.selection.main.anchor, view.state.selection.main.head);
+        if (upd) {
+          view.dispatch({ changes: { from: upd.from, to: upd.to, insert: upd.insert }, selection: EditorSelection.range(upd.anchor, upd.head), annotations: outsideText.of(true) }); // outside text: breakpoints keep their lines
+          knownDocText.set(view.state.doc, curContent);
+        }
+      } else {
+        knownDocText.set(curDoc, curContent);
+      }
+    } else if (curContent !== prevContent) { prevContent = curContent; }
   });
 
   $effect(() => {
@@ -781,14 +788,7 @@
     const diffBase = gitBaseContent !== undefined ? gitBaseContent : diskSaved;
     const baseSrc: 'git' | 'saved' = gitBaseContent !== undefined ? 'git' : 'saved';
     if (livePath === path) liveSavedContent = diskSaved;
-    syncIdeEffect('base',
-      diffBase != null || diskSaved != null,
-      (m) => [
-        m.setSavedContentEffect.of(diffBase),
-        m.setDiskSavedContentEffect.of(diskSaved),
-        m.setBaselineSourceEffect.of(baseSrc),
-      ],
-    );
+    syncIdeEffect('base', diffBase != null || diskSaved != null, (m) => [m.setSavedContentEffect.of(diffBase), m.setDiskSavedContentEffect.of(diskSaved), m.setBaselineSourceEffect.of(baseSrc)]);
   });
   $effect(() => { const v = blameByLine; syncIdeEffect('blame', v != null, (m) => m.setBlameLinesEffect.of(v)); });
   $effect(() => { const b = breakpoints, mu = breakpointsMuted; syncIdeEffect('bp', b.length > 0 || !!onToggleBreakpoint, (m) => m.setBreakpointsEffect.of({ breakpoints: b, muted: mu })); });
@@ -834,12 +834,7 @@
     appliedReadOnly = ro;
     const nextAria = editorAriaLabel(livePath || path, ro);
     appliedAriaLabel = nextAria;
-    view.dispatch({
-      effects: [
-        readOnlyCompartment.reconfigure(readOnlyExt(ro, ro ? null : untrack(() => historyKey?.(livePath) ?? null))),
-        ariaCompartment.reconfigure(ariaExt(nextAria)),
-      ],
-    });
+    view.dispatch({ effects: [readOnlyCompartment.reconfigure(readOnlyExt(ro, ro ? null : untrack(() => historyKey?.(livePath) ?? null))), ariaCompartment.reconfigure(ariaExt(nextAria))] });
   });
   $effect(() => {
     const on = wrap || Boolean(ideMode && idePrefs?.wordWrap);
@@ -894,23 +889,16 @@
   const onCoreRegistered = (): void => {
     if (ideMode && coreThemeMod && !idePrefs) idePrefs = coreThemeMod.readIdeEditorPreferences();
     if (!view) return;
-    const effects: StateEffect<unknown>[] = [
-      indentCompartment.reconfigure(indentExt(livePath || path)),
-    ];
+    const effects: StateEffect<unknown>[] = [indentCompartment.reconfigure(indentExt(livePath || path))];
     if (ideMode && coreThemeMod) {
-      const nextThemeKey = untrack(() => `${ui.resolvedScheme}|${effectiveIdeScheme}`);
-      appliedThemeKey = nextThemeKey;
+      appliedThemeKey = untrack(() => `${ui.resolvedScheme}|${effectiveIdeScheme}`);
       effects.push(themeCompartment.reconfigure(themeExt(untrack(() => ui.resolvedScheme), appliedPlain)));
       const nextWrap = wrap || Boolean(idePrefs?.wordWrap);
-      if (nextWrap !== appliedWrap) {
-        appliedWrap = nextWrap;
-        effects.push(wrapCompartment.reconfigure(wrapExt(nextWrap)));
-      }
+      if (nextWrap !== appliedWrap) { appliedWrap = nextWrap; effects.push(wrapCompartment.reconfigure(wrapExt(nextWrap))); }
     }
     view.dispatch({ effects });
     if (!detachScrollTracker && coreSmartMod) {
-      const target = view;
-      detachScrollTracker = coreSmartMod.attachScrollPositionTracker(target, () => ({ root, filePath: livePath }));
+      detachScrollTracker = coreSmartMod.attachScrollPositionTracker(view, () => ({ root, filePath: livePath }));
     }
   };
   coreReadyListeners.add(onCoreRegistered);
@@ -926,6 +914,7 @@
       if (historySaveTimer !== null) { clearTimeout(historySaveTimer); historySaveTimer = null; }
       stateCache.evict('all', historyKey);
     }
+    lastParkedRev = new WeakMap();
     teardownEditor();
   });
 </script>
@@ -953,12 +942,7 @@
   .send-to-agent-btn:hover { background: color-mix(in srgb, var(--accent-solid) 88%, var(--text)); }
   .send-to-agent-btn:active { background: color-mix(in srgb, var(--accent-solid) 80%, var(--bg)); }
   .code-editor-wrap :global(.cm-editor) { block-size: 100%; font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.55; }
-  .code-editor-outer.is-ide .code-editor-wrap :global(.cm-editor) {
-    font-size: var(--ide-editor-fs, var(--fs-xs));
-    line-height: var(--ide-editor-lh, 1.55);
-    font-variant-ligatures: var(--ide-editor-lig, normal);
-    background: var(--syn-bg);
-  }
+  .code-editor-outer.is-ide .code-editor-wrap :global(.cm-editor) { font-size: var(--ide-editor-fs, var(--fs-xs)); line-height: var(--ide-editor-lh, 1.55); font-variant-ligatures: var(--ide-editor-lig, normal); background: var(--syn-bg); }
   .code-editor-wrap :global(.cm-scroller) { overflow: auto; }
   .code-editor-wrap :global(.cm-editor.cm-focused) { outline: none; }
   .code-editor-wrap:focus-within { box-shadow: inset 0 0 0 1px var(--accent-text); }

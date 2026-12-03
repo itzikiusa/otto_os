@@ -426,6 +426,8 @@ pub struct EncryptedFileStore {
     path: PathBuf,
     key: Arc<MasterKeyCell>,
     cache: Mutex<Option<CachedMap>>,
+    #[cfg(test)]
+    write_count: std::sync::atomic::AtomicUsize,
 }
 
 impl EncryptedFileStore {
@@ -434,6 +436,8 @@ impl EncryptedFileStore {
             path: dir.join(ENCRYPTED_FILE),
             key,
             cache: Mutex::new(None),
+            #[cfg(test)]
+            write_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -453,6 +457,77 @@ impl EncryptedFileStore {
             *cache = Some(CachedMap { stamp, map });
         }
         Ok(&mut cache.as_mut().expect("cache populated").map)
+    }
+
+    fn persist_locked(
+        &self,
+        mk: &MasterKey,
+        cache: &mut Option<CachedMap>,
+        map: BTreeMap<String, String>,
+    ) -> Result<()> {
+        let sealed = seal(mk, &map)?;
+        if let Err(e) = write_atomic(&self.path, &sealed) {
+            *cache = None;
+            return Err(e);
+        }
+        #[cfg(test)]
+        self.write_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *cache = Some(CachedMap {
+            stamp: file_stamp(&self.path),
+            map,
+        });
+        Ok(())
+    }
+
+    /// Store multiple secrets atomically in a single lock acquisition, a single
+    /// AEAD reseal, and a single atomic temp-write + fsync + rename (Codex #18).
+    ///
+    /// An empty slice is a no-op (never touches the Keychain or disk). When
+    /// duplicate keys appear in `entries`, later values win (matching sequential
+    /// [`SecretStore::put`] calls).
+    pub fn set_batch(&self, entries: &[(&str, &str)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        // Fetch the master key BEFORE acquiring the file lock (perf2/03 N2).
+        // Mint a master key ONLY when there is no sealed file yet (S7-11).
+        let mk = self.key.fetch(!self.path.exists())?;
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let file_exists = self.path.exists();
+        let current = self.load_cached(&mk, &mut cache)?;
+        let mut map = current.clone();
+        for &(k, v) in entries {
+            map.insert(k.to_string(), v.to_string());
+        }
+        if file_exists && map == *current {
+            return Ok(());
+        }
+        self.persist_locked(&mk, &mut cache, map)
+    }
+
+    /// Delete multiple secrets atomically in a single lock acquisition, reseal,
+    /// and atomic file replacement. No-op when the file does not exist or none
+    /// of `keys` are present.
+    pub fn delete_batch(&self, keys: &[&str]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if !self.path.exists() {
+            *self.cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            return Ok(());
+        }
+        let mk = self.key.fetch(false)?;
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let current = self.load_cached(&mk, &mut cache)?;
+        if !keys.iter().any(|k| current.contains_key(*k)) {
+            return Ok(());
+        }
+        let mut map = current.clone();
+        for &k in keys {
+            map.remove(k);
+        }
+        self.persist_locked(&mk, &mut cache, map)
     }
 
     /// Recovery for an orphaned store: when `secrets.enc` can't be opened —
@@ -500,25 +575,7 @@ impl SecretStore for EncryptedFileStore {
     // callers would each wait their own full timeout in turn. Outside it they
     // all share the one in-flight `MasterKeyCell` load and its deadline.
     fn put(&self, key: &str, value: &str) -> Result<()> {
-        // Mint a master key ONLY when there is no sealed file yet. With the
-        // file present a missing Keychain item is an orphaned store: minting
-        // a fresh key here used to make every later put fail as "tampered /
-        // wrong key" with no way back (S7-11). Refuse with `Missing` instead;
-        // [`Self::set_aside_unreadable`] is the explicit recovery.
-        let mk = self.key.fetch(!self.path.exists())?;
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let mut map = self.load_cached(&mk, &mut cache)?.clone();
-        map.insert(key.to_string(), value.to_string());
-        let sealed = seal(&mk, &map)?;
-        if let Err(e) = write_atomic(&self.path, &sealed) {
-            *cache = None;
-            return Err(e);
-        }
-        *cache = Some(CachedMap {
-            stamp: file_stamp(&self.path),
-            map,
-        });
-        Ok(())
+        self.set_batch(&[(key, value)])
     }
 
     fn get(&self, key: &str) -> Result<Option<String>> {
@@ -532,27 +589,99 @@ impl SecretStore for EncryptedFileStore {
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        if !self.path.exists() {
-            *self.cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            return Ok(());
+        self.delete_batch(&[key])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MemKeySource {
+        key: Mutex<Option<[u8; 32]>>,
+        loads: AtomicUsize,
+    }
+
+    impl MemKeySource {
+        fn new() -> Self {
+            Self {
+                key: Mutex::new(None),
+                loads: AtomicUsize::new(0),
+            }
         }
-        let mk = self.key.fetch(false)?;
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let current = self.load_cached(&mk, &mut cache)?;
-        if !current.contains_key(key) {
-            return Ok(());
+    }
+
+    impl MasterKeySource for MemKeySource {
+        fn load(&self) -> Result<Option<MasterKey>> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.key.lock().unwrap().map(MasterKey::from_bytes))
         }
-        let mut map = current.clone();
-        map.remove(key);
-        let sealed = seal(&mk, &map)?;
-        if let Err(e) = write_atomic(&self.path, &sealed) {
-            *cache = None;
-            return Err(e);
+
+        fn store(&self, key: &MasterKey) -> Result<()> {
+            *self.key.lock().unwrap() = Some(key.0);
+            Ok(())
         }
-        *cache = Some(CachedMap {
-            stamp: file_stamp(&self.path),
-            map,
-        });
-        Ok(())
+    }
+
+    #[test]
+    fn set_batch_writes_and_reseals_once_for_many_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "otto-keychain-batch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = Arc::new(MemKeySource::new());
+        let cell = Arc::new(MasterKeyCell::new(src.clone(), Duration::from_secs(2)));
+        let store = EncryptedFileStore::new(&dir, cell.clone());
+
+        // Empty batch is a strict no-op (no keychain load, no file write).
+        store.set_batch(&[]).unwrap();
+        assert_eq!(src.loads.load(Ordering::SeqCst), 0);
+        assert_eq!(store.write_count.load(Ordering::SeqCst), 0);
+        assert!(!store.path().exists());
+
+        // Batched write of 4 entries (including a duplicate key) performs ONE atomic write.
+        store
+            .set_batch(&[
+                ("k1", "v1"),
+                ("k2", "v2"),
+                ("k3", "v3"),
+                ("k2", "v2-updated"),
+            ])
+            .unwrap();
+        assert_eq!(store.write_count.load(Ordering::SeqCst), 1);
+        assert_eq!(store.get("k1").unwrap().as_deref(), Some("v1"));
+        assert_eq!(store.get("k2").unwrap().as_deref(), Some("v2-updated"));
+        assert_eq!(store.get("k3").unwrap().as_deref(), Some("v3"));
+
+        // Re-writing identical values skips resealing and rewriting.
+        store
+            .set_batch(&[("k1", "v1"), ("k2", "v2-updated")])
+            .unwrap();
+        assert_eq!(store.write_count.load(Ordering::SeqCst), 1);
+
+        // Fresh store decrypts all batched secrets cleanly.
+        let reader = EncryptedFileStore::new(&dir, cell);
+        assert_eq!(reader.get("k1").unwrap().as_deref(), Some("v1"));
+        assert_eq!(reader.get("k2").unwrap().as_deref(), Some("v2-updated"));
+        assert_eq!(reader.get("k3").unwrap().as_deref(), Some("v3"));
+
+        // Batched delete removes multiple keys in a single atomic write.
+        store.delete_batch(&["k1", "k3", "missing"]).unwrap();
+        assert_eq!(store.write_count.load(Ordering::SeqCst), 2);
+        assert_eq!(store.get("k1").unwrap(), None);
+        assert_eq!(store.get("k2").unwrap().as_deref(), Some("v2-updated"));
+        assert_eq!(store.get("k3").unwrap(), None);
+
+        // Deleting absent keys is a no-op.
+        store.delete_batch(&["k1", "k3"]).unwrap();
+        assert_eq!(store.write_count.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

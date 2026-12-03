@@ -594,9 +594,8 @@ class WorkspaceStore {
     }
     if (!fresh()) return;
     this.workspaces = workspaces;
-    const scratch = await scratchReq;
-    if (!fresh()) return;
-    this.scratch = scratch;
+    // Hydrate best-effort scratch metadata async under the generation fence.
+    void scratchReq.then((scratch) => { if (fresh()) this.scratch = scratch; });
     if (!current()) {
       // Someone already chose the workspace — keep their choice.
       dropBoot();
@@ -878,7 +877,7 @@ class WorkspaceStore {
           const q = `?archived=true&limit=${ARCHIVED_PAGE}${before ? `&before=${encodeURIComponent(before)}` : ''}`;
           return api
             .get<Session[]>(`/workspaces/${w}/sessions${q}`)
-            .catch((e) => (w === SCRATCH_WORKSPACE_ID ? ([] as Session[]) : Promise.reject(e)))
+            .catch((e) => (w === SCRATCH_WORKSPACE_ID && todo.length > 1 && (e as { status?: number })?.status === 403 ? ([] as Session[]) : Promise.reject(e)))
             .then((rows) => ({ w, rows }));
         }),
       );

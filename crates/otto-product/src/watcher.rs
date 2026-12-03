@@ -247,20 +247,18 @@ async fn poll_story(
     let story_id = story.id.clone();
 
     // The account is read once and shared by the refresh and the comment read
-    // (neither re-reads the story the scan already handed us).
+    // (neither re-reads the story the scan already handed us). Both Atlassian
+    // requests are independent so they run concurrently.
     let comments = match product.issues.get_account(&story.account_id).await {
         Ok(account) => {
-            // Step 1: refresh the source content (captures any description edits).
-            if let Err(e) = product
-                .refresh_source(&story, &account, &story.created_by)
-                .await
-            {
+            let (refresh_res, comments_res) = tokio::join!(
+                product.refresh_source(&story, &account, &story.created_by),
+                product.list_new_comments(&story, &account, story.watch_cursor.as_deref()),
+            );
+            if let Err(e) = refresh_res {
                 warn!("story watcher: refresh_source {story_id}: {e}");
             }
-            // Step 2: fetch comments since the current cursor.
-            product
-                .list_new_comments(&story, &account, story.watch_cursor.as_deref())
-                .await
+            comments_res
         }
         Err(e) => Err(e),
     };

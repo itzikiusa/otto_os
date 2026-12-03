@@ -116,13 +116,24 @@
 
   const parsedByKey = $derived.by(() => {
     const m = new Map<string, ParsedSummary>();
-    for (const r of s.reports) m.set(keyOf(r), parseSummaryCached(s.fullMd[keyOf(r)] ?? r.summary));
+    for (const r of s.reports) {
+      const k = keyOf(r);
+      m.set(k, parseSummaryCached(s.fullMdMap.get(k) ?? r.summary));
+    }
     return m;
   });
   const seriesByKey = $derived(new Map(s.index.series.map((x) => [x.periodKey, x])));
+  const metricsByKey = $derived.by(() => {
+    const m = new Map<string, ReturnType<typeof reportMetrics>>();
+    for (const r of s.reports) {
+      const k = keyOf(r);
+      m.set(k, reportMetrics(parsedByKey.get(k)?.metrics ?? {}, seriesByKey.get(k)));
+    }
+    return m;
+  });
 
   function metricsOf(r: InsightReport) {
-    return reportMetrics(parsedByKey.get(keyOf(r))?.metrics ?? {}, seriesByKey.get(keyOf(r)));
+    return metricsByKey.get(keyOf(r)) ?? reportMetrics(parsedByKey.get(keyOf(r))?.metrics ?? {}, seriesByKey.get(keyOf(r)));
   }
 
   const kinds: { id: InsightsFilter; label: string }[] = [
@@ -147,13 +158,18 @@
   let phoneDetail = $state(false);
   $effect(() => { phoneDetail = routeKey !== null; });
 
-  // Open on the routed report, else the last-viewed one, else the newest.
+  // Open on the routed report (fetching older ones outside the loaded archive
+  // page when needed — Codex UX #142), else the last-viewed one, else newest.
   $effect(() => {
-    if (s.loading || s.reports.length === 0) return;
+    if (s.loading) return;
     if (routeKey) {
       if (s.selectedKey !== routeKey) s.selectedKey = routeKey;
+      if (!s.reports.some((r) => keyOf(r) === routeKey)) {
+        untrack(() => void s.ensureRouteReport(routeKey));
+      }
       return;
     }
+    if (s.reports.length === 0) return;
     if (s.selectedKey && filtered.some((r) => keyOf(r) === s.selectedKey)) return;
     s.selectedKey = initialSelection('insights', filtered, keyOf);
   });
@@ -206,7 +222,9 @@
   const TREND_LEN = 12;
 
   function sameKind(r: InsightReport): InsightReport[] {
-    return s.reports.filter((x) => x.kind === r.kind);
+    return s.reports
+      .filter((x) => x.kind === r.kind)
+      .sort((a, b) => b.period_end.localeCompare(a.period_end) || b.period_start.localeCompare(a.period_start));
   }
   const previousByKey = $derived.by(() => {
     const m = new Map<string, InsightReport | null>();
@@ -216,7 +234,10 @@
       if (list) list.push(r);
       else byKind.set(r.kind, [r]);
     }
-    for (const list of byKind.values()) list.forEach((r, i) => m.set(keyOf(r), list[i + 1] ?? null));
+    for (const list of byKind.values()) {
+      list.sort((a, b) => b.period_end.localeCompare(a.period_end) || b.period_start.localeCompare(a.period_start));
+      list.forEach((r, i) => m.set(keyOf(r), list[i + 1] ?? null));
+    }
     return m;
   });
   function previousOf(r: InsightReport): InsightReport | null {
@@ -285,7 +306,7 @@
   }
 
   function markdownOf(r: InsightReport): string {
-    return s.fullMd[keyOf(r)] ?? r.summary;
+    return s.fullMdMap.get(keyOf(r)) ?? r.summary;
   }
   function fileStem(r: InsightReport): string {
     return `insights-${r.kind}-${r.period_start}${r.period_end !== r.period_start ? `_${r.period_end}` : ''}`;
@@ -433,6 +454,8 @@
         onexportmd={() => exportMd(selected)}
         ondownloadhtml={() => downloadHtml(selected)}
       />
+    {:else if routeKey && s.routeLoadingKey === routeKey}
+      <Skeleton rows={4} height={36} label="report" />
     {:else if routeKey}
       <EmptyState variant="page" icon="gauge" title="This report isn’t on disk" body="It may have been removed from the insights folder. Open the list to pick another period.">
         <button class="btn ghost" onclick={() => router.go('insights')}>Show all reports</button>
@@ -509,9 +532,15 @@
             <!-- Not a live region: the elapsed clock ticks every second and the
                  buttons' names would be re-read with it. The sr-only status
                  above the banners says "Generating the report" once. -->
-            <div class="banner">
-              <Icon name="refresh" size={14} />
-              <span class="banner-text">Generating the report — an agent is reading your transcripts. This can take a few minutes; it appears in the list when it’s done.</span>
+            <div class="banner" class:warn={!!s.pollError}>
+              <Icon name={s.pollError ? 'warning' : 'refresh'} size={14} />
+              <span class="banner-text">
+                {#if s.pollError}
+                  Status check couldn’t reach Otto ({s.pollError}) — retrying. The report may still be generating.
+                {:else}
+                  Generating the report — an agent is reading your transcripts. This can take a few minutes; it appears in the list when it’s done.
+                {/if}
+              </span>
               <span class="dim" aria-hidden="true">{Math.floor(pollElapsed / 60)}:{String(pollElapsed % 60).padStart(2, '0')} elapsed</span>
               <button class="btn small" onclick={() => s.pollRunId && ws.navigateToSession(s.pollRunId)}><Icon name="terminal" size={12} /> View live session</button>
               {#if canRun}<button class="btn small" disabled={s.stoppingRun} aria-busy={s.stoppingRun} onclick={() => void stopRun()}><Icon name="stop" size={12} /> {s.stoppingRun ? 'Stopping…' : 'Stop'}</button>{/if}
@@ -756,28 +785,10 @@
     font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
   }
-  .stat {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    color: var(--text-dim);
-  }
-  .stat.good {
-    color: var(--success);
-  }
-  .stat.bad {
-    color: var(--warning);
-  }
-  .row-actions {
-    flex-wrap: wrap;
-    font-size: var(--fs-xs);
-  }
-  .more-reports {
-    display: block;
-    margin: 6px auto;
-  }
-  .list-empty {
-    padding: 12px;
-    font-size: var(--fs-s);
-  }
+  .stat { display: inline-flex; align-items: center; gap: 2px; color: var(--text-dim); }
+  .stat.good { color: var(--success); }
+  .stat.bad { color: var(--warning); }
+  .row-actions { flex-wrap: wrap; font-size: var(--fs-xs); }
+  .more-reports { display: block; margin: 6px auto; }
+  .list-empty { padding: 12px; font-size: var(--fs-s); }
 </style>

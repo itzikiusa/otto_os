@@ -162,8 +162,10 @@ where
     let port = url
         .port_or_known_default()
         .ok_or_else(|| Error::Invalid("Enter an HTTP or HTTPS URL.".into()))?;
-    // Fail fast on blocked/unreachable targets before initializing or downloading Nuclei.
-    let _ = resolve(url.as_str().to_string(), !public)
+    // Single guarded DNS resolution: fails fast on blocked/unreachable targets
+    // before initializing Nuclei, and pins the exact vetted addresses for the
+    // probe-boundary consent gate and PinnedTargetProxy.
+    let (host, addrs) = resolve(url.as_str().to_string(), !public)
         .await
         .map_err(Error::Forbidden)?;
 
@@ -175,12 +177,6 @@ where
         .map_err(io_error)?;
     let template_dirs = allowlisted_template_dirs(&templates).await?;
 
-    // Finish guarded address resolution and scratch preparation BEFORE the final
-    // consent gate so revoking consent during DNS lookup or prep cannot race
-    // past the check and still spawn Nuclei.
-    let (host, addrs) = resolve(url.as_str().to_string(), !public)
-        .await
-        .map_err(Error::Forbidden)?;
     let scratch = tempfile::tempdir_in(engine.dir()).map_err(io_error)?;
     let output = tokio::fs::canonicalize(scratch.path())
         .await
@@ -1480,12 +1476,12 @@ printf '%s\n' '{{"template-id":"probe-ran","matched-at":"'"$TARGET"'/probe","inf
                     let dns_started = dns_started.clone();
                     let dns_release = dns_release.clone();
                     async move {
-                        if call == 1 {
-                            // Post-preparation lookup: suspend until the user revokes consent.
+                        if call == 0 {
+                            // Single pinned DNS lookup: suspend until the user revokes consent.
                             dns_started.notify_one();
                             tokio::time::timeout(Duration::from_secs(5), dns_release.notified())
                                 .await
-                                .expect("test never released post-preparation DNS lookup");
+                                .expect("test never released pinned DNS lookup");
                         }
                         otto_netguard::resolve_checked_for(&raw, allow_local).await
                     }
@@ -1499,7 +1495,7 @@ printf '%s\n' '{{"template-id":"probe-ran","matched-at":"'"$TARGET"'/probe","inf
             matches!(err, Error::Conflict(_)),
             "revoking consent during final DNS lookup must abort before spawn, got: {err:?}"
         );
-        assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
         assert_eq!(dns_checks.load(Ordering::SeqCst), 1);
         assert!(
             tokio::time::timeout(Duration::from_millis(80), listener.accept())

@@ -278,6 +278,14 @@ pub(crate) struct Fold<'a> {
     /// `token_count` lands ahead of any visible item); the next assistant
     /// turn takes it.
     pub pending_usage: Option<TurnUsage>,
+    /// Highest `idx` ever passed to `touch(t, idx)` for a non-final turn
+    /// (`t + 1 < turns.len()`). When `since > out_of_order_max_last`, `last`
+    /// is monotonic in the tail and `turns_since` can stop early in reverse.
+    out_of_order_max_last: usize,
+    /// Non-final turns updated out-of-order (`turn_idx -> latest record idx`),
+    /// so `turns_since` avoids a full-history walk when a late tool result
+    /// mutates an earlier turn.
+    out_of_order_turns: HashMap<usize, usize>,
 }
 
 impl<'a> Fold<'a> {
@@ -309,6 +317,8 @@ impl<'a> Fold<'a> {
             cost_fallback: None,
             pending_usage: None,
             base: 0,
+            out_of_order_max_last: 0,
+            out_of_order_turns: HashMap::new(),
         }
     }
 
@@ -356,8 +366,18 @@ impl<'a> Fold<'a> {
 
     /// Record index `idx` touched turn `t`.
     pub fn touch(&mut self, t: usize, idx: usize) {
+        let len = self.turns.len();
         if let Some(ft) = self.turns.get_mut(t) {
-            ft.last = ft.last.max(idx);
+            if idx > ft.last {
+                ft.last = idx;
+                if t + 1 < len {
+                    self.out_of_order_max_last = self.out_of_order_max_last.max(idx);
+                    self.out_of_order_turns
+                        .entry(t)
+                        .and_modify(|prev| *prev = (*prev).max(idx))
+                        .or_insert(idx);
+                }
+            }
         }
     }
 
@@ -374,9 +394,9 @@ impl<'a> Fold<'a> {
     pub fn push_block(&mut self, t: usize, block: Block, idx: usize) -> usize {
         let block = cap_block(block);
         let is_call = matches!(block, Block::ToolCall { .. });
+        self.touch(t, idx);
         let ft = &mut self.turns[t];
         ft.turn.blocks.push(block);
-        ft.last = ft.last.max(idx);
         if is_call {
             self.stats.tool_calls += 1;
         }
@@ -495,8 +515,8 @@ impl<'a> Fold<'a> {
     /// Add / bump a marker-only `thinking` block on turn `t`.
     pub fn thinking(&mut self, t: usize, idx: usize) {
         self.stats.thinking_steps += 1;
+        self.touch(t, idx);
         let ft = &mut self.turns[t];
-        ft.last = ft.last.max(idx);
         for b in ft.turn.blocks.iter_mut().rev() {
             if let Block::Thinking { count, text: None } = b {
                 *count += 1;
@@ -665,22 +685,47 @@ impl<'a> Fold<'a> {
         let mut bytes = 0usize;
         let mut lines = 0usize;
         let enforce_lines = byte_limit <= PAGE_BYTES_BUDGET;
+        let last_turn = self.last_turn();
         for index in (start..end).rev() {
-            let mut item = self.turns[index].clone();
-            if Some(index) == self.last_turn() {
+            // Check the byte/line budget against the uncloned turn BEFORE
+            // cloning: appending pending notes/blocks or subagent blocks only
+            // increases both metrics, so exceeding the budget here guarantees
+            // the cloned turn would be dropped anyway.
+            let raw = &self.turns[index];
+            let base_bytes = raw.turn.estimated_json_bytes();
+            let base_lines = estimate_turn_lines(&raw.turn);
+            if !turns.is_empty()
+                && (bytes.saturating_add(base_bytes) > byte_limit
+                    || (enforce_lines && lines.saturating_add(base_lines) > PAGE_LINES_BUDGET))
+            {
+                break;
+            }
+            let is_last = Some(index) == last_turn
+                && (!self.pending_notes.is_empty() || !self.pending_blocks.is_empty());
+            let placed = placements_by_turn.remove(&index);
+            let mut item = raw.clone();
+            if is_last {
                 item.turn.system.extend(self.pending_notes.iter().cloned());
                 item.turn
                     .blocks
                     .extend(self.pending_blocks.iter().cloned().map(cap_block));
             }
-            if let Some(placed) = placements_by_turn.remove(&index) {
-                for (block_idx, block) in placed {
+            if let Some(ref placed_blocks) = placed {
+                for (block_idx, block) in placed_blocks {
                     let at = (block_idx + 1).min(item.turn.blocks.len());
-                    item.turn.blocks.insert(at, block);
+                    item.turn.blocks.insert(at, block.clone());
                 }
             }
-            bytes = bytes.saturating_add(item.turn.estimated_json_bytes());
-            lines = lines.saturating_add(estimate_turn_lines(&item.turn));
+            let (turn_bytes, turn_lines) = if is_last || placed.is_some() {
+                (
+                    item.turn.estimated_json_bytes(),
+                    estimate_turn_lines(&item.turn),
+                )
+            } else {
+                (base_bytes, base_lines)
+            };
+            bytes = bytes.saturating_add(turn_bytes);
+            lines = lines.saturating_add(turn_lines);
             if !turns.is_empty()
                 && (bytes > byte_limit || (enforce_lines && lines > PAGE_LINES_BUDGET))
             {
@@ -777,13 +822,27 @@ impl<'a> Fold<'a> {
             // that path is tiny (no turns to clone), so just run it.
             return self.clone().finish(0).turns_since(since);
         };
-        let mut out: std::collections::BTreeMap<usize, Turn> = self
-            .turns
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.last >= since)
-            .map(|(i, t)| (i, t.turn.clone()))
-            .collect();
+        let mut out: std::collections::BTreeMap<usize, Turn> = std::collections::BTreeMap::new();
+        // Fast reverse tail scan from the end, stopping at the first turn
+        // below `since`.
+        for (i, t) in self.turns.iter().enumerate().rev() {
+            if t.last < since {
+                break;
+            }
+            out.insert(i, t.turn.clone());
+        }
+        // Any non-final turn updated out-of-order at or after `since` is
+        // tracked explicitly in `out_of_order_turns` — avoids walking the full
+        // turn history when one late tool result arrives.
+        if since <= self.out_of_order_max_last {
+            for (&i, &last_idx) in &self.out_of_order_turns {
+                if last_idx >= since && !out.contains_key(&i) {
+                    if let Some(t) = self.turns.get(i) {
+                        out.insert(i, t.turn.clone());
+                    }
+                }
+            }
+        }
         if out.is_empty() {
             return Vec::new();
         }
@@ -1180,5 +1239,33 @@ mod tests {
                 expected.turns.iter().map(|t| &t.id).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn turns_since_tracks_out_of_order_dirty_turns_without_missing_tail() {
+        let mut f = Fold::new(Provider::Claude, FoldOpts::default());
+        for i in 0..50 {
+            let t = f.new_turn(format!("t{i}"), Role::Assistant, None, None, i * 2);
+            f.push_block(
+                t,
+                Block::Text {
+                    md: format!("m{i}"),
+                },
+                i * 2 + 1,
+            );
+        }
+        // Late tool result touches historical turn 3 at record 120, then turn 49 updates at 121.
+        f.touch(3, 120);
+        f.touch(49, 121);
+        let delta = f.turns_since(120);
+        assert_eq!(
+            delta.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t3", "t49"]
+        );
+        let latest = f.turns_since(121);
+        assert_eq!(
+            latest.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t49"]
+        );
     }
 }

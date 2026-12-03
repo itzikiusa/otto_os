@@ -194,12 +194,47 @@ impl RingBuffer {
     /// When more than `limit` lines match, the NEWEST `limit` are returned
     /// (the find bar jumps to the newest hit first).
     pub fn search(&self, query: &str, limit: usize) -> Vec<(usize, String)> {
+        self.search_opts(query, limit, SearchOptions::default())
+    }
+
+    pub fn search_opts(
+        &self,
+        query: &str,
+        limit: usize,
+        opts: SearchOptions,
+    ) -> Vec<(usize, String)> {
         if query.is_empty() || limit == 0 || self.bytes == 0 {
             return Vec::new();
         }
-        let buf = self.tail(self.max_lines);
-        let raw_lines: Vec<&[u8]> = buf.split_inclusive(|&b| b == b'\n').collect();
-        search_slices(&raw_lines, query, limit)
+        let slices: Vec<&[u8]> = (0..self.chunks.len())
+            .map(|idx| self.chunk_slice(idx))
+            .collect();
+        search_chunk_slices(&slices, self.bytes, self.max_lines, query, limit, opts)
+    }
+
+    /// Capture immutable chunk handles in O(chunks) with zero byte copies.
+    /// Releases the ring lock immediately; run [`RingSnapshot::search`] off-lock.
+    pub fn snapshot_chunks(&self) -> RingSnapshot {
+        if self.bytes == 0 || self.max_lines == 0 {
+            return RingSnapshot {
+                chunks: Vec::new(),
+                bytes: 0,
+                max_lines: self.max_lines,
+            };
+        }
+        let mut chunks = Vec::with_capacity(self.chunks.len());
+        for (idx, chunk) in self.chunks.iter().enumerate() {
+            if idx == 0 && self.front_offset > 0 {
+                chunks.push(chunk.slice(self.front_offset..));
+            } else {
+                chunks.push(chunk.clone());
+            }
+        }
+        RingSnapshot {
+            chunks,
+            bytes: self.bytes,
+            max_lines: self.max_lines,
+        }
     }
 
     /// A consistent line-split copy for off-lock search. Materializes lines
@@ -213,6 +248,218 @@ impl RingBuffer {
             .map(|s| Arc::new(s.to_vec()))
             .collect()
     }
+}
+
+/// Zero-copy snapshot of a [`RingBuffer`]'s immutable `Bytes` chunks,
+/// captured under the ring lock in O(chunks) refcount bumps and searched
+/// off-lock via [`Self::search`].
+#[derive(Clone, Debug, Default)]
+pub struct RingSnapshot {
+    chunks: Vec<Bytes>,
+    bytes: usize,
+    max_lines: usize,
+}
+
+/// Options for daemon scrollback search (`search` WebSocket frame).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    pub regex: bool,
+}
+
+impl RingSnapshot {
+    pub fn chunks(&self) -> &[Bytes] {
+        &self.chunks
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    /// Search the snapshotted chunks without coalescing the whole ring into a
+    /// contiguous `Vec<u8>`: scans newest → oldest and stops at `limit` hits,
+    /// returning them oldest → newest. CPU-bound for a full ring: run off the
+    /// async workers.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<(usize, String)> {
+        self.search_opts(query, limit, SearchOptions::default())
+    }
+
+    /// Search the snapshotted chunks with explicit case-sensitivity and regex
+    /// matching options (matching xterm's local `SearchAddon` toggles).
+    pub fn search_opts(
+        &self,
+        query: &str,
+        limit: usize,
+        opts: SearchOptions,
+    ) -> Vec<(usize, String)> {
+        if query.is_empty() || limit == 0 || self.bytes == 0 || self.max_lines == 0 {
+            return Vec::new();
+        }
+        let slices: Vec<&[u8]> = self.chunks.iter().map(Bytes::as_ref).collect();
+        search_chunk_slices(&slices, self.bytes, self.max_lines, query, limit, opts)
+    }
+}
+
+/// [`RingBuffer::search`] over a zero-copy [`RingSnapshot`].
+pub fn search_snapshot(snapshot: &RingSnapshot, query: &str, limit: usize) -> Vec<(usize, String)> {
+    snapshot.search(query, limit)
+}
+
+/// [`RingSnapshot::search_opts`] free-function helper.
+pub fn search_snapshot_opts(
+    snapshot: &RingSnapshot,
+    query: &str,
+    limit: usize,
+    opts: SearchOptions,
+) -> Vec<(usize, String)> {
+    snapshot.search_opts(query, limit, opts)
+}
+
+impl crate::PtyHandle {
+    /// Capture a zero-copy snapshot of the scrollback ring's immutable `Bytes`
+    /// chunks under a brief lock (O(chunks) refcount bumps, zero byte copies)
+    /// for off-lock search via [`RingSnapshot::search`].
+    pub fn search_snapshot(&self) -> RingSnapshot {
+        crate::lock_unpoisoned(&self.mirror.ring).snapshot_chunks()
+    }
+}
+
+/// Compute `(start_byte_offset, total_lines)` for the newest `max_lines` lines
+/// across `slices` (whose lengths sum to `total_bytes`).
+fn tail_window_and_line_count(
+    slices: &[&[u8]],
+    total_bytes: usize,
+    max_lines: usize,
+) -> (usize, usize) {
+    if total_bytes == 0 || max_lines == 0 {
+        return (total_bytes, 0);
+    }
+    let mut pos_end = total_bytes;
+    let mut seen_lines = 0usize;
+    let mut first_nonempty = true;
+    for &s in slices.iter().rev() {
+        if s.is_empty() {
+            continue;
+        }
+        let pos_start = pos_end - s.len();
+        let mut scan = s;
+        if first_nonempty {
+            first_nonempty = false;
+            if scan.last() == Some(&b'\n') {
+                scan = &scan[..scan.len() - 1];
+            }
+        }
+        for (off, &b) in scan.iter().enumerate().rev() {
+            if b == b'\n' {
+                seen_lines += 1;
+                if seen_lines >= max_lines {
+                    return (pos_start + off + 1, max_lines);
+                }
+            }
+        }
+        pos_end = pos_start;
+    }
+    (0, seen_lines + 1)
+}
+
+fn search_chunk_slices(
+    slices: &[&[u8]],
+    total_bytes: usize,
+    max_lines: usize,
+    query: &str,
+    limit: usize,
+    opts: SearchOptions,
+) -> Vec<(usize, String)> {
+    if query.is_empty() || limit == 0 || total_bytes == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let Some(matcher) = LineMatcher::compile(query, opts) else {
+        return Vec::new();
+    };
+    let (start_offset, total_lines) = tail_window_and_line_count(slices, total_bytes, max_lines);
+    if total_lines == 0 || start_offset >= total_bytes {
+        return Vec::new();
+    }
+
+    let mut active: Vec<&[u8]> = Vec::with_capacity(slices.len());
+    let mut cursor = 0usize;
+    for &s in slices {
+        let end = cursor + s.len();
+        if end > start_offset {
+            let local_start = start_offset.saturating_sub(cursor);
+            let part = &s[local_start..];
+            if !part.is_empty() {
+                active.push(part);
+            }
+        }
+        cursor = end;
+    }
+
+    let mut results = Vec::new();
+    let mut line_idx = total_lines;
+    let mut trailing_parts: Vec<&[u8]> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
+
+    let mut check_line = |raw: &[u8]| -> bool {
+        line_idx = line_idx.saturating_sub(1);
+        let text = strip_ansi(raw);
+        if matcher.matches(&text) {
+            results.push((line_idx, text));
+        }
+        results.len() >= limit
+    };
+
+    let mut hit_limit = false;
+    'outer: for &chunk in active.iter().rev() {
+        let mut end = chunk.len();
+        for pos in (0..chunk.len()).rev() {
+            if chunk[pos] == b'\n' {
+                let cur_start = pos + 1;
+                if cur_start < end || !trailing_parts.is_empty() {
+                    let done = if trailing_parts.is_empty() {
+                        check_line(&chunk[cur_start..end])
+                    } else if cur_start == end && trailing_parts.len() == 1 {
+                        check_line(trailing_parts[0])
+                    } else {
+                        scratch.clear();
+                        scratch.extend_from_slice(&chunk[cur_start..end]);
+                        for p in trailing_parts.iter().rev() {
+                            scratch.extend_from_slice(p);
+                        }
+                        check_line(&scratch)
+                    };
+                    trailing_parts.clear();
+                    end = cur_start;
+                    if done {
+                        hit_limit = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if end > 0 {
+            trailing_parts.push(&chunk[..end]);
+        }
+    }
+
+    if !hit_limit && !trailing_parts.is_empty() {
+        if trailing_parts.len() == 1 {
+            check_line(trailing_parts[0]);
+        } else {
+            scratch.clear();
+            for p in trailing_parts.iter().rev() {
+                scratch.extend_from_slice(p);
+            }
+            check_line(&scratch);
+        }
+    }
+
+    results.reverse();
+    results
 }
 
 /// [`RingBuffer::search`] over a copy taken with [`RingBuffer::lines`]: scans
@@ -264,6 +511,52 @@ pub fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
             .zip(needle)
             .all(|(a, b)| a.to_ascii_lowercase() == *b)
     })
+}
+
+/// Bounds for user-supplied scrollback search regexes so adversarial patterns
+/// cannot exhaust memory during compilation while matching stays strictly O(N).
+const SEARCH_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+const SEARCH_REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
+
+/// Compiled line matcher for scrollback search (literal or bounded linear-time regex).
+enum LineMatcher {
+    LiteralCs(String),
+    LiteralCiAscii(Vec<u8>),
+    LiteralCiUnicode(String),
+    Regex(regex::Regex),
+}
+
+impl LineMatcher {
+    fn compile(query: &str, opts: SearchOptions) -> Option<Self> {
+        if opts.regex {
+            return regex::RegexBuilder::new(query)
+                .case_insensitive(!opts.case_sensitive)
+                .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(SEARCH_REGEX_DFA_SIZE_LIMIT)
+                .build()
+                .ok()
+                .map(Self::Regex);
+        }
+        if opts.case_sensitive {
+            Some(Self::LiteralCs(query.to_string()))
+        } else {
+            let lower = query.to_lowercase();
+            if lower.is_ascii() {
+                Some(Self::LiteralCiAscii(lower.into_bytes()))
+            } else {
+                Some(Self::LiteralCiUnicode(lower))
+            }
+        }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::LiteralCs(needle) => text.contains(needle.as_str()),
+            Self::LiteralCiAscii(needle) => contains_ascii_ci(text.as_bytes(), needle),
+            Self::LiteralCiUnicode(needle) => text.to_lowercase().contains(needle.as_str()),
+            Self::Regex(re) => re.is_match(text.trim_end_matches(['\r', '\n'])),
+        }
+    }
 }
 
 /// Strip ANSI/VT escape sequences from a raw PTY byte slice, returning plain
@@ -349,5 +642,152 @@ mod tests {
         // Non-ASCII needles still match case-insensitively.
         ring.push("Ünïcode Straße\n".as_bytes());
         assert_eq!(ring.search("ÜNÏCODE", 5).len(), 1);
+    }
+
+    #[test]
+    fn zero_copy_chunk_snapshot_matches_line_search_across_boundaries_and_eviction() {
+        let mut ring = RingBuffer::new(6, 128);
+        let c0 = Bytes::from_static(b"drop-me-0\ndrop-me-1\nhe");
+        let c1 = Bytes::from_static(b"llo \x1b[31mER");
+        let c2 = Bytes::from_static(b"ROR\x1b[0m one\n\nline ");
+        let c3 = Bytes::from_static(b"two error\n");
+        let c4 = Bytes::from_static(b"partial err");
+
+        let c2_ptr = c2.as_ptr();
+        ring.push_bytes(c0);
+        ring.push_bytes(c1);
+        ring.push_bytes(c2);
+        ring.push_bytes(c3);
+        ring.push_bytes(c4);
+
+        let snap = ring.snapshot_chunks();
+        // Zero-copy: snapshot chunks share the exact underlying `Bytes` buffer.
+        assert!(
+            snap.chunks().iter().any(|c| c.as_ptr() == c2_ptr),
+            "expected zero-copy Bytes handle reuse"
+        );
+
+        // Mutating the ring afterwards does not affect the captured snapshot.
+        let expected_before = search_lines(&ring.lines(), "error", 10);
+        let expected_partial = search_lines(&ring.lines(), "err", 10);
+        ring.push(b"or completed later\n");
+
+        assert_eq!(snap.search("error", 10), expected_before);
+        assert_eq!(snap.search("err", 10), expected_partial);
+        assert_eq!(
+            snap.search("error", 1),
+            vec![expected_before.last().unwrap().clone()]
+        );
+        assert_eq!(search_snapshot(&snap, "ERROR", 10), expected_before);
+
+        // Force `front_offset > 0` eviction and `max_lines` truncation; chunk
+        // snapshot search must still match materialized `lines()` search identically.
+        let mut tight = RingBuffer::new(3, 40);
+        for i in 0..8 {
+            tight.push_bytes(Bytes::from(format!("row-{i}-HIT\n")));
+        }
+        let tight_snap = tight.snapshot_chunks();
+        let expected_tight = search_lines(&tight.lines(), "hit", 10);
+        assert_eq!(tight_snap.search("hit", 10), expected_tight);
+        assert_eq!(tight.search("hit", 10), expected_tight);
+    }
+
+    #[test]
+    fn search_opts_supports_case_sensitive_and_regex() {
+        let mut ring = RingBuffer::new(100, 8192);
+        ring.push(b"Alpha 123\nalpha 456\nERROR: failed at line 42\nwarn: ok\n");
+        let snap = ring.snapshot_chunks();
+
+        // Case-sensitive literal
+        let cs = snap.search_opts(
+            "Alpha",
+            10,
+            SearchOptions {
+                case_sensitive: true,
+                regex: false,
+            },
+        );
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].1.trim_end(), "Alpha 123");
+
+        // Regex case-insensitive (default)
+        let re_ci = snap.search_opts(
+            r"^(error|warn):\s+\w+",
+            10,
+            SearchOptions {
+                case_sensitive: false,
+                regex: true,
+            },
+        );
+        assert_eq!(re_ci.len(), 2);
+
+        // Regex case-sensitive
+        let re_cs = snap.search_opts(
+            r"^ERROR:.*\d+$",
+            10,
+            SearchOptions {
+                case_sensitive: true,
+                regex: true,
+            },
+        );
+        assert_eq!(re_cs.len(), 1);
+        assert_eq!(re_cs[0].1.trim_end(), "ERROR: failed at line 42");
+
+        // Invalid regex returns empty without panicking
+        let invalid = snap.search_opts(
+            "[unclosed",
+            10,
+            SearchOptions {
+                case_sensitive: false,
+                regex: true,
+            },
+        );
+        assert!(invalid.is_empty());
+
+        // Bounded quantifier syntax (\d{3}) matches identically to xterm local search
+        let quant = snap.search_opts(
+            r"\d{3}",
+            10,
+            SearchOptions {
+                case_sensitive: false,
+                regex: true,
+            },
+        );
+        assert_eq!(quant.len(), 2);
+
+        // Oversized regex compilation is rejected cleanly by size_limit
+        let huge = snap.search_opts(
+            r"a{1000000}",
+            10,
+            SearchOptions {
+                case_sensitive: false,
+                regex: true,
+            },
+        );
+        assert!(huge.is_empty());
+    }
+
+    #[test]
+    fn regex_search_is_linear_on_long_unwrapped_line() {
+        let mut ring = RingBuffer::new(16, 256 * 1024);
+        let mut line = vec![b'a'; 100_000];
+        line.push(b'\n');
+        ring.push(&line);
+        let snap = ring.snapshot_chunks();
+        let started = std::time::Instant::now();
+        let hits = snap.search_opts(
+            "a*b",
+            10,
+            SearchOptions {
+                case_sensitive: false,
+                regex: true,
+            },
+        );
+        assert!(hits.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "bounded regex search must stay linear-time, took {:?}",
+            started.elapsed()
+        );
     }
 }

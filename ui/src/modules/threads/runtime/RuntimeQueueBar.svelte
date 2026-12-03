@@ -20,7 +20,7 @@
   import { backgroundStripText, type AgentTask } from './agentTasks';
   import { isSubagentTask } from './liveStatus';
   import { toastError } from '../../../lib/toastError';
-  import { runtimeThreads } from './runtimeThreads.svelte';
+  import { runtimeThreads, type QueuedExecutionSettings } from './runtimeThreads.svelte';
 
   import type { ComposerFile } from './runtimeComposer';
 
@@ -37,8 +37,8 @@
     dormant: boolean;
     reopening: boolean;
     onreopen: () => void;
-    /** Put a queued message (and any attached screenshots/files) back in the composer. */
-    onedit: (text: string, attachments: ComposerFile[], targetSessionId: string) => void;
+    /** Put a queued message (and its attachments + explicit execution settings) back in the composer. */
+    onedit: (text: string, attachments: ComposerFile[], targetSessionId: string, settings?: QueuedExecutionSettings) => void;
   }
   let { sessionId, background: all, onshowtasks, queued, running, canSteer, closed, dormant, reopening, onreopen, onedit }: Props = $props();
   /** Commands and timers only: subagents are on the waiting line under the timeline. */
@@ -87,35 +87,52 @@
     const targetSessionId = sessionId;
     try {
       const popped = await runtimeThreads.unqueue(targetSessionId, q.id);
-      onedit(popped.text ?? q.text, popped.attachments, targetSessionId);
+      onedit(popped.text ?? q.text, popped.attachments, targetSessionId, popped.settings);
     } catch (e) {
       toastError('Couldn’t edit the queued message', e);
     }
   }
+  async function requeueEntry(
+    targetSessionId: string,
+    text: string,
+    atts: ComposerFile[],
+    settings: QueuedExecutionSettings,
+  ): Promise<void> {
+    const images = atts.filter((a) => a.mime.startsWith('image/'));
+    const files = atts.filter((a) => !a.mime.startsWith('image/'));
+    await runtimeThreads.prompt(
+      targetSessionId,
+      {
+        text,
+        ...settings,
+        delivery: 'queue',
+        ...(images.length ? { images } : {}),
+        ...(files.length ? { files } : {}),
+      },
+      atts,
+    );
+  }
+
   async function remove(q: QueuedPrompt): Promise<void> {
     const targetSessionId = sessionId;
     try {
       const popped = await runtimeThreads.unqueue(targetSessionId, q.id);
       const restoreText = popped.text ?? q.text;
       const restoreAtts = popped.attachments;
+      const restoreSettings = popped.settings ?? {};
+      let restored = false;
       toasts.push('info', 'Removed queued message', undefined, 7000, {
         action: {
           label: 'Undo',
           run: () => {
-            const images = restoreAtts.filter((a) => a.mime.startsWith('image/'));
-            const files = restoreAtts.filter((a) => !a.mime.startsWith('image/'));
-            void runtimeThreads
-              .prompt(
-                targetSessionId,
-                {
-                  text: restoreText,
-                  delivery: 'queue',
-                  ...(images.length ? { images } : {}),
-                  ...(files.length ? { files } : {}),
-                },
-                restoreAtts,
-              )
-              .catch((err) => toastError('Couldn’t restore queued message', err));
+            if (restored) return;
+            restored = true;
+            // Re-enqueue only the removed prompt atomically; never unqueue unrelated
+            // trailing prompts whose data would be lost if re-enqueuing fails.
+            void requeueEntry(targetSessionId, restoreText, restoreAtts, restoreSettings).catch((err) => {
+              restored = false;
+              toastError('Couldn’t restore queued message', err);
+            });
           },
         },
       });

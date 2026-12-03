@@ -36,6 +36,7 @@
 
   const isAdmin = $derived(auth.can('mcp', 'admin'));
   let selectedId = $state<string | null>(null);
+  let profileQuery = $state('');
   /** Phone: the list is the page until a profile is opened ("‹ Profiles"). */
   let phoneOpen = $state(false);
   let editor = $state<{ editing: McpProfile | null; initial: ProfileDraft } | null>(null);
@@ -54,6 +55,15 @@
   });
 
   const profiles = $derived(mcpProfiles.profiles);
+  const filteredProfiles = $derived.by(() => {
+    const q = profileQuery.trim().toLowerCase();
+    if (!q) return profiles;
+    return profiles.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.description?.toLowerCase().includes(q) ?? false),
+    );
+  });
   const groups = $derived(mcpProfiles.groups);
   // List/detail opens on an item: the selection, else the default.
   const selected = $derived(
@@ -162,13 +172,25 @@
 >
   {#snippet list()}
     <ListPane
-      count={profiles.length}
+      count={filteredProfiles.length}
       primary={isAdmin ? { icon: 'plus', label: 'New profile', onclick: newProfile, testid: 'mcp-profile-new' } : undefined}
       loading={mcpProfiles.loading && !mcpProfiles.loaded}
       error={mcpProfiles.error}
       onretry={() => void reload()}
     >
-      {#each profiles as p (p.id)}
+      {#if profiles.length > 0}
+        <div class="prof-search-wrap">
+          <input
+            type="search"
+            dir="auto"
+            class="prof-search"
+            bind:value={profileQuery}
+            placeholder="Filter profiles…"
+            aria-label="Filter profiles"
+          />
+        </div>
+      {/if}
+      {#each filteredProfiles as p (p.id)}
         <SideRow
           title={p.name}
           meta={profileSummary(groups, p)}
@@ -183,6 +205,9 @@
           {/snippet}
         </SideRow>
       {/each}
+      {#if profileQuery.trim() && filteredProfiles.length === 0}
+        <p class="muted small prof-empty">No profiles match “{profileQuery}”.</p>
+      {/if}
     </ListPane>
   {/snippet}
 
@@ -193,7 +218,7 @@
     <p class="muted small intro">
       A profile is a named slice of Otto’s MCP tools. Sessions pick one or more when they start (the
       default is preselected) and see only those tools; outside agents can attach a single profile.
-      Profiles only narrow — permissions, the Otto server checklist and approvals still apply.
+      Profiles only narrow — permissions, the Tools checklist and approvals still apply.
     </p>
       {#if selected && cfg}
         <section class="detail" aria-label="{selected.name} profile">
@@ -221,7 +246,7 @@
           <h4 class="sec">Connect from outside</h4>
           <p class="muted small">
             Attach an external Claude Code or Codex as <strong>{cfg.label}</strong> only. Mint a token under
-            <em>Otto server → Tokens</em> and replace the placeholder.{selected.locked ? ' Full is the plain all-tools connection.' : ''}
+            <em>Tools → Expose &amp; tokens</em> and replace the placeholder.{selected.locked ? ' Full is the plain all-tools connection.' : ''}
           </p>
           <Tabs label="Config format" size="s" tabs={CONFIG_TABS} value={configTab} onchange={(id) => (configTab = id)} />
           <div class="snippet" data-testid="mcp-profile-config">
@@ -256,6 +281,25 @@
     flex-direction: column;
     gap: 12px;
     padding: 18px 20px 32px;
+  }
+  .prof-search-wrap {
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .prof-search {
+    width: 100%;
+    box-sizing: border-box;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
+  }
+  .prof-empty {
+    padding: 10px 12px;
   }
   .intro {
     margin: 0;

@@ -28,8 +28,17 @@ use crate::types::{
 mod health;
 #[path = "engine/recovery.rs"]
 mod recovery;
+#[path = "engine/rollup.rs"]
+mod rollup;
 #[path = "engine/runtime_turns.rs"]
 pub(crate) mod runtime_turns;
+
+#[cfg(test)]
+use rollup::event_date_from_ts;
+use rollup::{
+    bg_http_client, extract_dates_from_ndjson, is_valid_ymd, mark_dates_dirty, mark_dates_purged,
+    mark_events_dirty, RollupDirtyState,
+};
 
 /// Flush the usage buffer at least this often. Every non-empty flush is one
 /// INSERT = one new MergeTree part, and each part is later merged into the
@@ -336,6 +345,19 @@ pub struct UsageEngine {
     /// repeated UI polls for an unchanged session return in <1ms without
     /// hitting ClickHouse. Bounded to `SESSION_USAGE_CACHE_MAX` entries.
     session_usage_cache: std::sync::Mutex<SessionUsageMemo>,
+    /// Durable + sequence-tracked `YYYY-MM-DD` dirty date state for
+    /// `usage_rollup_daily` (persisted atomically to `rollup_state.json`).
+    dirty_rollup_dates: Arc<std::sync::Mutex<RollupDirtyState>>,
+    /// `false` until the first live ClickHouse read verifies/backfills
+    /// `usage_rollup_daily` (reset to `false` on `reinit`).
+    rollup_backfilled: Arc<AtomicBool>,
+    /// Read/write lock coordinating `usage_rollup_daily` reads and refreshes:
+    /// readers share `.read()` across their ClickHouse query while incremental
+    /// `DELETE` + `INSERT` refreshes hold `.write()` exclusively.
+    rollup_refresh_lock: tokio::sync::RwLock<()>,
+    /// No-keepalive HTTP client for background rollup refreshes over a
+    /// [`crate::ClickHouseLease`] (never resets ClickHouse's idle clock).
+    bg_http: reqwest::Client,
 }
 
 type SessionUsageMemo = HashMap<String, (u64, Option<SessionTotals>)>;
@@ -489,6 +511,7 @@ impl UsageEngine {
     /// Never fails — on any problem it stays a degraded (no-op) engine that can be
     /// revived later via [`Self::reinit`].
     pub async fn start(config: UsageConfig, data_dir: PathBuf) -> Arc<Self> {
+        let dirty_rollup_dates = Arc::new(std::sync::Mutex::new(RollupDirtyState::load(&data_dir)));
         let engine = Arc::new(Self {
             inner: RwLock::new(Inner::default()),
             config: RwLock::new(config.clone()),
@@ -519,6 +542,10 @@ impl UsageEngine {
             sidebar_totals_cache: std::sync::Mutex::new(HashMap::new()),
             sidebar_totals_refreshing: std::sync::Mutex::new(std::collections::HashSet::new()),
             session_usage_cache: std::sync::Mutex::new(HashMap::new()),
+            dirty_rollup_dates,
+            rollup_backfilled: Arc::new(AtomicBool::new(false)),
+            rollup_refresh_lock: tokio::sync::RwLock::new(()),
+            bg_http: bg_http_client(),
         });
         let bg = Arc::clone(&engine);
         tokio::spawn(async move {
@@ -648,6 +675,12 @@ impl UsageEngine {
                                         "usage: durable ingestion schema unavailable: {e}"
                                     );
                                 }
+                                if let Err(e) = ch
+                                    .exec(&schema::rollup_schema_sql(config.retention_days))
+                                    .await
+                                {
+                                    tracing::warn!("usage: rollup schema unavailable: {e}");
+                                }
                                 // Only alter when the window changed: each MODIFY
                                 // TTL used to queue a part-rewriting mutation on
                                 // every boot and self-heal.
@@ -674,6 +707,7 @@ impl UsageEngine {
                                     Arc::clone(&self.usage_gen),
                                     Arc::clone(&self.flush_sync),
                                     Arc::clone(&self.pending_legacy),
+                                    Arc::clone(&self.dirty_rollup_dates),
                                 );
                                 spawn_idle_stopper(
                                     Arc::downgrade(&ch),
@@ -716,6 +750,7 @@ impl UsageEngine {
         self.recovery.after_reinit(wanted, became_available);
         let retry = wanted && !became_available;
         let ch_for_compact = ch.clone();
+        self.rollup_backfilled.store(false, Ordering::Release);
         *self.config.write().expect("usage config lock") = config.clone();
         *self.inner.write().expect("usage inner lock") = Inner {
             ch,
@@ -1029,7 +1064,12 @@ impl UsageEngine {
                 .insert_ndjson_background("usage_events_durable", &payload)
                 .await
             {
-                Ok(true) => {}
+                Ok(true) => {
+                    mark_dates_dirty(
+                        &self.dirty_rollup_dates,
+                        extract_dates_from_ndjson(&payload),
+                    );
+                }
                 Ok(false) => {
                     return Err(otto_core::Error::Upstream(
                         "usage parked during delivery".into(),
@@ -1066,6 +1106,7 @@ impl UsageEngine {
         let Some(ch) = self.ch() else { return Ok(()) };
         ch.insert_ndjson("usage_events", &ndjson(events)).await?;
         if !events.is_empty() {
+            mark_events_dirty(&self.dirty_rollup_dates, events);
             self.usage_gen.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
@@ -1089,18 +1130,7 @@ impl UsageEngine {
     /// least one); dim-carrying rows and other providers are untouched. Errors
     /// on a malformed date rather than interpolating it into SQL.
     pub async fn purge_claude_tailer_rows(&self, min_event_date: &str) -> Result<()> {
-        let valid = min_event_date.len() == 10
-            && min_event_date
-                .chars()
-                .zip("0000-00-00".chars())
-                .all(|(c, m)| {
-                    if m == '-' {
-                        c == '-'
-                    } else {
-                        c.is_ascii_digit()
-                    }
-                });
-        if !valid {
+        if !is_valid_ymd(min_event_date) {
             return Err(otto_core::Error::Internal(format!(
                 "purge: bad min_event_date {min_event_date:?}"
             )));
@@ -1116,6 +1146,43 @@ impl UsageEngine {
              SETTINGS mutations_sync = 2"
         ))
         .await?;
+        // Mark every rollup date on/after `min_event_date` dirty so the next
+        // read drops or recomputes the purged days without touching older ones.
+        match ch
+            .query_rows(&format!(
+                "SELECT DISTINCT toString(event_date) AS d \
+                 FROM usage_rollup_daily \
+                 WHERE event_date >= toDate('{min_event_date}')"
+            ))
+            .await
+        {
+            Ok(rows) => {
+                let dates = rows.into_iter().filter_map(|row| {
+                    row.get("d")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|d| is_valid_ymd(d))
+                        .map(str::to_string)
+                });
+                mark_dates_purged(&self.dirty_rollup_dates, dates);
+            }
+            Err(_) => {
+                if let Ok(start) = chrono::NaiveDate::parse_from_str(min_event_date, "%Y-%m-%d") {
+                    let end = chrono::Utc::now()
+                        .date_naive()
+                        .max(chrono::Local::now().date_naive());
+                    let mut dates = Vec::new();
+                    let mut cur = start;
+                    for _ in 0..366 {
+                        if cur > end {
+                            break;
+                        }
+                        dates.push(cur.format("%Y-%m-%d").to_string());
+                        cur += chrono::Duration::days(1);
+                    }
+                    mark_dates_purged(&self.dirty_rollup_dates, dates);
+                }
+            }
+        }
         // Spend moved: budgets and the totals memo must not reuse old sums.
         self.usage_gen.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -1395,19 +1462,19 @@ impl UsageEngine {
 
     /// Per-provider rollup over the last `days` (inclusive of today).
     pub async fn provider_usage(&self, days: u32, otto_only: bool) -> Result<Vec<ProviderUsage>> {
-        self.rows(&format!(
+        self.rollup_rows(&format!(
             "SELECT provider,
-                    count() AS events,
+                    sum(events) AS events,
                     sum(input_tokens) AS input_tokens,
                     sum(output_tokens) AS output_tokens,
                     sum(cache_read_tokens) AS cache_read_tokens,
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                     round(sum(cost_usd), 6) AS cost_usd
-             FROM usage_accounted
+             FROM usage_rollup_daily
              WHERE event_date >= today() - {since} {ws}
              GROUP BY provider
-             ORDER BY total_tokens DESC, events DESC",
+             ORDER BY total_tokens DESC, sum(events) DESC",
             since = since(days),
             ws = ws_filter(otto_only)
         ))
@@ -1416,16 +1483,16 @@ impl UsageEngine {
 
     /// Per-day rollup over the last `days`.
     pub async fn daily_usage(&self, days: u32, otto_only: bool) -> Result<Vec<DailyUsage>> {
-        self.rows(&format!(
+        self.rollup_rows(&format!(
             "SELECT toString(event_date) AS day,
-                    count() AS events,
+                    sum(events) AS events,
                     sum(input_tokens) AS input_tokens,
                     sum(output_tokens) AS output_tokens,
                     sum(cache_read_tokens) AS cache_read_tokens,
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                     round(sum(cost_usd), 6) AS cost_usd
-             FROM usage_accounted
+             FROM usage_rollup_daily
              WHERE event_date >= today() - {since} {ws}
              GROUP BY event_date
              ORDER BY event_date",
@@ -1442,23 +1509,23 @@ impl UsageEngine {
         limit: u32,
         otto_only: bool,
     ) -> Result<Vec<SessionUsage>> {
-        self.rows(&format!(
+        self.rollup_rows(&format!(
             "SELECT session_id,
                     any(workspace_id) AS workspace_id,
                     any(provider) AS provider,
-                    any(model) AS model,
-                    count() AS events,
+                    argMax(model, events) AS model,
+                    sum(events) AS events,
                     sum(input_tokens) AS input_tokens,
                     sum(output_tokens) AS output_tokens,
                     sum(cache_read_tokens) AS cache_read_tokens,
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                     round(sum(cost_usd), 6) AS cost_usd,
-                    toString(max(ts)) AS last_active
-             FROM usage_accounted
+                    toString(max(last_ts)) AS last_active
+             FROM usage_rollup_daily
              WHERE event_date >= today() - {since} {ws}
              GROUP BY session_id
-             ORDER BY total_tokens DESC, events DESC
+             ORDER BY total_tokens DESC, sum(events) DESC
              LIMIT {limit}",
             since = since(days),
             ws = ws_filter(otto_only),
@@ -1596,10 +1663,12 @@ impl UsageEngine {
         if let Some(rows) = memo.get((days, otto_only), gen) {
             return Ok(rows);
         }
+        let _rollup_guard = self.ensure_rollup_fresh(ch).await?;
         let rows = Arc::new(
             ch.query_typed::<SessionTotals>(&session_totals_sql(days, otto_only))
                 .await?,
         );
+        drop(_rollup_guard);
         self.remember_totals(&mut memo, (days, otto_only), gen, &rows);
         Ok(rows)
     }
@@ -1693,6 +1762,20 @@ impl UsageEngine {
                 return Ok(rows);
             }
         }
+        let _rollup_guard = match self.ensure_rollup_fresh_background(&ch, true).await {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                return Err(otto_core::Error::Upstream(
+                    "usage engine parked during budget rollup refresh".into(),
+                ));
+            }
+            Err(e) => {
+                if !ch.server_alive() {
+                    self.heal.store(true, Ordering::SeqCst);
+                }
+                return Err(e);
+            }
+        };
         let raw = match ch
             .query_rows_background(&session_totals_sql(days, otto_only), true)
             .await
@@ -1710,6 +1793,7 @@ impl UsageEngine {
                 return Err(e);
             }
         };
+        drop(_rollup_guard);
         let rows = Arc::new(decode_rows::<SessionTotals>(raw)?);
         self.remember_totals(&mut memo, key, gen, &rows);
         Ok(rows)
@@ -1765,6 +1849,14 @@ impl UsageEngine {
         if let Some(rows) = memo.get(key, gen) {
             return Some(rows);
         }
+        let _rollup_guard = match self.ensure_rollup_fresh_background(&ch, false).await {
+            Ok(Some(g)) => g,
+            Ok(None) => return last(),
+            Err(e) => {
+                tracing::debug!("usage: background rollup refresh failed: {e}");
+                return None;
+            }
+        };
         match ch
             .query_rows_background(&session_totals_sql(days, otto_only), false)
             .await
@@ -1797,16 +1889,16 @@ fn session_totals_sql(days: u32, otto_only: bool) -> String {
             "SELECT session_id,
                     any(workspace_id) AS workspace_id,
                     any(provider) AS provider,
-                    count() AS events,
+                    sum(events) AS events,
                     sum(input_tokens) AS input_tokens,
                     sum(output_tokens) AS output_tokens,
                     sum(cache_read_tokens) AS cache_read_tokens,
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                     round(sum(cost_usd), 6) AS cost_usd,
-                    anyHeavy(model) AS model,
-                    toString(max(ts)) AS last_active
-             FROM usage_accounted
+                    argMax(model, events) AS model,
+                    toString(max(last_ts)) AS last_active
+             FROM usage_rollup_daily
              WHERE event_date >= today() - {since} {ws}
              GROUP BY session_id",
             since = since(days),
@@ -1900,11 +1992,12 @@ impl UsageEngine {
     /// `None` when the engine is down or has no history for it.
     async fn dominant_model(&self, provider: &str) -> Option<String> {
         let ch = self.ch_read().await?;
+        let _rollup_guard = self.ensure_rollup_fresh(&ch).await.ok()?;
         let provider = ch_string(provider);
         let rows = ch
             .query_rows(&format!(
-                "SELECT model, count() AS n
-                 FROM usage_accounted
+                "SELECT model, sum(events) AS n
+                 FROM usage_rollup_daily
                  WHERE event_date >= today() - 29
                    AND provider = '{provider}'
                    AND model != ''
@@ -2084,19 +2177,17 @@ impl UsageEngine {
         }
         // session ids are ULIDs, but escape defensively for the embedded query.
         let sid = ch_string(session_id);
-        // `ts` is a DateTime64(3); a `'YYYY-MM-DD HH:MM:SS.mmm'` literal compares
-        // correctly against it. Also emit a conservative `event_date` lower bound
-        // (-1 day for UTC/local offset) so ClickHouse prunes older monthly partitions.
-        let since_clause = since
-            .map(|t| {
-                let date = (t - chrono::Duration::days(1)).format("%Y-%m-%d");
-                format!(
-                    " AND event_date >= toDate('{date}') AND ts >= toDateTime64('{}', 3, 'UTC')",
-                    t.format("%Y-%m-%d %H:%M:%S%.3f")
-                )
-            })
-            .unwrap_or_default();
-        let sql = format!(
+        let sql = if let Some(t) = since {
+            // `ts` is a DateTime64(3); a `'YYYY-MM-DD HH:MM:SS.mmm'` literal compares
+            // correctly against it. Also emit a conservative `event_date` lower bound
+            // (-1 day for UTC/local offset) so ClickHouse prunes older monthly partitions.
+            // Sub-day `since` precision requires raw `usage_accounted`.
+            let date = (t - chrono::Duration::days(1)).format("%Y-%m-%d");
+            let since_clause = format!(
+                " AND event_date >= toDate('{date}') AND ts >= toDateTime64('{}', 3, 'UTC')",
+                t.format("%Y-%m-%d %H:%M:%S%.3f")
+            );
+            format!(
                 "SELECT '{sid}' AS session_id,
                         any(workspace_id) AS workspace_id,
                         any(provider) AS provider,
@@ -2109,7 +2200,23 @@ impl UsageEngine {
                         round(sum(cost_usd), 6) AS cost_usd
                  FROM usage_accounted
                  WHERE session_id = '{sid}'{since_clause}"
-            );
+            )
+        } else {
+            format!(
+                "SELECT '{sid}' AS session_id,
+                        any(workspace_id) AS workspace_id,
+                        any(provider) AS provider,
+                        sum(events) AS events,
+                        sum(input_tokens) AS input_tokens,
+                        sum(output_tokens) AS output_tokens,
+                        sum(cache_read_tokens) AS cache_read_tokens,
+                        sum(cache_write_tokens) AS cache_write_tokens,
+                        sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
+                        round(sum(cost_usd), 6) AS cost_usd
+                 FROM usage_rollup_daily
+                 WHERE session_id = '{sid}'"
+            )
+        };
         if cacheable {
             let ch = self.ch_read().await?;
             let gen = self.usage_generation();
@@ -2124,7 +2231,9 @@ impl UsageEngine {
                     return cached;
                 }
             }
+            let _rollup_guard = self.ensure_rollup_fresh(&ch).await.ok()?;
             let rows: Vec<SessionTotals> = ch.query_typed(&sql).await.ok()?;
+            drop(_rollup_guard);
             let result = rows.into_iter().find(|t| t.events > 0);
             let mut cache = self
                 .session_usage_cache
@@ -2141,6 +2250,15 @@ impl UsageEngine {
             if self.pending_legacy.load(Ordering::SeqCst) > 0 {
                 self.flush_sync.flush_and_wait(true, READ_FLUSH_WAIT).await;
             }
+            let _rollup_guard = if since.is_none() {
+                Some(
+                    self.ensure_rollup_fresh_background(&ch, true)
+                        .await
+                        .ok()??,
+                )
+            } else {
+                None
+            };
             decode_rows(ch.query_rows_background(&sql, true).await.ok()??).ok()?
         } else {
             self.rows(&sql).await.ok()?
@@ -2168,15 +2286,17 @@ impl UsageEngine {
             .map(|id| format!("'{}'", ch_string(id)))
             .collect::<Vec<_>>()
             .join(",");
-        self.rows(&format!(
+        self.rollup_rows(&format!(
             "SELECT session_id, any(workspace_id) AS workspace_id, any(provider) AS provider,
-                count() AS events, sum(input_tokens) AS input_tokens,
+                sum(events) AS events, sum(input_tokens) AS input_tokens,
                 sum(output_tokens) AS output_tokens, sum(cache_read_tokens) AS cache_read_tokens,
                 sum(cache_write_tokens) AS cache_write_tokens,
                 sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                 round(sum(cost_usd), 6) AS cost_usd
-             FROM usage_accounted WHERE session_id IN ({ids}) GROUP BY session_id"
-        )).await.ok()
+             FROM usage_rollup_daily WHERE session_id IN ({ids}) GROUP BY session_id"
+        ))
+        .await
+        .ok()
     }
 
     /// Full dashboard payload for the window. `otto_only` excludes externally
@@ -2242,18 +2362,6 @@ impl UsageEngine {
 
         let ws = format!("{} {}", ws_filter(otto_only), scope.filter());
         let since = since(days);
-        // Deserialize each result set into its typed Vec (same decoding as `rows()`).
-        fn decode<T: serde::de::DeserializeOwned>(raw: Vec<serde_json::Value>) -> Vec<T> {
-            raw.into_iter()
-                .filter_map(|v| match serde_json::from_value(v) {
-                    Ok(t) => Some(t),
-                    Err(e) => {
-                        tracing::warn!("usage: decode summary row: {e}");
-                        None
-                    }
-                })
-                .collect()
-        }
 
         // Every session of a scoped (non-root) read: its own sessions only, so
         // the list is bounded; the count and the top sessions come from it.
@@ -2261,16 +2369,16 @@ impl UsageEngine {
             "SELECT session_id,
                     any(workspace_id) AS workspace_id,
                     any(provider) AS provider,
-                    anyHeavy(model) AS model,
-                    count() AS events,
+                    argMax(model, events) AS model,
+                    sum(events) AS events,
                     sum(input_tokens) AS input_tokens,
                     sum(output_tokens) AS output_tokens,
                     sum(cache_read_tokens) AS cache_read_tokens,
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                     round(sum(cost_usd), 6) AS cost_usd,
-                    toString(max(ts)) AS last_active
-             FROM usage_accounted
+                    toString(max(last_ts)) AS last_active
+             FROM usage_rollup_daily
              WHERE event_date >= today() - {since} {ws}
              GROUP BY session_id"
         );
@@ -2285,26 +2393,27 @@ impl UsageEngine {
         // Root scope (R4): the per-session totals are the memoised,
         // single-flight `session_totals` rollup — the same scan the by-kind
         // breakdown and budgets reuse — so a summary is 2 scans in total.
-        let (totals, grouped) = if matches!(scope, UsageScope::All) {
-            let (totals, grouped) = tokio::join!(
-                self.session_totals_shared_on(&ch, days, otto_only),
-                ch.query_rows(&q_daily_models)
-            );
-            totals.and_then(|t| Ok((t, grouped?)))
-        } else {
-            ch.query_batch(&[q_sessions, q_daily_models])
-                .await
-                .map(|mut b| {
-                    let grouped = b.pop().unwrap_or_default();
-                    (Arc::new(decode(b.pop().unwrap_or_default())), grouped)
+        // Each branch holds its own shared rollup read guard (no re-entrant
+        // RwLock read across `session_totals_shared_on`).
+        let (totals, grouped): (Arc<Vec<SessionTotals>>, Vec<DayModelRow>) =
+            if matches!(scope, UsageScope::All) {
+                tokio::try_join!(self.session_totals_shared_on(&ch, days, otto_only), async {
+                    let _g = self.ensure_rollup_fresh(&ch).await?;
+                    ch.query_typed::<DayModelRow>(&q_daily_models).await
                 })
-        }
-        .map_err(|e| {
-            tracing::warn!("usage: summary batch failed: {e}");
-            e
-        })?;
+            } else {
+                let _g = self.ensure_rollup_fresh(&ch).await?;
+                tokio::try_join!(
+                    ch.query_typed::<SessionTotals>(&q_sessions),
+                    ch.query_typed::<DayModelRow>(&q_daily_models)
+                )
+                .map(|(sessions, grouped)| (Arc::new(sessions), grouped))
+            }
+            .map_err(|e| {
+                tracing::warn!("usage: summary batch failed: {e}");
+                e
+            })?;
 
-        let grouped: Vec<DayModelRow> = decode(grouped);
         let sessions = top_sessions(&totals, SESSION_LIMIT as usize);
         let session_count = totals
             .iter()
@@ -2385,6 +2494,7 @@ impl UsageEngine {
         let Some(ch) = self.ch_read().await else {
             return Ok(report);
         };
+        let _rollup_guard = self.ensure_rollup_fresh(&ch).await?;
         let since = since(days);
         let cond = format!(
             "event_date >= today() - {since} {} {}",
@@ -2396,18 +2506,18 @@ impl UsageEngine {
             "SELECT session_id,
                     any(workspace_id) AS workspace_id,
                     any(provider) AS provider,
-                    topK(1)(model)[1] AS model,
-                    count() AS events,
+                    argMax(model, events) AS model,
+                    sum(events) AS events,
                     sum(input_tokens) AS input_tokens,
                     sum(output_tokens) AS output_tokens,
                     sum(cache_read_tokens) AS cache_read_tokens,
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                     round(sum(cost_usd), 6) AS cost_usd,
-                    toString(max(ts)) AS last_active
-             FROM usage_accounted WHERE {cond}
+                    toString(max(last_ts)) AS last_active
+             FROM usage_rollup_daily WHERE {cond}
              GROUP BY session_id
-             ORDER BY total_tokens DESC, events DESC
+             ORDER BY total_tokens DESC, sum(events) DESC
              LIMIT {limit}"
         );
         let q_grouped = grouped_sql(&cond);
@@ -2494,6 +2604,7 @@ impl UsageEngine {
         let Some(ch) = self.ch_read().await else {
             return Err(otto_core::Error::Upstream("usage engine offline".into()));
         };
+        let _rollup_guard = self.ensure_rollup_fresh(&ch).await?;
         let cond = format!(
             "event_date BETWEEN toDate('{}') AND toDate('{}')",
             ch_string(since),
@@ -2805,6 +2916,7 @@ fn spawn_writer(
     usage_gen: Arc<AtomicU64>,
     sync: Arc<FlushSync>,
     pending: Arc<AtomicU64>,
+    dirty_rollup_dates: Arc<std::sync::Mutex<RollupDirtyState>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut w = WriterBuf::default();
@@ -2833,12 +2945,12 @@ fn spawn_writer(
                             });
                             continue;
                         }
-                        flush_tracked(&ch, &mut w, &heal, &usage_gen, false, &pending).await
+                        flush_tracked(&ch, &mut w, &heal, &usage_gen, false, &pending, &dirty_rollup_dates).await
                     }
                     None => {
                         // Final flush (reinit / shutdown): may wake a parked
                         // server so nothing buffered is lost.
-                        flush_tracked(&ch, &mut w, &heal, &usage_gen, true, &pending).await;
+                        flush_tracked(&ch, &mut w, &heal, &usage_gen, true, &pending, &dirty_rollup_dates).await;
                         break;
                     }
                 },
@@ -2850,11 +2962,11 @@ fn spawn_writer(
                     while let Ok(ev) = rx.try_recv() {
                         w.push(ev);
                     }
-                    let outcome = flush_tracked(&ch, &mut w, &heal, &usage_gen, wake, &pending).await;
+                    let outcome = flush_tracked(&ch, &mut w, &heal, &usage_gen, wake, &pending, &dirty_rollup_dates).await;
                     sync.ack(target);
                     outcome
                 }
-                _ = tick => flush_tracked(&ch, &mut w, &heal, &usage_gen, false, &pending).await,
+                _ = tick => flush_tracked(&ch, &mut w, &heal, &usage_gen, false, &pending, &dirty_rollup_dates).await,
             };
             size_trigger = match outcome {
                 FlushOutcome::Written => FLUSH_BATCH,
@@ -2878,9 +2990,10 @@ async fn flush_tracked(
     generation: &AtomicU64,
     wake: bool,
     pending: &AtomicU64,
+    dirty_rollup_dates: &std::sync::Mutex<RollupDirtyState>,
 ) -> FlushOutcome {
     let before = w.buf.len();
-    let outcome = flush(ch, w, heal, generation, wake).await;
+    let outcome = flush(ch, w, heal, generation, wake, dirty_rollup_dates).await;
     let removed = before.saturating_sub(w.buf.len()) as u64;
     let _ = pending.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
         Some(n.saturating_sub(removed))
@@ -2971,6 +3084,7 @@ async fn flush(
     heal: &HealSignal,
     usage_gen: &AtomicU64,
     wake: bool,
+    dirty_rollup_dates: &std::sync::Mutex<RollupDirtyState>,
 ) -> FlushOutcome {
     if w.buf.is_empty() {
         return FlushOutcome::Written;
@@ -3018,6 +3132,7 @@ async fn flush(
         }
         return FlushOutcome::Held;
     }
+    mark_events_dirty(dirty_rollup_dates, &w.buf);
     w.buf.clear();
     w.since = None;
     usage_gen.fetch_add(1, Ordering::SeqCst);
@@ -3075,14 +3190,14 @@ fn decode_rows<T: serde::de::DeserializeOwned>(raw: Vec<serde_json::Value>) -> R
 fn grouped_sql(cond: &str) -> String {
     format!(
         "SELECT toString(event_date) AS day, provider, model,
-                count() AS events,
+                sum(events) AS events,
                 sum(input_tokens) AS input_tokens,
                 sum(output_tokens) AS output_tokens,
                 sum(cache_read_tokens) AS cache_read_tokens,
                 sum(cache_write_tokens) AS cache_write_tokens,
                 sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                 sum(cost_usd) AS cost_usd
-         FROM usage_accounted
+         FROM usage_rollup_daily
          WHERE {cond}
          GROUP BY event_date, provider, model
          ORDER BY event_date, total_tokens DESC"
@@ -3297,23 +3412,32 @@ fn daily_models_sql(cond: &str) -> String {
                 sum(cache_write_tokens) AS cache_write_tokens,
                 sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                 round(sum(cost_usd), 6) AS cost_usd
-         FROM usage_accounted
+         FROM usage_rollup_daily
          WHERE {cond}
          GROUP BY event_date, provider, model
          ORDER BY event_date, total_tokens DESC"
     )
 }
 
-/// Apply the retention window to both tables, but only where it differs from
-/// the TTL the table already has (P5): an unchanged window issues no ALTER.
+/// Apply the retention window to all usage, metrics, and rollup tables, only
+/// where it differs from the TTL each table already has (P5): an unchanged
+/// window issues no ALTER. `usage_rollup_daily` retains at least 6 months
+/// (`MIN_ROLLUP_RETENTION_DAYS`) even when raw retention is shorter.
 async fn ensure_ttl(ch: &ClickHouse, retention_days: u32) -> Result<()> {
-    let want = retention_days.max(1);
+    let want_raw = retention_days.max(1);
+    let want_rollup = schema::rollup_retention_days(retention_days);
     let current = ch
         .query_rows(schema::TABLE_TTLS_SQL)
         .await
         .unwrap_or_default();
-    let all_match = current.len() == 3
+    let all_match = current.len() == 4
         && current.iter().all(|row| {
+            let name = row.get("name").and_then(serde_json::Value::as_str);
+            let want = if name == Some("usage_rollup_daily") {
+                want_rollup
+            } else {
+                want_raw
+            };
             row.get("engine_full")
                 .and_then(serde_json::Value::as_str)
                 .and_then(schema::parse_ttl_days)
@@ -3322,7 +3446,7 @@ async fn ensure_ttl(ch: &ClickHouse, retention_days: u32) -> Result<()> {
     if all_match {
         return Ok(());
     }
-    ch.exec(&schema::alter_ttl_sql(want)).await
+    ch.exec(&schema::alter_ttl_sql(retention_days)).await
 }
 
 /// Convert "last N days" into the ClickHouse `today() - X` offset (inclusive of
@@ -3473,10 +3597,52 @@ mod scope_tests {
     #[test]
     fn model_rollups_group_by_model() {
         let sql = grouped_sql("event_date >= today() - 6");
+        assert!(sql.contains("FROM usage_rollup_daily"));
+        assert!(!sql.contains("FINAL"));
         assert!(sql.contains("GROUP BY event_date, provider, model"));
-        assert!(sql.contains("count() AS events"));
+        assert!(sql.contains("sum(events) AS events"));
         let sql = daily_models_sql("1");
+        assert!(sql.contains("FROM usage_rollup_daily"));
+        assert!(!sql.contains("FINAL"));
         assert!(sql.contains("GROUP BY event_date, provider, model"));
+        let totals_sql = session_totals_sql(30, false);
+        assert!(totals_sql.contains("FROM usage_rollup_daily"));
+        assert!(totals_sql.contains("sum(events) AS events"));
+        assert!(totals_sql.contains("toString(max(last_ts)) AS last_active"));
+        assert!(!totals_sql.contains("FINAL"));
+    }
+
+    #[test]
+    fn rollup_dirty_date_extractors_validate_and_scan_ndjson() {
+        assert!(is_valid_ymd("2026-12-03"));
+        assert!(!is_valid_ymd("2026-13-01"));
+        assert!(!is_valid_ymd("2026-12-03'; DROP TABLE x;--"));
+        assert_eq!(
+            event_date_from_ts(Some("2026-11-15T10:20:30.000Z")),
+            "2026-11-15"
+        );
+        assert_eq!(
+            event_date_from_ts(Some("2026-11-16 09:00:00.000")),
+            "2026-11-16"
+        );
+        assert!(is_valid_ymd(&event_date_from_ts(None)));
+
+        let payload = concat!(
+            r#"{"event_id":"e1","ts":"2026-11-10T12:00:00.000Z","session_id":"s1"}"#,
+            "\n",
+            r#"{"event_id":"e2","event_date":"2026-11-11","last_ts":"2025-01-01T00:00:00Z"}"#,
+            "\n",
+            r#"{"event_id":"e3","ts": "2026-11-12T12:00:00.000Z"}"#,
+            "\n"
+        );
+        let dates = extract_dates_from_ndjson(payload);
+        assert!(dates.contains(&"2026-11-10".to_string()), "{dates:?}");
+        assert!(dates.contains(&"2026-11-11".to_string()), "{dates:?}");
+        assert!(dates.contains(&"2026-11-12".to_string()), "{dates:?}");
+        assert!(
+            !dates.contains(&"2025-01-01".to_string()),
+            "last_ts must not match ts key: {dates:?}"
+        );
     }
 
     fn dm(day: &str, model: &str, tokens: u64, cost: f64) -> DayModelRow {
@@ -3720,6 +3886,7 @@ mod scope_tests {
             Arc::clone(&engine.usage_gen),
             Arc::clone(&engine.flush_sync),
             Arc::clone(&engine.pending_legacy),
+            Arc::clone(&engine.dirty_rollup_dates),
         );
         {
             let mut inner = engine.inner.write().unwrap();
@@ -3872,6 +4039,7 @@ mod writer_policy_tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let sync = Arc::new(FlushSync::default());
         let heal = Arc::new(HealSignal::default());
+        let dir = tempfile::tempdir().unwrap();
         let writer = spawn_writer(
             Arc::clone(&ch),
             rx,
@@ -3879,6 +4047,7 @@ mod writer_policy_tests {
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&sync),
             Arc::new(AtomicU64::new(0)),
+            Arc::new(std::sync::Mutex::new(RollupDirtyState::load(dir.path()))),
         );
         for _ in 0..n {
             tx.send(UsageEvent::default()).unwrap();
@@ -3918,6 +4087,7 @@ mod writer_policy_tests {
         let before = ndjson_calls();
         let (tx, rx) = mpsc::unbounded_channel();
         let sync = Arc::new(FlushSync::default());
+        let dir = tempfile::tempdir().unwrap();
         let writer = spawn_writer(
             Arc::clone(&ch),
             rx,
@@ -3925,6 +4095,7 @@ mod writer_policy_tests {
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&sync),
             Arc::new(AtomicU64::new(0)),
+            Arc::new(std::sync::Mutex::new(RollupDirtyState::load(dir.path()))),
         );
         for _ in 0..(FLUSH_BATCH + FLUSH_BATCH / 2) {
             tx.send(UsageEvent::default()).unwrap();
@@ -3983,6 +4154,7 @@ mod writer_policy_tests {
             enabled: true,
             ..UsageConfig::default()
         };
+        let dirty_rollup_dates = Arc::new(std::sync::Mutex::new(RollupDirtyState::load(&data_dir)));
         UsageEngine {
             inner: RwLock::new(Inner {
                 ch: Some(ch),
@@ -4016,6 +4188,10 @@ mod writer_policy_tests {
             sidebar_totals_cache: std::sync::Mutex::new(HashMap::new()),
             sidebar_totals_refreshing: std::sync::Mutex::new(std::collections::HashSet::new()),
             session_usage_cache: std::sync::Mutex::new(HashMap::new()),
+            dirty_rollup_dates,
+            rollup_backfilled: Arc::new(AtomicBool::new(false)),
+            rollup_refresh_lock: tokio::sync::RwLock::new(()),
+            bg_http: bg_http_client(),
         }
     }
 

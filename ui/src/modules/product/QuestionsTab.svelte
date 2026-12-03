@@ -15,7 +15,17 @@
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import type { Tone } from '../../lib/status';
+  import {
+    CAT_OPTIONS,
+    STATUS_OPTIONS,
+    buildQuestionRowMenu,
+    filterQuestions,
+    questionCatLabel as catLabel,
+    questionStatusLabel as statusLabel,
+    questionStatusTone as statusTone,
+    type CatFilter,
+    type StatusFilter,
+  } from './questionsHelpers';
   import type { ProductQuestion, NewQuestionReq, UpdateQuestionReq } from './types';
 
   // ── Load questions when tab becomes active ─────────────────────────────────
@@ -38,38 +48,11 @@
   });
 
   // ── Filter state ───────────────────────────────────────────────────────────
-  type StatusFilter = 'all' | 'open' | 'posted' | 'answered' | 'discarded';
-  type CatFilter = 'all' | 'scope' | 'data' | 'ux' | 'edge-case' | 'dependency' | 'other';
-
   let filterStatus = $state<StatusFilter>('all');
   let filterCat = $state<CatFilter>('all');
 
-  const STATUS_OPTIONS: { value: StatusFilter; label: string }[] = [
-    { value: 'all', label: 'All statuses' },
-    { value: 'open', label: 'Open' },
-    { value: 'posted', label: 'Posted' },
-    { value: 'answered', label: 'Answered' },
-    { value: 'discarded', label: 'Discarded' },
-  ];
-
-  const CAT_OPTIONS: { value: CatFilter; label: string }[] = [
-    { value: 'all', label: 'All categories' },
-    { value: 'scope', label: 'Scope' },
-    { value: 'data', label: 'Data' },
-    { value: 'ux', label: 'UX' },
-    { value: 'edge-case', label: 'Edge case' },
-    { value: 'dependency', label: 'Dependency' },
-    { value: 'other', label: 'Other' },
-  ];
-
   // ── Derived filtered list ──────────────────────────────────────────────────
-  const filtered = $derived(
-    product.questions.filter((q) => {
-      if (filterStatus !== 'all' && q.status !== filterStatus) return false;
-      if (filterCat !== 'all' && q.category !== filterCat) return false;
-      return true;
-    }),
-  );
+  const filtered = $derived(filterQuestions(product.questions, filterStatus, filterCat));
 
   // ── Multi-select ───────────────────────────────────────────────────────────
   let selectedIds = $state<Set<string>>(new Set());
@@ -89,11 +72,23 @@
     }
   }
 
-  // Clear selection when story changes.
+  // Clear selection and in-progress edit/answer/add state when story changes.
   $effect(() => {
     product.selectedId;
     selectedIds = new Set();
     postingIds = false;
+    editingId = null;
+    editText = '';
+    editRationale = '';
+    editCategory = '';
+    answeringId = null;
+    answerText = '';
+    addOpen = false;
+    newText = '';
+    newRationale = '';
+    newCategory = 'scope';
+    savingId = null;
+    deletingId = null;
   });
 
   // ── Inline edit state ──────────────────────────────────────────────────────
@@ -212,14 +207,15 @@
   /** The row's ⋯ menu: everything past the one inline verb (Answer) —
    *  guidelines: more than two row actions go into a menu. */
   function rowMenu(e: MouseEvent, q: ProductQuestion): void {
-    ctxMenu.showAt(e.currentTarget as HTMLElement, [
-      { label: 'Edit', icon: 'edit', action: () => startEdit(q) },
-      q.status === 'discarded'
-        ? { label: 'Reopen', icon: 'refresh', action: () => void reopen(q) }
-        : { label: 'Discard', icon: 'x', action: () => void discard(q) },
-      { separator: true },
-      { label: 'Delete…', icon: 'trash', danger: true, action: () => void deleteQ(q) },
-    ]);
+    ctxMenu.showAt(
+      e.currentTarget as HTMLElement,
+      buildQuestionRowMenu(q, {
+        onEdit: () => startEdit(q),
+        onReopen: () => void reopen(q),
+        onDiscard: () => void discard(q),
+        onDelete: () => void deleteQ(q),
+      }),
+    );
   }
 
   async function deleteQ(q: ProductQuestion): Promise<void> {
@@ -287,24 +283,6 @@
     } finally {
       if (current()) postingIds = false;
     }
-  }
-
-  // ── Helpers ────────────────────────────────────────────────────────────────
-
-  /** Question status → one tone + a sentence-case word (StatusBadge). */
-  function statusTone(status: string): Tone {
-    switch (status) {
-      case 'posted': return 'info';
-      case 'answered': return 'success';
-      default: return 'neutral';
-    }
-  }
-  function statusLabel(status: string): string {
-    return STATUS_OPTIONS.find((o) => o.value === status)?.label ?? status;
-  }
-  /** Category enum → its word ("edge-case" → "Edge case"); a neutral chip, no hues. */
-  function catLabel(cat: string): string {
-    return CAT_OPTIONS.find((o) => o.value === cat)?.label ?? cat;
   }
 
   function fmtDate(s: string): string {

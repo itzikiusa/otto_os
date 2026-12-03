@@ -89,25 +89,27 @@
     lsSet(RECENT_KEY, '[]');
   }
 
-  function runSearchNow(): void {
+  function runSearchNow(record = false): void {
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     searchCtl?.abort();
     searchCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    if (vault.searchQuery.trim()) recordRecentSearch(vault.searchQuery);
+    if (record && vault.searchQuery.trim()) recordRecentSearch(vault.searchQuery);
     void vault.runSearch(searchCtl?.signal);
   }
 
   function scheduleSearch(delayMs = 200): void {
     if (debounceTimer) clearTimeout(debounceTimer);
     if (!vault.searchQuery.trim()) {
-      runSearchNow();
+      runSearchNow(false);
       return;
     }
-    debounceTimer = setTimeout(runSearchNow, delayMs);
+    debounceTimer = setTimeout(() => runSearchNow(false), delayMs);
   }
 
   function openHit(h: VaultSearchHit, newTab = false): void {
-    const matchText = extractSearchMatchText(h.snippet, vault.searchedQuery || vault.searchQuery);
+    const q = vault.searchedQuery || vault.searchQuery;
+    if (q.trim()) recordRecentSearch(q);
+    const matchText = extractSearchMatchText(h.snippet, q);
     onpick();
     void vault.open(h.path, { newTab, matchText: matchText || undefined });
   }
@@ -125,14 +127,14 @@
     } else if (e.key === 'Escape' && vault.searchQuery) {
       e.preventDefault();
       vault.searchQuery = '';
-      runSearchNow();
+      runSearchNow(false);
     } else if (e.key === 'Enter') {
       e.preventDefault();
       const trimmed = vault.searchQuery.trim();
       if (trimmed && trimmed === vault.searchedQuery && selIdx >= 0 && selIdx < count) {
         openHit(vault.searchHits[selIdx], Boolean(e.metaKey || e.ctrlKey));
       } else {
-        runSearchNow();
+        runSearchNow(true);
       }
     }
   }
@@ -170,9 +172,9 @@
   }
 
   function snippetMatchCount(snippet: string | null | undefined): number {
-    if (!snippet) return 1;
+    if (!snippet) return 0;
     const m = snippet.match(/‹[^‹›]*›/g);
-    return m ? m.length : 1;
+    return m ? m.length : 0;
   }
 
   function renderSnippet(s: string): string {
@@ -181,6 +183,8 @@
     // › in the note stays text instead of opening/closing tags (S18-26).
     return escapeHtml(s).replace(/‹([^‹›]*)›/g, '<mark>$1</mark>');
   }
+
+  const hitsVisible = $derived(!vault.searchError && vault.searchHits.length > 0 && Boolean(vault.searchQuery.trim()));
 </script>
 
 <ListPane {views} {primary} testid="vault-search">
@@ -190,10 +194,14 @@
       bind:this={input}
       bind:value={vault.searchQuery}
       type="search"
+      role="combobox"
+      aria-autocomplete="list"
+      aria-controls="vsearch-list"
+      aria-expanded={hitsVisible}
       placeholder="Search… (status: stale:true orphan:true tag:)"
       aria-label="Search this vault"
       title="Full-text search. Operators: status:, type:, tag:, path:, stale:true, orphan:true, links-to:."
-      aria-activedescendant={selIdx >= 0 && selIdx < vault.searchHits.length ? `vsearch-hit-${selIdx}` : undefined}
+      aria-activedescendant={hitsVisible && selIdx >= 0 && selIdx < vault.searchHits.length ? `vsearch-hit-${selIdx}` : undefined}
       oninput={() => scheduleSearch(200)}
       onkeydown={onInputKeydown}
     />
@@ -259,18 +267,20 @@
       </div>
     </div>
   {/if}
-  {#if !vault.searchError && vault.searchHits.length > 0 && vault.searchQuery.trim()}
+  {#if hitsVisible}
     <div class="match-summary">
       {vault.searchHits.length >= 50 ? '50+ matching notes' : plural(vault.searchHits.length, 'matching note')}
     </div>
-    <div class="hits-wrap" class:refreshing={vault.searching}>
+    <div id="vsearch-list" role="listbox" aria-label="Matching notes" class="hits-wrap" class:refreshing={vault.searching}>
     {#each vault.searchHits as h, idx (h.path)}
       {@const open = vault.centerMode === 'note' && vault.notePath === h.path}
       {@const hitsInFile = snippetMatchCount(h.snippet)}
-      <div class="side-row two-line" class:selected={open} class:kbd-sel={idx === selIdx}>
+      <div class="side-row two-line" role="presentation" class:selected={open} class:kbd-sel={idx === selIdx}>
         <button
           id="vsearch-hit-{idx}"
           type="button"
+          role="option"
+          aria-selected={idx === selIdx}
           class="side-row-main hit"
           class:reserved={h.reserved}
           data-side-row
@@ -284,7 +294,9 @@
           <span class="side-row-text">
             <span class="hit-head">
               <span class="side-row-title t" dir="auto">{h.title}</span>
-              <Badge tone="neutral" label={String(hitsInFile)} title={plural(hitsInFile, 'match')} />
+              {#if hitsInFile > 0}
+                <Badge tone="neutral" label={String(hitsInFile)} title={plural(hitsInFile, 'match')} />
+              {/if}
             </span>
             <span class="side-row-meta" title={h.path}>{h.path}</span>
             {#if h.snippet}

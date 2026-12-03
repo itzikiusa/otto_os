@@ -42,7 +42,8 @@ pub(crate) struct VaultWatch {
 
 #[derive(Debug)]
 enum Touch {
-    Paths(Vec<PathBuf>),
+    /// Vault-relative indexable paths already filtered by `indexable_rel`.
+    Paths(Vec<String>),
     /// Rescan needed regardless of paths (overflow / rescan flag / error).
     Rescan,
 }
@@ -145,14 +146,13 @@ impl VaultEngine {
                 Ok(ev) if ev.need_rescan() || ev.paths.len() > MAX_CHECKED_PATHS => Touch::Rescan,
                 Ok(ev) => {
                     // Drop what the index never holds (`.git`, hidden dirs,
-                    // `node_modules`) BEFORE queueing: one guarded write's
-                    // git commit fires dozens of `.git/objects` events, which
-                    // filled the 16-slot queue → overflow → a full rescan on
-                    // every self-write (seen on macOS FSEvents).
-                    let ps: Vec<PathBuf> = ev
+                    // `node_modules`) BEFORE queueing, keeping the normalized
+                    // relative path so `watch_loop` never calls `indexable_rel`
+                    // a second time.
+                    let ps: Vec<String> = ev
                         .paths
                         .into_iter()
-                        .filter(|p| indexable_rel(&cb_root, p).is_some())
+                        .filter_map(|p| indexable_rel(&cb_root, &p))
                         .collect();
                     if ps.is_empty() {
                         return;
@@ -216,14 +216,12 @@ impl VaultEngine {
                         paths.clear();
                     }
                     Touch::Paths(ps) => {
-                        for p in ps {
-                            if let Some(rel) = indexable_rel(&root, &p) {
-                                paths.insert(rel);
-                                if paths.len() > MAX_CHECKED_PATHS {
-                                    *rescan = true;
-                                    paths.clear();
-                                    break;
-                                }
+                        for rel in ps {
+                            paths.insert(rel);
+                            if paths.len() > MAX_CHECKED_PATHS {
+                                *rescan = true;
+                                paths.clear();
+                                break;
                             }
                         }
                     }
@@ -336,7 +334,7 @@ impl VaultEngine {
                                     new_parents.push(parent.to_string());
                                 }
                             }
-                            if rel.to_lowercase().ends_with(".md") {
+                            if crate::scan::is_markdown_path(rel) {
                                 changed_notes.push(rel.clone());
                             } else {
                                 changed_files.push((rel.clone(), size, mtime));
@@ -350,7 +348,7 @@ impl VaultEngine {
                         }
                     }
                     Err(_) if indexed.is_some() => {
-                        if rel.to_lowercase().ends_with(".md") {
+                        if crate::scan::is_markdown_path(rel) {
                             removed_notes.push(rel.clone());
                         } else {
                             removed_files.push(rel.clone());
@@ -548,10 +546,9 @@ mod tests {
             rx,
             Arc::new(AtomicBool::new(false)),
         ));
-        let path = dir.path().join("a.md");
         let producer = tokio::spawn(async move {
             for _ in 0..100 {
-                if tx.send(Touch::Paths(vec![path.clone()])).await.is_err() {
+                if tx.send(Touch::Paths(vec!["a.md".into()])).await.is_err() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;

@@ -280,11 +280,7 @@ pub fn run_post(run: &PersonalAgentRun, label: &str, report: Option<&str>) -> Po
             _ => detail.clone(),
         };
         let now = Utc::now()
-            .with_timezone(
-                &crate::personal_agent_routines::local_timezone()
-                    .parse::<chrono_tz::Tz>()
-                    .unwrap_or(chrono_tz::UTC),
-            )
+            .with_timezone(&crate::personal_agent_routines::local_tz())
             .format("%a %-d %b %H:%M");
         let body = format!(
             "Otto: \"{subject}\" {verb} (it is now {now}). It is your own routine — you ran it, \
@@ -319,6 +315,27 @@ pub async fn owner_chat(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result
     )
 }
 
+/// Read at most `max_bytes` of a UTF-8 report file (run_post keeps ≤ 6000 chars,
+/// so 24 KiB is an upper bound even for 4-byte UTF-8 characters).
+async fn read_report_prefix(path: &str, max_bytes: usize) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    file.take(max_bytes as u64)
+        .read_to_end(&mut buf)
+        .await
+        .ok()?;
+    match String::from_utf8(buf) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            let valid_up_to = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(valid_up_to);
+            String::from_utf8(bytes).ok()
+        }
+    }
+}
+
 /// Post a finished run's result into its agent's chat — in the background,
 /// best-effort (a run never fails over its chat post).
 pub fn post_run_result(ctx: &dyn AssistantCtx, agent: &PersonalAgent, run_id: &str) {
@@ -328,35 +345,51 @@ pub fn post_run_result(ctx: &dyn AssistantCtx, agent: &PersonalAgent, run_id: &s
     }
     let (ctx, agent, run_id) = (ctx.clone_arc(), agent.clone(), run_id.to_string());
     tokio::spawn(async move {
+        const MAX_REPORT_READ_BYTES: usize = 24 * 1024;
         let repo = crate::personal_agents_engine::repo(ctx.as_ref());
         let Ok(run) = repo.get_run(&run_id).await else {
             return;
         };
-        let routine = match run.schedule_id.as_deref() {
-            Some(s) => repo.get_schedule(s).await.ok().map(|s| s.directive),
-            None => None,
+        let routine_fut = async {
+            match run.schedule_id.as_deref() {
+                Some(s) => Ok(repo.get_schedule(s).await.ok().map(|s| s.directive)),
+                None => Ok(None),
+            }
         };
-        let goal = match run.goal_id.as_deref() {
-            Some(g) => repo
-                .autonomy(&agent.id)
-                .await
-                .ok()
-                .and_then(|a| a.goals.into_iter().find(|x| x.id == g).map(|x| x.text)),
-            None => None,
+        let goal_fut = async {
+            match run.goal_id.as_deref() {
+                Some(g) => Ok(repo
+                    .autonomy(&agent.id)
+                    .await
+                    .ok()
+                    .and_then(|a| a.goals.into_iter().find(|x| x.id == g).map(|x| x.text))),
+                None => Ok(None),
+            }
         };
-        let label = run_label(&run, routine.as_deref(), goal.as_deref());
-        let report = match run.report_path.as_deref() {
-            Some(p) => tokio::fs::read_to_string(p).await.ok(),
-            None => None,
+        let report_fut = async {
+            if run.status == "ok" && run.mode != "proactive" {
+                match run.report_path.as_deref() {
+                    Some(p) => Ok(read_report_prefix(p, MAX_REPORT_READ_BYTES).await),
+                    None => Ok(None),
+                }
+            } else {
+                Ok(None)
+            }
         };
-        let chat = match owner_chat(ctx.as_ref(), &agent).await {
-            Ok(Some(c)) => c,
-            Ok(None) => return,
+        let (routine, goal, report, chat) = match tokio::try_join!(
+            routine_fut,
+            goal_fut,
+            report_fut,
+            owner_chat(ctx.as_ref(), &agent),
+        ) {
+            Ok((routine, goal, report, Some(chat))) => (routine, goal, report, chat),
+            Ok((_, _, _, None)) => return,
             Err(e) => {
                 warn!(agent = %agent.id, "posting a run result: no chat: {e}");
                 return;
             }
         };
+        let label = run_label(&run, routine.as_deref(), goal.as_deref());
         if let Err(e) = deliver(
             &RuntimeSink(ctx.as_ref()),
             &chat,

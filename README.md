@@ -7,7 +7,7 @@ multi-agent code review, Jira/Confluence product workflows, SSH/database
 connections, an HTTP API client, real token-usage tracking, and Slack/Telegram
 bridges so an agent can work a ticket from a chat thread.
 
-**Version 0.7.4** · macOS (Apple Silicon; Intel from source) · actively developed, so
+**Version 0.7.5** · macOS (Apple Silicon; Intel from source) · actively developed, so
 expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 🎬 **[Watch the product tour](https://github.com/itzikiusa/otto_os/releases/download/walkthroughs/otto-tour-20261128.mp4)**
@@ -15,16 +15,21 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 ## Latest release
 
-**0.7.4** — download it from
-[Releases](https://github.com/itzikiusa/otto_os/releases). Delivers a deep
-performance, memory, and redraw overhaul across IDE/LSP (`gopls` cold inlays
-2.1× faster, cold tree up to 6.3× faster, cold git-base 5.6× faster, 16-way
-burst 3.5× faster, 38% fewer daemon threads), long-session terminal & chat
-redraws, core SQLite/ClickHouse/WebView infrastructure, verified file-path
-linkification (`POST /api/v1/fs/resolve`), superseded-version auto-updater UX,
-overhauled Left & Right Sidebars, `otto_update_pr` MCP support, and hundreds of
-UI/UX upgrades across all 7 favorites. What changed in this and every earlier
-version: **[CHANGELOG.md](./CHANGELOG.md)**.
+**0.7.5** — download it from
+[Releases](https://github.com/itzikiusa/otto_os/releases). Delivers instant
+startup and post-restart operational readiness (5.6× faster cold daemon boot at
+83 ms, ~118 ms warm restart to full `/health` + `/meta` readiness, immediate
+WebSocket & terminal reconnect), pre-aggregated ClickHouse `usage_rollup_daily`
+eliminating Usage 500 OOMs (6-month minimum retention, zero `FINAL` on
+dashboards), live Codex remaining-limit refreshes, 3 full performance & UX
+hardening passes across every module (`git_history` 44.7× faster,
+`git_overview_warm` 12.2×, `lsp.initialize` 6.1×, `vault_search` 4.7×,
+`ide_tree_warm` 4.2×, eliminated 32M-char Threads streaming memory leak),
+restored right-click menus everywhere with strict per-page selection/find
+isolation, and **Forma** (`wrong-nebula/forma`) as an always-up-to-date, fast,
+low-token 3D modeling engine alongside Blender with dynamic 3D skill routing.
+What changed in this and every earlier version:
+**[CHANGELOG.md](./CHANGELOG.md)**.
 
 ## Walkthroughs
 

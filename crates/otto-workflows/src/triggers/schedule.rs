@@ -15,6 +15,8 @@
 //!   `last_run`   — RFC-3339 timestamp of last fire (cursor; set by scheduler)
 //!   `enabled`    — bool; missing/false → skip
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use otto_state::{TriggersRepo, WorkflowsRepo};
 use serde_json::{json, Value};
@@ -42,6 +44,12 @@ pub async fn tick(
     let triggers_repo = TriggersRepo::new(ctx.pool().clone());
     let workflows_repo = WorkflowsRepo::new(ctx.pool().clone());
     let now = Utc::now();
+    // Tick-local caches avoid redundant DB lookups when several schedule
+    // triggers belong to the same workflow or workspace.
+    let mut wf_cache: HashMap<String, Option<otto_core::workflows::Workflow>> = HashMap::new();
+    let mut ws_cache: HashMap<String, Result<otto_core::domain::Workspace, String>> =
+        HashMap::new();
+    let mut active_cache: HashMap<String, bool> = HashMap::new();
 
     for trigger in triggers_repo.list_enabled_by_kind("schedule").await? {
         if cancelled() {
@@ -60,16 +68,43 @@ pub async fn tick(
         }
 
         // Resolve the workflow; skip silently if it was deleted.
-        let wf = match workflows_repo.get(&trigger.workflow_id).await {
-            Ok(w) => w,
-            Err(_) => continue,
+        let wf = if let Some(cached) = wf_cache.get(&trigger.workflow_id) {
+            match cached {
+                Some(w) => w.clone(),
+                None => continue,
+            }
+        } else {
+            match workflows_repo.get(&trigger.workflow_id).await {
+                Ok(w) => {
+                    wf_cache.insert(trigger.workflow_id.clone(), Some(w.clone()));
+                    w
+                }
+                Err(_) => {
+                    wf_cache.insert(trigger.workflow_id.clone(), None);
+                    continue;
+                }
+            }
         };
-        let ws = match ctx.workspaces().get(&wf.workspace_id).await {
-            Ok(w) => w,
-            Err(e) => {
-                let why = format!("workspace could not be loaded: {e}");
-                stamp_rejected(ctx.pool(), &trigger.id, &why).await;
-                continue;
+        let ws = if let Some(cached) = ws_cache.get(&wf.workspace_id) {
+            match cached {
+                Ok(w) => w.clone(),
+                Err(why) => {
+                    stamp_rejected(ctx.pool(), &trigger.id, why).await;
+                    continue;
+                }
+            }
+        } else {
+            match ctx.workspaces().get(&wf.workspace_id).await {
+                Ok(w) => {
+                    ws_cache.insert(wf.workspace_id.clone(), Ok(w.clone()));
+                    w
+                }
+                Err(e) => {
+                    let why = format!("workspace could not be loaded: {e}");
+                    ws_cache.insert(wf.workspace_id.clone(), Err(why.clone()));
+                    stamp_rejected(ctx.pool(), &trigger.id, &why).await;
+                    continue;
+                }
             }
         };
 
@@ -77,17 +112,24 @@ pub async fn tick(
         // concurrent copy (each provisions its own worktrees). The cursor is
         // NOT advanced, so the missed tick fires once the run finishes — and
         // the trigger reads "rejected: previous run still active" meanwhile.
-        match workflows_repo.has_active_run(&wf.id).await {
-            Ok(true) => {
-                info!(workflow_id = %wf.id, "workflow scheduler: previous run still active — skipping tick");
-                stamp_rejected(ctx.pool(), &trigger.id, ACTIVE_RUN).await;
-                continue;
+        let has_active = if let Some(&cached) = active_cache.get(&wf.id) {
+            cached
+        } else {
+            match workflows_repo.has_active_run(&wf.id).await {
+                Ok(active) => {
+                    active_cache.insert(wf.id.clone(), active);
+                    active
+                }
+                Err(e) => {
+                    warn!(workflow_id = %wf.id, "workflow scheduler: active-run check: {e}");
+                    continue;
+                }
             }
-            Ok(false) => {}
-            Err(e) => {
-                warn!(workflow_id = %wf.id, "workflow scheduler: active-run check: {e}");
-                continue;
-            }
+        };
+        if has_active {
+            info!(workflow_id = %wf.id, "workflow scheduler: previous run still active — skipping tick");
+            stamp_rejected(ctx.pool(), &trigger.id, ACTIVE_RUN).await;
+            continue;
         }
 
         let input = schedule_run_input(&trigger.spec);
@@ -98,7 +140,10 @@ pub async fn tick(
             return Ok(());
         }
         let run = match admit_schedule_run(ctx, &trigger, &wf.workspace_id, &input, now).await {
-            Ok(Some(run)) => run,
+            Ok(Some(run)) => {
+                active_cache.insert(wf.id.clone(), true);
+                run
+            }
             Ok(None) => continue,
             Err(e) => {
                 warn!(workflow_id = %wf.id, "workflow scheduler: admit run: {e}");

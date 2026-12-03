@@ -35,13 +35,18 @@
     const seq = ++historySeq;
     historyLoading = true;
     try {
-      const [ws, sys, rps] = await Promise.all([
+      const [ws, rps] = await Promise.all([
         k8sApi.monitorSeries(clusterId, { metric: 'mem_working_set_bytes', pod, ns: ns || undefined, window: '1h' }),
-        k8sApi.monitorSeries(clusterId, { metric: 'mem_sys_bytes', pod, ns: ns || undefined, window: '1h' }),
         k8sApi.monitorSeries(clusterId, { metric: 'http_requests_total', pod, ns: ns || undefined, window: '1h' }),
       ]);
       if (seq !== historySeq) return;
-      history = { mem: ws.points.length ? ws : sys.points.length ? sys : null, rps: rps.points.length ? rps : null };
+      let mem: K8sMonitorSeries | null = ws.points.length ? ws : null;
+      if (!mem) {
+        const sys = await k8sApi.monitorSeries(clusterId, { metric: 'mem_sys_bytes', pod, ns: ns || undefined, window: '1h' });
+        if (seq !== historySeq) return;
+        if (sys.points.length) mem = sys;
+      }
+      history = { mem, rps: rps.points.length ? rps : null };
       historyError = '';
     } catch (e) {
       if (seq !== historySeq) return;

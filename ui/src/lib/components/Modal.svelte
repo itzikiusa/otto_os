@@ -43,8 +43,10 @@
   const titleId = $props.id();
 
   let closingGuard = false;
+  let closeAccepted = false;
   async function requestClose(): Promise<void> {
     if (!dismissable || closingGuard) return;
+    closeAccepted = false;
     if (onbeforeclose) {
       closingGuard = true;
       try {
@@ -65,6 +67,7 @@
         closingGuard = false;
       }
     }
+    closeAccepted = true;
     onclose();
   }
 
@@ -154,8 +157,16 @@
       });
   }));
 
-  // A phone's Back closes the sheet like Escape (lib/backCloses.ts).
-  $effect(() => untrack(() => backCloses(() => { void requestClose(); })));
+  // A phone's Back closes the sheet like Escape (lib/backCloses.ts). Returning
+  // false when busy or declined re-arms the history entry for the next Back press.
+  $effect(() =>
+    untrack(() =>
+      backCloses(() => {
+        if (!dismissable || closingGuard) return false;
+        return requestClose().then(() => closeAccepted);
+      }),
+    ),
+  );
 
   // Keep focus inside busy sheets when all controls become disabled.
   $effect(() => {

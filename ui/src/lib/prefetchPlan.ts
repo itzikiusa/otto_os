@@ -10,9 +10,9 @@
 
 /** Default cap for `prefetchQueue` when no explicit `cap` is passed. */
 export const PREFETCH_CAP = 6;
-/** Conservative boot-time cap used by the main shell so startup doesn't
- *  eagerly parse/evaluate megabytes of unused module graphs right after paint. */
-export const BOOT_PREFETCH_CAP = 2;
+/** Boot-time idle prefetch cap used by the main shell — warms the user's top
+ *  favorites and visible modules one per idle slot after first paint. */
+export const BOOT_PREFETCH_CAP = 6;
 
 /** Page keys to warm, in order: the user's Favorites, then the rest of the
  *  visible sidebar order, then Settings — each mapped to its page key through

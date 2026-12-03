@@ -287,9 +287,10 @@ async fn discover_profiles(
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<DiscoverResp>> {
     crate::access::require_setup_authority(&user)?;
-    Ok(Json(DiscoverResp {
-        profiles: discover::discover(),
-    }))
+    let profiles = tokio::task::spawn_blocking(discover::discover)
+        .await
+        .map_err(|e| Error::Internal(format!("discover profiles: {e}")))?;
+    Ok(Json(DiscoverResp { profiles }))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -391,7 +392,8 @@ async fn get_account(
 ) -> ApiResult<Json<AwsAccount>> {
     crate::access::check(&ctx.pool(), &user, &id, "discover", None).await?;
     let mut account = AwsService::from_ctx(&ctx).get(&id).await?;
-    attach_session(&crate::creds::SsoIndex::load_async().await, &mut account);
+    let idx = crate::creds::SsoIndex::load_async().await;
+    attach_session(&idx, &mut account);
     if !crate::access::can_configure(&ctx.pool(), &user, &id).await? {
         account.redact_configuration();
     }
@@ -497,9 +499,12 @@ async fn s3_buckets(
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
     let mut response = s3::list_buckets(&svc, &a, q.region.as_deref()).await?;
-    let mut visible = Vec::new();
+    // Load caller grants, groups, and live account policy once before filtering
+    // every bucket scope locally (M05).
+    let authz = crate::access::AccountAuthorizer::load(&ctx.pool(), &user, &id).await?;
+    let mut visible = Vec::with_capacity(response.buckets.len());
     for bucket in response.buckets {
-        if crate::access::allowed(&ctx.pool(), &user, &id, "s3_list", Some(&bucket.name)).await? {
+        if authz.allowed("s3_list", Some(&bucket.name))? {
             visible.push(bucket);
         }
     }
@@ -1023,7 +1028,7 @@ async fn ec2_instances(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<ec2::InstancesQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<Arc<serde_json::Value>>> {
     crate::access::check(&ctx.pool(), &user, &id, "ec2_view", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
@@ -1063,7 +1068,7 @@ async fn ec2_instances(
         v["region_errors"] =
             serde_json::json!([RegionError::truncated(region, ec2::TRUNCATED_WHAT)]);
     }
-    Ok(Json(v))
+    Ok(Json(Arc::new(v)))
 }
 
 /// `?region=all` response for EC2 / RDS (`instances`) — rows carry `region`.
@@ -1317,7 +1322,7 @@ async fn eks_clusters(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<eks::RegionQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<Arc<serde_json::Value>>> {
     crate::access::check(&ctx.pool(), &user, &id, "eks_view", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
@@ -1344,10 +1349,10 @@ async fn eks_clusters(
         .await?;
         return Ok(Json(v));
     }
-    Ok(Json(
+    Ok(Json(Arc::new(
         serde_json::to_value(eks::list_clusters(&svc, &a, q.region.as_deref()).await?)
             .map_err(Error::from)?,
-    ))
+    )))
 }
 
 /// GET /aws/accounts/{id}/eks/clusters/{name}?region= — AwsEks:View
@@ -1416,7 +1421,7 @@ async fn rds_instances(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<rds::InstancesQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<Arc<serde_json::Value>>> {
     crate::access::check(&ctx.pool(), &user, &id, "rds_view", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
@@ -1440,9 +1445,9 @@ async fn rds_instances(
         .await?;
         return Ok(Json(v));
     }
-    Ok(Json(
+    Ok(Json(Arc::new(
         serde_json::to_value(rds::list_instances(&svc, &a, &q).await?).map_err(Error::from)?,
-    ))
+    )))
 }
 
 /// GET /aws/accounts/{id}/rds/instances/{identifier}?region= — AwsRds:View
@@ -1473,7 +1478,7 @@ async fn cloudwatch_metrics(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<metrics::MetricsQuery>,
-) -> ApiResult<Json<metrics::MetricsResp>> {
+) -> ApiResult<Json<Arc<metrics::MetricsResp>>> {
     crate::access::check(&ctx.pool(), &user, &id, "metrics", None).await?;
     let (ns, _) = metrics::resolve(&q)?;
     let feature = ns.feature();

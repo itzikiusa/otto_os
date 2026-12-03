@@ -75,6 +75,12 @@ class TodayStore {
   scheduled: ScheduledTask[] = $state([]);
   /** First fetch settled (success or not) — the fetched rows stop skeletoning. */
   loaded = $state(false);
+  /** Per-source readiness so a failed source never masquerades as "All quiet". */
+  approvalsReady = $state(false);
+  designsReady = $state(false);
+  scheduledReady = $state(false);
+  /** Names of sources that failed on the most recent load. */
+  failedSources = $state<string[]>([]);
   /** The last fetch had a failing source — the cards say so (with Retry)
    *  instead of passing a broken backend off as "nothing here". */
   failed = $state(false);
@@ -98,6 +104,10 @@ class TodayStore {
     this.deciding = {};
     this.decideErrors = {};
     this.loaded = false;
+    this.approvalsReady = false;
+    this.designsReady = false;
+    this.scheduledReady = false;
+    this.failedSources = [];
     this.failed = false;
   }
 
@@ -303,29 +313,63 @@ class TodayStore {
     return rows.sort((a, b) => Date.parse(b.at ?? '') - Date.parse(a.at ?? '')).slice(0, 5);
   });
 
-  private async load(): Promise<boolean> {
+  private async load(signal?: AbortSignal): Promise<boolean> {
     this.syncWorkspace();
     const mine = ++this.seq;
     const wsId = ws.currentId;
     const can = (f: Parameters<typeof auth.can>[0]) => auth.can(f, 'view');
     const settle = <T>(p: Promise<T>, fallback: T): Promise<{ ok: boolean; v: T }> =>
       p.then((v) => ({ ok: true, v })).catch(() => ({ ok: false, v: fallback }));
+    const designQs = new URLSearchParams({ limit: '4' });
+    if (wsId) designQs.set('workspace_id', wsId);
+    const bgGet = api.bg?.get?.bind(api.bg);
     const [appr, designs, sched] = await Promise.all([
-      can('mcp') ? settle(api.get<McpApproval[]>('/mcp/approvals?status=pending'), [] as McpApproval[]) : { ok: true, v: [] as McpApproval[] },
-      can('design') ? settle(listArtifacts({ workspace_id: wsId ?? undefined, limit: 4 }), [] as DesignArtifact[]) : { ok: true, v: [] as DesignArtifact[] },
-      wsId && can('scheduled_tasks') ? settle(scheduledTasksApi.list(wsId), [] as ScheduledTask[]) : { ok: true, v: [] as ScheduledTask[] },
+      can('mcp')
+        ? settle(
+            mcpCpApi.cpPendingApprovals
+              ? mcpCpApi.cpPendingApprovals({ signal })
+              : (bgGet ?? api.get.bind(api))<McpApproval[]>('/mcp/approvals?status=pending', signal),
+            [] as McpApproval[],
+          )
+        : { ok: true, v: [] as McpApproval[] },
+      can('design')
+        ? settle(
+            bgGet ? bgGet<DesignArtifact[]>(`/design/artifacts?${designQs}`, signal) : listArtifacts({ workspace_id: wsId ?? undefined, limit: 4 }),
+            [] as DesignArtifact[],
+          )
+        : { ok: true, v: [] as DesignArtifact[] },
+      wsId && can('scheduled_tasks')
+        ? settle(
+            bgGet ? bgGet<ScheduledTask[]>(`/workspaces/${encodeURIComponent(wsId)}/scheduled-tasks`, signal) : scheduledTasksApi.list(wsId),
+            [] as ScheduledTask[],
+          )
+        : { ok: true, v: [] as ScheduledTask[] },
     ]);
-    if (mine !== this.seq || ws.currentId !== wsId) return true;
+    if (mine !== this.seq || ws.currentId !== wsId || signal?.aborted) return false;
     // A source that failed this poll keeps what it showed (the card says a
     // source failed); only a fresh answer replaces it.
-    if (appr.ok) this.approvals = appr.v.filter((a) => !a.workspace_id || !wsId || a.workspace_id === wsId);
+    if (appr.ok) {
+      this.approvals = appr.v.filter((a) => !a.workspace_id || !wsId || a.workspace_id === wsId);
+      this.approvalsReady = true;
+    }
     for (const a of this.approvals) {
       if (a.server_id) void resourceAccess.load('mcp_server', a.server_id, a.tool ?? undefined);
     }
-    if (designs.ok) this.designs = designs.v;
-    if (sched.ok) this.scheduled = sched.v;
+    if (designs.ok) {
+      this.designs = designs.v;
+      this.designsReady = true;
+    }
+    if (sched.ok) {
+      this.scheduled = sched.v;
+      this.scheduledReady = true;
+    }
+    const failedList: string[] = [];
+    if (!appr.ok) failedList.push('approvals');
+    if (!designs.ok) failedList.push('recent designs');
+    if (!sched.ok) failedList.push('scheduled tasks');
+    this.failedSources = failedList;
     this.loaded = true;
-    this.failed = !(appr.ok && designs.ok && sched.ok);
+    this.failed = failedList.length > 0;
     return !this.failed;
   }
 
@@ -337,7 +381,7 @@ class TodayStore {
     // burst (an agent editing a design) is coalesced to at most one reload per
     // ~15 s. POLL_MS only while the event socket is down.
     this.poller = livePoll(
-      () => this.load(),
+      (signal) => this.load(signal),
       POLL_MS,
       ['mcp_approval_changed', 'design_artifact_updated', 'scheduled_task_run_updated'],
       {

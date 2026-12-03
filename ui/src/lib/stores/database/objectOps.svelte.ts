@@ -41,6 +41,9 @@ export type ObjectOpsHost = Pick<
 
 export class DbObjectOpsStore {
   private readonly db: ObjectOpsHost;
+  /** Target database/schema captured from the selected tree node when opening
+   *  the Import dialog so imports never strip scope to the connection default (#61). */
+  importNode: string | null = $state(null);
   /** Per-connection ObjectDetail cache (non-reactive; invalidated on refresh,
    *  DDL, close/reconnect, access epoch bump, or after OBJECT_DETAIL_TTL_MS). */
   private objectDetailCache = new Map<Id, Map<string, { detail: ObjectDetail; at: number; epoch: number }>>();
@@ -338,14 +341,17 @@ export class DbObjectOpsStore {
     await this.openInNewTab(`SELECT * FROM ${r.ref}`, { name: r.table });
   }
 
-  /** Open the file→table Import dialog, prefilling the target table from a
-   *  schema-tree node (the raw, unquoted table name the INSERT needs). */
+  /** Open the file→table Import dialog, prefilling the target table AND
+   *  preserving the selected tree node's database/schema scope (#61). */
   openImportDialog(node?: SchemaNode): void {
     // Mongo tree nodes are collections (`coll:`), never `table:`/`view:` — the
     // SQL resolver can't match them, so the prefill was always empty there.
-    this.db.importTable = node
-      ? (this.tableRefFromNode(node)?.table ?? this.collectionRefFromNode(node)?.coll) ?? ''
-      : '';
+    const sqlRef = node ? this.tableRefFromNode(node) : null;
+    const mongoRef = node ? this.collectionRefFromNode(node) : null;
+    const targetDb = sqlRef?.db ?? mongoRef?.db ?? null;
+    this.importNode = targetDb;
+    if (targetDb) this.db.setActiveDb(targetDb);
+    this.db.importTable = sqlRef?.table ?? mongoRef?.coll ?? '';
     this.db.importDialogOpen = true;
   }
 

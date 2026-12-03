@@ -1,43 +1,64 @@
 <script lang="ts">
-  // Container Logs tab: tail selector, timestamps toggle, stream filter,
-  // in-buffer search, soft-wrap toggle, clipboard copy, and refresh.
-  import { untrack } from 'svelte';
+  // Container Logs tab: tail selector, client-side timestamps toggle, stream
+  // filter, pre-indexed in-buffer search, live Follow polling, soft-wrap
+  // toggle, Jump to bottom, clipboard copy, and refresh.
+  import { tick, untrack } from 'svelte';
+  import { announce } from '../../lib/announce.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import { containersApi } from '../../lib/api/containers';
+  import { pollWhileVisible, type Poller } from '../../lib/poll';
   import { loadErrorText } from '../../lib/loadError';
   import { copyWithToast } from '../../lib/clipboard';
   import { plural } from '../../lib/plural';
   import type { ContainerLogLine } from '../../lib/api/types/containers';
-  import { filterLogLines, formatLogsForCopy, type LogStreamFilter } from './containers-util';
+  import {
+    extractIncrementalLogLines,
+    formatLogsForCopy,
+    lastLogSinceSeconds,
+    type LogStreamFilter,
+  } from './containers-util';
 
   interface IndexedLogLine extends ContainerLogLine {
     id: number;
+    lowerText: string;
+    lowerTs: string;
+    gap?: boolean;
   }
 
   interface Props {
     containerId: string;
     containerName: string;
+    running?: boolean;
   }
-  let { containerId, containerName }: Props = $props();
+  let { containerId, containerName, running = false }: Props = $props();
 
   const TAILS = [100, 200, 500, 1000, 5000] as const;
+  const MAX_RETAINED_LINES = 5000;
 
   let tail = $state<number>(200);
   let timestamps = $state(true);
   let softWrap = $state(false);
+  let follow = $state(false);
   let streamFilter = $state<LogStreamFilter>('all');
   let findQuery = $state('');
   let debouncedFind = $state('');
   let lines = $state.raw<IndexedLogLine[]>([]);
   let truncated = $state(false);
+  let gapCount = $state(0);
   let loading = $state(false);
   let error = $state<string | null>(null);
+  let staleError = $state<string | null>(null);
+  let pinnedToBottom = $state(true);
+  let scrollIndex = $state(-1);
+  let scrollVersion = $state(0);
+  let scrollerWrap: HTMLDivElement | undefined = $state();
   let loadSeq = 0;
   let nextLineId = 1;
   let activeAbort: AbortController | null = null;
+  let followPoller: Poller | null = null;
 
   // Debounce in-buffer log search so typing over 5,000 lines doesn't re-filter every keystroke.
   $effect(() => {
@@ -52,32 +73,144 @@
     return () => clearTimeout(timer);
   });
 
-  const visibleLines = $derived(filterLogLines(lines, debouncedFind, streamFilter) as IndexedLogLine[]);
+  const visibleLines = $derived.by(() => {
+    const q = debouncedFind.trim().toLowerCase();
+    if (streamFilter === 'all' && !q) return lines;
+    return lines.filter((l) => {
+      if (l.gap) return !q;
+      if (streamFilter !== 'all' && l.stream !== streamFilter) return false;
+      if (!q) return true;
+      return l.lowerText.includes(q) || l.lowerTs.includes(q);
+    });
+  });
 
-  async function loadLogs(): Promise<void> {
-    activeAbort?.abort();
-    const ac = new AbortController();
-    activeAbort = ac;
+  function indexLines(raw: readonly ContainerLogLine[]): IndexedLogLine[] {
+    return raw.map((line) => ({
+      ...line,
+      id: nextLineId++,
+      lowerText: line.text.toLowerCase(),
+      lowerTs: line.timestamp ? line.timestamp.toLowerCase() : '',
+    }));
+  }
+
+  function makeGapLine(): IndexedLogLine {
+    const text = `Log burst exceeded the ${tail}-line tail limit — intermediate lines were skipped`;
+    return {
+      id: nextLineId++,
+      stream: 'tty',
+      text,
+      lowerText: text.toLowerCase(),
+      lowerTs: '',
+      gap: true,
+    };
+  }
+
+  function jumpToBottom(): void {
+    pinnedToBottom = true;
+    if (visibleLines.length > 0) {
+      scrollIndex = visibleLines.length - 1;
+      scrollVersion += 1;
+    }
+    const vp = scrollerWrap?.querySelector<HTMLElement>('.ct-logs-vlist');
+    if (vp) vp.scrollTop = vp.scrollHeight;
+  }
+
+  async function loadLogs(opts: { background?: boolean; signal?: AbortSignal } = {}): Promise<boolean> {
+    const targetId = containerId;
+    const isBg = !!opts.background;
+    if (!isBg) {
+      activeAbort?.abort();
+    }
+    const ac = opts.signal ? null : new AbortController();
+    if (!isBg && ac) activeAbort = ac;
+    const signal = opts.signal ?? ac?.signal;
     const seq = ++loadSeq;
-    loading = true;
-    error = null;
+    const sinceSec = isBg ? lastLogSinceSeconds(lines) : null;
+    if (!isBg) {
+      loading = lines.length === 0;
+      error = null;
+      staleError = null;
+    }
     try {
-      const resp = await containersApi.logs(containerId, { tail, timestamps }, ac.signal);
-      if (seq !== loadSeq || ac.signal.aborted) return;
-      lines = resp.lines.map((line) => ({ ...line, id: nextLineId++ }));
-      truncated = resp.truncated;
+      // Always request timestamps so toggling the clock button is an instant
+      // client-side toggle and Follow can advance incrementally via `since` (M07).
+      const resp = await containersApi.logs(
+        targetId,
+        sinceSec !== null ? { tail, since: sinceSec, timestamps: true } : { tail, timestamps: true },
+        signal,
+      );
+      if (seq !== loadSeq || signal?.aborted || containerId !== targetId) return true;
+      const shouldPin = pinnedToBottom;
+      let appended = false;
+      if (sinceSec !== null) {
+        const delta = extractIncrementalLogLines(lines, resp.lines, sinceSec, tail, resp.truncated);
+        if (delta.gap || delta.added.length > 0) {
+          const next = lines.slice();
+          if (delta.gap) {
+            gapCount += 1;
+            const gapLine = makeGapLine();
+            next.push(gapLine);
+            announce(gapLine.text);
+          }
+          if (delta.added.length > 0) {
+            next.push(...indexLines(delta.added));
+          }
+          const cap = Math.max(tail, MAX_RETAINED_LINES);
+          lines = next.length > cap ? next.slice(next.length - cap) : next;
+          appended = true;
+        }
+        truncated = truncated || resp.truncated;
+      } else {
+        lines = indexLines(resp.lines);
+        truncated = resp.truncated;
+        gapCount = 0;
+        appended = resp.lines.length > 0;
+      }
+      error = null;
+      staleError = null;
+      if (shouldPin && appended) {
+        await tick();
+        if (seq === loadSeq && containerId === targetId && pinnedToBottom) {
+          jumpToBottom();
+        }
+      }
+      return true;
     } catch (e) {
-      if (seq !== loadSeq || ac.signal.aborted) return;
-      error = loadErrorText(e);
+      if (seq !== loadSeq || signal?.aborted || containerId !== targetId) return true;
+      const msg = loadErrorText(e);
+      if (lines.length > 0) {
+        staleError = msg;
+      } else {
+        error = msg;
+      }
+      return false;
     } finally {
       if (seq === loadSeq) loading = false;
     }
   }
 
+  // Immediately clear the previous container's log buffer when containerId changes (UX #116).
+  $effect(() => {
+    const id = containerId;
+    void id;
+    untrack(() => {
+      activeAbort?.abort();
+      activeAbort = null;
+      loadSeq += 1;
+      lines = [];
+      truncated = false;
+      gapCount = 0;
+      error = null;
+      staleError = null;
+      pinnedToBottom = true;
+      scrollIndex = -1;
+    });
+  });
+
+  // Fetch when containerId or tail changes (toggling `timestamps` is purely client-side).
   $effect(() => {
     void containerId;
     void tail;
-    void timestamps;
     untrack(() => void loadLogs());
     return () => {
       activeAbort?.abort();
@@ -85,8 +218,44 @@
     };
   });
 
+  // Live Follow polling while running + follow toggled on.
+  $effect(() => {
+    const active = follow && running;
+    void containerId;
+    void tail;
+    if (!active) {
+      followPoller?.stop();
+      followPoller = null;
+      return;
+    }
+    const p = pollWhileVisible(
+      async (signal) => loadLogs({ background: true, signal }),
+      { ms: 2000, floorMs: 1200, maxBackoff: 6, hidden: 'pause', immediate: false },
+    );
+    followPoller = p;
+    return () => {
+      p.stop();
+      if (followPoller === p) followPoller = null;
+    };
+  });
+
+  // Track whether the user has scrolled away from the bottom of the virtualized viewport.
+  $effect(() => {
+    const wrap = scrollerWrap;
+    void visibleLines.length;
+    if (!wrap) return;
+    const vp = wrap.querySelector<HTMLElement>('.ct-logs-vlist');
+    if (!vp) return;
+    const onScroll = (): void => {
+      const distance = vp.scrollHeight - (vp.scrollTop + vp.clientHeight);
+      pinnedToBottom = distance <= 36;
+    };
+    vp.addEventListener('scroll', onScroll, { passive: true });
+    return () => vp.removeEventListener('scroll', onScroll);
+  });
+
   function copyVisible(): void {
-    const text = formatLogsForCopy(visibleLines, timestamps);
+    const text = formatLogsForCopy(visibleLines.filter((l) => !l.gap), timestamps);
     void copyWithToast(text, `${containerName} logs`);
   }
 </script>
@@ -151,6 +320,22 @@
 
     <button
       type="button"
+      class="btn small"
+      class:ct-toggle-on={follow && running}
+      disabled={!running}
+      aria-pressed={follow && running}
+      title={running ? (follow ? 'Stop following logs' : 'Follow new logs') : 'Start container to follow logs'}
+      onclick={() => {
+        follow = !follow;
+        if (follow) jumpToBottom();
+      }}
+    >
+      <Icon name={follow && running ? 'pause' : 'play'} size={12} />
+      {follow && running ? 'Following' : 'Follow'}
+    </button>
+
+    <button
+      type="button"
       class="icon-btn"
       class:ct-toggle-on={timestamps}
       aria-pressed={timestamps}
@@ -196,6 +381,17 @@
     </button>
   </div>
 
+  {#if staleError && lines.length > 0}
+    <div class="ct-logs-stale">
+      <LoadState
+        variant="compact"
+        what="container logs"
+        error={staleError}
+        onretry={() => void loadLogs()}
+      />
+    </div>
+  {/if}
+
   <div class="ct-logs-body">
     <LoadState
       what="container logs"
@@ -229,22 +425,31 @@
           }}
         />
       {:else}
-        <div class="ct-logs-scroller" class:wrap={softWrap} dir="ltr">
+        <div class="ct-logs-scroller" class:wrap={softWrap} dir="ltr" bind:this={scrollerWrap}>
           <VirtualList
             items={visibleLines}
             estimateHeight={19}
             overscan={14}
+            {scrollIndex}
+            {scrollVersion}
             class="ct-logs-vlist"
             key={(line) => line.id}
             findText={(line) => (timestamps && line.timestamp ? `${line.timestamp} ${line.text}` : line.text)}
           >
             {#snippet row(line)}
-              <div class="ct-log-line" class:stderr={line.stream === 'stderr'}>
-                {#if timestamps && line.timestamp}
-                  <span class="ct-log-ts">{line.timestamp}</span>
-                {/if}
-                <span class="ct-log-text">{line.text}</span>
-              </div>
+              {#if line.gap}
+                <div class="ct-log-gap" data-testid="ct-log-gap">
+                  <Icon name="warning" size={12} />
+                  <span>{line.text}</span>
+                </div>
+              {:else}
+                <div class="ct-log-line" class:stderr={line.stream === 'stderr'}>
+                  {#if timestamps && line.timestamp}
+                    <span class="ct-log-ts">{line.timestamp}</span>
+                  {/if}
+                  <span class="ct-log-text">{line.text}</span>
+                </div>
+              {/if}
             {/snippet}
           </VirtualList>
         </div>
@@ -253,12 +458,21 @@
   </div>
 
   <div class="ct-logs-foot">
-    <span>{plural(visibleLines.length, 'line')}</span>
+    <span>{plural(visibleLines.filter((l) => !l.gap).length, 'line')}</span>
     {#if visibleLines.length !== lines.length}
-      <span>of {lines.length}</span>
+      <span>of {lines.filter((l) => !l.gap).length}</span>
     {/if}
-    {#if truncated}
+    {#if gapCount > 0}
+      <span class="ct-logs-trunc" data-testid="ct-logs-gap-badge">
+        {gapCount === 1 ? 'Lines skipped during burst' : `${gapCount} bursts skipped lines`}
+      </span>
+    {:else if truncated}
       <span class="ct-logs-trunc">Output capped to response limit</span>
+    {/if}
+    {#if !pinnedToBottom && visibleLines.length > 0}
+      <button type="button" class="btn small ghost ct-logs-jump" onclick={jumpToBottom}>
+        <Icon name="chevronDown" size={12} /> Jump to bottom
+      </button>
     {/if}
   </div>
 </div>
@@ -358,6 +572,18 @@
   .ct-log-line.stderr .ct-log-text {
     color: var(--warning);
   }
+  .ct-log-gap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    margin-block: 2px;
+    border-radius: var(--radius-s);
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-family: var(--font-ui);
+    font-size: var(--fs-xs);
+  }
   .ct-log-ts {
     color: var(--text-dim);
     flex-shrink: 0;
@@ -377,7 +603,16 @@
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
   }
+  .ct-logs-stale {
+    padding: 6px 12px;
+    border-block-end: 1px solid var(--border);
+    background: var(--surface);
+    flex-shrink: 0;
+  }
   .ct-logs-trunc {
     color: var(--warning);
+  }
+  .ct-logs-jump {
+    margin-inline-start: auto;
   }
 </style>

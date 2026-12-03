@@ -280,9 +280,13 @@ async fn read_capped(
     if let Some(t) = drain {
         let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
     }
-    let stderr =
-        String::from_utf8_lossy(&err_ring.lock().unwrap_or_else(|p| p.into_inner())).into_owned();
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let stderr = {
+        let raw = std::mem::take(&mut *err_ring.lock().unwrap_or_else(|p| p.into_inner()));
+        String::from_utf8(raw)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    };
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     let text = if truncated {
         // The ring already holds the last `cap` bytes; drop the partial first
         // line and add the marker `cap_tail` would have.
@@ -374,12 +378,13 @@ fn child_stream(
     child: Child,
     stdout: tokio::process::ChildStdout,
     stderr: Option<tokio::process::ChildStderr>,
-) -> impl futures_util::Stream<Item = std::result::Result<Vec<u8>, std::io::Error>> {
+) -> impl futures_util::Stream<Item = std::result::Result<axum::body::Bytes, std::io::Error>> {
     struct St {
         child: Child,
         stdout: tokio::process::ChildStdout,
         ring: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
         drain: Option<tokio::task::JoinHandle<()>>,
+        buf: Vec<u8>,
         done: bool,
     }
     impl Drop for St {
@@ -396,14 +401,14 @@ fn child_stream(
             stdout,
             ring,
             drain,
+            buf: vec![0u8; 16 * 1024],
             done: false,
         },
         |mut st| async move {
             if st.done {
                 return None;
             }
-            let mut buf = vec![0u8; 16 * 1024];
-            match st.stdout.read(&mut buf).await {
+            match st.stdout.read(&mut st.buf).await {
                 Ok(0) => {
                     st.done = true;
                     let mut tail = Vec::new();
@@ -421,12 +426,12 @@ fn child_stream(
                     if tail.is_empty() {
                         None
                     } else {
-                        Some((Ok(tail), st))
+                        Some((Ok(axum::body::Bytes::from(tail)), st))
                     }
                 }
                 Ok(n) => {
-                    buf.truncate(n);
-                    Some((Ok(buf), st))
+                    let chunk = axum::body::Bytes::copy_from_slice(&st.buf[..n]);
+                    Some((Ok(chunk), st))
                 }
                 Err(e) => {
                     st.done = true;
@@ -625,7 +630,7 @@ mod tests {
         let out = child.stdout.take().unwrap();
         let err = child.stderr.take();
         let chunks: Vec<Vec<u8>> = child_stream(child, out, err)
-            .map(|c| c.unwrap())
+            .map(|c| c.unwrap().to_vec())
             .collect()
             .await;
         let all = String::from_utf8(chunks.concat()).unwrap();
@@ -651,7 +656,7 @@ mod tests {
         let chunks = tokio::time::timeout(
             Duration::from_secs(20),
             child_stream(child, out, err)
-                .map(|c| c.unwrap())
+                .map(|c| c.unwrap().to_vec())
                 .collect::<Vec<Vec<u8>>>(),
         )
         .await
@@ -675,7 +680,7 @@ mod tests {
         let err = child.stderr.take();
         let mut s = Box::pin(child_stream(child, out, err));
         let first = s.next().await.unwrap().unwrap();
-        assert_eq!(first, b"start\n");
+        assert_eq!(first.as_ref(), b"start\n");
         let alive = |pid: &str| {
             std::process::Command::new("kill")
                 .args(["-0", pid])

@@ -150,18 +150,29 @@ pub(crate) async fn submit_session_text(
     Ok(())
 }
 
-/// The workspace's live agent sessions `who` may type into — the same rules
-/// as [`input_session`] per row, with the user + role loaded once and the
-/// resource-bound rows decided in one batch. Archived rows and connection
-/// sessions are filtered in SQL (it used to decode the workspace's whole
-/// session history, then re-authorize each live agent from scratch).
+fn is_live_agent_for(authority: &InputAuthority, agent: Option<&Id>, session: &Session) -> bool {
+    session.kind == SessionKind::Agent
+        && matches!(
+            session.status,
+            otto_core::domain::SessionStatus::Running
+                | otto_core::domain::SessionStatus::Working
+                | otto_core::domain::SessionStatus::Idle
+        )
+        && agent_message_rule(agent, session).is_ok()
+        && authority.owner_or_admin(session).is_ok()
+}
+
+fn scope_owner(authority: &InputAuthority) -> Option<Id> {
+    (!authority.user.is_root && authority.role != Some(WorkspaceRole::Admin))
+        .then(|| authority.user.id.clone())
+}
+
 pub(crate) async fn input_agents(
     ctx: &ServerCtx,
     who: Typist<'_>,
     ws_id: &Id,
 ) -> Result<Vec<Session>> {
     let Ok(authority) = InputAuthority::load(&ctx.pool, who.user_id, ws_id).await else {
-        // Not an Editor here (or disabled): no target is reachable.
         return Ok(Vec::new());
     };
     let live: Vec<Session> = ctx
@@ -169,7 +180,7 @@ pub(crate) async fn input_agents(
         .list_filtered(
             &[otto_state::SessionScope {
                 workspace_id: ws_id.clone(),
-                owner: None,
+                owner: scope_owner(&authority),
             }],
             &otto_state::SessionListFilter {
                 archived: Some(false),
@@ -179,17 +190,7 @@ pub(crate) async fn input_agents(
         )
         .await?
         .into_iter()
-        .filter(|session| {
-            session.kind == SessionKind::Agent
-                && matches!(
-                    session.status,
-                    otto_core::domain::SessionStatus::Running
-                        | otto_core::domain::SessionStatus::Working
-                        | otto_core::domain::SessionStatus::Idle
-                )
-                && agent_message_rule(who.agent, session).is_ok()
-                && authority.owner_or_admin(session).is_ok()
-        })
+        .filter(|session| is_live_agent_for(&authority, who.agent, session))
         .collect();
     Ok(crate::resource_sessions::check_many(ctx, &authority.user, live).await)
 }
@@ -201,11 +202,60 @@ pub(crate) async fn broadcast_sessions(
     text: &str,
     targets: Option<&[Id]>,
 ) -> Result<Vec<Id>> {
-    let live = input_agents(ctx, who, ws_id).await?;
-    let picked = live
-        .iter()
-        .filter(|s| targets.is_none_or(|t| t.contains(&s.id)));
-    Ok(submit_all(ctx, who, picked, text).await)
+    let live = match targets {
+        None => input_agents(ctx, who, ws_id).await?,
+        Some(ids) => {
+            let mut uniq: Vec<&Id> = Vec::with_capacity(ids.len());
+            for id in ids {
+                if !uniq.contains(&id) {
+                    uniq.push(id);
+                }
+            }
+            if uniq.is_empty() {
+                return Ok(Vec::new());
+            }
+            let Ok(authority) = InputAuthority::load(&ctx.pool, who.user_id, ws_id).await else {
+                return Ok(Vec::new());
+            };
+            let owner_filter = scope_owner(&authority);
+            let mut matched_ids: Vec<Id> = Vec::new();
+            for chunk in uniq.chunks(500) {
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "SELECT id FROM sessions WHERE workspace_id = ",
+                );
+                qb.push_bind(ws_id);
+                qb.push(" AND archived = 0 AND kind = 'agent'");
+                if let Some(ref owner) = owner_filter {
+                    qb.push(" AND created_by = ").push_bind(owner);
+                }
+                qb.push(" AND id IN (");
+                let mut sep = qb.separated(", ");
+                for id in chunk {
+                    sep.push_bind(*id);
+                }
+                qb.push(")");
+                let rows: Vec<Id> = qb
+                    .build_query_scalar()
+                    .fetch_all(&ctx.pool)
+                    .await
+                    .map_err(|e| Error::Internal(format!("broadcast target lookup: {e}")))?;
+                matched_ids.extend(rows);
+            }
+            let mut candidates = Vec::with_capacity(matched_ids.len());
+            for id in matched_ids {
+                if let Ok(session) = ctx.manager.get(&id).await {
+                    if session.workspace_id == *ws_id
+                        && !session.archived
+                        && is_live_agent_for(&authority, who.agent, &session)
+                    {
+                        candidates.push(session);
+                    }
+                }
+            }
+            crate::resource_sessions::check_many(ctx, &authority.user, candidates).await
+        }
+    };
+    Ok(submit_all(ctx, who, live.iter(), text).await)
 }
 
 /// Submit into every session AT ONCE (own submit locks): one 200 ms pause, not N.
@@ -439,6 +489,97 @@ pub(crate) struct WaitSessionQuery {
     pub(crate) timeout_secs: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitSignal {
+    Init,
+    Status(otto_core::domain::SessionStatus),
+    Removed,
+    Resync(u64),
+}
+
+type WatchMap = std::collections::HashMap<Id, Vec<tokio::sync::watch::Sender<WaitSignal>>>;
+
+struct WaitHub {
+    bus: tokio::sync::broadcast::WeakSender<Event>,
+    watchers: std::sync::Arc<std::sync::Mutex<WatchMap>>,
+}
+
+fn subscribe_session_status(
+    bus: &tokio::sync::broadcast::Sender<Event>,
+    session_id: &Id,
+) -> tokio::sync::watch::Receiver<WaitSignal> {
+    static HUBS: std::sync::OnceLock<std::sync::Mutex<Vec<WaitHub>>> = std::sync::OnceLock::new();
+    let hubs = HUBS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let watchers = {
+        let mut guard = hubs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|h| h.bus.upgrade().is_some());
+        if let Some(h) = guard
+            .iter()
+            .find(|h| h.bus.upgrade().is_some_and(|b| b.same_channel(bus)))
+        {
+            std::sync::Arc::clone(&h.watchers)
+        } else {
+            let watchers: std::sync::Arc<std::sync::Mutex<WatchMap>> =
+                std::sync::Arc::new(std::sync::Mutex::new(WatchMap::new()));
+            let mut rx = bus.subscribe();
+            let w_clone = std::sync::Arc::clone(&watchers);
+            otto_core::supervise::spawn_boxed(async move {
+                let mut resync_seq = 0u64;
+                loop {
+                    match rx.recv().await {
+                        Ok(Event::SessionStatus {
+                            session_id, status, ..
+                        }) => {
+                            let mut map = w_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(list) = map.get_mut(&session_id) {
+                                list.retain(|tx| !tx.is_closed());
+                                for tx in list.iter() {
+                                    let _ = tx.send(WaitSignal::Status(status));
+                                }
+                                if list.is_empty() {
+                                    map.remove(&session_id);
+                                }
+                            }
+                        }
+                        Ok(Event::SessionRemoved { session_id, .. }) => {
+                            let mut map = w_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(list) = map.remove(&session_id) {
+                                for tx in list {
+                                    let _ = tx.send(WaitSignal::Removed);
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            resync_seq = resync_seq.wrapping_add(1);
+                            let mut map = w_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            map.retain(|_, list| {
+                                list.retain(|tx| !tx.is_closed());
+                                for tx in list.iter() {
+                                    let _ = tx.send(WaitSignal::Resync(resync_seq));
+                                }
+                                !list.is_empty()
+                            });
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            guard.push(WaitHub {
+                bus: bus.downgrade(),
+                watchers: std::sync::Arc::clone(&watchers),
+            });
+            watchers
+        }
+    };
+    let (tx, rx) = tokio::sync::watch::channel(WaitSignal::Init);
+    let mut map = watchers.lock().unwrap_or_else(|e| e.into_inner());
+    let list = map.entry(session_id.clone()).or_default();
+    list.retain(|s| !s.is_closed());
+    list.push(tx);
+    rx
+}
+
 /// `GET /sessions/{id}/wait` — block until the session's status is one of the
 /// awaited set or the deadline passes, then return the session as observed.
 /// `idle` is "the agent's turn ended" for a delegating lead. Owner-or-admin.
@@ -448,13 +589,10 @@ pub(crate) async fn wait_session(
     CurrentUser(user): CurrentUser,
     Query(q): Query<WaitSessionQuery>,
 ) -> ApiResult<Json<otto_core::api::WaitSessionResp>> {
-    // Event-driven: subscribe BEFORE the first read so a transition between
-    // the read and the wait is never missed, then re-read the row only when
-    // THIS session's status event arrives (or every
-    // [`WAIT_SESSION_SAFETY_RECHECK`], or after a lagged bus). It used to
-    // re-read and decode the full row every 500 ms per waiter — orchestrators
-    // long-poll this for every worker they supervise.
-    let mut rx = ctx.events.subscribe();
+    // Keyed session-status watch: subscribe BEFORE the first read so a
+    // transition between read and wait is never missed, without waking on
+    // unrelated daemon events or reloading full rows on non-target updates.
+    let mut status_rx = subscribe_session_status(&ctx.events, &session_id);
     let mut session = ctx.manager.get(&session_id).await.map_err(ApiError)?;
     crate::auth::require_session_owner_or_admin(&ctx, &user, &session).await?;
     let wanted: Vec<String> = q
@@ -477,9 +615,6 @@ pub(crate) async fn wait_session(
                 reached: true,
             }));
         }
-        // A daemon shutdown answers the long-poll now (callers loop on
-        // `reached: false`) instead of holding the HTTP drain open past
-        // launchd's exit timeout.
         if tokio::time::Instant::now() >= deadline || crate::shutdown::is_shutting_down() {
             return Ok(Json(otto_core::api::WaitSessionResp {
                 session,
@@ -487,11 +622,37 @@ pub(crate) async fn wait_session(
             }));
         }
         let wake_at = (tokio::time::Instant::now() + WAIT_SESSION_SAFETY_RECHECK).min(deadline);
-        tokio::select! {
-            () = wait_for_session_event(&mut rx, &session_id, wake_at) => {}
-            _ = crate::shutdown::cancelled() => {}
+        let needs_reload = tokio::select! {
+            changed = status_rx.changed() => match changed {
+                Ok(()) => match *status_rx.borrow_and_update() {
+                    WaitSignal::Status(st) => {
+                        session.status = st;
+                        wanted.iter().any(|w| w == st.as_str())
+                    }
+                    WaitSignal::Removed | WaitSignal::Resync(_) => true,
+                    WaitSignal::Init => false,
+                },
+                Err(_) => true,
+            },
+            _ = tokio::time::sleep_until(wake_at) => {
+                // Lightweight scalar recheck: avoid decoding the full session
+                // row when the stored status has not changed.
+                let db_status: Option<String> =
+                    sqlx::query_scalar("SELECT status FROM sessions WHERE id = ?")
+                        .bind(&session_id)
+                        .fetch_optional(&ctx.pool)
+                        .await
+                        .ok()
+                        .flatten();
+                db_status.is_none_or(|s| {
+                    s != session.status.as_str() || wanted.iter().any(|w| w == &s)
+                })
+            }
+            _ = crate::shutdown::cancelled() => false,
+        };
+        if needs_reload {
+            session = ctx.manager.get(&session_id).await.map_err(ApiError)?;
         }
-        session = ctx.manager.get(&session_id).await.map_err(ApiError)?;
     }
 }
 
@@ -502,6 +663,7 @@ pub(crate) const WAIT_SESSION_SAFETY_RECHECK: Duration = Duration::from_secs(5);
 /// Block until `session_id`'s status changes or it is removed (the manager
 /// writes the row BEFORE it broadcasts), the bus lags (ours may have been
 /// dropped), or `wake_at` passes. Other sessions' events are skipped.
+#[cfg(test)]
 pub(crate) async fn wait_for_session_event(
     rx: &mut tokio::sync::broadcast::Receiver<Event>,
     session_id: &Id,
@@ -512,6 +674,7 @@ pub(crate) async fn wait_for_session_event(
 }
 
 /// Whether `ev` is a status change or removal of `session_id`.
+#[cfg(test)]
 pub(crate) fn is_session_change(ev: &Event, session_id: &Id) -> bool {
     matches!(ev,
         Event::SessionStatus { session_id: id, .. } | Event::SessionRemoved { session_id: id, .. }

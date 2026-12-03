@@ -6,13 +6,7 @@
 
 import { untrack } from 'svelte';
 import { api } from '../api/client';
-import type {
-  BulkNoticeResult,
-  Notice,
-  NoticeAction,
-  NoticeSeverity,
-  NotificationSettings,
-} from '../api/types';
+import type { BulkNoticeResult, Notice, NoticeAction, NoticeSeverity, NotificationSettings } from '../api/types';
 import { toasts } from '../toast.svelte';
 import { openExternal } from '../external';
 import { ws } from './workspace.svelte';
@@ -23,46 +17,40 @@ import { toastError } from '../toastError';
 import { loadErrorText } from '../loadError';
 import { confirmer } from '../confirm.svelte';
 
-/** Most ids one bulk read / dismiss call may carry (daemon `BULK_MAX`). */
 const BULK_MAX = 500;
-
 const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-
-/** The lifecycle suffixes of a per-session notice's `session:{id}:{suffix}`
- *  source key (monitor.rs idle/exited/waiting, activity.rs waiting/tasks_done). */
 export type SessionNoticeState = 'waiting' | 'idle' | 'exited' | 'tasks_done' | 'other';
 
-/**
- * One row of the notification center. Per-session notices are GROUPED: a
- * session that went idle, got nudged, then ended used to leave three
- * near-identical rows ("Session awaiting input" + a body repeating the session
- * name); it is now one row titled with the session, its latest state winning,
- * and a ×N count of the notices folded into it. Everything else is one row per
- * notice.
- */
 export interface NoticeRow {
-  /** `session:{id}` for a grouped session row, else the notice id. */
   key: string;
-  /** Newest first; `notices[0]` is the one that speaks for the row. */
   notices: Notice[];
   latest: Notice;
   unread: boolean;
-  /** Highest severity across the group. */
   severity: NoticeSeverity;
   title: string;
-  /** Short secondary line (session rows) or the notice body. */
   text: string;
   sessionId: string | null;
   provider: string | null;
   state: SessionNoticeState | null;
-  /** 0 = a session needs you · 1 = warn/error alert · 2 = everything else. */
   bucket: 0 | 1 | 2;
 }
 
 const SEV_RANK: Record<NoticeSeverity, number> = { info: 0, warn: 1, error: 2 };
 
+// Cache parsed notice timestamps so sorting doesn't construct two Date objects per comparison.
+const noticeTsCache = new WeakMap<Notice, number>();
+function noticeTimeMs(n: Notice): number {
+  let t = noticeTsCache.get(n);
+  if (t === undefined) {
+    t = Date.parse(n.created_at);
+    if (Number.isNaN(t)) t = 0;
+    noticeTsCache.set(n, t);
+  }
+  return t;
+}
+
 function newestFirst(a: Notice, b: Notice): number {
-  return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+  return noticeTimeMs(b) - noticeTimeMs(a);
 }
 
 /** `session:{id}:{suffix}` → `{ id, state }`; null for any other key. */
@@ -213,6 +201,16 @@ class NotificationStore {
   /** Raw: every write replaces the array (and edited notices) wholesale. */
   notices: Notice[] = $state.raw([]);
   settings: NotificationSettings = $state({ ...DEFAULT_SETTINGS });
+  /** True once GET /notifications/settings has succeeded for the current identity;
+   *  guards against saving fallback defaults over unknown server preferences. */
+  prefsLoaded = $state(false);
+  prefsLoading = $state(false);
+  prefsLoadError: string | null = $state(null);
+  private prefsInflight: Promise<void> | null = null;
+  private prefsSeq = 0;
+  private confirmedSettings: NotificationSettings = { ...DEFAULT_SETTINGS };
+  private settingsQueue: Promise<void> = Promise.resolve();
+  private fieldGen: Record<string, number> = {};
   loading = $state(false);
   loaded = $state(false);
   /** Last load failure (null once a load succeeds) — the bell shows it with a
@@ -227,15 +225,27 @@ class NotificationStore {
   /** Number of unread notices. */
   unread: number = $derived(this.notices.filter((n) => !n.read).length);
 
-  /** What rows read from the session list — a status flip (the common
-   *  `session_status` event) leaves it equal, so the rows don't rebuild. */
-  private sessionLabels: string = $derived(ws.sessions.map((s) => `${s.id}\u0001${s.title}\u0001${s.provider}`).join('\u0002'));
+  /** What rows read from the session list — only tracked for sessions referenced
+   *  by current session notices so unrelated session churn leaves rows untouched. */
+  private sessionLabels: string = $derived.by(() => {
+    const byId = ws.sessionById;
+    let out = '';
+    for (let i = 0; i < this.notices.length; i++) {
+      const n = this.notices[i];
+      if (n.kind !== 'session') continue;
+      const sk = parseSessionKey(n.source_key);
+      if (!sk) continue;
+      const s = byId ? byId.get(sk.id) : (ws.getSession?.(sk.id) ?? undefined);
+      if (s) out += `${s.id}\u0001${s.title}\u0001${s.provider}\u0002`;
+    }
+    return out;
+  });
 
   /** Center rows: session notices grouped per session (see `buildRows`). */
   rows: NoticeRow[] = $derived.by(() => {
     void this.sessionLabels;
-    const byId = new Map(untrack(() => ws.sessions).map((s) => [s.id, s] as const));
-    return buildRows(this.notices, (id) => byId.get(id));
+    const byId = untrack(() => ws.sessionById);
+    return buildRows(this.notices, (id) => (byId ? byId.get(id) : (untrack(() => ws.getSession?.(id)) ?? undefined)));
   });
 
   /** Unread ROWS — drives the bell badge, so it matches what the panel lists. */
@@ -256,22 +266,46 @@ class NotificationStore {
   /** The first load in flight, for {@link ensureLoaded} to join. */
   private inflight: Promise<void> | null = null;
 
-  /** Make sure notices are loaded at least once: joins a load already in
-   *  flight instead of queueing a second fetch (Home and Settings mount while
-   *  the bell's first load is still out — a queued reload doubled boot's
-   *  `/notifications` + `/notifications/settings` requests). Use {@link load}
-   *  when newer server state is wanted (reconnect resync, Retry). */
+  /** Make sure notices are loaded at least once: joins a load already in flight. */
   ensureLoaded(): Promise<void> {
     if (untrack(() => this.loaded)) return Promise.resolve();
-    const running = untrack(() => this.inflight);
-    if (running) return running;
-    return this.load();
+    return untrack(() => this.inflight) ?? this.load();
+  }
+
+  /** Single preferences loader shared by `load()` and Settings → Notifications. */
+  loadSettings(opts: { force?: boolean } = {}): Promise<void> {
+    const force = opts.force === true;
+    if (!force && untrack(() => this.prefsLoaded)) return Promise.resolve();
+    const running = untrack(() => this.prefsInflight);
+    if (running && !force) return running;
+    const p = this.loadSettingsOnce();
+    this.prefsInflight = p;
+    void p.finally(() => { if (this.prefsInflight === p) this.prefsInflight = null; });
+    return p;
+  }
+
+  private async loadSettingsOnce(): Promise<void> {
+    const epoch = this.identityEpoch;
+    const seq = ++this.prefsSeq;
+    this.prefsLoading = true;
+    this.prefsLoadError = null;
+    try {
+      const fetched = await api.get<NotificationSettings>('/notifications/settings');
+      if (epoch !== this.identityEpoch || seq !== this.prefsSeq) return;
+      this.confirmedSettings = { ...fetched };
+      this.settings = { ...fetched };
+      this.prefsLoaded = true;
+      this.prefsLoadError = null;
+    } catch (e) {
+      if (epoch !== this.identityEpoch || seq !== this.prefsSeq) return;
+      this.prefsLoadError = loadErrorText(e);
+    } finally {
+      if (epoch === this.identityEpoch && seq === this.prefsSeq) this.prefsLoading = false;
+    }
   }
 
   /** Load notices + settings from the daemon. Safe to call more than once. */
   load(): Promise<void> {
-    // Already fetching: loadOnce queues one trailing reload; hand back the
-    // running load rather than recording the queued no-op as "in flight".
     const running = untrack(() => this.inflight);
     if (running && untrack(() => this.loading)) {
       void this.loadOnce();
@@ -279,57 +313,31 @@ class NotificationStore {
     }
     const p = this.loadOnce();
     this.inflight = p;
-    void p.finally(() => {
-      if (this.inflight === p) this.inflight = null;
-    });
+    void p.finally(() => { if (this.inflight === p) this.inflight = null; });
     return p;
   }
 
   private async loadOnce(): Promise<void> {
-    // Read the re-entrancy guard UNtracked: callers like NotificationBell wrap
-    // this in a bare `$effect(() => void notifications.load())` intending a
-    // load-once-on-mount. Reading `this.loading` inside that effect's tracking
-    // scope would subscribe the effect to it, and the `finally { this.loading =
-    // false }` below would then re-trigger the effect after every fetch — an
-    // infinite `GET /notifications` loop that pegs the webview + daemon. untrack
-    // keeps the overlap guard working without leaking it as a dependency.
-    // A load requested while one is in flight (a reconnect resync racing the
-    // bell's mount) may carry newer server state: queue ONE trailing reload
-    // instead of dropping it.
-    if (untrack(() => this.loading)) {
-      this.reloadQueued = true;
-      return;
-    }
+    // Read `this.loading` untracked so `$effect(() => void notifications.load())`
+    // doesn't subscribe to it and loop. Queue one trailing reload on overlap.
+    if (untrack(() => this.loading)) { this.reloadQueued = true; return; }
     this.loading = true;
-    // Notices ingested from the event stream while the GET is in flight may
-    // be newer than its snapshot — merged back below, never overwritten.
     const since = this.ingestSeq;
     const epoch = this.identityEpoch;
     try {
-      const [notices, settings] = await Promise.all([
+      const [notices] = await Promise.all([
         api.get<Notice[]>('/notifications'),
-        api.get<NotificationSettings>('/notifications/settings').catch(() => this.settings),
+        this.loadSettings({ force: untrack(() => this.prefsLoaded) }),
       ]);
-      // Answered for the previous identity: drop it (the queued reload
-      // below fetches the new identity's notices).
       if (epoch !== this.identityEpoch) throw STALE;
       const fetched = notices.filter((n) => !this.isChannelSessionNotice(n));
       this.notices = mergeInFlight(fetched, this.ingestedSince(since));
-      this.settings = settings;
       this.loaded = true;
-      try {
-        this.restoreNeedsYou();
-      } catch {
-        /* a best-effort re-derivation — never fail the load over it */
-      }
+      try { this.restoreNeedsYou(); } catch { /* best-effort re-derivation */ }
       this.error = null;
       this.settled = true;
     } catch (e) {
-      // A previous identity's answer (or failure) is dropped; the queued
-      // reload below runs for the new one.
       if (e !== STALE && epoch === this.identityEpoch) {
-        // Backend may not be ready yet (the events WS reloads on connect) — keep
-        // whatever we had and surface the failure so the bell can offer Retry.
         this.error = loadErrorText(e);
         this.settled = true;
       }
@@ -355,6 +363,14 @@ class NotificationStore {
     this.identityEpoch += 1;
     this.notices = [];
     this.ingestLog = [];
+    this.settings = { ...DEFAULT_SETTINGS };
+    this.confirmedSettings = { ...DEFAULT_SETTINGS };
+    this.prefsLoaded = false;
+    this.prefsLoading = false;
+    this.prefsLoadError = null;
+    this.prefsInflight = null;
+    this.prefsSeq += 1;
+    this.fieldGen = {};
     this.loaded = false;
     this.settled = false;
     this.error = null;
@@ -504,13 +520,14 @@ class NotificationStore {
   }
 
   async markAllRead(): Promise<void> {
-    if (this.notices.every((n) => n.read)) return;
-    const prev = this.notices;
-    this.notices = this.notices.map((n) => (n.read ? n : { ...n, read: true }));
+    const flipped = new Set(this.notices.filter((n) => !n.read).map((n) => n.id));
+    if (flipped.size === 0) return;
+    this.notices = this.notices.map((n) => (flipped.has(n.id) ? { ...n, read: true } : n));
     try {
       await api.post('/notifications/read-all');
     } catch {
-      this.notices = prev;
+      // Restore only the entries we flipped, preserving newer notices ingested while pending.
+      this.notices = this.notices.map((n) => (flipped.has(n.id) ? { ...n, read: false } : n));
     }
   }
 
@@ -554,36 +571,86 @@ class NotificationStore {
   }
 
   async dismiss(id: string): Promise<void> {
-    const prev = this.notices;
+    const removed = this.notices.find((n) => n.id === id);
+    if (!removed) return;
     this.notices = this.notices.filter((n) => n.id !== id);
     try {
       await api.del(`/notifications/${id}`);
     } catch {
-      this.notices = prev;
+      if (!this.notices.some((n) => n.id === id)) {
+        this.notices = capNotices([removed, ...this.notices].sort(newestFirst));
+      }
     }
   }
 
   async clear(): Promise<void> {
     if (this.notices.length === 0) return;
-    const prev = this.notices;
+    const removed = this.notices;
     this.notices = [];
     try {
       await api.del('/notifications');
     } catch {
-      this.notices = prev;
+      const kept = new Set(this.notices.map((n) => n.id));
+      this.notices = capNotices([...removed.filter((n) => !kept.has(n.id)), ...this.notices].sort(newestFirst));
     }
   }
 
   async saveSettings(next: NotificationSettings): Promise<void> {
-    const prev = this.settings;
-    this.settings = next;
-    try {
-      this.settings = await api.put<NotificationSettings>('/notifications/settings', next);
-    } catch (e) {
-      // Revert AND say so — a silent revert looks like the toggle "didn't take".
-      this.settings = prev;
-      toastError('Couldn’t save notification settings', e);
+    if (!this.prefsLoaded) {
+      toasts.error(
+        'Couldn’t save notification settings',
+        this.prefsLoadError ?? 'Preferences haven’t finished loading yet. Reload and try again.',
+      );
+      return;
     }
+    const keys = Object.keys(next) as Array<keyof NotificationSettings>;
+    const patch: Partial<NotificationSettings> = {};
+    const reqGen: Partial<Record<keyof NotificationSettings, number>> = {};
+    for (const k of keys) {
+      if (next[k] !== this.settings[k]) {
+        (patch as Record<string, unknown>)[k] = next[k];
+        this.fieldGen[k] = (this.fieldGen[k] ?? 0) + 1;
+        reqGen[k] = this.fieldGen[k];
+      }
+    }
+    const changed = Object.keys(patch) as Array<keyof NotificationSettings>;
+    if (changed.length === 0) return;
+    this.settings = { ...this.settings, ...patch };
+    const epoch = this.identityEpoch;
+
+    const run = async (): Promise<void> => {
+      if (epoch !== this.identityEpoch) return;
+      const body: NotificationSettings = { ...this.confirmedSettings, ...patch };
+      try {
+        const saved = await api.put<NotificationSettings>('/notifications/settings', body);
+        if (epoch !== this.identityEpoch) return;
+        this.confirmedSettings = { ...saved };
+        const merged: NotificationSettings = { ...this.settings };
+        for (const k of Object.keys(saved) as Array<keyof NotificationSettings>) {
+          const genAtSave = reqGen[k];
+          if (genAtSave !== undefined ? this.fieldGen[k] === genAtSave : (this.fieldGen[k] ?? 0) === 0 || merged[k] === body[k]) {
+            (merged as unknown as Record<string, unknown>)[k] = saved[k];
+          }
+        }
+        this.settings = merged;
+      } catch (e) {
+        if (epoch !== this.identityEpoch) return;
+        // Revert ONLY the fields from this failed request that have not been
+        // superseded by a newer edit to the same or another field.
+        const reverted: NotificationSettings = { ...this.settings };
+        for (const k of changed) {
+          if (this.fieldGen[k] === reqGen[k]) {
+            (reverted as unknown as Record<string, unknown>)[k] = this.confirmedSettings[k];
+          }
+        }
+        this.settings = reverted;
+        toastError('Couldn’t save notification settings', e);
+      }
+    };
+
+    const queued = this.settingsQueue.then(run);
+    this.settingsQueue = queued.catch(() => {});
+    await queued;
   }
 
   // ── Actions ───────────────────────────────────────────────────────────────

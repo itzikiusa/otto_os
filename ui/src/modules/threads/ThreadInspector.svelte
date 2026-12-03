@@ -56,6 +56,7 @@
   const repo = $derived(threadRepos.repoFor(contextCwd, workspaceId));
   const branch = $derived(repo ? (git.statusById[repo.id]?.branch ?? null) : null);
   const pr = $derived(threadPrs.prFor(repo, branch));
+  const prNeedsAccount = $derived(!!repo && threadPrs.needsAccount(repo, branch));
   const canSide = $derived(!!focusedSession && !isPlainShellSession(focusedSession));
 
   const contextThreadId = $derived(focusedSession && isRuntimeThread(focusedSession) ? focusedSession.id : null);
@@ -97,7 +98,7 @@
       label: 'Pull request',
       key: 'P',
       icon: 'pr',
-      disabled: pr ? null : 'No open pull request for this branch',
+      disabled: pr || prNeedsAccount ? null : repo ? 'No open pull request for this branch' : 'Not a git repository',
       prefetch: () => PrSurfaceView.prefetch(),
     },
     { id: 'side', label: 'Side chat', key: 'S', icon: 'comment', disabled: canSide ? null : 'Open an agent thread first', prefetch: () => SideChatView.prefetch() },

@@ -34,24 +34,44 @@
       newBtnEl?.focus();
     }
   }
+  function onTabKeydown(e: KeyboardEvent, idx: number): void {
+    const len = browser.tabs.length;
+    if (len === 0) return;
+    const rtl = typeof document !== 'undefined' && document.documentElement.dir === 'rtl';
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + (rtl ? -1 : 1) + len) % len;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx + (rtl ? 1 : -1) + len) % len;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = len - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    const target = browser.tabs[nextIdx];
+    if (target) browser.select(target.id);
+    const mains = stripEl?.querySelectorAll<HTMLButtonElement>('.tab-main');
+    mains?.[nextIdx]?.focus();
+  }
 </script>
 
 <!-- The tabs scroll in their own box and "+" sits OUTSIDE it: as the last
      child of the scroller (inside PageHeader's width-capped tab slot) it was
      scrolled/clipped off the edge once a few tabs were open. -->
 <div class="strip" class:inbar bind:this={stripEl}>
-  <div class="tabs-scroll scroll-thin">
-  {#each browser.tabs as tab (tab.id)}
+  <div class="tabs-scroll scroll-thin" role="tablist" aria-label="Browser tabs"><!-- ui-guards: allow — closeable browser tab strip with roving focus and arrow keys -->
+  {#each browser.tabs as tab, idx (tab.id)}
+    {@const selected = tab.id === browser.activeId}
     <!-- The tab is a wrapper holding TWO real buttons (select + close): a
          close control nested inside the select button was a clickable span
          no keyboard or screen reader could reach. Middle-click closes too. -->
-    <div class="tab" class:active={tab.id === browser.activeId}>
+    <div class="tab" class:active={selected}>
       <button
         class="tab-main"
+        role="tab"
+        aria-selected={selected}
+        tabindex={selected || (!browser.activeId && idx === 0) ? 0 : -1}
         onclick={() => browser.select(tab.id)}
+        onkeydown={(e) => onTabKeydown(e, idx)}
         onauxclick={(e) => { if (e.button === 1) void close(e, tab.id); }}
         title={tab.title ? `${tab.title}\n${tab.url}` : tab.url}
-        aria-current={tab.id === browser.activeId ? 'page' : undefined}
       >
         <Icon name="globe" size={12} />
         <span class="title">{tab.title || tab.url}</span>

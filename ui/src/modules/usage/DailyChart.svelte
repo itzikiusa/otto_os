@@ -13,10 +13,23 @@
   let { daily, days }: { daily: DailyUsage[]; days: number } = $props();
 
   const cost = $derived(usageUi.chartMetric === 'cost');
-  const value = (d: DailyUsage): number => (cost ? d.cost_usd : d.total_tokens);
   const fmt = (v: number): string => (cost ? formatUsd(v) : formatCount(v));
-  const peak = $derived(Math.max(0, ...daily.map(value)));
+  const peak = $derived.by(() => {
+    let max = 0;
+    for (let i = 0; i < daily.length; i++) {
+      const v = cost ? daily[i].cost_usd : daily[i].total_tokens;
+      if (v > max) max = v;
+    }
+    return max;
+  });
   const selected = $derived(daily.find((d) => d.day === usageUi.selectedDailyKey) ?? daily.at(-1));
+  const dayKeys = $derived(daily.map((d) => d.day));
+  const TOKEN_LEGEND = [
+    { label: 'Input', color: 'var(--cat-1)' },
+    { label: 'Cache write', color: 'var(--cat-2)' },
+    { label: 'Cache read', color: 'var(--cat-3)' },
+    { label: 'Output', color: 'var(--cat-4)' },
+  ] as const;
 
   let width = $state(500);
   const SVG_W = $derived(Math.max(240, width || 500));
@@ -33,14 +46,63 @@
     return [0, nice, nice * 2, nice * 3];
   });
   const yMax = $derived(yTicks[3] || 1);
-  // Bars sit at the CENTRE of equal bands, so the first and last never cross
-  // the axis labels or the right edge.
-  const x = (i: number, n: number): number => AXIS_L + ((i + 0.5) / Math.max(1, n)) * (SVG_W - AXIS_L);
   // Keep day labels at least 52 px apart.
   function showX(i: number, n: number): boolean {
     return i % Math.max(1, Math.ceil((52 * n) / Math.max(1, SVG_W - AXIS_L))) === 0;
   }
   const dayText = (d: DailyUsage): string => `${shortDay(d.day)} · ≈ ${formatUsd(d.cost_usd)} · ${d.total_tokens.toLocaleString()} tokens`;
+
+  interface DailyBar {
+    d: DailyUsage;
+    cx: number;
+    barH: number;
+    segs: { label: string; color: string; y: number; h: number }[];
+    ariaLabel: string;
+    tooltip: string;
+    showX: boolean;
+    shortLabel: string;
+  }
+
+  const barW = $derived(Math.max(2, Math.min(40, ((SVG_W - AXIS_L) / Math.max(1, daily.length)) * 0.7)));
+  const bars = $derived.by((): DailyBar[] => {
+    const n = daily.length;
+    if (n === 0) return [];
+    const span = SVG_W - AXIS_L;
+    const out: DailyBar[] = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const d = daily[i];
+      const cx = AXIS_L + ((i + 0.5) / n) * span;
+      const v = cost ? d.cost_usd : d.total_tokens;
+      const barH = (v / yMax) * plotH;
+      const rawSegs = tokenSegs(d);
+      const segs: { label: string; color: string; y: number; h: number }[] = [];
+      if (!cost && barH > 0) {
+        const denom = Math.max(1, d.total_tokens);
+        let off = 0;
+        for (const s of rawSegs) {
+          if (s.pct > 0) {
+            const h = (s.v / denom) * barH;
+            segs.push({ label: s.label, color: s.color, y: plotH - barH + off, h });
+            off += h;
+          }
+        }
+      }
+      const ariaLabel = dayText(d);
+      const breakdown = rawSegs.map((s) => `${s.label} ${s.v.toLocaleString()}`).join(' · ');
+      out[i] = {
+        d,
+        cx,
+        barH,
+        segs,
+        ariaLabel,
+        tooltip: `${ariaLabel} · ${breakdown}`,
+        showX: showX(i, n),
+        shortLabel: shortDay(d.day),
+      };
+    }
+    return out;
+  });
+  const selectedBreakdown = $derived(selected ? breakdownTitle(selected) : '');
 </script>
 
 <section class="chart" aria-labelledby="usage-chart-title">
@@ -54,8 +116,13 @@
   {#if daily.length === 0 || peak === 0}
     <p class="dim small" data-testid="daily-cost-empty">Nothing recorded in this window.</p>
   {:else}
-    {@const n = daily.length}
-    {@const barW = Math.max(2, Math.min(40, ((SVG_W - AXIS_L) / Math.max(1, n)) * 0.7))}
+    {#if !cost}
+      <div class="legend" aria-label="Token breakdown colors">
+        {#each TOKEN_LEGEND as item (item.label)}
+          <span class="lg"><i style="background: {item.color}"></i>{item.label}</span>
+        {/each}
+      </div>
+    {/if}
     <div class="usage-chart" bind:clientWidth={width}>
       <svg class="daily-svg" viewBox="0 0 {SVG_W} {SVG_H}" role="group" aria-label="{cost ? 'Cost' : 'Tokens'} per day over the last {days} days, peak {fmt(peak)}">
         {#each yTicks as tick (tick)}
@@ -63,34 +130,27 @@
           <line class="grid-line" x1={AXIS_L} y1={y} x2={SVG_W} y2={y} />
           <text class="axis-label y-label" x={AXIS_L - 4} y={y + 4} text-anchor="end">{fmt(tick)}</text>
         {/each}
-        {#each daily as d, i (d.day)}
-          {@const cx = x(i, n)}
-          {@const barH = (value(d) / yMax) * plotH}
+        {#each bars as b, i (b.d.day)}
           {#if cost}
-            {#if barH > 0}<rect class="cost-bar" x={cx - barW / 2} y={plotH - barH} width={barW} height={barH} rx="1" />{/if}
+            {#if b.barH > 0}<rect class="cost-bar" x={b.cx - barW / 2} y={plotH - b.barH} width={barW} height={b.barH} rx="1" />{/if}
           {:else}
             <!-- Top-to-bottom matches the token legend: input, cache write, cache read, output. -->
-            {@const segs = tokenSegs(d)}
-            {#each segs as s, si (s.label)}
-              {#if s.pct > 0}
-                {@const segH = (s.v / Math.max(1, d.total_tokens)) * barH}
-                {@const off = segs.slice(0, si).reduce((a, p) => a + (p.v / Math.max(1, d.total_tokens)) * barH, 0)}
-                <rect x={cx - barW / 2} y={plotH - barH + off} width={barW} height={segH} fill={s.color} rx="1" />
-              {/if}
+            {#each b.segs as s (s.label)}
+              <rect x={b.cx - barW / 2} y={s.y} width={barW} height={s.h} fill={s.color} rx="1" />
             {/each}
           {/if}
           <!-- Invisible hit target OVER the bar: hovering the bar shows this day. -->
-          <rect class="bar-hit" data-daily-bar={d.day} role="button"
-            tabindex={selected?.day === d.day ? 0 : -1}
-            aria-label={dayText(d)}
-            aria-pressed={selected?.day === d.day}
-            onclick={() => (usageUi.selectedDailyKey = d.day)}
-            onfocus={() => (usageUi.selectedDailyKey = d.day)}
-            onkeydown={(event) => handleBarChartKey(event, daily.map((v) => v.day), i, 'data-daily-bar', (k) => (usageUi.selectedDailyKey = k))}
-            x={cx - barW / 2} y={0} width={barW} height={plotH}>
-            <title>{dayText(d)} · {breakdownTitle(d)}</title>
+          <rect class="bar-hit" data-daily-bar={b.d.day} role="button"
+            tabindex={selected?.day === b.d.day ? 0 : -1}
+            aria-label={b.ariaLabel}
+            aria-pressed={selected?.day === b.d.day}
+            onclick={() => (usageUi.selectedDailyKey = b.d.day)}
+            onfocus={() => (usageUi.selectedDailyKey = b.d.day)}
+            onkeydown={(event) => handleBarChartKey(event, dayKeys, i, 'data-daily-bar', (k) => (usageUi.selectedDailyKey = k))}
+            x={b.cx - barW / 2} y={0} width={barW} height={plotH}>
+            <title>{b.tooltip}</title>
           </rect>
-          {#if showX(i, n)}<text class="axis-label" x={cx} y={SVG_H - 4} text-anchor="middle">{shortDay(d.day)}</text>{/if}
+          {#if b.showX}<text class="axis-label" x={b.cx} y={SVG_H - 4} text-anchor="middle">{b.shortLabel}</text>{/if}
         {/each}
         <line class="axis-line" x1={AXIS_L} y1={plotH} x2={SVG_W} y2={plotH} />
       </svg>
@@ -100,7 +160,7 @@
         <label>Day <select class="input" aria-label="Chart day" value={selected.day} onchange={(event) => (usageUi.selectedDailyKey = event.currentTarget.value)}>
           {#each daily as d (d.day)}<option value={d.day}>{d.day}</option>{/each}
         </select></label>
-        <p role="status">{selected.day} · ≈ {formatUsd(selected.cost_usd)} · {selected.total_tokens.toLocaleString()} tokens · {breakdownTitle(selected)}</p>
+        <p role="status">{selected.day} · ≈ {formatUsd(selected.cost_usd)} · {selected.total_tokens.toLocaleString()} tokens · {selectedBreakdown}</p>
       </div>
     {/if}
   {/if}
@@ -126,6 +186,25 @@
   }
   .usage-chart {
     min-inline-size: 0;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .lg {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  .lg i {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    flex-shrink: 0;
   }
   .daily-svg {
     inline-size: 100%;

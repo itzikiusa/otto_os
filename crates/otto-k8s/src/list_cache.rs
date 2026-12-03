@@ -17,6 +17,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use otto_core::Id;
 use otto_state::K8sClustersRepo;
 
@@ -26,8 +27,10 @@ use crate::resources::K8sRow;
 /// poll floor (10 s; big lists poll every ≥ 30 s), so even a single viewer's
 /// next poll can be served from here instead of a fresh kubectl list (R3).
 pub const TTL: Duration = Duration::from_secs(10);
-/// Entries kept at most (expired ones are dropped on every insert).
+/// Entries kept at most (expired ones are dropped on every insert/get).
 const CAP: usize = 256;
+/// Aggregate cached response-body byte budget across all entries.
+const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// `last_used_at` is written at most this often per cluster.
 pub const TOUCH_EVERY: Duration = Duration::from_secs(60);
 
@@ -36,14 +39,79 @@ pub const TOUCH_EVERY: Duration = Duration::from_secs(60);
 pub struct Listed {
     /// Content hash of the items (+ metrics flag), 16 hex chars.
     pub version: String,
-    /// The full JSON response body.
-    pub body: String,
+    /// The full JSON response body (`Bytes` makes cache-hit clones O(1)).
+    pub body: Bytes,
 }
 
-type Entries = HashMap<String, (Instant, Arc<Listed>)>;
+struct Entry {
+    created_at: Instant,
+    last_used: Instant,
+    bytes: usize,
+    value: Arc<Listed>,
+}
 
-fn map() -> &'static Mutex<Entries> {
-    static M: OnceLock<Mutex<Entries>> = OnceLock::new();
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<String, Entry>,
+    total_bytes: usize,
+}
+
+impl CacheState {
+    fn entry_bytes(key: &str, v: &Listed) -> usize {
+        key.len() + v.version.len() + v.body.len()
+    }
+
+    fn prune_expired(&mut self) {
+        let before = self.entries.len();
+        self.entries.retain(|_, e| e.created_at.elapsed() < TTL);
+        if self.entries.len() != before {
+            self.total_bytes = self.entries.values().map(|e| e.bytes).sum();
+        }
+    }
+
+    fn remove_key(&mut self, key: &str) {
+        if let Some(old) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+    }
+
+    fn insert_capped(&mut self, key: String, v: Arc<Listed>, cap: usize, max_bytes: usize) {
+        self.prune_expired();
+        self.remove_key(&key);
+        let bytes = Self::entry_bytes(&key, &v);
+        if bytes > max_bytes {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= cap || self.total_bytes.saturating_add(bytes) > max_bytes)
+        {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.remove_key(&lru_key);
+            } else {
+                break;
+            }
+        }
+        let now = Instant::now();
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            Entry {
+                created_at: now,
+                last_used: now,
+                bytes,
+                value: v,
+            },
+        );
+    }
+}
+
+fn map() -> &'static Mutex<CacheState> {
+    static M: OnceLock<Mutex<CacheState>> = OnceLock::new();
     M.get_or_init(Default::default)
 }
 
@@ -56,29 +124,33 @@ pub fn key(
     q: Option<&str>,
     metrics: bool,
 ) -> String {
-    let t = |s: Option<&str>| s.map(str::trim).unwrap_or("").to_string();
     format!(
         "res:{cluster}\u{1f}{kind}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{metrics}",
-        t(ns),
-        t(label),
-        t(q)
+        ns.map_or("", str::trim),
+        label.map_or("", str::trim),
+        q.map_or("", str::trim)
     )
 }
 
 /// A fresh cached answer for `key`.
 pub fn get(key: &str) -> Option<Arc<Listed>> {
-    let m = map().lock().ok()?;
-    let (at, v) = m.get(key)?;
-    (at.elapsed() < TTL).then(|| v.clone())
+    let mut state = map().lock().ok()?;
+    let expired = state
+        .entries
+        .get(key)
+        .is_some_and(|e| e.created_at.elapsed() >= TTL);
+    if expired {
+        state.remove_key(key);
+        return None;
+    }
+    let e = state.entries.get_mut(key)?;
+    e.last_used = Instant::now();
+    Some(e.value.clone())
 }
 
 pub fn put(key: String, v: Arc<Listed>) {
-    if let Ok(mut m) = map().lock() {
-        m.retain(|_, (at, _)| at.elapsed() < TTL);
-        if m.len() >= CAP {
-            m.clear();
-        }
-        m.insert(key, (Instant::now(), v));
+    if let Ok(mut state) = map().lock() {
+        state.insert_capped(key, v, CAP, MAX_BYTES);
     }
 }
 
@@ -86,8 +158,9 @@ pub fn put(key: String, v: Arc<Listed>) {
 /// what the next list would show, so a poll must not be served the old one).
 pub fn forget_cluster(cluster: &str) {
     let prefix = format!("res:{cluster}\u{1f}");
-    if let Ok(mut m) = map().lock() {
-        m.retain(|k, _| !k.starts_with(&prefix));
+    if let Ok(mut state) = map().lock() {
+        state.entries.retain(|k, _| !k.starts_with(&prefix));
+        state.total_bytes = state.entries.values().map(|e| e.bytes).sum();
     }
 }
 
@@ -100,7 +173,10 @@ pub fn build(kind: &str, items: &[K8sRow], has_metrics: bool) -> Listed {
         r#"{{"kind":{},"version":"{version}","has_metrics":{has_metrics},"items":{items_json}}}"#,
         serde_json::Value::from(kind)
     );
-    Listed { version, body }
+    Listed {
+        version,
+        body: Bytes::from(body),
+    }
 }
 
 /// The content version of a list (perf R1): what the API server says about
@@ -186,7 +262,7 @@ mod tests {
             a.version,
             build("pods", &[row("a", "1"), row("b", "1")], true).version
         );
-        let v: serde_json::Value = serde_json::from_str(&a.body).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&a.body).unwrap();
         assert_eq!(v["kind"], "pods");
         assert_eq!(v["version"], a.version.as_str());
         assert_eq!(v["has_metrics"], true);
@@ -250,5 +326,31 @@ mod tests {
         put(k1.clone(), Arc::new(build("pods", &[], true)));
         assert!(get(&k1).is_some());
         assert!(get(&k2).is_none());
+    }
+
+    #[test]
+    fn byte_cap_evicts_lru_and_skips_oversized_entries() {
+        let mut state = CacheState::default();
+        let mk = |n: usize| {
+            Arc::new(Listed {
+                version: "v".into(),
+                body: Bytes::from(vec![b'x'; n]),
+            })
+        };
+        state.insert_capped("k1".into(), mk(40), 256, 100);
+        // Make k1 strictly older than k2.
+        state.entries.get_mut("k1").unwrap().last_used = Instant::now() - Duration::from_secs(5);
+        state.insert_capped("k2".into(), mk(40), 256, 100);
+        assert_eq!(state.entries.len(), 2);
+        // Adding k3 (40 bytes) exceeds 100-byte budget and evicts LRU k1.
+        state.insert_capped("k3".into(), mk(40), 256, 100);
+        assert!(!state.entries.contains_key("k1"));
+        assert!(state.entries.contains_key("k2"));
+        assert!(state.entries.contains_key("k3"));
+        assert!(state.total_bytes <= 100);
+        // A single entry larger than MAX_BYTES is not stored (and drops any stale key).
+        state.insert_capped("k2".into(), mk(200), 256, 100);
+        assert!(!state.entries.contains_key("k2"));
+        assert!(state.total_bytes <= 100);
     }
 }

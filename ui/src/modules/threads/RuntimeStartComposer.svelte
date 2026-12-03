@@ -91,10 +91,15 @@
     onprefilled?: () => void;
     /** Notify the host when the prompt text changes (e.g. worktree branch preview). */
     onpromptchange?: (text: string) => void;
+    /** Optional resolved workspace/folder/worktree target badge shown inside the composer. */
+    targetLabel?: string;
+    targetTitle?: string;
+    ontargetclick?: (anchor: HTMLElement) => void;
   }
   let {
     cwd, pickerStart = '', draftKey, compact = false, hideCalmAccess = false, runtimeOnly = false, allowCouncil = true, defaultProvider, rememberScope,
     accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, below, prefill = null, onprefilled, onpromptchange,
+    targetLabel = '', targetTitle = '', ontargetclick,
   }: Props = $props();
 
   const ready = (p: string): boolean => providerReadiness(p).available;
@@ -126,19 +131,32 @@
   const takesEffort = $derived(runtime ? (stageCaps.efforts?.length ?? 0) > 0 : terminalTakesEffort(provider, auth.meta, supportsEffortSelection(provider, auth.meta)));
   const planShown = $derived(interactionMode === 'plan' && (modeSupported || planSupported));
   const viewStateArg = $derived({ key: draftKey, hasText: prompt.length > 0 });
+  const stageExtrasByKey = new Map<string, { context: ComposerContext[]; picked: typeof files.picked }>();
   let hydratedKey = '';
   $effect(() => {
-    const key = draftKey;
-    if (key !== hydratedKey) {
-      hydratedKey = key;
-      const saved = getTransientComposerDraft(key);
-      if (saved && !untrack(() => prompt)) prompt = saved;
+    const nextKey = draftKey;
+    if (nextKey !== hydratedKey) {
+      const prevKey = hydratedKey;
+      // Persist outgoing project draft, @file context chips, and attachments to its own key BEFORE switching (#25).
+      if (prevKey) {
+        saveTransientComposerDraft(prevKey, untrack(() => prompt));
+        const prevCtx = untrack(() => stageContext), prevPicked = untrack(() => files.picked);
+        if (prevCtx.length || prevPicked.length) stageExtrasByKey.set(prevKey, { context: prevCtx, picked: prevPicked });
+        else stageExtrasByKey.delete(prevKey);
+      }
+      hydratedKey = nextKey;
+      const saved = getTransientComposerDraft(nextKey) ?? '';
+      if (prevKey || (saved && !untrack(() => prompt))) prompt = saved;
+      if (prevKey) {
+        const extras = stageExtrasByKey.get(nextKey);
+        stageContext = extras ? extras.context : [];
+        files.picked = extras ? extras.picked : [];
+      }
     }
   });
   $effect(() => {
-    const key = draftKey;
-    const val = prompt;
-    if (key === hydratedKey) saveTransientComposerDraft(key, val);
+    const key = draftKey, val = prompt;
+    if (key && key === hydratedKey) saveTransientComposerDraft(key, val);
     onpromptchange?.(val);
   });
   const agentLabel = $derived.by(() => {
@@ -273,6 +291,7 @@
     }
     ownError = '';
     busy = true;
+    const submittedDraftKey = draftKey;
     try {
       const ok = await onlaunch({
         provider,
@@ -291,10 +310,13 @@
         raw: o.raw,
       });
       if (ok && !o.raw) {
-        saveTransientComposerDraft(draftKey, '');
-        prompt = '';
-        stageContext = [];
-        files.picked = [];
+        saveTransientComposerDraft(submittedDraftKey, '');
+        stageExtrasByKey.delete(submittedDraftKey);
+        if (draftKey === submittedDraftKey) {
+          prompt = '';
+          stageContext = [];
+          files.picked = [];
+        }
       }
       return ok;
     } finally {
@@ -308,26 +330,31 @@
     if (withPrompt && overridePrompt === undefined) {
       const slash = parseInteractiveSlashInput(rawPrompt);
       if (slash) {
-        prompt = '';
         switch (slash.kind) {
           case 'open-model-picker':
+            prompt = '';
             queueMicrotask(openModelMenu);
             return;
           case 'set-model':
+            prompt = '';
             selectedModel = slash.model;
             return;
           case 'open-effort-picker':
+            prompt = '';
             queueMicrotask(openEffortMenu);
             return;
           case 'set-effort':
+            prompt = '';
             selectedEffort = slash.effort;
             return;
           case 'open-mode-picker':
+            prompt = '';
             queueMicrotask(() => openModeMenu());
             return;
           case 'set-mode':
             interactionMode = slash.mode;
             if (slash.prompt) await launch(true, slash.prompt);
+            else prompt = '';
             return;
           case 'send-prompt':
             await launch(true, slash.prompt);
@@ -542,6 +569,15 @@
       <Icon name="plus" size={16} />
     </button>
     <StageAttach bind:this={picker} part="picker" {files} />
+    {#if targetLabel}
+      {#if ontargetclick}
+        <button type="button" class="nt-target" aria-haspopup="menu" title={targetTitle || targetLabel} data-testid="start-composer-target" disabled={busy} onclick={(e) => ontargetclick(e.currentTarget)}>
+          <Icon name="folder" size={12} /><span class="ellipsis">{targetLabel}</span>
+        </button>
+      {:else}
+        <span class="nt-target" title={targetTitle || targetLabel} data-testid="start-composer-target"><Icon name="folder" size={12} /><span class="ellipsis">{targetLabel}</span></span>
+      {/if}
+    {/if}
     <span class="nt-spacer"></span>
     {#if allowCouncil}
       <CouncilStagePicker part="toggle" {provider} model={selectedModel} effort={selectedEffort} disabled={busy} />
@@ -683,9 +719,13 @@
   .compact .nt-foot {
     gap: 4px;
   }
-  .nt-spacer {
-    flex: 1;
+  .nt-spacer { flex: 1; }
+  .nt-target {
+    display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; max-inline-size: 240px; block-size: 26px;
+    padding-inline: 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text-dim); font: inherit; font-size: var(--fs-xs);
   }
+  button.nt-target { cursor: pointer; }
+  button.nt-target:hover:not(:disabled) { background: var(--hover); color: var(--text); border-color: var(--border-strong); }
   .nt-agent {
     display: inline-flex;
     align-items: center;

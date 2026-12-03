@@ -48,24 +48,32 @@ interface LastConnect {
   request: ExecuteApiReq;
 }
 
-interface StreamSlot {
+class StreamSlot {
   workspaceId: string;
   tabId: string;
-  mode: 'sse' | 'websocket';
-  status: StreamStatus;
-  items: StreamItem[];
-  error: string;
-  dropped: number;
-  ws: WebSocket | null;
+  mode: 'sse' | 'websocket' = $state('sse');
+  status: StreamStatus = $state('connecting');
+  items: StreamItem[] = $state.raw([]);
+  error = $state('');
+  dropped = $state(0);
+  ws: WebSocket | null = null;
   // Plain ring (not reactive): live entries are ring[head..]. A 1,000/s stream
   // stays O(1) per message and flushes its snapshot at most once per frame.
-  ring: StreamItem[];
-  head: number;
-  bytes: number;
-  pendingDrops: number;
-  flushQueued: boolean;
+  ring: StreamItem[] = [];
+  head = 0;
+  bytes = 0;
+  pendingDrops = 0;
+  flushQueued = false;
   openedAt: number;
   last: LastConnect | null;
+
+  constructor(workspaceId: string, tabId: string, mode: 'sse' | 'websocket', openedAt: number, last: LastConnect) {
+    this.workspaceId = workspaceId;
+    this.tabId = tabId;
+    this.mode = mode;
+    this.openedAt = openedAt;
+    this.last = last;
+  }
 }
 
 const DEFAULT_TAB = '__default__';
@@ -76,6 +84,9 @@ function isSlotActive(slot: StreamSlot | undefined): boolean {
 }
 
 class ApiStreamStore {
+  /** Structural revision: bumped only when slots are added/removed or active
+   *  focus/status changes — NEVER on per-frame background message flushes, so
+   *  a 60fps background stream never repaints the active tab. */
   private rev = $state(0);
   private currentWorkspaceId = $state('');
   private currentKey = $state<string>(DEFAULT_TAB);
@@ -109,8 +120,7 @@ class ApiStreamStore {
     return this.currentSlot?.workspaceId ?? this.currentWorkspaceId;
   }
   get tabId(): string | undefined {
-    void this.rev;
-    const slot = this.slots.get(this.currentKey);
+    const slot = this.currentSlot;
     if (slot) return slot.tabId === DEFAULT_TAB ? undefined : slot.tabId;
     return this.activeTabId;
   }
@@ -160,23 +170,7 @@ class ApiStreamStore {
     this.evictOldestActiveIfFull(key);
 
     const last: LastConnect = { workspaceId, tabId, kind, request };
-    const slot: StreamSlot = {
-      workspaceId,
-      tabId: key,
-      mode: kind,
-      status: 'connecting',
-      items: [],
-      error: '',
-      dropped: 0,
-      ws: null,
-      ring: [],
-      head: 0,
-      bytes: 0,
-      pendingDrops: 0,
-      flushQueued: false,
-      openedAt: ++this.openSeq,
-      last,
-    };
+    const slot = new StreamSlot(workspaceId, key, kind, ++this.openSeq, last);
     this.slots.set(key, slot);
     this.touch();
 
@@ -303,7 +297,6 @@ class ApiStreamStore {
     const slot = this.slots.get(tabId ?? this.currentKey);
     if (!slot) return;
     this.resetSlot(slot);
-    this.touch();
   }
 
   private closeSocket(slot: StreamSlot): void {
@@ -405,12 +398,13 @@ class ApiStreamStore {
   }
 
   private flush(slot: StreamSlot): void {
+    // Per-slot reactive update only: never bump global `rev`, so background
+    // 60fps streams do not trigger reactive repaints in the active tab.
     slot.items = slot.ring.slice(slot.head);
     if (slot.pendingDrops) {
       slot.dropped += slot.pendingDrops;
       slot.pendingDrops = 0;
     }
-    this.touch();
   }
 
   private handle(slot: StreamSlot, msg: DaemonMsg): void {

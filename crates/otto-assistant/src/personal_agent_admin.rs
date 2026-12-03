@@ -36,7 +36,7 @@ reports back I tell you the substance and what needs you.\n\
 
 /// Every template: `{id, title, description, avatar, name, soul_md, schedule,
 /// directive}`.
-pub fn templates() -> Vec<Value> {
+pub fn templates() -> &'static [Value] {
     static ALL: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
         serde_json::from_str::<Value>(TEMPLATES_JSON)
@@ -44,13 +44,13 @@ pub fn templates() -> Vec<Value> {
             .and_then(|v| v.get("templates").and_then(Value::as_array).cloned())
             .unwrap_or_default()
     })
-    .clone()
+    .as_slice()
 }
 
 /// One template by id (or exact title, case-insensitive).
-pub fn template(reference: &str) -> Option<Value> {
+pub fn template(reference: &str) -> Option<&'static Value> {
     let r = reference.trim();
-    templates().into_iter().find(|t| {
+    templates().iter().find(|t| {
         t["id"].as_str() == Some(r)
             || t["title"]
                 .as_str()
@@ -533,7 +533,7 @@ pub async fn create(
     if let Some(c) = req.cwd.as_deref() {
         validate_agent_cwd(c)?;
     }
-    let schedules = planned_schedules(&req, tpl.as_ref());
+    let schedules = planned_schedules(&req, tpl);
     for s in &schedules {
         check_schedule(s)?;
     }
@@ -581,11 +581,15 @@ pub async fn create(
 /// (incl. the Slack act-as-me teams) and its 5 latest runs: what an agent
 /// reads before changing anything.
 pub async fn overview(repo: &PersonalAgentsRepo, agent: &PersonalAgent) -> Result<Value> {
-    let runs = repo.list_runs(&agent.id, 5).await?;
+    let (runs, schedules, autonomy) = tokio::try_join!(
+        repo.list_runs(&agent.id, 5),
+        repo.list_schedules(&agent.id),
+        repo.autonomy(&agent.id),
+    )?;
     Ok(json!({
         "agent": agent,
-        "schedules": repo.list_schedules(&agent.id).await?,
-        "autonomy": repo.autonomy(&agent.id).await?,
+        "schedules": schedules,
+        "autonomy": autonomy,
         "recent_runs": runs,
     }))
 }
@@ -736,7 +740,7 @@ pub async fn approval_detail(
             };
             parts.push(persona);
             let req: CreateReq = serde_json::from_value(args.clone()).unwrap_or_default();
-            let scheds = planned_schedules(&req, tpl.as_ref());
+            let scheds = planned_schedules(&req, tpl);
             if scheds.is_empty() {
                 parts.push("no schedule".into());
             }
@@ -881,7 +885,7 @@ mod tests {
     fn templates_parse_and_resolve_by_id_or_title() {
         let all = templates();
         assert!(all.len() >= 2);
-        for t in &all {
+        for t in all {
             for k in ["id", "title", "name", "soul_md", "directive"] {
                 assert!(t[k].as_str().is_some(), "{k} missing in {t}");
             }
@@ -902,7 +906,7 @@ mod tests {
             timezone: Some("Asia/Jerusalem".into()),
             ..Default::default()
         };
-        let p = planned_schedules(&req, Some(&tpl));
+        let p = planned_schedules(&req, Some(tpl));
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].schedule["cadence"], "daily");
         assert_eq!(p[0].timezone.as_deref(), Some("Asia/Jerusalem"));
@@ -911,7 +915,7 @@ mod tests {
                            "timezone":"Asia/Jerusalem"}]
         }))
         .unwrap();
-        let p = planned_schedules(&req, Some(&tpl));
+        let p = planned_schedules(&req, Some(tpl));
         assert_eq!(p[0].schedule["expr"], "0 7 * * 0-5");
         assert_eq!(p[0].directive, tpl["directive"].as_str().unwrap());
         assert!(planned_schedules(&CreateReq::default(), None).is_empty());

@@ -169,24 +169,37 @@ impl ApiRunsRepo {
             return Ok(0);
         }
         let mut tx = self.0.begin().await?;
+        let cutoff: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM api_automation_runs
+              WHERE workspace_id = ? AND automation_id = ? AND status <> 'running'
+              ORDER BY id DESC LIMIT 1 OFFSET ?",
+        )
+        .bind(wid)
+        .bind(automation)
+        .bind(keep - 1)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(cutoff_id) = cutoff else {
+            tx.commit().await?;
+            return Ok(0);
+        };
         sqlx::query(
             "DELETE FROM api_automation_run_steps WHERE run_id IN ( \
                SELECT id FROM api_automation_runs WHERE workspace_id = ? AND automation_id = ? \
-                  AND status <> 'running' ORDER BY id DESC LIMIT -1 OFFSET ?)",
+                  AND status <> 'running' AND id < ?)",
         )
         .bind(wid)
         .bind(automation)
-        .bind(keep)
+        .bind(&cutoff_id)
         .execute(&mut *tx)
         .await?;
         let deleted = sqlx::query(
-            "DELETE FROM api_automation_runs WHERE id IN ( \
-               SELECT id FROM api_automation_runs WHERE workspace_id = ? AND automation_id = ? \
-                  AND status <> 'running' ORDER BY id DESC LIMIT -1 OFFSET ?)",
+            "DELETE FROM api_automation_runs \
+              WHERE workspace_id = ? AND automation_id = ? AND status <> 'running' AND id < ?",
         )
         .bind(wid)
         .bind(automation)
-        .bind(keep)
+        .bind(&cutoff_id)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -195,19 +208,25 @@ impl ApiRunsRepo {
     }
 
     pub async fn recover_interrupted(&self) -> Result<(), sqlx::Error> {
-        let rows =
-            sqlx::query("SELECT record_json FROM api_automation_runs WHERE status='running'")
-                .fetch_all(&self.0)
-                .await?;
-        for row in rows {
-            // Header-level edit: a new-style row's record_json has no steps
-            // and keeps none; a legacy row keeps its inline steps.
-            let mut run = decode(&row)?;
-            run.status = "interrupted".into();
-            run.finished_at = Some(chrono::Utc::now().to_rfc3339());
-            run.error = Some("Daemon stopped during this run; completed steps are retained. Requests are not replayed automatically.".into());
-            self.save(&run).await?;
-        }
+        let finished_at = chrono::Utc::now().to_rfc3339();
+        let error = "Daemon stopped during this run; completed steps are retained. Requests are not replayed automatically.";
+        sqlx::query(
+            "UPDATE api_automation_runs \
+                SET status = 'interrupted', \
+                    finished_at = ?, \
+                    record_json = json_set( \
+                        record_json, \
+                        '$.status', 'interrupted', \
+                        '$.finished_at', ?, \
+                        '$.error', ? \
+                    ) \
+              WHERE status = 'running'",
+        )
+        .bind(&finished_at)
+        .bind(&finished_at)
+        .bind(error)
+        .execute(&self.0)
+        .await?;
         Ok(())
     }
 }

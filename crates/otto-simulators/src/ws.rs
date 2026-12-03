@@ -259,6 +259,37 @@ pub fn parse_and_filter_logs(
     (out, truncated)
 }
 
+/// Zero-allocation case-insensitive ASCII substring check (`needle_lc` is already
+/// ASCII-lowercased). Falls back to `to_ascii_lowercase` only for non-ASCII needles.
+fn contains_ignore_ascii_case(haystack: &str, needle_lc: &str) -> bool {
+    let nb = needle_lc.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if hb.len() < nb.len() {
+        return false;
+    }
+    if !needle_lc.is_ascii() {
+        return haystack.to_ascii_lowercase().contains(needle_lc);
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i + 1..i + nb.len()]
+                .iter()
+                .zip(&nb[1..])
+                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The level floor and case-insensitive tag/message match shared by the logs
 /// socket and recent logs (`filter_lc` already trimmed and lowercased).
 fn keep_log(entry: &LogServerMsg, min_level: Option<LogLevel>, filter_lc: Option<&str>) -> bool {
@@ -274,8 +305,8 @@ fn keep_log(entry: &LogServerMsg, min_level: Option<LogLevel>, filter_lc: Option
     min_level.is_none_or(|min| level.rank() >= min.rank())
         && filter_lc.is_none_or(|f| {
             tag.as_deref()
-                .is_some_and(|t| t.to_ascii_lowercase().contains(f))
-                || message.to_ascii_lowercase().contains(f)
+                .is_some_and(|t| contains_ignore_ascii_case(t, f))
+                || contains_ignore_ascii_case(message, f)
         })
 }
 
@@ -323,7 +354,7 @@ struct CaptureConfig {
 
 fn encode_screenshot_frame(
     seq: &AtomicU64,
-    shot: ScreenshotData,
+    shot: &ScreenshotData,
     last_orientation: &mut Orientation,
 ) -> Message {
     let next_seq = seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -336,7 +367,7 @@ fn encode_screenshot_frame(
     }
     let hdr = SimFrameHeader {
         seq: next_seq,
-        mime: shot.mime,
+        mime: shot.mime.clone(),
         width: shot.width,
         height: shot.height,
         orientation: *last_orientation,
@@ -446,6 +477,7 @@ fn spawn_capture_task(args: CaptureTaskArgs) -> tokio::task::AbortHandle {
     let task = tokio::spawn(async move {
         let frame_seq = AtomicU64::new(0);
         let mut last_orientation = initial_orientation;
+        let mut last_frame_bytes: Vec<u8> = Vec::new();
         let mut cfg = *cfg_rx.borrow();
         let mut tick = tokio::time::interval(Duration::from_millis(1000 / u64::from(cfg.fps)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -468,10 +500,12 @@ fn spawn_capture_task(args: CaptureTaskArgs) -> tokio::task::AbortHandle {
                         break;
                     }
                     if let Ok(shot) = capture_with_cached_target(&service, &device_id, &cached_target, format).await {
-                        let msg = encode_screenshot_frame(&frame_seq, shot, &mut last_orientation);
-                        if out_tx.send(msg).await.is_err() {
+                        let Ok(permit) = out_tx.reserve().await else {
                             break;
-                        }
+                        };
+                        let msg = encode_screenshot_frame(&frame_seq, &shot, &mut last_orientation);
+                        last_frame_bytes = shot.bytes;
+                        permit.send(msg);
                     }
                 }
                 _ = tick.tick() => {
@@ -485,10 +519,23 @@ fn spawn_capture_task(args: CaptureTaskArgs) -> tokio::task::AbortHandle {
                     if sent.saturating_sub(acked) >= MAX_IN_FLIGHT_FRAMES {
                         continue;
                     }
+                    // Reserve channel capacity BEFORE advancing `frame_seq` so a
+                    // full outbound queue never increments `frame_seq` for a dropped
+                    // frame and permanently stalls the in-flight credit window.
+                    if out_tx.capacity() == 0 {
+                        continue;
+                    }
                     match capture_with_cached_target(&service, &device_id, &cached_target, format).await {
                         Ok(shot) => {
-                            let msg = encode_screenshot_frame(&frame_seq, shot, &mut last_orientation);
-                            let _ = out_tx.try_send(msg);
+                            if !last_frame_bytes.is_empty() && shot.bytes == last_frame_bytes {
+                                continue;
+                            }
+                            let Ok(permit) = out_tx.try_reserve() else {
+                                continue;
+                            };
+                            let msg = encode_screenshot_frame(&frame_seq, &shot, &mut last_orientation);
+                            last_frame_bytes = shot.bytes;
+                            permit.send(msg);
                         }
                         Err(e) => {
                             let _ = out_tx.try_send(Message::Text(
@@ -1068,7 +1115,8 @@ mod tests {
                 br#"{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-18-2","name":"iOS 18.2","version":"18.2","isAvailable":true}],"devicetypes":[],"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-2":[{"udid":"IOS-WS-1","name":"iPhone 16 Pro","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"}]}}"#,
             ),
         );
-        runner.on(|spec| {
+        let shot_seq = Arc::new(AtomicU64::new(0));
+        runner.on(move |spec| {
             if spec.program.ends_with("xcrun")
                 && spec.args.len() == 6
                 && spec.args[0] == "simctl"
@@ -1076,6 +1124,7 @@ mod tests {
                 && spec.args[2] == "IOS-WS-1"
                 && spec.args[3] == "screenshot"
             {
+                let n = shot_seq.fetch_add(1, Ordering::Relaxed);
                 let mut png = Vec::new();
                 png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
                 png.extend_from_slice(&13u32.to_be_bytes());
@@ -1083,6 +1132,7 @@ mod tests {
                 png.extend_from_slice(&1179u32.to_be_bytes());
                 png.extend_from_slice(&2556u32.to_be_bytes());
                 png.extend_from_slice(&[8, 6, 0, 0, 0]);
+                png.extend_from_slice(&n.to_le_bytes());
                 std::fs::write(&spec.args[5], png).unwrap();
                 Some(ok_out(b""))
             } else {

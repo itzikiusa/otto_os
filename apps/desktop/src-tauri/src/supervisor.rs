@@ -7,6 +7,7 @@ use std::{fs::File, io::Read};
 
 use serde::Serialize;
 
+const HEALTH_URL: &str = "http://127.0.0.1:7700/api/v1/health";
 const META_URL: &str = "http://127.0.0.1:7700/api/v1/meta";
 const LAUNCHD_LABEL: &str = "com.otto.daemon";
 /// Minimum binary size for trusting the `.stamp` fast-path (avoids coarse-mtime
@@ -100,13 +101,14 @@ fn http_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
-/// Single-request health + version probe against `/api/v1/meta` (eliminates
-/// redundant sequential `/health` + `/meta` round-trips).
-async fn probe_daemon() -> (bool, Option<String>) {
+/// Fast loopback readiness probe against `/api/v1/health` (sub-ms; never
+/// waits on `/meta`'s 300 ms + 250 ms cold tool/model inventory probes).
+/// Extracts `version` if the daemon includes it in `/health`.
+async fn probe_health() -> (bool, Option<String>) {
     let Some(client) = http_client() else {
         return (false, None);
     };
-    let Ok(resp) = client.get(META_URL).send().await else {
+    let Ok(resp) = client.get(HEALTH_URL).send().await else {
         return (false, None);
     };
     if !resp.status().is_success() {
@@ -118,6 +120,20 @@ async fn probe_daemon() -> (bool, Option<String>) {
         .ok()
         .and_then(|v| v.get("version")?.as_str().map(String::from));
     (true, version)
+}
+
+/// Best-effort asynchronous daemon version fetch from `/api/v1/meta`, run off
+/// the launch readiness critical path.
+async fn fetch_daemon_version() -> Option<String> {
+    let client = http_client()?;
+    let resp = client.get(META_URL).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("version")?.as_str().map(String::from))
 }
 
 /// Locate the ottod binary bundled as a Tauri sidecar next to the app binary.
@@ -157,6 +173,34 @@ fn keep_previous_daemon(dst: &std::path::Path) {
     }
 }
 
+/// Copy `src` to a fresh sibling path `dst`, preferring an O(1) APFS
+/// Copy-on-Write `clonefile(2)` on macOS (fresh inode + intact code signature
+/// seal in <2 ms for a ~180 MB `ottod`) and falling back to `std::fs::copy` on
+/// cross-volume / non-APFS errors (`EXDEV`, `ENOTSUP`, etc.).
+fn clonefile_or_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_int, CString};
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+        }
+        if let (Ok(src_c), Ok(dst_c)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(dst.as_os_str().as_bytes()),
+        ) {
+            // SAFETY: Both pointers are valid NUL-terminated C strings for the
+            // duration of the syscall and `flags` is 0.
+            let rc = unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(dst);
+        }
+    }
+    std::fs::copy(src, dst).map(|_| ())
+}
+
 /// Put the bundled `src` daemon at `dst` (temp sibling + rename) — but only
 /// when the bytes differ. Returns whether `dst` changed. An identical binary
 /// is left alone, and so is `ottod.prev`: a reinstall triggered by a slow or
@@ -166,15 +210,15 @@ fn install_binary(src: &PathBuf, dst: &PathBuf) -> Result<bool, String> {
     if dst.exists() && !files_differ(src, dst).map_err(|e| format!("compare ottod: {e}"))? {
         return Ok(false);
     }
-    // Copy to a temp sibling and rename() into place. NEVER copy over dst
+    // Clone/copy to a temp sibling and rename() into place. NEVER overwrite dst
     // in place: the kernel caches the code signature per inode, so rewriting
     // a previously-executed (or currently-running) binary's inode leaves a
     // stale signature seal → every subsequent exec dies with SIGKILL
     // (Code Signature Invalid) and launchd KeepAlive turns that into a
-    // respawn/throttle loop. rename() gives new execs a fresh inode with an
-    // intact seal, and is atomic on the same volume.
+    // respawn/throttle loop. clonefile(2) + rename() gives new execs a fresh
+    // inode with an intact seal in <2 ms on APFS, and is atomic on one volume.
     let tmp = unique_temp_path(dst);
-    std::fs::copy(src, &tmp).map_err(|e| format!("copy ottod: {e}"))?;
+    clonefile_or_copy(src, &tmp).map_err(|e| format!("copy ottod: {e}"))?;
     // Keep the binary being replaced as `bin/ottod.prev` so a bad update can
     // be rolled back by hand (or by deploy.sh) without a rebuild.
     keep_previous_daemon(dst);
@@ -323,6 +367,49 @@ mod recovery_tests {
             assert_eq!(libc_getuid(), expected);
         }
     }
+
+    #[test]
+    fn adaptive_backoff_schedules_ramp_and_cap() {
+        let healthy: Vec<u64> = (0..10)
+            .map(|i| backoff_delay(WAIT_HEALTHY_STEPS_MS, i).as_millis() as u64)
+            .collect();
+        assert_eq!(healthy, vec![15, 20, 30, 50, 75, 100, 150, 200, 200, 200]);
+
+        let gone: Vec<u64> = (0..6)
+            .map(|i| backoff_delay(WAIT_GONE_STEPS_MS, i).as_millis() as u64)
+            .collect();
+        assert_eq!(gone, vec![20, 40, 80, 120, 120, 120]);
+
+        let boot: Vec<u64> = (0..5)
+            .map(|i| backoff_delay(BOOTSTRAP_RETRY_STEPS_MS, i).as_millis() as u64)
+            .collect();
+        assert_eq!(boot, vec![50, 100, 200, 200, 200]);
+    }
+
+    #[test]
+    fn clonefile_or_copy_creates_independent_inode_with_identical_bytes() {
+        let dir = std::env::temp_dir().join(format!("otto-sup-clone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("ottod.src");
+        let dst = dir.join("ottod.dst");
+        let payload = vec![0xAB_u8; 131_072];
+        std::fs::write(&src, &payload).unwrap();
+        clonefile_or_copy(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_ino = std::fs::metadata(&src).unwrap().ino();
+            let dst_ino = std::fs::metadata(&dst).unwrap().ino();
+            assert_ne!(src_ino, dst_ino, "install must use a fresh inode");
+        }
+        // Overwriting an existing file falls back cleanly to copy without failing.
+        std::fs::write(&src, b"updated-binary").unwrap();
+        clonefile_or_copy(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"updated-binary");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -372,14 +459,38 @@ fn mtime_nanos(meta: &std::fs::Metadata) -> Option<u128> {
         .map(|d| d.as_nanos())
 }
 
+/// Process-local cache of the last verified `(identity_key, differs)` pair so
+/// `install_binary` never repeats a full byte-by-byte compare immediately
+/// after `daemon_needs_install` already ran it.
+static VERIFIED_IDENTITY: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+
+fn file_identity_tag(meta: &std::fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{}:{}:{}",
+            meta.ino(),
+            meta.len(),
+            mtime_nanos(meta)?
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(format!("{}:{}", meta.len(), mtime_nanos(meta)?))
+    }
+}
+
 fn pair_stamp(a: &std::fs::Metadata, b: &std::fs::Metadata) -> Option<String> {
     Some(format!(
-        "{}:{}:{}:{}",
-        a.len(),
-        mtime_nanos(a)?,
-        b.len(),
-        mtime_nanos(b)?
+        "{}|{}",
+        file_identity_tag(a)?,
+        file_identity_tag(b)?
     ))
+}
+
+fn identity_cache_key(a: &std::path::Path, b: &std::path::Path, stamp: &str) -> String {
+    format!("{}|{}|{stamp}", a.display(), b.display())
 }
 
 fn write_install_stamp(src: &std::path::Path, dst: &std::path::Path) {
@@ -390,8 +501,48 @@ fn write_install_stamp(src: &std::path::Path, dst: &std::path::Path) {
         return;
     }
     if let (Some(path), Some(stamp)) = (stamp_path(dst), pair_stamp(&a, &b)) {
-        let _ = std::fs::write(path, stamp);
+        let _ = std::fs::write(path, &stamp);
+        if let Ok(mut cache) = VERIFIED_IDENTITY.lock() {
+            *cache = Some((identity_cache_key(src, dst, &stamp), false));
+        }
     }
+}
+
+/// Fast metadata/stamp-only check for whether the installed daemon matches the
+/// bundled one. Never reads binary bytes: returns `Some(false)` when verified
+/// identical, `Some(true)` when definitely missing/different, or `None` when a
+/// byte comparison is needed off the critical path.
+fn daemon_needs_install_fast() -> Option<bool> {
+    let src = bundled_ottod()?;
+    let dst = installed_bin();
+    let a_meta = std::fs::metadata(&src).ok()?;
+    let Ok(b_meta) = std::fs::metadata(&dst) else {
+        return Some(true);
+    };
+    if a_meta.len() != b_meta.len() {
+        return Some(true);
+    }
+    if a_meta.len() < STAMP_MIN_BYTES {
+        return None;
+    }
+    let expected = pair_stamp(&a_meta, &b_meta)?;
+    let key = identity_cache_key(&src, &dst, &expected);
+    if let Ok(cache) = VERIFIED_IDENTITY.lock() {
+        if let Some((cached_key, differs)) = cache.as_ref() {
+            if cached_key == &key {
+                return Some(*differs);
+            }
+        }
+    }
+    if let Some(path) = stamp_path(&dst) {
+        if std::fs::read_to_string(&path).is_ok_and(|s| s.trim() == expected) {
+            if let Ok(mut cache) = VERIFIED_IDENTITY.lock() {
+                *cache = Some((key, false));
+            }
+            return Some(false);
+        }
+    }
+    None
 }
 
 fn files_differ(a: &PathBuf, b: &PathBuf) -> std::io::Result<bool> {
@@ -406,9 +557,22 @@ fn files_differ(a: &PathBuf, b: &PathBuf) -> std::io::Result<bool> {
     } else {
         None
     };
-    if let (Some(path), Some(expected)) = (stamp_path(b), expected_stamp.as_deref()) {
-        if std::fs::read_to_string(&path).is_ok_and(|s| s.trim() == expected) {
-            return Ok(false);
+    if let Some(expected) = expected_stamp.as_deref() {
+        let key = identity_cache_key(a, b, expected);
+        if let Ok(cache) = VERIFIED_IDENTITY.lock() {
+            if let Some((cached_key, differs)) = cache.as_ref() {
+                if cached_key == &key {
+                    return Ok(*differs);
+                }
+            }
+        }
+        if let Some(path) = stamp_path(b) {
+            if std::fs::read_to_string(&path).is_ok_and(|s| s.trim() == expected) {
+                if let Ok(mut cache) = VERIFIED_IDENTITY.lock() {
+                    *cache = Some((key, false));
+                }
+                return Ok(false);
+            }
         }
     }
 
@@ -420,15 +584,30 @@ fn files_differ(a: &PathBuf, b: &PathBuf) -> std::io::Result<bool> {
         let a_read = a_file.read(&mut a_buf)?;
         let b_read = b_file.read(&mut b_buf)?;
         if a_read != b_read {
+            if let Some(expected) = expected_stamp.as_deref() {
+                if let Ok(mut cache) = VERIFIED_IDENTITY.lock() {
+                    *cache = Some((identity_cache_key(a, b, expected), true));
+                }
+            }
             return Ok(true);
         }
         if a_read == 0 {
-            if let (Some(path), Some(expected)) = (stamp_path(b), expected_stamp) {
-                let _ = std::fs::write(path, expected);
+            if let Some(expected) = expected_stamp {
+                if let Some(path) = stamp_path(b) {
+                    let _ = std::fs::write(path, &expected);
+                }
+                if let Ok(mut cache) = VERIFIED_IDENTITY.lock() {
+                    *cache = Some((identity_cache_key(a, b, &expected), false));
+                }
             }
             return Ok(false);
         }
         if a_buf[..a_read] != b_buf[..b_read] {
+            if let Some(expected) = expected_stamp.as_deref() {
+                if let Ok(mut cache) = VERIFIED_IDENTITY.lock() {
+                    *cache = Some((identity_cache_key(a, b, expected), true));
+                }
+            }
             return Ok(true);
         }
     }
@@ -516,6 +695,7 @@ fn install_daemon() -> Result<String, String> {
     let mut last_err = String::new();
     let mut bootstrapped = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut attempt = 0_usize;
     loop {
         let out = std::process::Command::new("launchctl")
             .args(["bootstrap", &domain, pp.to_str().unwrap()])
@@ -531,10 +711,14 @@ fn install_daemon() -> Result<String, String> {
             bootstrapped = true;
             break;
         }
-        if std::time::Instant::now() >= deadline {
+        let now = std::time::Instant::now();
+        if now >= deadline {
             break;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        let delay = backoff_delay(BOOTSTRAP_RETRY_STEPS_MS, attempt)
+            .min(deadline.saturating_duration_since(now));
+        attempt = attempt.saturating_add(1);
+        std::thread::sleep(delay);
     }
     if !bootstrapped {
         return Err(format!(
@@ -569,20 +753,40 @@ fn service_loaded(target: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Adaptive polling schedules (ms) — fast detection on the first few polls
+/// without burning CPU during long waits.
+const WAIT_HEALTHY_STEPS_MS: &[u64] = &[15, 20, 30, 50, 75, 100, 150, 200];
+const WAIT_GONE_STEPS_MS: &[u64] = &[20, 40, 80, 120];
+const BOOTSTRAP_RETRY_STEPS_MS: &[u64] = &[50, 100, 200];
+
+fn backoff_delay(steps_ms: &[u64], attempt: usize) -> Duration {
+    let ms = steps_ms
+        .get(attempt)
+        .or_else(|| steps_ms.last())
+        .copied()
+        .unwrap_or(50);
+    Duration::from_millis(ms)
+}
+
 /// Poll until the job is gone from the domain, up to `budget`. `bootout` returns
 /// immediately while launchd is still tearing the job down, and bootstrapping in
 /// that window fails — so callers must wait it out rather than retry blindly.
 /// Returns false if it was still loaded when the budget ran out.
 fn wait_service_gone(target: &str, budget: Duration) -> bool {
     let deadline = std::time::Instant::now() + budget;
+    let mut attempt = 0_usize;
     loop {
         if !service_loaded(target) {
             return true;
         }
-        if std::time::Instant::now() >= deadline {
+        let now = std::time::Instant::now();
+        if now >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let delay =
+            backoff_delay(WAIT_GONE_STEPS_MS, attempt).min(deadline.saturating_duration_since(now));
+        attempt = attempt.saturating_add(1);
+        std::thread::sleep(delay);
     }
 }
 
@@ -600,18 +804,23 @@ fn libc_getuid() -> u32 {
     501
 }
 
-/// Poll [`probe_daemon`] every 500 ms for up to `budget`.
+/// Poll [`probe_health`] with fast adaptive backoff for up to `budget`.
 async fn wait_healthy(budget: Duration) -> (bool, Option<String>) {
     let deadline = tokio::time::Instant::now() + budget;
+    let mut attempt = 0_usize;
     loop {
-        let (ok, version) = probe_daemon().await;
+        let (ok, version) = probe_health().await;
         if ok {
             return (true, version);
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return (false, None);
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let delay = backoff_delay(WAIT_HEALTHY_STEPS_MS, attempt)
+            .min(deadline.saturating_duration_since(now));
+        attempt = attempt.saturating_add(1);
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -675,23 +884,63 @@ pub async fn ensure_and_publish(app: &tauri::AppHandle) -> DaemonReport {
     };
     let report = ensure_daemon(|interim| publish(app, interim)).await;
     publish(app, &report);
+    // Readiness handshakes on fast `/health`; fill in `daemon_version` from
+    // `/meta` asynchronously so first paint never waits on cold tool probes.
+    if report.healthy && report.daemon_version.is_none() {
+        let handle = app.clone();
+        let mut updated = report.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(version) = fetch_daemon_version().await {
+                updated.daemon_version = Some(version);
+                publish(&handle, &updated);
+            }
+        });
+    }
     report
 }
 
 /// Health-check; install + start when the daemon is down. Called at app start
 /// and by the "Start daemon" command. `progress` receives an interim report
-/// before a long wait (up to [`BOOT_WAIT`] + 10 s for a booting daemon), so
-/// the UI can say "waiting for boot" instead of looking hung.
+/// before a long wait (up to [`BOOT_WAIT`] + 10 s for a booting daemon) or
+/// before an out-of-stamp binary inspection on an already-healthy daemon, so
+/// the UI connects immediately without blocking on a full binary compare.
 pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
     let app_version = env!("CARGO_PKG_VERSION").to_string();
-    // `daemon_needs_install()` hashes/compares the whole ottod binary on disk:
-    // keep synchronous file I/O off the Tokio runtime worker thread.
-    let needs_install = tokio::task::spawn_blocking(daemon_needs_install)
-        .await
-        .unwrap_or_else(|e| Err(format!("update check panicked: {e}")));
+    let (healthy, daemon_version) = probe_health().await;
+    let fast_check = daemon_needs_install_fast();
+    if healthy && fast_check == Some(false) {
+        return DaemonReport {
+            healthy: true,
+            installed: installed_bin().exists(),
+            daemon_version,
+            app_version,
+            detail: "daemon healthy".into(),
+        };
+    }
+    if healthy {
+        // Decouple healthy-daemon publication from binary byte-comparison:
+        // let the UI paint immediately while upgrade inspection finishes.
+        progress(&DaemonReport {
+            healthy: true,
+            installed: installed_bin().exists(),
+            daemon_version: daemon_version.clone(),
+            app_version: app_version.clone(),
+            detail: "daemon healthy".into(),
+        });
+    }
     let target = format!("gui/{}/{LAUNCHD_LABEL}", libc_getuid());
-    let (healthy, daemon_version) = probe_daemon().await;
-    let loaded = !healthy && service_loaded_async(&target).await;
+    let (needs_install, loaded) = tokio::join!(
+        async {
+            if let Some(needs) = fast_check {
+                Ok(needs)
+            } else {
+                tokio::task::spawn_blocking(daemon_needs_install)
+                    .await
+                    .unwrap_or_else(|e| Err(format!("update check panicked: {e}")))
+            }
+        },
+        async { !healthy && service_loaded_async(&target).await },
+    );
 
     match recovery_plan(&needs_install, healthy, loaded) {
         Recovery::Healthy => {
@@ -781,7 +1030,16 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
 /// diagnosis (a window opened after the boot event still shows it).
 #[tauri::command]
 pub async fn daemon_status() -> DaemonReport {
-    let (healthy, daemon_version) = probe_daemon().await;
+    let (healthy, mut daemon_version) = probe_health().await;
+    if healthy && daemon_version.is_none() {
+        daemon_version = LAST_REPORT
+            .lock()
+            .ok()
+            .and_then(|last| last.as_ref().and_then(|r| r.daemon_version.clone()));
+        if daemon_version.is_none() {
+            daemon_version = fetch_daemon_version().await;
+        }
+    }
     DaemonReport {
         healthy,
         installed: installed_bin().exists(),

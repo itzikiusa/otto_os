@@ -103,6 +103,43 @@ struct ParallelRootAcc {
     go_sibling_paths: BTreeMap<PathBuf, Vec<(String, PathBuf)>>,
 }
 
+impl ParallelRootAcc {
+    fn merge_from(&mut self, other: &mut ParallelRootAcc) {
+        self.openapi_files.append(&mut other.openapi_files);
+        self.endpoints.append(&mut other.endpoints);
+        for (dir, mut files) in std::mem::take(&mut other.go_route_packages) {
+            self.go_route_packages
+                .entry(dir)
+                .or_default()
+                .append(&mut files);
+        }
+        for (dir, mut paths) in std::mem::take(&mut other.go_sibling_paths) {
+            self.go_sibling_paths
+                .entry(dir)
+                .or_default()
+                .append(&mut paths);
+        }
+    }
+}
+
+struct ThreadLocalRootAcc<'a> {
+    local: ParallelRootAcc,
+    shared: &'a Mutex<ParallelRootAcc>,
+}
+
+impl Drop for ThreadLocalRootAcc<'_> {
+    fn drop(&mut self) {
+        if !self.local.openapi_files.is_empty()
+            || !self.local.endpoints.is_empty()
+            || !self.local.go_route_packages.is_empty()
+            || !self.local.go_sibling_paths.is_empty()
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.merge_from(&mut self.local);
+        }
+    }
+}
+
 fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -> RootScanResult {
     let root_str = root.to_string_lossy().into_owned();
     let repo = repo_name(root);
@@ -150,6 +187,10 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
     let acc_ref = &acc;
 
     walker.build_parallel().run(|| {
+        let mut flusher = ThreadLocalRootAcc {
+            local: ParallelRootAcc::default(),
+            shared: acc_ref,
+        };
         Box::new(move |entry_res| {
             if truncated_ref.load(Ordering::Relaxed) {
                 return WalkState::Quit;
@@ -195,9 +236,8 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
                         extract_openapi_spec(&content, root_str_ref, repo_ref, &rel_str)
                     {
                         let added = spec_endpoints.len();
-                        let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.openapi_files.push(spec_info);
-                        guard.endpoints.extend(spec_endpoints);
+                        flusher.local.openapi_files.push(spec_info);
+                        flusher.local.endpoints.extend(spec_endpoints);
                         if endpoints_count_ref.fetch_add(added, Ordering::Relaxed) + added
                             >= MAX_ENDPOINTS
                         {
@@ -208,8 +248,8 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
                 FileKind::Go => {
                     let pkg_dir = rel_path.parent().map(Path::to_path_buf).unwrap_or_default();
                     if has_go_route_token(&content) {
-                        let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
-                        guard
+                        flusher
+                            .local
                             .go_route_packages
                             .entry(pkg_dir)
                             .or_default()
@@ -218,8 +258,8 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
                         // Drop file content immediately; record only path so sibling
                         // constants/helpers are read on demand if this package has routes.
                         drop(content);
-                        let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
-                        guard
+                        flusher
+                            .local
                             .go_sibling_paths
                             .entry(pkg_dir)
                             .or_default()
@@ -236,8 +276,7 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
                         ));
                         if !extracted.is_empty() {
                             let added = extracted.len();
-                            let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.endpoints.extend(extracted);
+                            flusher.local.endpoints.extend(extracted);
                             if endpoints_count_ref.fetch_add(added, Ordering::Relaxed) + added
                                 >= MAX_ENDPOINTS
                             {
@@ -252,8 +291,7 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
                             extract_rust_routes(&content, root_str_ref, repo_ref, &rel_str);
                         if !extracted.is_empty() {
                             let added = extracted.len();
-                            let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.endpoints.extend(extracted);
+                            flusher.local.endpoints.extend(extracted);
                             if endpoints_count_ref.fetch_add(added, Ordering::Relaxed) + added
                                 >= MAX_ENDPOINTS
                             {
@@ -268,8 +306,7 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
                             extract_jvm_routes(&content, root_str_ref, repo_ref, &rel_str);
                         if !extracted.is_empty() {
                             let added = extracted.len();
-                            let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.endpoints.extend(extracted);
+                            flusher.local.endpoints.extend(extracted);
                             if endpoints_count_ref.fetch_add(added, Ordering::Relaxed) + added
                                 >= MAX_ENDPOINTS
                             {

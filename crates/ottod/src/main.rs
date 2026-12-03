@@ -192,12 +192,6 @@ fn main() -> ExitCode {
         )
         .init();
     install_panic_hook();
-    if let Some(was) = housekeeping::cap_stderr_log(
-        &log_dir.join("ottod.stderr.log"),
-        housekeeping::STDERR_LOG_MAX_BYTES,
-    ) {
-        tracing::info!("truncated ottod.stderr.log ({was} bytes)");
-    }
 
     raise_nofile_limit();
 
@@ -350,12 +344,6 @@ async fn run(cfg: Config) -> Result<(), String> {
     // deadline anchored at the signal, since launchd's ExitTimeOut is too.
     let (shutdown_tx, shutdown_rx) = watch::channel::<Option<std::time::Instant>>(None);
     let signals = ShutdownSignals::install();
-    // main() capped launchd's stderr log at boot; keep it capped while up.
-    housekeeping::spawn_stderr_log_cap(
-        cfg.log_dir().join("ottod.stderr.log"),
-        housekeeping::STDERR_LOG_MAX_BYTES,
-        housekeeping::STDERR_LOG_CHECK_EVERY,
-    );
     #[cfg(target_os = "macos")]
     spawn_malloc_pressure_relief();
     tokio::spawn(async move {
@@ -477,10 +465,20 @@ async fn run(cfg: Config) -> Result<(), String> {
         tracing::info!("ottod stopped");
         return Ok(());
     }
-    boot::spawn_post_listen_work(&ctx, post_listen_housekeeping);
+    let listen_ready = Arc::new(tokio::sync::Notify::new());
+    // Cap launchd's append-only stderr log on a blocking worker once the
+    // loopback listener is serving, then hourly (never before Tokio starts).
+    housekeeping::spawn_stderr_log_cap_after(
+        cfg.log_dir().join("ottod.stderr.log"),
+        housekeeping::STDERR_LOG_MAX_BYTES,
+        housekeeping::STDERR_LOG_CHECK_EVERY,
+        Arc::clone(&listen_ready),
+    );
+    boot::spawn_post_listen_work(&ctx, Arc::clone(&listen_ready), post_listen_housekeeping);
     // Daily: workflow-context folders whose run row is gone (bounded, logged).
     context_sweep::spawn(ctx.pool.clone(), &cfg.data_dir);
-    let mut background = boot::spawn_background(&ctx, root_user_id).await;
+    let mut background =
+        boot::spawn_background(&ctx, root_user_id, Arc::clone(&listen_ready)).await;
     background.keep(start_usage_tailer(&cfg, &ctx));
     // Stop supervisor admission as soon as shutdown begins, including while
     // HTTP drains. Dropping cancellation guards stops their next tick; already
@@ -512,23 +510,29 @@ async fn run(cfg: Config) -> Result<(), String> {
     // (Bound at the very top of `run` — the single-instance lock.)
     tracing::info!("listening on http://127.0.0.1:{}", cfg.port);
     otto_netguard::register_daemon_port(cfg.port);
-    // A settings-read failure here happens after supervisors and sessions have
-    // started. Preserve that error, but take the same cancellation/teardown path
-    // as a primary listener failure instead of returning through `?`.
-    let (serve_result, network_task, alt_task) =
-        match serve_network_listener(&cfg, &pool, &router, &shutdown_rx).await {
-            Ok(network_task) => {
-                let alt_task =
-                    alt_loopback.map(|l| serve_alt_loopback(l, cfg.port, &router, &shutdown_rx));
-                boot.finish();
-                (
-                    serve_loopback(loopback, router, &shutdown_rx).await,
-                    network_task,
-                    alt_task,
-                )
+    // Start loopback and alt-loopback immediately; optional LAN TLS setup runs
+    // concurrently so cert load / DB read never delays `:7700` readiness.
+    let alt_task = alt_loopback.map(|l| serve_alt_loopback(l, cfg.port, &router, &shutdown_rx));
+    let network_task = {
+        let data_dir = cfg.data_dir.clone();
+        let default_port = cfg.port;
+        let pool = pool.clone();
+        let router = router.clone();
+        let shutdown_rx = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            match serve_network_listener(&data_dir, default_port, &pool, &router, &shutdown_rx)
+                .await
+            {
+                Ok(Some(task)) => {
+                    let _ = task.await;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::error!("network listener startup failed: {error}"),
             }
-            Err(error) => (Err(error), None, None),
-        };
+        }))
+    };
+    boot.finish();
+    let serve_result = serve_loopback(loopback, router, &shutdown_rx, listen_ready).await;
     // Also stop supervisors if serving ended without a signal. Await the
     // aborted task so its captured guards are dropped before teardown starts.
     background_stop.abort();
@@ -682,11 +686,15 @@ fn start_usage_tailer(cfg: &Config, ctx: &ServerCtx) -> otto_usage::tailer::Usag
 /// (rustls) — never plain HTTP (audit S3). The cert+key live under
 /// <data_dir>/tls and are auto-generated (self-signed) on first use.
 async fn serve_network_listener(
-    cfg: &Config,
+    data_dir: &std::path::Path,
+    default_port: u16,
     pool: &otto_state::DbPool,
     router: &axum::Router,
     shutdown_rx: &ShutdownRx,
 ) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
+    if shutdown_rx.borrow().is_some() {
+        return Ok(None);
+    }
     let Some(value) = SettingsRepo::new(pool.clone())
         .get("network_listener")
         .await
@@ -705,14 +713,17 @@ async fn serve_network_listener(
         .get("port")
         .and_then(serde_json::Value::as_u64)
         .and_then(|p| u16::try_from(p).ok())
-        .unwrap_or(cfg.port);
-    let tls = match load_or_make_tls_config(&cfg.data_dir).await {
+        .unwrap_or(default_port);
+    let tls = match load_or_make_tls_config(data_dir).await {
         Ok(tls) => tls,
         Err(e) => {
             tracing::error!("network listener TLS setup failed: {e}");
             return Ok(None);
         }
     };
+    if shutdown_rx.borrow().is_some() {
+        return Ok(None);
+    }
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
     // Bind HERE (not inside `serve`) so a taken port is known before anything
     // advertises the listener: share links read the recorded port, never the
@@ -804,11 +815,14 @@ fn serve_alt_loopback(
 }
 
 /// Serve the primary loopback listener until the shutdown signal, with the
-/// graceful drain capped at [`HTTP_DRAIN_CAP`].
+/// graceful drain capped at [`HTTP_DRAIN_CAP`]. Triggers `listen_ready` right
+/// as the accept loop starts so post-listen work and warmups don't contend with
+/// the first `/health` + `/meta` probes.
 async fn serve_loopback(
     loopback: tokio::net::TcpListener,
     router: axum::Router,
     shutdown_rx: &ShutdownRx,
+    listen_ready: Arc<tokio::sync::Notify>,
 ) -> Result<(), String> {
     use axum::serve::ListenerExt as _;
     let loopback = loopback.tap_io(|stream| {
@@ -827,6 +841,10 @@ async fn serve_loopback(
     )
     .with_graceful_shutdown(shutdown)
     .into_future();
+    tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        listen_ready.notify_waiters();
+    });
     // The graceful drain waits for EVERY in-flight request, unbounded. Cap it
     // once the signal fires: long-polls already return early (shutdown::begin),
     // and anything still running after HTTP_DRAIN_CAP is abandoned so the

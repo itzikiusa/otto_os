@@ -16,7 +16,9 @@ export interface TreeSearch {
   open: Set<string>;
 }
 
-/** Walk `root` (bounded: at most `limit` nodes) collecting query matches. */
+/** Walk `root` (bounded: at most `limit` nodes) collecting query matches.
+ *  Uses indexed loops (no `[i, v]` tuple allocations) and stops path
+ *  construction immediately once the visit budget is exhausted. */
 export function searchTree(root: unknown, query: string, limit = 20_000): TreeSearch {
   const hits = new Set<string>();
   const open = new Set<string>();
@@ -28,9 +30,19 @@ export function searchTree(root: unknown, query: string, limit = 20_000): TreeSe
     let found = key !== null && String(key).toLowerCase().includes(q);
     if (value !== null && typeof value === 'object') {
       let below = false;
-      const entries = Array.isArray(value) ? value.map((v, i) => [i, v] as const) : Object.entries(value);
-      for (const [k, v] of entries) {
-        if (visit(v, childPath(path, k), k)) below = true;
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+          if (seen >= limit) break;
+          if (visit(value[i], `${path}[${i}]`, i)) below = true;
+        }
+      } else {
+        const obj = value as Record<string, unknown>;
+        const keys = Object.keys(obj);
+        for (let i = 0; i < keys.length; i++) {
+          if (seen >= limit) break;
+          const k = keys[i];
+          if (visit(obj[k], childPath(path, k), k)) below = true;
+        }
       }
       if (below) open.add(path);
       if (found) hits.add(path);

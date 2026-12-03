@@ -155,3 +155,57 @@ test('the start composer remembers the last agent per scope, only while it is st
   mem.set(sc.startPickKey('threads:w5'), JSON.stringify({ provider: 'codex', model: 7, effort: '', access_mode: 'full-access' }));
   assert.deepEqual({ ...sc.readStartPick(store, 'threads:w5', ['codex'], ready) }, { provider: 'codex', model: null, effort: null });
 });
+
+test('start returns created thread and seeds its draft when first prompt fails (no duplicate thread)', async () => {
+  const drafts = new Map<string, Record<string, unknown>>();
+  const getDraft = (id: string) => {
+    let d = drafts.get(id);
+    if (!d) {
+      d = { text: '', images: [], effort: null, pickedMode: null, startError: null, flushSave: () => {} };
+      drafts.set(id, d);
+    }
+    return d;
+  };
+  const calls: string[] = [];
+  const { runtimeThreads } = loadSource(new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url), {
+    '../../../lib/api/client': {
+      api: {
+        get: async () => [],
+        post: async (path: string) => {
+          calls.push(path);
+          if (path.endsWith('/prompt')) throw new Error('network timeout');
+          return row('created-1', 'now');
+        },
+        del: async () => ({ ok: true }),
+      },
+    },
+    '../../../lib/stores/runtimeDraftRecovery.svelte': { installRuntimeDraftRecovery: () => {} },
+    '../../../lib/live': { onLive: () => () => {}, appLive: { onResync: () => () => {} } },
+    '../../../lib/router.svelte': { router: {} },
+    '../../../lib/stores/runtimeAttention.svelte': { noteRuntimeWaiting: () => {}, syncRuntimeWaiting: () => {} },
+    '../../../lib/stores/uiControl.svelte': { uiControl: { addSource: () => {} } },
+    '../threadsStore.svelte': { threads: {} },
+    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {}, for: getDraft } },
+    './childThreads': { inWatchedFamily: () => false, isEngineThread: () => false },
+    '../../../lib/loadError': { loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)) },
+    '../../../lib/providers': { isRuntimeProvider: () => true, RUNTIME_PROVIDERS: ['claude'], sessionProviderSlug: (r: { provider: string }) => r.provider },
+  });
+
+  const created = await runtimeThreads.start('w', {
+    provider: 'claude',
+    cwd: '/r',
+    title: 'New thread',
+    model: null,
+    effort: 'high',
+    accessMode: 'full-access',
+    prompt: 'First prompt that failed',
+  });
+  assert.equal(created.id, 'created-1');
+  assert.deepEqual(calls, ['/workspaces/w/runtime-sessions', '/runtime-sessions/created-1/prompt']);
+  const draft = drafts.get('created-1');
+  assert.ok(draft, 'created thread received a draft');
+  assert.equal(draft.text, 'First prompt that failed');
+  assert.equal(draft.effort, 'high');
+  assert.equal(draft.pickedMode, 'full-access');
+  assert.equal(draft.startError, 'network timeout');
+});

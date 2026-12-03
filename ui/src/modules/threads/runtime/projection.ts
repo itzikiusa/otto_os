@@ -147,8 +147,77 @@ function upsertMut<T extends { id: string }>(list: T[], next: T): void {
 
 /** O(1) item-id → array-index lookup keyed by `items` array identity. Lives in
  *  a WeakMap so it drops automatically with old projections without altering
- *  the serialized `RuntimeProjection` shape. */
+ *  the serialized `RuntimeProjection` shape. Shared across in-place item
+ *  updates (copy-on-write only when inserting or reordering). */
 const itemIndexCache = new WeakMap<readonly TurnItem[], Map<string, number>>();
+const turnIndexCache = new WeakMap<readonly ProviderTurn[], Map<string, number>>();
+
+export interface ItemsDelta {
+  prevRev: number;
+  rev: number;
+  firstMutatedIdx: number;
+  structural: boolean;
+  /** True when every mutated item was an in-place top-level `assistant_message`
+   *  or `reasoning` update whose `started_at` did not change. */
+  proseOnly: boolean;
+}
+
+let nextItemsRev = 1;
+const itemsRevCache = new WeakMap<readonly TurnItem[], number>();
+const itemsTaskRevCache = new WeakMap<readonly TurnItem[], number>();
+const itemsSubagentRevCache = new WeakMap<readonly TurnItem[], number>();
+
+/** Monotonic numeric revision for an `items` array. Uses primitives instead of
+ *  strong predecessor references so superseded projections remain GC-eligible. */
+export function getItemsRev(items: readonly TurnItem[]): number {
+  let rev = itemsRevCache.get(items);
+  if (rev === undefined) {
+    rev = nextItemsRev++;
+    itemsRevCache.set(items, rev);
+  }
+  return rev;
+}
+
+/** Revision that stays stable across pure prose/reasoning streaming updates. */
+export function getItemsTaskRev(items: readonly TurnItem[]): number {
+  return itemsTaskRevCache.get(items) ?? getItemsRev(items);
+}
+
+/** Revision that stays stable while no subagent child item (`parent_item_id`) changes. */
+export function getItemsSubagentRev(items: readonly TurnItem[]): number {
+  return itemsSubagentRevCache.get(items) ?? getItemsRev(items);
+}
+
+/** Incremental change hint attached to a freshly folded `items` array so
+ *  downstream views (`timeline.ts`, `agentTasks.ts`) can skip unchanged
+ *  settled prefixes in O(1) without retaining prior array versions. */
+const itemsDeltaCache = new WeakMap<readonly TurnItem[], ItemsDelta>();
+
+export function getItemsDelta(items: readonly TurnItem[]): ItemsDelta | undefined {
+  return itemsDeltaCache.get(items);
+}
+
+function recordItemsDelta(
+  prevItems: readonly TurnItem[],
+  nextItems: readonly TurnItem[],
+  firstMutatedIdx: number,
+  structural: boolean,
+  proseOnly: boolean,
+  subagentTouched: boolean,
+): void {
+  const prevRev = getItemsRev(prevItems);
+  const rev = nextItemsRev++;
+  itemsRevCache.set(nextItems, rev);
+  itemsTaskRevCache.set(nextItems, proseOnly && !structural ? getItemsTaskRev(prevItems) : rev);
+  itemsSubagentRevCache.set(nextItems, !subagentTouched ? getItemsSubagentRev(prevItems) : rev);
+  itemsDeltaCache.set(nextItems, {
+    prevRev,
+    rev,
+    firstMutatedIdx,
+    structural,
+    proseOnly: proseOnly && !structural,
+  });
+}
 
 function buildItemIndex(items: readonly TurnItem[]): Map<string, number> {
   const map = new Map<string, number>();
@@ -165,9 +234,20 @@ function getItemIndex(items: readonly TurnItem[]): Map<string, number> {
   return map;
 }
 
+function getTurnIndex(turns: readonly ProviderTurn[]): Map<string, number> {
+  let map = turnIndexCache.get(turns);
+  if (!map) {
+    map = new Map<string, number>();
+    for (let i = 0; i < turns.length; i++) map.set(turns[i].id, i);
+    turnIndexCache.set(turns, map);
+  }
+  return map;
+}
+
 export function replaceHydratedItem(p: RuntimeProjection, item: TurnItem): RuntimeProjection {
   let mergedItem = item;
-  const prevIdx = getItemIndex(p.items).get(item.id);
+  const baseIndex = getItemIndex(p.items);
+  const prevIdx = baseIndex.get(item.id);
   if (item.type === 'file_change' && !item.diff_str && prevIdx !== undefined) {
     const prev = p.items[prevIdx];
     if (prev?.type === 'file_change' && prev.diff_str) {
@@ -175,9 +255,17 @@ export function replaceHydratedItem(p: RuntimeProjection, item: TurnItem): Runti
     }
   }
   const items = p.items.slice();
-  const nextIndex = new Map(getItemIndex(p.items));
-  upsertItemMut(items, mergedItem, nextIndex);
+  if (prevIdx !== undefined && items[prevIdx]?.id === mergedItem.id) {
+    const subagentTouched = Boolean(p.items[prevIdx]?.parent_item_id || mergedItem.parent_item_id);
+    items[prevIdx] = mergedItem;
+    itemIndexCache.set(items, baseIndex);
+    recordItemsDelta(p.items, items, prevIdx, false, false, subagentTouched);
+    return { ...p, items };
+  }
+  const nextIndex = new Map(baseIndex);
+  const at = upsertItemMut(items, mergedItem, nextIndex);
   itemIndexCache.set(items, nextIndex);
+  recordItemsDelta(p.items, items, at, true, false, Boolean(mergedItem.parent_item_id));
   return { ...p, items };
 }
 
@@ -203,19 +291,19 @@ function preserveHydratedItems(prevItems: readonly TurnItem[], nextItems: TurnIt
   return changed ? merged : nextItems;
 }
 
-function upsertItemMut(items: TurnItem[], item: TurnItem, index?: Map<string, number>): void {
+function upsertItemMut(items: TurnItem[], item: TurnItem, index?: Map<string, number>): number {
   if (index) {
     const existing = index.get(item.id);
     if (existing !== undefined && items[existing]?.id === item.id) {
       items[existing] = item;
-      return;
+      return existing;
     }
   } else {
     let i = items.length - 1;
     while (i >= 0 && items[i].id !== item.id) i--;
     if (i >= 0) {
       items[i] = item;
-      return;
+      return i;
     }
   }
   let at = items.length;
@@ -229,6 +317,7 @@ function upsertItemMut(items: TurnItem[], item: TurnItem, index?: Map<string, nu
       for (let i = at; i < items.length; i++) index.set(items[i].id, i);
     }
   }
+  return at;
 }
 
 function sortedEvents(events: readonly RuntimeEvent[]): readonly RuntimeEvent[] {
@@ -253,9 +342,16 @@ function foldEventBatch(
   let thread = p.thread;
   let turns = p.turns;
   let turnsCloned = false;
+  let turnIndex: Map<string, number> | null = null;
+  let turnIndexCloned = false;
   let items = p.items;
   let itemsCloned = false;
   let itemIndex: Map<string, number> | null = null;
+  let itemIndexCloned = false;
+  let firstMutatedIdx = Infinity;
+  let itemsStructural = false;
+  let itemsProseOnly = true;
+  let itemsSubagentTouched = false;
   let requests = p.requests;
   let requestsCloned = false;
   let plans = p.plans;
@@ -286,21 +382,66 @@ function foldEventBatch(
         break;
       case 'provider_turn.updated': {
         if (!turnsCloned) {
+          turnIndex = getTurnIndex(turns);
           turns = turns.slice();
           turnsCloned = true;
         }
-        const prev = turns.find((t) => t.id === ev.provider_turn.id);
+        const existing = turnIndex!.get(ev.provider_turn.id);
+        const prev = existing !== undefined && turns[existing]?.id === ev.provider_turn.id ? turns[existing] : undefined;
         const usage = ev.provider_turn.turn_token_usage ?? prev?.turn_token_usage;
-        upsertMut(turns, usage ? { ...ev.provider_turn, turn_token_usage: usage } : ev.provider_turn);
+        const nextTurn = usage ? { ...ev.provider_turn, turn_token_usage: usage } : ev.provider_turn;
+        if (prev && existing !== undefined) {
+          turns[existing] = nextTurn;
+        } else {
+          if (!turnIndexCloned) {
+            turnIndex = new Map(turnIndex!);
+            turnIndexCloned = true;
+          }
+          turnIndex!.set(nextTurn.id, turns.length);
+          turns.push(nextTurn);
+        }
         break;
       }
       case 'turn_item.updated': {
         if (!itemsCloned) {
-          itemIndex = new Map(getItemIndex(items));
+          itemIndex = getItemIndex(items);
           items = items.slice();
           itemsCloned = true;
         }
-        upsertItemMut(items, ev.turn_item, itemIndex!);
+        const existing = itemIndex!.get(ev.turn_item.id);
+        let at: number;
+        if (existing !== undefined && items[existing]?.id === ev.turn_item.id) {
+          // Fast path: updating an existing item in place preserves order and
+          // every id → index mapping, so `itemIndex` is shared without cloning.
+          const prevItem = items[existing];
+          const nextItem = ev.turn_item;
+          if (
+            itemsProseOnly &&
+            ((prevItem.type !== 'assistant_message' && prevItem.type !== 'reasoning') ||
+              nextItem.type !== prevItem.type ||
+              prevItem.parent_item_id ||
+              nextItem.parent_item_id ||
+              !prevItem.started_at ||
+              prevItem.started_at !== nextItem.started_at)
+          ) {
+            itemsProseOnly = false;
+          }
+          if (!itemsSubagentTouched && (prevItem.parent_item_id || nextItem.parent_item_id)) {
+            itemsSubagentTouched = true;
+          }
+          items[existing] = nextItem;
+          at = existing;
+        } else {
+          if (!itemIndexCloned) {
+            itemIndex = new Map(itemIndex!);
+            itemIndexCloned = true;
+          }
+          itemsStructural = true;
+          itemsProseOnly = false;
+          if (!itemsSubagentTouched && ev.turn_item.parent_item_id) itemsSubagentTouched = true;
+          at = upsertItemMut(items, ev.turn_item, itemIndex!);
+        }
+        if (at < firstMutatedIdx) firstMutatedIdx = at;
         const st = ev.turn_item.status;
         const settled = st !== 'running' && st !== 'pending' && st !== 'waiting';
         if (
@@ -348,20 +489,36 @@ function foldEventBatch(
         }
         output[ev.item_id] = appendBoundedOutput(output[ev.item_id], ev.chunk);
         break;
-      case 'turn.terminal':
-        if (!turnsCloned) {
-          turns = turns.slice();
-          turnsCloned = true;
-        }
-        for (let i = 0; i < turns.length; i++) {
-          if (turns[i].id === ev.turn_id) turns[i] = { ...turns[i], status: ev.status };
+      case 'turn.terminal': {
+        const tIdx = (turnIndex ?? getTurnIndex(turns)).get(ev.turn_id);
+        if (tIdx !== undefined && turns[tIdx]?.id === ev.turn_id) {
+          if (!turnsCloned) {
+            turnIndex = getTurnIndex(turns);
+            turns = turns.slice();
+            turnsCloned = true;
+          }
+          turns[tIdx] = { ...turns[tIdx], status: ev.status };
         }
         break;
+      }
     }
   }
 
   if (!mutated) return { projection: p, gap };
-  if (itemsCloned && itemIndex) itemIndexCache.set(items, itemIndex);
+  if (turnsCloned && turnIndex) turnIndexCache.set(turns, turnIndex);
+  if (itemsCloned && itemIndex) {
+    itemIndexCache.set(items, itemIndex);
+    if (firstMutatedIdx !== Infinity) {
+      recordItemsDelta(
+        p.items,
+        items,
+        firstMutatedIdx,
+        itemsStructural,
+        itemsProseOnly,
+        itemsSubagentTouched,
+      );
+    }
+  }
   return {
     projection: {
       ...p,

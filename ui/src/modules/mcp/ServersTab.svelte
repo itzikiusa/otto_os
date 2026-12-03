@@ -64,9 +64,29 @@
   let formOpen = $state(false);
   let editing = $state<McpServerDetail | null>(null);
   let rulesOpen = $state(false);
+  let serverQuery = $state('');
+  /** Per-server discovery revision passed to an open ToolsTab so clicking Discover refreshes it (Codex UX #126). */
+  let toolsRev = $state<Record<string, number>>({});
   const expandedId = $derived(mcpUiState.expandedServerId);
   /** Per-server in-flight action so the right buttons spin without blocking others. */
   let busy = $state<Record<string, string>>({});
+
+  const filteredServers = $derived.by(() => {
+    const q = serverQuery.trim().toLowerCase();
+    if (!q) return servers;
+    return servers.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        (s.description?.toLowerCase().includes(q) ?? false) ||
+        s.transport.toLowerCase().includes(q) ||
+        (s.url?.toLowerCase().includes(q) ?? false) ||
+        (s.command?.toLowerCase().includes(q) ?? false),
+    );
+  });
+
+  function bumpToolsRev(id: string): void {
+    toolsRev = { ...toolsRev, [id]: (toolsRev[id] ?? 0) + 1 };
+  }
 
   function setBusy(id: string, what: string | null): void {
     if (what) busy = { ...busy, [id]: what };
@@ -82,6 +102,7 @@
     try {
       const tools = await mcpCpApi.cpDiscover(s.id);
       toasts.success('Discovered tools', `${plural(tools.length, 'tool')} from ${s.name}`);
+      bumpToolsRev(s.id);
       await onReload();
     } catch (e) {
       toastError('Couldn’t discover tools', e);
@@ -160,7 +181,15 @@
       toasts.success(to === 'governed' ? `${s.name} is now governed` : `${s.name} now runs natively`, 'Applies to agent sessions started from now on.');
       // A governed server's tools come from discovery; best effort, the row's
       // Discover button retries.
-      if (to === 'governed') await mcpCpApi.cpDiscover(s.id).then(() => onReload(), () => undefined);
+      if (to === 'governed') {
+        await mcpCpApi.cpDiscover(s.id).then(
+          () => {
+            bumpToolsRev(s.id);
+            return onReload();
+          },
+          () => undefined,
+        );
+      }
     } catch (e) {
       toastError('Couldn’t change how the server runs', e);
     } finally {
@@ -255,7 +284,17 @@
 <div class="srv-row">
 <div class="servers">
   <div class="bar">
-    <span class="count">{plural(servers.length, 'server')}</span>
+    <span class="count">{serverQuery.trim() ? `${filteredServers.length} of ${servers.length}` : plural(servers.length, 'server')}</span>
+    {#if servers.length > 0}
+      <input
+        type="search"
+        dir="auto"
+        class="search-input"
+        bind:value={serverQuery}
+        placeholder="Filter servers…"
+        aria-label="Filter servers"
+      />
+    {/if}
     <span class="grow"></span>
     <button class="btn small" data-testid="mcp-rules-btn" aria-pressed={rulesOpen} onclick={() => (rulesOpen = !rulesOpen)}>Rules</button>
     <button class="btn small" onclick={() => void onReload()} title="Refresh">
@@ -280,11 +319,13 @@
     <EmptyState
       icon="server"
       title="No external servers yet"
-      body="Add an MCP server for this workspace’s agents: governed through Otto’s gateway (policies, approvals, audit) or native (the agent CLI launches it). Otto’s own server lives on the Otto server tab."
+      body="Add an MCP server for this workspace’s agents: governed through Otto’s gateway (policies, approvals, audit) or native (the agent CLI launches it). Otto’s own tools live under Tools."
       actionLabel={auth.isRoot ? 'Add server' : undefined}
       actionIcon="plus"
       onaction={auth.isRoot ? () => (formOpen = true) : undefined}
     />
+  {:else if filteredServers.length === 0}
+    <p class="dim pad-msg">No servers match “{serverQuery}”.</p>
   {:else}
     <div class="grid">
       <div class="thead">
@@ -296,7 +337,7 @@
         <span>Enabled</span>
         <span class="actions-h"><span class="sr-only">Actions</span></span>
       </div>
-      {#each servers as s (s.id)}
+      {#each filteredServers as s (s.id)}
         {@const endpoint = s.transport === 'stdio' ? `${s.command} ${s.args.join(' ')}`.trim() : (s.url ?? '')}
         {@const native = serverRuns(s) === 'native'}
         {@const isSelected = selectedServerId === s.id}
@@ -387,7 +428,15 @@
           </span>
           {#if expandedId === s.id && !native}
             <div class="row-body" data-testid="mcp-server-tools">
-              <ToolsTab {wsId} {servers} selectedServerId={s.id} onSelect={() => {}} embedded ondiscovered={() => void onReload()} />
+              <ToolsTab
+                {wsId}
+                {servers}
+                selectedServerId={s.id}
+                revision={toolsRev[s.id] ?? 0}
+                onSelect={() => {}}
+                embedded
+                ondiscovered={() => void onReload()}
+              />
             </div>
           {/if}
         </div>
@@ -453,6 +502,23 @@
   .count {
     font-size: var(--fs-s);
     color: var(--text-dim);
+  }
+  .search-input {
+    width: 180px;
+    max-width: 100%;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
+  }
+  .pad-msg {
+    margin: 0;
+    padding: 16px 14px;
+    font-size: var(--fs-s);
   }
   .grow {
     flex: 1;

@@ -15,6 +15,8 @@ bytes = { workspace = true }
 serde = { workspace = true }
 # PTY-holder wire protocol: launch request + handshake payloads (holder.rs).
 serde_json = { workspace = true }
+# Linear-time bounded regex engine for scrollback search (ring.rs).
+regex = "1.13"
 
 [dev-dependencies]
 tempfile = { workspace = true }

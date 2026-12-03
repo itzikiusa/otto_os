@@ -12,6 +12,7 @@ import type {
   TurnItemStatus,
 } from '../../../lib/api/types';
 import { plural } from '../../../lib/plural.ts';
+import { getItemsDelta, getItemsRev, getItemsTaskRev } from './projection.ts';
 import { subagentChildren, workLabel } from './timeline.ts';
 import { perfCount } from '../../../lib/perfCount.ts';
 
@@ -545,15 +546,27 @@ export function agentTasks(
  *  per `key` is reused while the items, background list and output buffers are
  *  the same objects and the linked children say the same. A few threads are
  *  kept (the ones on screen). */
-const shared = new Map<string, { items: readonly TurnItem[]; background: readonly BackgroundTask[]; output: unknown; kids: string; json: string; value: AgentTasks }>();
+const shared = new Map<
+  string,
+  {
+    items: readonly TurnItem[];
+    rev: number;
+    taskRev: number;
+    background: readonly BackgroundTask[];
+    output: unknown;
+    kids: string;
+    json: string;
+    value: AgentTasks;
+  }
+>();
 const SHARED_MAX = 16;
 
 /** `b` is `a` with only a top-level answer / thinking item's text grown (a
  *  streamed chunk): nothing `agentTasks` reads changed — not the items it
  *  folds, nor their start times (latest activity). */
-function onlyTextGrew(a: readonly TurnItem[], b: readonly TurnItem[]): boolean {
+function onlyTextGrew(a: readonly TurnItem[], b: readonly TurnItem[], startIdx = 0): boolean {
   if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
+  for (let i = startIdx; i < a.length; i++) {
     const x = a[i];
     const y = b[i];
     if (x === y) continue;
@@ -565,13 +578,27 @@ function onlyTextGrew(a: readonly TurnItem[], b: readonly TurnItem[]): boolean {
 export function sharedAgentTasks(key: string, items: readonly TurnItem[], background: readonly BackgroundTask[], opts: AgentTasksOptions = {}): AgentTasks {
   const kids = (opts.childThreads ?? []).map((c) => `${c.id}\u0001${c.status}\u0001${c.lastTurnStatus ?? ''}\u0001${c.title}\u0001${c.stepSummary ?? ''}`).join('\u0002');
   const output = opts.output ?? null;
+  const rev = getItemsRev(items);
+  const taskRev = getItemsTaskRev(items);
   const hit = shared.get(key);
   // (No background tasks is often a fresh `[]` per call.)
   const sameBackground = hit && (hit.background === background || (!hit.background.length && !background.length));
-  if (hit && sameBackground && hit.output === output && hit.kids === kids && (hit.items === items || onlyTextGrew(hit.items, items))) {
-    hit.items = items;
-    hit.background = background;
-    return hit.value;
+  if (hit && sameBackground && hit.output === output && hit.kids === kids) {
+    if (hit.items === items || hit.taskRev === taskRev) {
+      hit.items = items;
+      hit.rev = rev;
+      hit.background = background;
+      return hit.value;
+    }
+    const delta = getItemsDelta(items);
+    const startIdx = delta && delta.prevRev === hit.rev && !delta.structural ? delta.firstMutatedIdx : 0;
+    if ((delta && delta.prevRev === hit.rev && delta.proseOnly) || onlyTextGrew(hit.items, items, startIdx)) {
+      hit.items = items;
+      hit.rev = rev;
+      hit.taskRev = taskRev;
+      hit.background = background;
+      return hit.value;
+    }
   }
   // A streamed chunk of the answer is a new items array but rarely a new
   // task: an equal result keeps the old object, so what reads it stays put.
@@ -580,7 +607,7 @@ export function sharedAgentTasks(key: string, items: readonly TurnItem[], backgr
   const value = hit?.json === json ? hit.value : fresh;
   if (value === fresh) perfCount('agentTasksChanged');
   shared.delete(key);
-  shared.set(key, { items, background, output, kids, json, value });
+  shared.set(key, { items, rev, taskRev, background, output, kids, json, value });
   if (shared.size > SHARED_MAX) shared.delete(shared.keys().next().value!);
   return value;
 }

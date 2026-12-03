@@ -180,12 +180,14 @@
     return el.matches('button, a, [role="button"]') || !!el.querySelector('button, a, [role="button"]');
   }
 
-  // SF-12: skip a pass whose inputs are unchanged, keep collapsed actions'
-  // widths instead of un-hiding them to re-measure, and drop style writes
-  // that store the same value (lib/components/headerFit.ts).
+  // SF-12 + Perf #30: skip a pass whose inputs are unchanged, keep collapsed
+  // actions' intrinsic widths in `WidthCache` instead of un-hiding mid-read
+  // (zero forced synchronous layout), and drop same-value style writes.
   const gate = new FitGate();
   const widths = new WidthCache<HTMLElement>();
   const styles = new StyleWriter();
+  let cachedRowMetrics: { row: HTMLElement; width: number; gap: number; chrome: number } | null = null;
+  let lastActionCount = -1;
 
   let measuring = false;
   function measure(): void {
@@ -194,19 +196,37 @@
     const sigs = kids.map(nodeSig);
     const row = wrapEl.parentElement;
     const lineText = titleEl?.parentElement?.textContent ?? '';
+    if (kids.length !== lastActionCount) {
+      lastActionCount = kids.length;
+      gate.invalidate();
+    }
     if (!gate.shouldRun(gate.signature([rootEl, wrapEl, row ?? undefined], `${lineText}\u0003${sigs.join('\u0003')}`))) return;
     measuring = true;
     try {
-      // Only an action we collapsed whose width we don't know (new, or its
-      // content changed) is un-hidden to be measured; the rest are read as
-      // they are (visible) or from the cache (collapsed, unchanged).
+      // Phase 0: if any currently-collapsed action lacks a cached intrinsic
+      // width for its latest signature, stage it off-flow (`data-ph-measuring`)
+      // WITHOUT reading layout in this frame, then measure on the next rAF once
+      // the browser has laid it out naturally — zero write→read layout thrash.
       const known = new Map<HTMLElement, number>();
+      const staleCollapsed: HTMLElement[] = [];
       kids.forEach((k, i) => {
         if (!k.hasAttribute('data-ph-hidden')) return;
         const w = widths.get(k, sigs[i]);
-        if (w === undefined) k.removeAttribute('data-ph-hidden');
+        if (w === undefined) staleCollapsed.push(k);
         else known.set(k, w);
       });
+      if (staleCollapsed.length > 0) {
+        for (const k of staleCollapsed) {
+          k.setAttribute('data-ph-measuring', '');
+          k.removeAttribute('data-ph-hidden');
+        }
+        gate.invalidate();
+        schedule();
+        return;
+      }
+
+      // Single READ phase: collect every action intrinsic width and header
+      // geometry BEFORE any DOM/style writes happen.
       const widthOf = new Map<HTMLElement, number>();
       const visible: HTMLElement[] = [];
       kids.forEach((k, i) => {
@@ -218,11 +238,11 @@
           }
           return;
         }
-        if (k.offsetWidth > 0 || k.getClientRects().length > 0) {
-          const w = k.getBoundingClientRect().width;
+        const rect = k.getBoundingClientRect();
+        if (rect.width > 0) {
           visible.push(k);
-          widthOf.set(k, w);
-          widths.set(k, sigs[i], w);
+          widthOf.set(k, rect.width);
+          widths.set(k, sigs[i], rect.width);
         }
       });
       // What can never collapse (selects, primaries, data-keep) must always
@@ -235,7 +255,6 @@
       const moreW = moreEl?.offsetWidth || MORE_W;
       if (moreItems || keep.length < visible.length) keepW += moreW + (keep.length ? GAP : 0);
       // …but the title block never gives up its title line (h1 + badges).
-      // Every layout READ happens before the first style WRITE below.
       let titleMin = 0;
       if (rootEl && titleEl) {
         const iconW = iconEl ? iconEl.offsetWidth + 8 : 0;
@@ -247,8 +266,6 @@
         // into "⋯" (Threads on a 320 px screen hid its own ⋯ inside another).
         if (viewport.isPhone) titleMin = Math.min(titleMin, 96);
       }
-      // Single read phase: gather all layout geometry BEFORE any style writes
-      // so `avail` is computed arithmetically without a second reflow.
       const lead = row?.querySelector<HTMLElement>(':scope > .ph-leading');
       const titleBlock = row?.querySelector<HTMLElement>(':scope > .ph-title-block');
       const inlineTabs = row?.querySelector<HTMLElement>(':scope > .ph-tabs-inline');
@@ -256,9 +273,18 @@
       const side = row?.querySelector<HTMLElement>(':scope > .ph-side');
       const rowW = row ? row.clientWidth : 0;
       const fallbackWrapW = row ? 0 : wrapEl.clientWidth;
-      const rs = row ? getComputedStyle(row) : null;
-      const gap = rs ? parseFloat(rs.columnGap) || 0 : 12;
-      const chrome = rs ? parseFloat(rs.paddingInlineStart) + parseFloat(rs.paddingInlineEnd) + gap : 48;
+      let gap = 12;
+      let chrome = 48;
+      if (row) {
+        if (!cachedRowMetrics || cachedRowMetrics.row !== row || cachedRowMetrics.width !== rowW) {
+          const rs = getComputedStyle(row);
+          const g = parseFloat(rs.columnGap) || 0;
+          const c = parseFloat(rs.paddingInlineStart) + parseFloat(rs.paddingInlineEnd) + g;
+          cachedRowMetrics = { row, width: rowW, gap: g, chrome: c };
+        }
+        gap = cachedRowMetrics.gap;
+        chrome = cachedRowMetrics.chrome;
+      }
       const leadW = lead ? lead.offsetWidth + gap : 0;
       const tabsNaturalW = inlineTabs ? inlineTabs.scrollWidth : 0;
       const tabsW = inlineTabs ? inlineTabs.offsetWidth + gap : 0;
@@ -282,10 +308,6 @@
         const free = Math.max(0, rowW - chrome - leadW - effTabsW - paneW);
         wrapW = Math.max(wrapMin, free - Math.max(effTitleFloor, Math.min(effTitleWanted, free - wrapMin)));
       }
-      // Single write phase: apply CSS vars & min-width without reading layout after.
-      if (rootEl && titleEl) styles.set(rootEl, rootEl.style, '--ph-title-min', `${titleMin}px`);
-      styles.set(wrapEl, wrapEl.style, 'min-width', `${wrapMin}px`);
-      if (row && rootEl) { styles.set(rootEl, rootEl.style, '--ph-tabs-max', `${tabsCap}px`); styles.set(rootEl, rootEl.style, '--ph-title-max', `${titleCap}px`); }
       let avail = wrapW - RING * 2;
       const hidden: HTMLElement[] = [];
       if (moreItems) avail -= moreW + GAP;
@@ -308,12 +330,18 @@
         .flatMap((el) => el.matches('button, a, [role="button"]') ? [el] : Array.from(el.querySelectorAll<HTMLElement>('button, a, [role="button"]')))
         .find((el) => !el.matches(':disabled') && el.getAttribute('aria-disabled') !== 'true') : null;
       if (hidingFocus) overflowFocus = focused as HTMLElement;
-      // Reconcile the collapsed set: touch only the attributes that change.
+
+      // Single WRITE phase: apply CSS vars, clear staging flags, and toggle overflow visibility.
+      if (rootEl && titleEl) styles.set(rootEl, rootEl.style, '--ph-title-min', `${titleMin}px`);
+      styles.set(wrapEl, wrapEl.style, 'min-width', `${wrapMin}px`);
+      if (row && rootEl) { styles.set(rootEl, rootEl.style, '--ph-tabs-max', `${tabsCap}px`); styles.set(rootEl, rootEl.style, '--ph-title-max', `${titleCap}px`); }
+      const hiddenSet = new Set(hidden);
       for (const k of kids) {
-        const hide = hidden.includes(k);
+        if (k.hasAttribute('data-ph-measuring')) k.removeAttribute('data-ph-measuring');
+        const hide = hiddenSet.has(k);
         if (hide !== k.hasAttribute('data-ph-hidden')) k.toggleAttribute('data-ph-hidden', hide);
       }
-      const next = kids.filter((k) => hidden.includes(k));
+      const next = kids.filter((k) => hiddenSet.has(k));
       if (next.length !== collapsed.length || next.some((k, i) => k !== collapsed[i])) collapsed = next;
       if (hidingFocus || removingFocusedMore) {
         void tick().then(() => {
@@ -693,100 +721,36 @@
   /* One control size in the toolbar row, whether a page passed .btn or
      .btn.small (the convention) — height, padding and type are all pinned
      here, so a plain .btn can never drift from its neighbours. */
-  .ph-actions :global(.btn) {
-    height: 26px;
-    padding: 0 12px;
-    font-size: var(--fs-m);
-  }
-  .ph-actions > :global([data-ph-hidden]) {
-    display: none !important;
-  }
-  .ph-more {
-    flex-shrink: 0;
-    width: 28px;
-    height: 28px;
-  }
+  .ph-actions :global(.btn) { height: 26px; padding: 0 12px; font-size: var(--fs-m); }
+  .ph-actions > :global([data-ph-hidden]) { display: none !important; }
+  .ph-actions > :global([data-ph-measuring]) { position: fixed !important; inset-block-start: -9999px !important; visibility: hidden !important; pointer-events: none !important; }
+  .ph-more { flex-shrink: 0; width: 28px; height: 28px; }
   /* Phone: every header control takes a finger (44 px; design review 2, H8). */
   @media (max-width: 640px) and (pointer: coarse) {
-    .ph-actions :global(:is(.btn, .icon-btn)),
-    .ph-more {
-      min-block-size: 44px;
-      min-inline-size: 44px;
-    }
+    .ph-actions :global(:is(.btn, .icon-btn)), .ph-more { min-block-size: 44px; min-inline-size: 44px; }
   }
-  /* Phone / tablet: the ONE top row (design.md §7.1, decision 12). It reaches
-     up into the status bar strip like the shell bar it replaced, in the same
-     chrome colour. */
-  .page-header-bar.compact-top {
-    background: var(--bg-sidebar);
-    border-bottom-color: var(--border);
-    margin-block-start: calc(-1 * var(--safe-top));
-    padding-block-start: var(--safe-top);
-  }
-  .phone-top .ph-row {
-    padding-inline: 2px;
-    gap: 2px;
-  }
-  .phone-top .ph-title-block {
-    max-width: none;
-    flex: 1 1 auto;
-    padding-inline-start: 4px;
-  }
-  .ph-list-primary {
-    inline-size: 38px;
-    block-size: min(44px, var(--ph-h));
-  }
-  /* A phone list page's views: their underline sits on the header's own hairline. */
+  /* Phone / tablet: the ONE top row (design.md §7.1, decision 12). */
+  .page-header-bar.compact-top { background: var(--bg-sidebar); border-bottom-color: var(--border); margin-block-start: calc(-1 * var(--safe-top)); padding-block-start: var(--safe-top); }
+  .phone-top .ph-row { padding-inline: 2px; gap: 2px; }
+  .phone-top .ph-title-block { max-width: none; flex: 1 1 auto; padding-inline-start: 4px; }
+  .ph-list-primary { inline-size: 38px; block-size: min(44px, var(--ph-h)); }
   .ph-views { display: flex; align-self: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .ph-views :global(.otabs) { border-block-end: 0; }
-  .ph-row :global(.phone-back) {
-    block-size: min(44px, var(--ph-h));
-  }
-  .ph-tabs-below {
-    display: flex;
-    align-items: center;
-    /* Block padding: focus-ring room (this row scrolls, so it clips). */
-    padding-block: 4px;
-    padding-inline: 20px 16px;
-    min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .ph-tabs-below::-webkit-scrollbar {
-    display: none;
-  }
-  /* A page's sections (Tabs, design.md §7.14) sit on the header's hairline; sub-tabs wrap below. */
+  .ph-row :global(.phone-back) { block-size: min(44px, var(--ph-h)); }
+  .ph-tabs-below { display: flex; align-items: center; padding-block: 4px; padding-inline: 20px 16px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .ph-tabs-below::-webkit-scrollbar { display: none; }
   .ph-tabs-below:has(> :global(.otabs)) { padding: 0; flex-wrap: wrap; }
   .ph-tabs-below > :global(.otabs) { flex: 1 1 100%; border-block-end: 0; }
   @media (max-width: 640px) {
-    .ph-row {
-      padding-block: 0; padding-inline: 14px 10px;
-      gap: 8px;
-    }
-    .ph-title-block {
-      max-width: 60%;
-    }
-    .ph-sub {
-      display: none;
-    }
-    .ph-tabs-below {
-      padding-block: 4px;
-      padding-inline: 12px;
-    }
+    .ph-row { padding-block: 0; padding-inline: 14px 10px; gap: 8px; }
+    .ph-title-block { max-width: 60%; }
+    .ph-sub { display: none; }
+    .ph-tabs-below { padding-block: 4px; padding-inline: 12px; }
   }
-  /* Phone landscape (short touch screen): keep PageHeader compact so the page
-     body retains vertical space on 360-430px tall viewports. */
+  /* Phone landscape (short touch screen): keep PageHeader compact. */
   @media (max-height: 500px) and (pointer: coarse) {
-    .page-header-bar {
-      --ph-h: 38px;
-    }
-    .ph-row {
-      padding-block: 0;
-      padding-inline: 12px 10px;
-      gap: 8px;
-    }
-    .ph-sub {
-      display: none;
-    }
+    .page-header-bar { --ph-h: 38px; }
+    .ph-row { padding-block: 0; padding-inline: 12px 10px; gap: 8px; }
+    .ph-sub { display: none; }
   }
 </style>

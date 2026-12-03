@@ -214,9 +214,9 @@
       diffLoading = false;
       return;
     }
-    // Drop the previous file's diff at once: its hunk buttons must never act
-    // while the header already names the next file.
-    diff = null;
+    // Keep the previous file's diff mounted while the next file loads to avoid
+    // a blank flash; hunk actions (`wip` prop) are disabled while `diffLoading`
+    // is true so buttons can never act on the stale file's hunks.
     diffLoading = true;
     diffError = null;
     diffRefreshError = null;
@@ -911,7 +911,7 @@
       {@const path = selectedPath}
       <LazyMount lazy={DiffPane} what="the diff" variant="panel">{#snippet children(Pane)}
         <Pane {path} id={diffId} both={partial.has(path)} bind:stagedView {diff} loading={diffLoading} error={diffError} refreshError={diffRefreshError} {repoId}
-          loadFile={loadWipFile} wip={selTarget === 'working' || virtualAll || diffRefreshError ? undefined : { target: selTarget, onapplied }}
+          loadFile={loadWipFile} wip={selTarget === 'working' || virtualAll || diffRefreshError || diffLoading ? undefined : { target: selTarget, onapplied }}
           onretry={() => { diffRefreshError = null; diffRetry++; }} onclose={() => (selectedPath = null)} onpickhunks={virtualAll && selTarget !== 'working' ? () => (materialized = true) : undefined} />
       {/snippet}</LazyMount>
     {/if}

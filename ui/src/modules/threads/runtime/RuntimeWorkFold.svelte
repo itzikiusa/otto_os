@@ -3,11 +3,18 @@
   // long and what was done — "Worked for 2m 14s · ran 2 commands and edited
   // 3 files" — and opens to every call (T3 Code's collapsed work log). A stretch that is still running, or holds a failure or an approval
   // waiting on you, is never folded: it renders as is (workLog.ts shouldFold).
-  import { tick, type Snippet } from 'svelte';
+  import { getContext, tick, type Snippet } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { foldScrollCompensation } from './follow';
   import type { WorkEntry } from './timeline';
   import { foldLine } from './workLog';
+
+  interface FoldAllCtx {
+    readonly seq: number;
+    readonly open: boolean;
+    toggleAll(open: boolean): void;
+  }
+  const FOLD_ALL_CTX = Symbol.for('otto.runtime.foldAll');
 
   interface Props {
     id: string;
@@ -28,23 +35,22 @@
   });
   let prevFold: boolean | null = null;
 
-  // ⌥-click any work fold summary toggles every fold in this stream at once.
+  // ⌥-click any work fold summary toggles every fold in this stream via shared context (zero per-fold DOM listeners).
+  const foldAll = getContext<FoldAllCtx | undefined>(FOLD_ALL_CTX);
+  let seenFoldSeq = foldAll?.seq ?? 0;
   $effect(() => {
-    const stream = anchorEl?.closest<HTMLElement>('[data-runtime-stream]');
-    if (!stream) return;
-    const onAll = (e: Event): void => {
-      const next = (e as CustomEvent<{ open: boolean }>).detail?.open;
-      if (typeof next === 'boolean') userOpen = next;
-    };
-    stream.addEventListener('otto:fold-all', onAll);
-    return () => stream.removeEventListener('otto:fold-all', onAll);
+    if (!foldAll) return;
+    const seq = foldAll.seq;
+    if (seq !== seenFoldSeq) {
+      seenFoldSeq = seq;
+      userOpen = foldAll.open;
+    }
   });
   function onSummaryClick(e: MouseEvent): void {
     if (!e.altKey) return;
     e.preventDefault();
     const next = !userOpen;
-    const stream = anchorEl?.closest<HTMLElement>('[data-runtime-stream]');
-    if (stream) stream.dispatchEvent(new CustomEvent('otto:fold-all', { detail: { open: next } }));
+    if (foldAll) foldAll.toggleAll(next);
     else userOpen = next;
   }
 

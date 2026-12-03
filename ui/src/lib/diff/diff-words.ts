@@ -42,25 +42,59 @@ export function wordDiff(a: string, b: string): { a: WordRange[]; b: WordRange[]
   const tb = tokens(b);
   const n = ta.length;
   const m = tb.length;
-  if (n === 0 || m === 0 || n * m > WORD_MAX_CELLS) return null;
-  // LCS lengths, suffix form: L[i][j] = LCS of ta[i..] and tb[j..].
-  const w = m + 1;
-  const L = new Uint16Array((n + 1) * w);
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      L[i * w + j] = ta[i].s === tb[j].s ? L[(i + 1) * w + j + 1] + 1 : Math.max(L[(i + 1) * w + j], L[i * w + j + 1]);
-    }
+  if (n === 0 || m === 0) return null;
+
+  // Trim identical leading/trailing tokens before building the O(N×M) LCS table:
+  // typical single-word edits collapse a 100-token line into a tiny middle slice.
+  let start = 0;
+  const minLen = Math.min(n, m);
+  while (start < minLen && ta[start].s === tb[start].s) start++;
+  let endA = n;
+  let endB = m;
+  while (endA > start && endB > start && ta[endA - 1].s === tb[endB - 1].s) {
+    endA--;
+    endB--;
   }
+  const midN = endA - start;
+  const midM = endB - start;
+  if (midN * midM > WORD_MAX_CELLS) return null;
+
   const keepA = new Uint8Array(n);
   const keepB = new Uint8Array(m);
   let same = 0;
-  for (let i = 0, j = 0; i < n && j < m; ) {
-    if (ta[i].s === tb[j].s) {
-      keepA[i++] = 1;
-      keepB[j++] = 1;
-      same += ta[i - 1].s.length;
-    } else if (L[(i + 1) * w + j] >= L[i * w + j + 1]) i++;
-    else j++;
+  for (let i = 0; i < start; i++) {
+    keepA[i] = 1;
+    keepB[i] = 1;
+    same += ta[i].s.length;
+  }
+  for (let i = endA, j = endB; i < n; i++, j++) {
+    keepA[i] = 1;
+    keepB[j] = 1;
+    same += ta[i].s.length;
+  }
+
+  if (midN > 0 && midM > 0) {
+    // LCS lengths on the trimmed middle slice, suffix form.
+    const w = midM + 1;
+    const L = new Uint16Array((midN + 1) * w);
+    for (let i = midN - 1; i >= 0; i--) {
+      const aTok = ta[start + i].s;
+      const row = i * w;
+      const nextRow = (i + 1) * w;
+      for (let j = midM - 1; j >= 0; j--) {
+        L[row + j] = aTok === tb[start + j].s ? L[nextRow + j + 1] + 1 : Math.max(L[nextRow + j], L[row + j + 1]);
+      }
+    }
+    for (let i = 0, j = 0; i < midN && j < midM; ) {
+      if (ta[start + i].s === tb[start + j].s) {
+        keepA[start + i] = 1;
+        keepB[start + j] = 1;
+        same += ta[start + i].s.length;
+        i++;
+        j++;
+      } else if (L[(i + 1) * w + j] >= L[i * w + j + 1]) i++;
+      else j++;
+    }
   }
   if (same / Math.max(a.length, b.length) < WORD_MIN_SAME) return null;
   return { a: spans(a, ta, keepA), b: spans(b, tb, keepB) };
@@ -140,7 +174,7 @@ export function markWords(html: string, ranges: WordRange[] | null): string {
   if (!ranges || ranges.length === 0) return html;
   const hit = markCache.get(ranges);
   if (hit && hit.html === html) return hit.out;
-  let out = '';
+  const parts: string[] = [];
   let t = 0;
   let ri = 0;
   let open = false;
@@ -149,13 +183,14 @@ export function markWords(html: string, ranges: WordRange[] | null): string {
     if (c === '<') {
       const j = html.indexOf('>', i);
       const end = j < 0 ? html.length : j + 1;
-      out += open ? CLOSE + html.slice(i, end) + OPEN : html.slice(i, end);
+      if (open) parts.push(CLOSE, html.slice(i, end), OPEN);
+      else parts.push(html.slice(i, end));
       i = end;
       continue;
     }
     while (ri < ranges.length && ranges[ri][1] <= t) ri++;
     if (!open && ri < ranges.length && t >= ranges[ri][0]) {
-      out += OPEN;
+      parts.push(OPEN);
       open = true;
     }
     let len = 1;
@@ -163,16 +198,17 @@ export function markWords(html: string, ranges: WordRange[] | null): string {
       const j = html.indexOf(';', i);
       if (j > i && j - i <= 10) len = j - i + 1;
     }
-    out += html.slice(i, i + len);
+    parts.push(html.slice(i, i + len));
     i += len;
     t++;
     if (open && t >= ranges[ri][1]) {
-      out += CLOSE;
+      parts.push(CLOSE);
       open = false;
       ri++;
     }
   }
-  if (open) out += CLOSE;
+  if (open) parts.push(CLOSE);
+  const out = parts.join('');
   markCache.set(ranges, { html, out });
   return out;
 }

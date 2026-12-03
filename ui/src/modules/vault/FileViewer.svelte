@@ -109,8 +109,9 @@
     if (bigFormatTimer) clearTimeout(bigFormatTimer);
   });
 
+  // Lazy JSON pretty-print: skip stringifying while an OpenAPI spec is rendered visually.
   const prettyJson = $derived(
-    ext === 'json' && parsed !== null ? JSON.stringify(parsed, null, 2) : null,
+    ext === 'json' && parsed !== null && (!openapi || showRaw) ? JSON.stringify(parsed, null, 2) : null,
   );
 
   // -- CSV / TSV → table (quote-aware, bounded) --------------------------------

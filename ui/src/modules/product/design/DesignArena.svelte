@@ -37,35 +37,34 @@
   import { onDestroy, untrack } from 'svelte';
   import { product, toBase64 } from '../../../lib/stores/product.svelte';
   import { mockupAssist, type LiveUpdate } from '../../../lib/stores/mockup-assist.svelte';
-  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../../lib/loadError';
-  import { rel } from '../../../lib/stores/now.svelte';
   import MockupViewer from '../MockupViewer.svelte';
   import MockupAnnotations from '../MockupAnnotations.svelte';
   import MockupAssistPanel from '../MockupAssistPanel.svelte';
   import DesignBoard from '../../../lib/design/DesignBoard.svelte';
   import DeviceFrame, { DEVICES, type DeviceKind } from '../../../lib/design/DeviceFrame.svelte';
   import {
-    Scene3DViewport,
     Hierarchy,
     Inspector,
     emptyScene,
     parseScene,
     serializeScene,
     validate,
-    exportSceneToGlb,
     type Scene3dDoc,
     type Scene3dObject,
     type ValidationIssue,
   } from '../../../lib/design/scene3d';
+  import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import LazyMount from '../../../lib/components/LazyMount.svelte';
+  const Scene3DViewportLazy = lazyComponent(() => import('../../../lib/design/scene3d/Scene3DViewport.svelte'));
   import {
     FORMATS,
-    GROUP_ORDER,
     GLB_MIME,
     GLTF_MIME,
     IMPORT_ACCEPT,
@@ -80,20 +79,25 @@
     typeLabel,
     type ArtifactKind,
   } from '../../../lib/design/format';
-  import { DESIGN_TEMPLATES, blankSource, type DesignTemplate } from '../../../lib/design/templates';
+  import { blankSource, type DesignTemplate } from '../../../lib/design/templates';
+  import { withExt } from './exporters';
   import {
-    canvasToPng,
-    downloadBlob,
-    downloadSource,
-    excalidrawToPng,
-    excalidrawToSvg,
-    mermaidToPng,
-    mermaidToSvg,
-    withExt,
-  } from './exporters';
+    buildArenaAiMenuItems,
+    buildArenaExportMenuItems,
+    buildArenaMoreMenuItems,
+    buildArenaNewMenuItems,
+    buildArenaRowMenuItems,
+    buildModelSceneDoc,
+    formatArenaCountLabel,
+    formatArenaSaveLabel,
+    groupArenaRows,
+    loadArenaPref as loadPref,
+    saveArenaPref as savePref,
+    type ArenaRow,
+  } from './arenaHelpers';
   import { downloadText } from '../../../lib/components/exporters';
   import { ApiError } from '../../../lib/api/client';
-  import { DESIGN_FORMATS, type BlenderJob, type BlenderStatus, type DesignFormat, type ProductAttachment, type ProductStory } from '../types';
+  import { type BlenderJob, type BlenderStatus, type DesignFormat, type ProductAttachment, type ProductStory } from '../types';
 
   // ── Story context ──────────────────────────────────────────────────────────
   const story = $derived(product.detail?.story ?? null);
@@ -107,6 +111,8 @@
   let ownAtts = $state<ProductAttachment[]>([]);
   /** child story id → its attachments (epic mode only). */
   let childAtts = $state<Record<string, ProductAttachment[]>>({});
+  /** child story id → load error message (Codex UX #89: partial failure never hides loaded files). */
+  let childErrors = $state<Record<string, string>>({});
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   /** Epic mode: `''` = everything, a story id = only that story's artifacts. */
@@ -128,21 +134,7 @@
     childFilter ? rows.filter((r) => (r.owner?.id ?? storyId) === childFilter) : rows,
   );
   /** Grouped for the asset list: known groups in GROUP_ORDER, unknown after. */
-  const groups = $derived.by(() => {
-    const byName = new Map<string, typeof visibleRows>();
-    for (const r of visibleRows) {
-      const g = groupOf(r.att);
-      const list = byName.get(g) ?? [];
-      list.push(r);
-      byName.set(g, list);
-    }
-    const names = [...byName.keys()].sort((a, b) => {
-      const ia = GROUP_ORDER.indexOf(a);
-      const ib = GROUP_ORDER.indexOf(b);
-      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
-    });
-    return names.map((name) => ({ name, rows: byName.get(name)! }));
-  });
+  const groups = $derived(groupArenaRows(visibleRows));
 
   let selectedId = $state<string | null>(null);
   const selected = $derived(rows.find((r) => r.att.id === selectedId) ?? null);
@@ -170,15 +162,7 @@
   });
   const sceneDoc = $derived(sceneParse.doc);
   /** A standalone glb/gltf shows through a one-object scene (design §2.2). */
-  const modelDoc = $derived.by<Scene3dDoc | null>(() => {
-    if (kind !== 'model' || !att) return null;
-    const base = emptyScene();
-    const hero: Scene3dObject = {
-      id: 'model', name: att.filename, type: 'gltf', attachment_id: att.id,
-      position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1],
-    };
-    return { ...base, objects: [...base.objects, hero] };
-  });
+  const modelDoc = $derived<Scene3dDoc | null>(kind === 'model' && att ? buildModelSceneDoc(att) : null);
 
   // ── View options ───────────────────────────────────────────────────────────
   let device = $state<DeviceKind>(loadPref('product.design.device', 'none') as DeviceKind);
@@ -212,23 +196,10 @@
   let boardBox = $state<HTMLDivElement | null>(null);
   let viewportEl = $state<HTMLDivElement | null>(null);
   /** The mounted 3D viewport instance (exposes `snapshotPng()`). */
-  let sceneView = $state<{ snapshotPng: () => Promise<Blob | null> } | null>(null);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let sceneView = $state<any>(null);
   let glbInput = $state<HTMLInputElement | null>(null);
 
-  function loadPref(key: string, dflt: string): string {
-    try {
-      return localStorage.getItem(key) ?? dflt;
-    } catch {
-      return dflt;
-    }
-  }
-  function savePref(key: string, v: string): void {
-    try {
-      localStorage.setItem(key, v);
-    } catch {
-      /* storage unavailable — non-fatal */
-    }
-  }
   $effect(() => savePref('product.design.device', device));
   $effect(() => savePref('product.design.scheme', scheme));
 
@@ -242,31 +213,8 @@
   // ── Save status line ───────────────────────────────────────────────────────
   const saveState = $derived(att ? product.saveState[att.id] ?? 'saved' : 'saved');
   const savedAt = $derived(att ? product.savedAt[att.id] : undefined); // absolute on hover
-  const saveLabel = $derived.by(() => {
-    if (!att) return '';
-    if (localInvalid) return `invalid document — not saved (${plural(localInvalid.length, 'issue')})`;
-    switch (saveState) {
-      case 'dirty': return 'unsaved';
-      case 'saving': return 'saving…';
-      case 'error': return 'save failed';
-      case 'conflict': return 'conflict — newer version on the server';
-      default: return savedAt ? `saved ${rel(savedAt)}` : 'saved';
-    }
-  });
-  const countLabel = $derived.by(() => {
-    if (!att) return '';
-    if (kind === 'scene3d' && sceneDoc) return `${sceneDoc.objects.length} objects · ${sceneDoc.lights.length} lights`;
-    if (kind === 'excalidraw') {
-      try {
-        const n = (JSON.parse(source) as { elements?: unknown[] }).elements?.length ?? 0;
-        return `${n} elements`;
-      } catch {
-        return 'board';
-      }
-    }
-    if (isText) return `${source.length.toLocaleString()} chars`;
-    return `${(att.size_bytes / 1024).toFixed(1)} KB`;
-  });
+  const saveLabel = $derived(formatArenaSaveLabel(att, localInvalid, saveState, savedAt));
+  const countLabel = $derived(formatArenaCountLabel(att, kind, isText, source, sceneDoc));
 
   // ── Loading ────────────────────────────────────────────────────────────────
   // Re-run whenever the selected story changes. The Assistant is a global
@@ -290,6 +238,7 @@
       // Clearing the selection flushes its pending edit (the selection effect).
       ownAtts = [];
       childAtts = {};
+      childErrors = {};
       selectedId = null;
       // loadAll() loads this story's children: effect (b) needn't again.
       lastChildIds = children.map((c) => c.id).join(',');
@@ -323,7 +272,9 @@
 
   /** Overlapping list loads (story switch, list reload) race: only the newest
    *  one, for the story still selected, commits — a slow answer for story A
-   *  must not land as story B's artifacts. */
+   *  must not land as story B's artifacts.
+   *  Codex UX #89: own & child attachment loads run in parallel; partial
+   *  failures retain already-loaded files and expose per-child Retry. */
   let loadSeq = 0;
   async function loadAll(quiet = false): Promise<void> {
     if (!product.selectedId) return;
@@ -332,11 +283,12 @@
     const current = () => my === loadSeq && owned();
     if (!quiet) loading = true;
     loadError = null;
+    const kidsP = loadChildren(children);
     try {
       const own = await product.listAttachments();
       if (!current()) return;
       ownAtts = own;
-      await loadChildren(children);
+      await kidsP;
       if (!current()) return;
       // Keep a valid selection: default to the first artifact if none chosen or
       // the previously-selected one is gone.
@@ -346,24 +298,58 @@
     } catch (e) {
       // A load failure is shown inline in the assets pane (with Retry), not toasted.
       if (current()) loadError = loadErrorText(e);
+      await kidsP;
     } finally {
       if (my === loadSeq) loading = false;
     }
   }
   /** Overlapping child loads (story switch, list reload) race: only the
-   *  newest one commits. */
+   *  newest one commits. Failed children retain their previously loaded rows
+   *  and record an inline error with per-child Retry. */
   let childSeq = 0;
   async function loadChildren(list: ProductStory[]): Promise<void> {
     const my = ++childSeq;
+    const owned = product.captureSelection();
     if (!list.length) {
       childAtts = {};
+      childErrors = {};
       return;
     }
-    const entries = await Promise.all(
-      list.map(async (c) => [c.id, await product.listAttachmentsOf(c.id).catch(() => [])] as const),
+    const settled = await Promise.allSettled(
+      list.map(async (c) => [c.id, await product.listAttachmentsOf(c.id)] as const),
     );
-    if (my !== childSeq) return;
-    childAtts = Object.fromEntries(entries);
+    if (my !== childSeq || !owned()) return;
+    const nextAtts: Record<string, ProductAttachment[]> = {};
+    const nextErrors: Record<string, string> = {};
+    for (let i = 0; i < list.length; i++) {
+      const id = list[i].id;
+      const r = settled[i];
+      if (r.status === 'fulfilled') {
+        nextAtts[id] = r.value[1];
+      } else {
+        if (childAtts[id]) nextAtts[id] = childAtts[id];
+        nextErrors[id] = loadErrorText(r.reason);
+      }
+    }
+    childAtts = nextAtts;
+    childErrors = nextErrors;
+  }
+
+  async function retryChild(child: ProductStory): Promise<void> {
+    const owned = product.captureSelection();
+    const { [child.id]: _drop, ...rest } = childErrors;
+    childErrors = rest;
+    try {
+      const list = await product.listAttachmentsOf(child.id);
+      if (!owned()) return;
+      childAtts = { ...childAtts, [child.id]: list };
+      if (!selectedId && list.length > 0) {
+        const firstDesign = list.find(isDesignAttachment);
+        if (firstDesign) selectedId = firstDesign.id;
+      }
+    } catch (e) {
+      if (owned()) childErrors = { ...childErrors, [child.id]: loadErrorText(e) };
+    }
   }
 
   // Load the open artifact's bytes whenever the selection changes; flush the
@@ -583,31 +569,37 @@
     assistMode = 'create';
     phoneOpen = true;
   }
-  /** Manual import: upload picked file(s), then select the first. */
+  /** Manual import: upload picked file(s), pinned to the story active at pick time. */
   async function importFiles(e: Event): Promise<void> {
     const input = e.currentTarget as HTMLInputElement;
     const files = input.files ? Array.from(input.files) : [];
     input.value = '';
-    if (!files.length) return;
+    const targetStoryId = storyId;
+    if (!files.length || !targetStoryId) return;
     importing = true;
     let firstId: string | null = null;
     try {
       for (const f of files) {
         try {
           const mime = mimeForFile(f);
-          const a = await product.uploadAttachment({
-            filename: f.name,
-            mime,
-            kind: kindForUpload(mime, f.name),
-            data_b64: await fileToB64(f),
-          });
+          const a = await product.uploadAttachment(
+            {
+              filename: f.name,
+              mime,
+              kind: kindForUpload(mime, f.name),
+              data_b64: await fileToB64(f),
+            },
+            targetStoryId,
+          );
           firstId ??= a.id;
         } catch (err) {
           toastError(`Couldn’t import ${f.name}`, err);
         }
       }
-      await loadAll(true);
-      if (firstId) selectedId = firstId;
+      if (product.selectedId === targetStoryId) {
+        await loadAll(true);
+        if (firstId) selectedId = firstId;
+      }
     } finally {
       importing = false;
     }
@@ -640,97 +632,41 @@
 
   // ── Menus (the global ctxMenu store — already viewport-clamped) ────────────
   function newMenu(e: MouseEvent | Element | null): void {
-    const items: MenuItem[] = DESIGN_FORMATS.map((f) => ({
-      label: `${FORMATS[f].label}${f === 'html' ? ' (HTML screen)' : f === 'mermaid' ? ' (Mermaid)' : f === 'excalidraw' ? ' (Excalidraw)' : ''}`,
-      icon: FORMATS[f].icon,
-      action: () => createBlank(f),
-    }));
-    items.push({ separator: true });
-    for (const t of DESIGN_TEMPLATES) {
-      items.push({ label: `Template: ${t.name}`, icon: 'layers', action: () => createFromTemplate(t) });
-    }
+    const items = buildArenaNewMenuItems(createBlank, createFromTemplate);
     const opts = { filter: true, filterPlaceholder: 'New…', maxVisible: 14 };
     if (e instanceof MouseEvent) ctxMenu.show(e, items, opts);
     else ctxMenu.showAt(e, items, opts);
   }
   function aiMenu(anchor: Element | null): void {
-    ctxMenu.showAt(
-      anchor,
-      DESIGN_FORMATS.map((f) => ({
-        label: f === 'html' ? 'HTML screen' : f === 'mermaid' ? 'Diagram' : FORMATS[f].label,
-        icon: FORMATS[f].icon,
-        action: () => createWithAi(f),
-      })),
-    );
+    ctxMenu.showAt(anchor, buildArenaAiMenuItems(createWithAi));
   }
   function exportMenu(e: MouseEvent): void {
     if (!att) return;
-    const a = att;
-    const items: MenuItem[] = [];
-    if (kind === 'mermaid') {
-      items.push({ label: 'PNG', icon: 'image', action: () => void mermaidToPng(source, withExt(a, 'png')).catch(fail) });
-      items.push({ label: 'SVG', icon: 'image', action: () => void mermaidToSvg(source).then((s) => downloadText(s, withExt(a, 'svg'), 'image/svg+xml')).catch(fail) });
-    } else if (kind === 'excalidraw') {
-      items.push({ label: 'PNG', icon: 'image', action: () => void excalidrawToPng(source, scheme === 'dark').then((b) => downloadBlob(b, withExt(a, 'png'))).catch(fail) });
-      items.push({ label: 'SVG', icon: 'image', action: () => void excalidrawToSvg(source, scheme === 'dark').then((s) => downloadText(s, withExt(a, 'svg'), 'image/svg+xml')).catch(fail) });
-    } else if (kind === 'scene3d') {
-      items.push({
-        label: 'PNG (viewport snapshot)', icon: 'image',
-        action: () => {
-          // Prefer the viewport's own snapshot (re-renders first); fall back to
-          // scraping the <canvas> when the instance isn't up yet.
-          if (sceneView) {
-            void sceneView.snapshotPng().then((b) => {
-              if (b) downloadBlob(b, withExt(a, 'png'));
-              else if (!viewportEl || !canvasToPng(viewportEl, withExt(a, 'png'))) toasts.warn('No viewport to snapshot yet');
-            }).catch(fail);
-          } else if (!viewportEl || !canvasToPng(viewportEl, withExt(a, 'png'))) {
-            toasts.warn('No viewport to snapshot yet');
-          }
-        },
-      });
-      items.push({
-        label: 'GLB (three GLTFExporter)', icon: 'box',
-        action: () => {
-          if (!sceneDoc) return;
-          void exportSceneToGlb(sceneDoc, resolveAttachment)
-            .then(({ blob, skipped }) => {
-              downloadBlob(blob, withExt(a, 'glb'));
-              if (skipped.length) toasts.warn('Some models were skipped', skipped.join(', '));
-            })
-            .catch(fail);
-        },
-      });
-      items.push({ label: 'Blender script (.py)', icon: 'file', action: () => void downloadBlenderScript() });
-    }
-    if (isText) items.push({ label: 'Source file', icon: 'file', action: () => downloadSource(a, source) });
-    else items.push({ label: 'Download file', icon: 'file', action: () => void product.attachmentBlobUrl(a.id).then((u) => fetch(u).then((r) => r.blob())).then((b) => downloadBlob(b, a.filename)).catch(fail) });
-    ctxMenu.show(e, items);
+    ctxMenu.show(e, buildArenaExportMenuItems({
+      att, kind, isText, source, scheme, sceneDoc, sceneView, viewportEl,
+      resolveAttachment, downloadBlenderScript, fail,
+    }));
   }
   function fail(e: unknown): void {
     toastError('Couldn’t export the design', e);
   }
-  function rowMenu(e: MouseEvent | KeyboardEvent, r: { att: ProductAttachment; owner: ProductStory | null }): void {
-    const k = kindOf(r.att);
-    const items: MenuItem[] = [
-      { label: 'Open', icon: 'eye', action: () => selectArtifact(r.att.id) },
-      { label: 'Rename…', icon: 'edit', action: () => void rename(r.att) },
-    ];
-    if (isTextKind(k)) items.push({ label: 'Refine with Otto', icon: 'zap', action: () => void refine(r.att) });
-    items.push({ separator: true });
-    items.push({ label: 'Delete…', icon: 'trash', danger: true, action: () => void remove(r.att) });
-    ctxMenu.show(e, items);
+  function rowMenu(e: MouseEvent | KeyboardEvent, r: ArenaRow): void {
+    ctxMenu.show(e, buildArenaRowMenuItems(r, {
+      onOpen: () => selectArtifact(r.att.id),
+      onRename: () => void rename(r.att),
+      onRefine: () => void refine(r.att),
+      onRemove: () => void remove(r.att),
+    }));
   }
   function moreMenu(e: MouseEvent): void {
     if (!att) return;
-    const items: MenuItem[] = [
-      { label: codeView ? 'Hide source' : 'Show source', icon: 'file', disabled: !isText, action: () => (codeView = !codeView) },
-      { label: 'Rename…', icon: 'edit', action: () => void rename(att!) },
-      { label: 'Refresh list', icon: 'refresh', action: () => void loadAll() },
-      { separator: true },
-      { label: 'Delete artifact…', icon: 'trash', danger: true, action: () => void remove(att!) },
-    ];
-    ctxMenu.show(e, items);
+    ctxMenu.show(e, buildArenaMoreMenuItems({
+      codeView, isText,
+      onToggleCode: () => (codeView = !codeView),
+      onRename: () => void rename(att!),
+      onRefresh: () => void loadAll(),
+      onRemove: () => void remove(att!),
+    }));
   }
 
   // ── Row actions ────────────────────────────────────────────────────────────
@@ -889,15 +825,24 @@
           onimportGlb={() => glbInput?.click()}
         />
         <input bind:this={glbInput} type="file" accept=".glb,.gltf,{GLB_MIME},{GLTF_MIME}" style="display:none" onchange={importGlb} />
-      {:else if (loading || loadError) && rows.length === 0}
+      {:else if (loading || loadError) && rows.length === 0 && Object.keys(childErrors).length === 0}
         <LoadState what="design artifacts" variant="compact" loading={loading} error={loadError} empty onretry={() => void loadAll()} />
-      {:else if rows.length === 0}
-        <EmptyState
-          icon="layers"
-          title="No design artifacts yet"
-          body="⋯ › New artifact for a blank screen, board, diagram or 3D scene (or a template); ⋯ › Import files; or ＋ Create with AI to have a specialized agent build one right here."
-        />
       {:else}
+        {#if loadError}
+          <LoadState what="this story’s artifacts" variant="compact" error={loadError} onretry={() => void loadAll()} />
+        {/if}
+        {#if isEpic}
+          {#each children.filter((c) => childErrors[c.id]) as failedChild (failedChild.id)}
+            <LoadState what={failedChild.title} variant="compact" error={childErrors[failedChild.id]} empty onretry={() => void retryChild(failedChild)} />
+          {/each}
+        {/if}
+        {#if rows.length === 0 && !loadError}
+          <EmptyState
+            icon="layers"
+            title="No design artifacts yet"
+            body="⋯ › New artifact for a blank screen, board, diagram or 3D scene (or a template); ⋯ › Import files; or ＋ Create with AI to have a specialized agent build one right here."
+          />
+        {:else}
         {#each groups as g (g.name)}
           <button class="group-head" onclick={() => (collapsedGroups = { ...collapsedGroups, [g.name]: !collapsedGroups[g.name] })} aria-expanded={!collapsedGroups[g.name]}>
             <Icon name={collapsedGroups[g.name] ? 'chevronRight' : 'chevronDown'} size={12} />
@@ -933,6 +878,7 @@
             {/each}
           {/if}
         {/each}
+        {/if}
       {/if}
     </div>
     </div>
@@ -1003,14 +949,18 @@
             </div>
           {:else if kind === 'scene3d'}
             {#if sceneDoc}
-              <Scene3DViewport
-                bind:this={sceneView}
-                doc={sceneDoc}
-                bind:selectedId={scene3dSel}
-                {play}
-                onchange={onSceneChange}
-                {resolveAttachment}
-              />
+              <LazyMount lazy={Scene3DViewportLazy} what="the 3D viewport" variant="panel">
+                {#snippet children(VP)}
+                  <VP
+                    bind:this={sceneView}
+                    doc={sceneDoc}
+                    bind:selectedId={scene3dSel}
+                    {play}
+                    onchange={onSceneChange}
+                    {resolveAttachment}
+                  />
+                {/snippet}
+              </LazyMount>
             {:else}
               <div class="stage-msg err">
                 <p>Not a valid scene3d document — fix it in the <strong>Source</strong> view.</p>
@@ -1025,7 +975,11 @@
             {/if}
           {:else if kind === 'model' && modelDoc}
             {#key `${att.id}:${binaryTick}`}
-              <Scene3DViewport doc={modelDoc} readonly {play} onchange={() => {}} {resolveAttachment} />
+              <LazyMount lazy={Scene3DViewportLazy} what="the 3D viewport" variant="panel">
+                {#snippet children(VP)}
+                  <VP doc={modelDoc} readonly {play} onchange={() => {}} {resolveAttachment} />
+                {/snippet}
+              </LazyMount>
             {/key}
           {:else}
             <div class="stage-msg err">Unsupported artifact type: {att.mime || 'unknown'}</div>

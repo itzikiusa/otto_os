@@ -31,8 +31,25 @@
   function toggle(path: string, depth: number): void {
     toggled[path] = !isOpen(path, depth);
   }
-  function entries(v: unknown): [string | number, unknown][] {
-    return Array.isArray(v) ? v.map((x, i) => [i, x]) : Object.entries(v as Record<string, unknown>);
+  function entryCount(v: unknown): number {
+    return Array.isArray(v) ? v.length : Object.keys(v as Record<string, unknown>).length;
+  }
+  function sliceEntries(v: unknown, limit: number): [string | number, unknown][] {
+    if (Array.isArray(v)) {
+      const end = Math.min(v.length, limit);
+      const out = new Array<[number, unknown]>(end);
+      for (let i = 0; i < end; i++) out[i] = [i, v[i]];
+      return out;
+    }
+    const obj = v as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    const end = Math.min(keys.length, limit);
+    const out = new Array<[string, unknown]>(end);
+    for (let i = 0; i < end; i++) {
+      const k = keys[i];
+      out[i] = [k, obj[k]];
+    }
+    return out;
   }
   function kind(v: unknown): string {
     return v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v;
@@ -76,14 +93,15 @@
     {/if}
   </div>
   {#if open}
-    {@const all = entries(v)}
+    {@const total = entryCount(v)}
     {@const limit = shown[path] ?? PAGE}
-    {#each all.slice(0, limit) as [k, child] (k)}
+    {@const visible = sliceEntries(v, limit)}
+    {#each visible as [k, child] (k)}
       {@render node(child, childPath(path, k), k, depth + 1)}
     {/each}
-    {#if all.length > limit}
+    {#if total > limit}
       <div class="row" style:padding-inline-start="{(depth + 1) * 16}px">
-        <button class="more" onclick={() => (shown[path] = limit + PAGE)}>Show {Math.min(PAGE, all.length - limit)} more of {all.length - limit}</button>
+        <button class="more" onclick={() => (shown[path] = limit + PAGE)}>Show {Math.min(PAGE, total - limit)} more of {total - limit}</button>
       </div>
     {/if}
     <div class="row close" style:padding-inline-start="{depth * 16 + 14}px"><span class="p">{Array.isArray(v) ? ']' : '}'}</span></div>

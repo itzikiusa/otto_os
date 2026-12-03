@@ -96,6 +96,38 @@
   const bar = (s: StepItem) => timeBar(s, clock);
   const graphById = $derived(new Map((graph?.nodes ?? []).map((n) => [n.id, n] as const)));
   const flatSteps = $derived(entries.flatMap(entrySteps));
+  /** Memoized per-step structural metadata (rounds, child trees, waiting lists)
+   *  decoupled from the 1 Hz `now` tick so live clock updates never re-group
+   *  rounds or re-sort child trees across every step. */
+  const stepMetaById = $derived.by(() => {
+    const map = new Map<string, {
+      rounds: ReturnType<typeof groupLoopRounds>;
+      posLine: string;
+      line: string;
+      waiting: WaitingThreadRef[];
+      childTree: NestedChildView | null;
+      ungroupedTree: NestedChildView | null;
+      hasLiveChild: boolean;
+    }>();
+    for (const s of flatSteps) {
+      const rounds = s.kind === 'loop'
+        ? groupLoopRounds(s, { graphNode: graphById.get(s.id), checkpoints, goal, limits: limits?.loops[s.id] ?? null })
+        : null;
+      const posLine = rounds ? loopPositionLine(s, rounds) : '';
+      const rawLine = stepLine2(s.node);
+      const waiting = isWaitingOnSubagents(s.node)
+        ? waitingThreads(s.node, { excludeSummarizer: s.kind === 'review_run' })
+        : [];
+      const kids = (s.node.children ?? []) as StepChild[];
+      const childTree = !rounds && kids.length ? orderChildTree(kids) : null;
+      const ungroupedTree = rounds && rounds.ungrouped.length ? orderChildTree(rounds.ungrouped) : null;
+      const hasLiveChild =
+        Boolean(s.node.children?.some((c) => c.status === 'running' || c.status === 'needs_you')) ||
+        Boolean(rounds?.rounds.some((r) => r.current && r.steps.some((rs) => rs.status === 'running' || rs.status === 'needs_you')));
+      map.set(s.id, { rounds, posLine, line: posLine || rawLine, waiting, childTree, ungroupedTree, hasLiveChild });
+    }
+    return map;
+  });
   const jumpTarget = $derived.by(() => {
     const failed = flatSteps.find((s) => s.node.status === 'error');
     if (failed) return { id: failed.id, label: 'Jump to failed step', tone: 'danger' as const };
@@ -322,7 +354,7 @@
   </li>
 {/snippet}
 
-{#snippet loopRounds(s: StepItem, view: NonNullable<ReturnType<typeof groupLoopRounds>>)}
+{#snippet loopRounds(s: StepItem, view: NonNullable<ReturnType<typeof groupLoopRounds>>, ungroupedTree: NestedChildView | null)}
   <ol class="rounds" data-testid="wf-loop-rounds" data-loop-id={s.id}>
     {#each view.rounds as r (r.iteration)}
       {@const rKey = `${s.id}:${r.iteration}`}
@@ -353,9 +385,9 @@
         {/if}
       </li>
     {/each}
-    {#if view.ungrouped.length}
+    {#if ungroupedTree && view.ungrouped.length}
       <li>
-        {@render childTreeList(s.id, `${s.id}:other`, s.kind, orderChildTree(view.ungrouped), view.ungrouped, s.node.status === 'error', s.node.status === 'running')}
+        {@render childTreeList(s.id, `${s.id}:other`, s.kind, ungroupedTree, view.ungrouped, s.node.status === 'error', s.node.status === 'running')}
       </li>
     {/if}
   </ol>
@@ -363,14 +395,14 @@
 
 {#snippet stepRow(s: StepItem)}
   {@const w = stepWord(s.node, { now: s.node.status === 'running' ? now : 0, run: runState, kind: s.kind })}
-  {@const rounds = s.kind === 'loop' ? groupLoopRounds(s, { graphNode: graphById.get(s.id), checkpoints, goal, limits: limits?.loops[s.id] ?? null }) : null}
-  {@const posLine = rounds ? loopPositionLine(s, rounds) : ''}
-  {@const rawLine = stepLine2(s.node)}
-  {@const line = posLine || rawLine}
-  {@const waiting = isWaitingOnSubagents(s.node) ? waitingThreads(s.node, { excludeSummarizer: s.kind === 'review_run' }) : []}
+  {@const meta = stepMetaById.get(s.id)}
+  {@const rounds = meta?.rounds ?? null}
+  {@const posLine = meta?.posLine ?? ''}
+  {@const line = meta?.line ?? ''}
+  {@const waiting = meta?.waiting ?? []}
   {@const b = bar(s)}
   {@const on = selected.node === s.id && !selected.child}
-  {@const stepLive = s.node.status === 'running' && !(s.node.children?.some((c) => c.status === 'running' || c.status === 'needs_you')) && !(rounds?.rounds.some((r) => r.current && r.steps.some((rs) => rs.status === 'running' || rs.status === 'needs_you')))}
+  {@const stepLive = s.node.status === 'running' && !(meta?.hasLiveChild ?? false)}
   <button
     type="button"
     class="step"
@@ -401,9 +433,9 @@
     </div>
   {/if}
   {#if rounds}
-    {@render loopRounds(s, rounds)}
-  {:else if s.node.children?.length}
-    {@render childTreeList(s.id, s.id, s.kind, orderChildTree((s.node.children ?? []) as StepChild[]), (s.node.children ?? []) as StepChild[], s.node.status === 'error', s.node.status === 'running')}
+    {@render loopRounds(s, rounds, meta?.ungroupedTree ?? null)}
+  {:else if meta?.childTree && s.node.children?.length}
+    {@render childTreeList(s.id, s.id, s.kind, meta.childTree, (s.node.children ?? []) as StepChild[], s.node.status === 'error', s.node.status === 'running')}
   {/if}
 {/snippet}
 
@@ -548,242 +580,55 @@
     flex: 1;
     min-inline-size: 0;
   }
-  .name.dim {
-    color: var(--text-dim);
-  }
-  .word {
-    flex: none;
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-    font-variant-numeric: tabular-nums;
-  }
-  .word.danger {
-    color: var(--danger);
-  }
-  .word.warning {
-    color: var(--warning);
-  }
-  .word.success {
-    color: var(--success);
-  }
-  .l2 {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    overflow-wrap: anywhere;
-  }
-  .bar {
-    position: relative;
-    display: block;
-    overflow: hidden;
-    block-size: 3px;
-    margin-block-start: var(--sp-1);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-  }
-  .fill {
-    position: absolute;
-    inset-block: 0;
-    border-radius: var(--radius-s);
-    background: var(--text-dim);
-  }
-  .fill.running {
-    background: var(--accent);
-  }
-  .fill.needs_you {
-    background: var(--warning);
-  }
-  .fill.error {
-    background: var(--danger);
-  }
-  .g {
-    flex: none;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    inline-size: 16px;
-    block-size: 18px;
-    color: var(--text-dim);
-    font-weight: 600;
-  }
-  .g.done {
-    color: var(--success);
-  }
-  .g.failed {
-    color: var(--danger);
-  }
-  .g.needs {
-    color: var(--warning);
-  }
-  .hollow {
-    inline-size: 12px;
-    block-size: 12px;
-    border: 1.5px solid var(--border-strong);
-    border-radius: 50%;
-  }
-  .kids {
-    margin-inline-start: var(--sp-8);
-  }
-  .kids.round-kids {
-    margin-inline-start: var(--sp-6);
-  }
-  .kid-item {
-    padding-inline-start: calc(var(--depth, 0) * var(--sp-6));
-  }
-  .child,
-  .kfold,
-  .round-head,
-  .rstep {
-    align-items: center;
-    min-block-size: 30px;
-    padding-block: var(--sp-2);
-  }
-  .kfold {
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-  }
-  .rounds {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1);
-    margin-inline-start: var(--sp-6);
-    padding-block-end: var(--sp-2);
-  }
-  .round {
-    border-inline-start: 2px solid var(--border);
-    padding-inline-start: var(--sp-2);
-  }
-  .round.current {
-    border-inline-start-color: var(--accent-line);
-    background: var(--accent-faint);
-    border-radius: var(--radius-m);
-    padding-block-end: var(--sp-1);
-  }
-  .round-head {
-    gap: var(--sp-2);
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .round.current .round-head {
-    color: var(--text);
-  }
-  .rtitle {
-    flex: none;
-    font-weight: 600;
-  }
-  .rsummary {
-    flex: 1;
-    min-inline-size: 0;
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
-  }
-  .rscore {
-    margin-inline-start: auto;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    color: var(--text);
-  }
-  .rsteps {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1);
-    padding-inline-start: var(--sp-2);
-  }
-  .step-wait {
-    margin-inline-start: var(--sp-8);
-    padding-inline: var(--sp-4);
-    padding-block-end: var(--sp-2);
-  }
-  .wait-box {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1);
-    padding-block: var(--sp-1);
-    padding-inline-start: var(--sp-4);
-  }
-  .step-wait .wait-box {
-    padding-inline-start: 0;
-  }
-  .wait-head {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .wait-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-1) var(--sp-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-  .wait-link,
-  .wait-static {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--sp-1);
-    max-inline-size: 100%;
-    padding-block: var(--sp-1);
-    padding-inline: var(--sp-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--accent-text);
-    font: inherit;
-    font-size: var(--fs-xs);
-    font-variant-numeric: tabular-nums;
-    text-align: start;
-  }
-  .wait-link {
-    cursor: pointer;
-  }
-  .wait-link:hover {
-    background: var(--hover);
-    border-color: var(--accent-line);
-  }
-  .wait-static {
-    color: var(--text-dim);
-  }
-  .wait-more {
-    display: inline-flex;
-    align-items: center;
-    padding-block: var(--sp-1);
-    padding-inline: var(--sp-2);
-    border: 1px dashed var(--border);
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .wait-more:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
+  .name.dim { color: var(--text-dim); }
+  .word { flex: none; color: var(--text-dim); font-size: var(--fs-s); font-variant-numeric: tabular-nums; }
+  .word.danger { color: var(--danger); }
+  .word.warning { color: var(--warning); }
+  .word.success { color: var(--success); }
+  .l2 { font-size: var(--fs-s); color: var(--text-dim); overflow-wrap: anywhere; }
+  .bar { position: relative; display: block; overflow: hidden; block-size: 3px; margin-block-start: var(--sp-1); border-radius: var(--radius-s); background: var(--surface-2); }
+  .fill { position: absolute; inset-block: 0; border-radius: var(--radius-s); background: var(--text-dim); }
+  .fill.running { background: var(--accent); }
+  .fill.needs_you { background: var(--warning); }
+  .fill.error { background: var(--danger); }
+  .g { flex: none; display: inline-flex; align-items: center; justify-content: center; inline-size: 16px; block-size: 18px; color: var(--text-dim); font-weight: 600; }
+  .g.done { color: var(--success); }
+  .g.failed { color: var(--danger); }
+  .g.needs { color: var(--warning); }
+  .hollow { inline-size: 12px; block-size: 12px; border: 1.5px solid var(--border-strong); border-radius: 50%; }
+  .kids { margin-inline-start: var(--sp-8); }
+  .kids.round-kids { margin-inline-start: var(--sp-6); }
+  .kid-item { padding-inline-start: calc(var(--depth, 0) * var(--sp-6)); }
+  .child, .kfold, .round-head, .rstep { align-items: center; min-block-size: 30px; padding-block: var(--sp-2); }
+  .kfold { color: var(--text-dim); font-size: var(--fs-s); }
+  .rounds { display: flex; flex-direction: column; gap: var(--sp-1); margin-inline-start: var(--sp-6); padding-block-end: var(--sp-2); }
+  .round { border-inline-start: 2px solid var(--border); padding-inline-start: var(--sp-2); }
+  .round.current { border-inline-start-color: var(--accent-line); background: var(--accent-faint); border-radius: var(--radius-m); padding-block-end: var(--sp-1); }
+  .round-head { gap: var(--sp-2); font-size: var(--fs-s); color: var(--text-dim); }
+  .round.current .round-head { color: var(--text); }
+  .rtitle { flex: none; font-weight: 600; }
+  .rsummary { flex: 1; min-inline-size: 0; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .rscore { margin-inline-start: auto; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+  .rsteps { display: flex; flex-direction: column; gap: var(--sp-1); padding-inline-start: var(--sp-2); }
+  .step-wait { margin-inline-start: var(--sp-8); padding-inline: var(--sp-4); padding-block-end: var(--sp-2); }
+  .wait-box { display: flex; flex-direction: column; gap: var(--sp-1); padding-block: var(--sp-1); padding-inline-start: var(--sp-4); }
+  .step-wait .wait-box { padding-inline-start: 0; }
+  .wait-head { font-size: var(--fs-xs); color: var(--text-dim); }
+  .wait-list { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); margin: 0; padding: 0; list-style: none; }
+  .wait-link, .wait-static { display: inline-flex; align-items: center; gap: var(--sp-1); max-inline-size: 100%; padding-block: var(--sp-1); padding-inline: var(--sp-2); border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--accent-text); font: inherit; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; text-align: start; }
+  .wait-link { cursor: pointer; }
+  .wait-link:hover { background: var(--hover); border-color: var(--accent-line); }
+  .wait-static { color: var(--text-dim); }
+  .wait-more { display: inline-flex; align-items: center; padding-block: var(--sp-1); padding-inline: var(--sp-2); border: 1px dashed var(--border); border-radius: var(--radius-s); background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-xs); cursor: pointer; }
+  .wait-more:hover { background: var(--hover); color: var(--text); }
   @media (max-width: 640px) {
-    .kids {
-      margin-inline-start: var(--sp-5);
-    }
-    .kids.round-kids {
-      margin-inline-start: var(--sp-4);
-    }
-    .rounds {
-      margin-inline-start: var(--sp-3);
-    }
-    .step-wait {
-      margin-inline-start: var(--sp-4);
-    }
+    .kids { margin-inline-start: var(--sp-5); }
+    .kids.round-kids { margin-inline-start: var(--sp-4); }
+    .rounds { margin-inline-start: var(--sp-3); }
+    .step-wait { margin-inline-start: var(--sp-4); }
   }
   @media (pointer: coarse) {
-    .step,
-    .child,
-    .kfold,
-    .round-head,
-    .rstep {
-      min-block-size: 44px;
-    }
-    .wait-link,
-    .wait-more {
-      min-block-size: var(--hit-min);
-    }
+    .step, .child, .kfold, .round-head, .rstep { min-block-size: 44px; }
+    .wait-link, .wait-more { min-block-size: var(--hit-min); }
   }
 </style>

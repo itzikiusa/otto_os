@@ -5,9 +5,10 @@
 //! All `jenkins:View` ([`crate::route_capability`]); none writes to Jenkins
 //! (the linter only parses).
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
@@ -165,6 +166,7 @@ pub struct LogSlice {
 /// `partial_head` (the read began mid-log). Else the first `lines` lines,
 /// a partial last one held back when `partial_tail` (the read hit its cap).
 /// A single line longer than the read is kept whole either way.
+/// Zero-allocation reverse/forward byte scan.
 fn whole_lines(
     raw: &[u8],
     lines: usize,
@@ -172,34 +174,46 @@ fn whole_lines(
     partial_head: bool,
     partial_tail: bool,
 ) -> (Range<usize>, bool) {
-    let nl: Vec<usize> = raw
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| (*b == b'\n').then_some(i))
-        .collect();
     if from_end {
         let first = if partial_head {
-            nl.first().map_or(0, |i| i + 1)
+            raw.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1)
         } else {
             0
         };
-        // Line starts after `first`, a final newline starting none.
-        let starts: Vec<usize> = nl
-            .iter()
-            .map(|i| i + 1)
-            .filter(|s| *s > first && *s < raw.len())
-            .collect();
-        match starts.len().checked_sub(lines - 1) {
-            Some(i) if i > 0 => (starts[i - 1]..raw.len(), true),
-            _ => (first..raw.len(), first > 0),
+        let limit = raw.len().saturating_sub(1);
+        let mut seen = 0usize;
+        if first < limit {
+            for i in (first..limit).rev() {
+                if raw[i] == b'\n' {
+                    seen += 1;
+                    if seen == lines {
+                        return (i + 1..raw.len(), true);
+                    }
+                }
+            }
         }
-    } else if nl.len() > lines {
-        (0..nl[lines - 1] + 1, true)
-    } else if partial_tail {
-        let to = nl.last().map_or(raw.len(), |i| i + 1);
-        (0..to, to < raw.len())
+        (first..raw.len(), first > 0)
     } else {
-        (0..raw.len(), false)
+        let mut count = 0usize;
+        let mut nth_end = 0usize;
+        let mut last_nl = None;
+        for (i, &b) in raw.iter().enumerate() {
+            if b == b'\n' {
+                count += 1;
+                last_nl = Some(i);
+                if count == lines {
+                    nth_end = i + 1;
+                } else if count > lines {
+                    return (0..nth_end, true);
+                }
+            }
+        }
+        if partial_tail {
+            let to = last_nl.map_or(raw.len(), |i| i + 1);
+            (0..to, to < raw.len())
+        } else {
+            (0..raw.len(), false)
+        }
     }
 }
 
@@ -289,8 +303,10 @@ pub async fn console_slice(
     let stopped = capped || (forward && cut);
     let size: Option<u64> = reply.header("x-text-size").and_then(|v| v.parse().ok());
     let end = start + keep.end as u64;
+    let text = String::from_utf8_lossy(&raw[keep.clone()]);
+    let stripped = builds::strip_console_notes_cow(&text).into_owned();
     Ok(LogSlice {
-        text: builds::strip_console_notes(&String::from_utf8_lossy(&raw[keep.clone()])),
+        text: stripped,
         start: start + keep.start as u64,
         next_offset: Some(if stopped { end } else { size.unwrap_or(end) }),
         truncated: !forward && cut,
@@ -411,6 +427,18 @@ pub struct StepsResp {
     pub total: usize,
 }
 
+/// In-memory cache of loaded controller catalogues keyed by `(root, id)`,
+/// invalidated whenever `checked_at` or `fetched_at` advances or `changed` is true.
+#[derive(Clone)]
+struct CachedCatalogSteps {
+    fetched_at: Option<i64>,
+    checked_at: Option<i64>,
+    steps: Arc<Vec<Step>>,
+}
+
+static CATALOG_STEPS_CACHE: LazyLock<Mutex<HashMap<(PathBuf, String), CachedCatalogSteps>>> =
+    LazyLock::new(Mutex::default);
+
 /// GET …/steps?q=&limit= — steps and global variables the controller's
 /// plugins provide: the catalogue the editor completes from (cached, asked
 /// again after 6 h), searched by name and title (`limit` 1–100, default 20).
@@ -424,7 +452,48 @@ async fn steps_route(
     if let (true, Some(e)) = (meta.source != "controller", meta.error) {
         return Err(Error::Upstream(e).into());
     }
-    let all = steps::of_catalog(&catalog::load(Some(&root), Some(&id)));
+    let key = (root.clone(), id.to_string());
+    let cached = if !meta.changed {
+        let guard = CATALOG_STEPS_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(&key).and_then(|entry| {
+            (entry.fetched_at == meta.fetched_at && entry.checked_at == meta.checked_at)
+                .then(|| Arc::clone(&entry.steps))
+        })
+    } else {
+        None
+    };
+    let all = match cached {
+        Some(steps) => steps,
+        None => {
+            let root_clone = root.clone();
+            let id_str = id.to_string();
+            let loaded = tokio::task::spawn_blocking(move || {
+                Arc::new(steps::of_catalog(&catalog::load(
+                    Some(&root_clone),
+                    Some(&id_str),
+                )))
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("load catalogue: {e}")))?;
+            let mut guard = CATALOG_STEPS_CACHE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.len() >= 32 {
+                guard.clear();
+            }
+            guard.insert(
+                key,
+                CachedCatalogSteps {
+                    fetched_at: meta.fetched_at,
+                    checked_at: meta.checked_at,
+                    steps: Arc::clone(&loaded),
+                },
+            );
+            loaded
+        }
+    };
     let (steps, total) = steps::search(
         &all,
         q.q.as_deref().unwrap_or(""),

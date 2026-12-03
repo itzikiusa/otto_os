@@ -111,13 +111,20 @@
   const lastUserId = $derived.by(() => {
     for (let i = rows.length - 1; i >= 0; i--) {
       const r = rows[i];
-      if (r.kind === 'message' && r.item.type === 'user_message' && !messageAttribution(r.item.text)) return r.item.id;
+      if (r.kind === 'message' && r.item.type === 'user_message' && !memoAttr(r.item)) return r.item.id;
     }
     return null;
   });
   /** What the person opened or closed (ROW_CHOICES): their click wins over
    *  every automatic fold for as long as this timeline is on screen. */
   const choices = setContext(ROW_CHOICES, new SvelteMap<string, boolean>());
+  const FOLD_ALL_CTX = Symbol.for('otto.runtime.foldAll');
+  let foldAllState = $state<{ seq: number; open: boolean }>({ seq: 0, open: false });
+  setContext(FOLD_ALL_CTX, {
+    get seq() { return foldAllState.seq; },
+    get open() { return foldAllState.open; },
+    toggleAll(open: boolean) { foldAllState = { seq: foldAllState.seq + 1, open }; },
+  });
   const keptOpen = (p: WorkPart): boolean =>
     p.kind === 'item' ? choices.get(p.entry.item.id) === true : choices.get(p.id) === true || p.entries.some((e) => choices.get(e.item.id) === true);
   /** "From …" rows the reader opened past their first three lines. */
@@ -144,22 +151,43 @@
   });
 
   /** A finished turn that changed files gets its changes card after its last row. */
+  const EMPTY_CHANGES = new Map<string, FileDelta[]>();
   let prevChanges: Map<string, FileDelta[]> | undefined;
-  let lastChangesItems: TurnItem[] | null = null;
+  let lastChangesItems: readonly TurnItem[] | null = null;
   let lastChangesCwd: string | null | undefined = undefined;
-  let lastChangesMap: Map<string, FileDelta[]> = new Map();
+  let lastFileChanges: TurnItem[] = [];
+  let lastChangesMap: Map<string, FileDelta[]> = EMPTY_CHANGES;
+  const isCompletedEdit = (it: TurnItem): boolean =>
+    it.type === 'file_change' && !!it.turn_id && !it.parent_item_id && it.status === 'completed' && !it.error;
   const changesByRow = $derived.by(() => {
+    const items = projection.items;
+    if (lastChangesItems !== items || lastChangesCwd !== cwd) {
+      const cwdChanged = lastChangesCwd !== cwd;
+      lastChangesItems = items;
+      lastChangesCwd = cwd;
+      let same = !cwdChanged;
+      let matched = 0;
+      if (same) {
+        for (let i = 0; i < items.length; i++) {
+          if (!isCompletedEdit(items[i])) continue;
+          if (matched >= lastFileChanges.length || lastFileChanges[matched] !== items[i]) { same = false; break; }
+          matched++;
+        }
+        if (matched !== lastFileChanges.length) same = false;
+      }
+      if (!same) {
+        lastFileChanges = items.filter(isCompletedEdit);
+        lastChangesMap = lastFileChanges.length > 0 ? turnChangesByTurn(items, cwd) : EMPTY_CHANGES;
+      }
+    }
+    if (lastChangesMap.size === 0) return (prevChanges = EMPTY_CHANGES);
     const last = new Map<string, string>();
-    for (const r of rows) {
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
       const tid = r.kind === 'message' ? r.item.turn_id : r.kind === 'work' ? workRowEntries(r)[0]?.item.turn_id : null;
       if (tid) last.set(tid, r.kind === 'message' ? r.item.id : r.id);
     }
     const out = new Map<string, FileDelta[]>();
-    if (lastChangesItems !== projection.items || lastChangesCwd !== cwd) {
-      lastChangesItems = projection.items;
-      lastChangesCwd = cwd;
-      lastChangesMap = turnChangesByTurn(projection.items, cwd);
-    }
     for (const [tid, key] of last) {
       const t = turnById.get(tid);
       if (!t || t.status === 'running' || t.status === 'pending') continue;
@@ -199,12 +227,23 @@
   });
   const pendingIds = $derived(approvals.size === 0 ? EMPTY_PENDING_IDS : new Set(approvals.keys()));
   const requests = $derived(rawRequests.length === 0 ? EMPTY_REQUESTS : new Map(rawRequests.map((r) => [r.id, r] as const)));
-  let lastSubChildrenItems: TurnItem[] | null = null;
+  let lastSubChildrenItems: readonly TurnItem[] | null = null;
+  let lastChildRefs: TurnItem[] = [];
   let lastSubChildrenMap: Map<string, TurnItem[]> = new Map();
   const children = $derived.by(() => {
-    if (lastSubChildrenItems !== projection.items) {
-      lastSubChildrenItems = projection.items;
-      lastSubChildrenMap = subagentChildren(projection.items);
+    const items = projection.items;
+    if (lastSubChildrenItems !== items) {
+      lastSubChildrenItems = items;
+      let same = true, matched = 0;
+      for (let i = 0; i < items.length; i++) {
+        if (!items[i].parent_item_id) continue;
+        if (matched >= lastChildRefs.length || lastChildRefs[matched] !== items[i]) { same = false; break; }
+        matched++;
+      }
+      if (!same || matched !== lastChildRefs.length) {
+        lastChildRefs = items.filter((it) => !!it.parent_item_id);
+        lastSubChildrenMap = lastChildRefs.length > 0 ? subagentChildren(items) : new Map();
+      }
     }
     return lastSubChildrenMap;
   });

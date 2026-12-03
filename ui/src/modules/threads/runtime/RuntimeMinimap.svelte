@@ -23,8 +23,8 @@
     /** The timeline's message ids (memoized: changes only when one is added). */
     messageIds: readonly string[];
     scroller: HTMLElement | null;
-    /** Render every row and stop following the bottom, before a jump. */
-    onexpand: () => void;
+    /** Render the target row (or full window) and stop following the bottom, before a jump. */
+    onexpand: (targetId?: string) => void;
     /** This pane is the focused one (⌥↑ / ⌥↓ with focus on the page body). */
     focused?: boolean;
   }
@@ -51,11 +51,14 @@
 
   // Cached scroll-relative vertical offsets for every mounted tick so scrolling
   // never runs N×querySelector + N×getBoundingClientRect per frame.
+  const REBUILD_THROTTLE_MS = 250;
   let cachedTops: number[] = [];
   let cacheDirty = true;
+  let lastRebuildAt = 0;
 
   function rebuildOffsets(): void {
     cacheDirty = false;
+    lastRebuildAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (!scroller) {
       cachedTops = [];
       return;
@@ -85,7 +88,10 @@
       cur = Math.max(0, ticks.length - 1);
       return;
     }
-    if (cacheDirty || cachedTops.length !== ticks.length) rebuildOffsets();
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (cachedTops.length !== ticks.length || (cacheDirty && now - lastRebuildAt >= REBUILD_THROTTLE_MS)) {
+      rebuildOffsets();
+    }
     const scrollTop = scroller.scrollTop;
     const band = scroller.clientHeight * 0.35;
     const target = scrollTop + band;
@@ -119,18 +125,26 @@
     const s = scroller;
     if (!s || !shown) return;
     let raf = 0;
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const on = (): void => {
       if (!raf) raf = requestAnimationFrame(() => ((raf = 0), measure()));
     };
     const stream = s.querySelector('[data-runtime-stream]') ?? s.firstElementChild;
     const ro = typeof ResizeObserver !== 'undefined' && stream
-      ? new ResizeObserver(() => { cacheDirty = true; })
+      ? new ResizeObserver(() => {
+          if (resizeTimer !== null) return;
+          resizeTimer = setTimeout(() => {
+            resizeTimer = null;
+            cacheDirty = true;
+          }, REBUILD_THROTTLE_MS);
+        })
       : null;
     if (ro && stream) ro.observe(stream);
     s.addEventListener('scroll', on, { passive: true });
     untrack(measure);
     return () => {
       ro?.disconnect();
+      if (resizeTimer !== null) clearTimeout(resizeTimer);
       s.removeEventListener('scroll', on);
       cancelAnimationFrame(raf);
     };
@@ -139,7 +153,7 @@
   async function jump(i: number): Promise<void> {
     const t = ticks[i];
     if (!t) return;
-    onexpand();
+    onexpand(t.id);
     await flush();
     el(t.id)?.scrollIntoView({ block: 'start' });
     cur = i;

@@ -46,7 +46,7 @@ const MAX_TEXT: usize = 16 * 1024;
 const NEXT_RUNS: usize = 3;
 
 /// Every personality preset `{id, label, description, prompt, sample, default_for?}`.
-pub fn personalities() -> Vec<Value> {
+pub fn personalities() -> &'static [Value] {
     static ALL: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
         serde_json::from_str::<Value>(PERSONALITIES_JSON)
@@ -54,20 +54,20 @@ pub fn personalities() -> Vec<Value> {
             .and_then(|v| v.get("personalities").and_then(Value::as_array).cloned())
             .unwrap_or_default()
     })
-    .clone()
+    .as_slice()
 }
 
-fn preset(id: &str) -> Option<Value> {
+fn preset(id: &str) -> Option<&'static Value> {
     personalities()
-        .into_iter()
+        .iter()
         .find(|p| p["id"].as_str() == Some(id))
 }
 
 /// The preset an agent without one gets: the main agent's, else any agent's.
-fn default_preset(primary: bool) -> Option<Value> {
+fn default_preset(primary: bool) -> Option<&'static Value> {
     let role = if primary { "main" } else { "agent" };
     personalities()
-        .into_iter()
+        .iter()
         .find(|p| p["default_for"].as_str() == Some(role))
 }
 
@@ -170,15 +170,33 @@ pub struct RoutineIn {
 
 /// This machine's IANA timezone (`/etc/localtime` → `…/zoneinfo/Asia/Jerusalem`),
 /// else `$TZ`, else UTC. Otto is local: the user's timezone is the Mac's.
+/// Cached once in-process to avoid repeated `/etc/localtime` syscalls and TZ parsing.
 pub fn local_timezone() -> String {
-    let from_link = std::fs::read_link("/etc/localtime").ok().and_then(|p| {
-        let s = p.to_string_lossy().to_string();
-        s.split_once("zoneinfo/").map(|(_, z)| z.to_string())
-    });
-    from_link
-        .or_else(|| std::env::var("TZ").ok())
-        .filter(|z| z.parse::<chrono_tz::Tz>().is_ok())
-        .unwrap_or_else(|| "UTC".into())
+    local_timezone_cached().to_string()
+}
+
+pub(crate) fn local_timezone_cached() -> &'static str {
+    static TZ: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TZ.get_or_init(|| {
+        let from_link = std::fs::read_link("/etc/localtime").ok().and_then(|p| {
+            let s = p.to_string_lossy().to_string();
+            s.split_once("zoneinfo/").map(|(_, z)| z.to_string())
+        });
+        from_link
+            .or_else(|| std::env::var("TZ").ok())
+            .filter(|z| z.parse::<chrono_tz::Tz>().is_ok())
+            .unwrap_or_else(|| "UTC".into())
+    })
+    .as_str()
+}
+
+pub(crate) fn local_tz() -> chrono_tz::Tz {
+    static PARSED: std::sync::OnceLock<chrono_tz::Tz> = std::sync::OnceLock::new();
+    *PARSED.get_or_init(|| {
+        local_timezone_cached()
+            .parse::<chrono_tz::Tz>()
+            .unwrap_or(chrono_tz::UTC)
+    })
 }
 
 const DAY_NAMES: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
@@ -277,9 +295,7 @@ pub fn next_runs(spec: &Value, tz: &str, from: DateTime<Utc>, n: usize) -> Vec<S
     let mut at = from;
     let zone = otto_core::cadence::task_tz(tz);
     // In the user's own clock, so an agent quoting them never says "UTC".
-    let user_tz = local_timezone()
-        .parse::<chrono_tz::Tz>()
-        .unwrap_or(chrono_tz::UTC);
+    let user_tz = local_tz();
     for _ in 0..n {
         match otto_core::cadence::next_run(spec, at, zone) {
             Some(t) if t > at => {
@@ -770,7 +786,7 @@ fn history_path(dir: &Path) -> PathBuf {
 /// The agent's pending instruction proposal, if any:
 /// `{from, to, reason, proposed_at}`.
 pub async fn proposal(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<Option<Value>> {
-    let dir = pa_engine::agent_directory(ctx, agent)?;
+    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
     match tokio::fs::read_to_string(proposal_path(&dir)).await {
         Ok(t) => Ok(serde_json::from_str(&t).ok()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -794,7 +810,7 @@ pub async fn propose(
             "that is the same as the current instructions".into(),
         ));
     }
-    let dir = pa_engine::agent_directory(ctx, agent)?;
+    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
     let v = json!({
         "from": agent.soul_md,
         "to": to.trim(),
@@ -835,14 +851,14 @@ pub async fn apply_proposal(
         return Err(Error::Invalid("instructions must be 1 byte – 32 KB".into()));
     }
     set_instructions(ctx, agent, to.trim()).await?;
-    let dir = pa_engine::agent_directory(ctx, agent)?;
+    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
     let _ = tokio::fs::remove_file(proposal_path(&dir)).await;
     Ok(to.trim().to_string())
 }
 
 /// Write new instructions, remembering the old ones for one-step Undo.
 async fn set_instructions(ctx: &dyn AssistantCtx, agent: &PersonalAgent, to: &str) -> Result<()> {
-    let dir = pa_engine::agent_directory(ctx, agent)?;
+    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
     write_json(
         &history_path(&dir),
         &json!({"previous": agent.soul_md, "replaced_at": Utc::now().to_rfc3339()}),
@@ -863,7 +879,7 @@ async fn set_instructions(ctx: &dyn AssistantCtx, agent: &PersonalAgent, to: &st
 
 /// Dismiss the pending proposal.
 pub async fn dismiss_proposal(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<()> {
-    let dir = pa_engine::agent_directory(ctx, agent)?;
+    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
     let _ = tokio::fs::remove_file(proposal_path(&dir)).await;
     pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "agent");
     Ok(())
@@ -871,7 +887,7 @@ pub async fn dismiss_proposal(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> 
 
 /// Undo the last applied instruction change (restores the previous text).
 pub async fn undo_instructions(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<String> {
-    let dir = pa_engine::agent_directory(ctx, agent)?;
+    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
     let h: Value = tokio::fs::read_to_string(history_path(&dir))
         .await
         .ok()
@@ -886,7 +902,7 @@ pub async fn undo_instructions(ctx: &dyn AssistantCtx, agent: &PersonalAgent) ->
 
 /// Whether an applied change can be undone.
 pub async fn can_undo(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> bool {
-    match pa_engine::agent_directory(ctx, agent) {
+    match pa_engine::agent_directory_async(ctx, agent).await {
         Ok(dir) => tokio::fs::try_exists(history_path(&dir))
             .await
             .unwrap_or(false),

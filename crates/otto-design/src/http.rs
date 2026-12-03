@@ -967,18 +967,17 @@ async fn list_versions(
 ) -> ApiResult<Response> {
     let svc = ctx.design();
     let a = load_artifact(&ctx, &svc, &user, &id, WorkspaceRole::Viewer).await?;
-    let versions = svc
-        .store()
-        .list_versions(
+    // Paging: `?offset=&limit=` (default 200, cap 1000); the full count rides
+    // in `X-Total-Count` so the body stays the plain newest-first array.
+    let (versions, total) = tokio::try_join!(
+        svc.store().list_versions(
             &a.id,
             q.kind.as_deref(),
             q.limit.unwrap_or(200),
             q.offset.unwrap_or(0),
-        )
-        .await?;
-    // Paging: `?offset=&limit=` (default 200, cap 1000); the full count rides
-    // in `X-Total-Count` so the body stays the plain newest-first array.
-    let total = svc.store().count_versions(&a.id, q.kind.as_deref()).await?;
+        ),
+        svc.store().count_versions(&a.id, q.kind.as_deref()),
+    )?;
     let mut resp = Json(versions).into_response();
     resp.headers_mut()
         .insert("x-total-count", axum::http::HeaderValue::from(total));
@@ -1099,49 +1098,41 @@ async fn list_links(
     let svc = ctx.design();
     let a = load_artifact(&ctx, &svc, &user, &id, WorkspaceRole::Viewer).await?;
     let dir = q.dir.unwrap_or_else(|| "both".into());
-    let mut links = Vec::new();
-    if matches!(dir.as_str(), "out" | "both") {
-        links.extend(svc.store().links_out(&a.id).await?);
-    }
-    if matches!(dir.as_str(), "in" | "both") {
-        links.extend(svc.store().links_in(&a.id).await?);
-    }
-    if !matches!(dir.as_str(), "out" | "in" | "both") {
-        return Err(ApiErr(Error::Invalid(format!(
-            "dir must be out|in|both, not {dir:?}"
-        ))));
-    }
+    let links = match dir.as_str() {
+        "out" => svc.store().links_out(&a.id).await?,
+        "in" => svc.store().links_in(&a.id).await?,
+        "both" => {
+            let (mut out, incoming) =
+                tokio::try_join!(svc.store().links_out(&a.id), svc.store().links_in(&a.id))?;
+            out.extend(incoming);
+            out
+        }
+        _ => {
+            return Err(ApiErr(Error::Invalid(format!(
+                "dir must be out|in|both, not {dir:?}"
+            ))));
+        }
+    };
     // Summaries of the artifacts on the other end — only those the caller
     // may view (a cross-workspace link never leaks a title).
     let mut other: Vec<String> = Vec::new();
+    let mut seen_other: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for l in &links {
         let o = if l.src_artifact_id == a.id {
-            (l.dst_kind == "artifact").then(|| l.dst_id.clone())
+            (l.dst_kind == "artifact").then_some(l.dst_id.as_str())
         } else {
-            Some(l.src_artifact_id.clone())
+            Some(l.src_artifact_id.as_str())
         };
         if let Some(o) = o {
-            if o != a.id && !other.contains(&o) {
-                other.push(o);
+            if o != a.id && seen_other.insert(o) {
+                other.push(o.to_string());
             }
         }
     }
     let mut cache: HashMap<Id, bool> = HashMap::new();
     let mut artifacts = Vec::new();
     for x in svc.store().artifacts_by_ids(&other).await? {
-        let ok = match cache.get(&x.workspace_id) {
-            Some(ok) => *ok,
-            None => {
-                let ok = ctx
-                    .roles()
-                    .check(&user, &x.workspace_id, WorkspaceRole::Viewer)
-                    .await
-                    .is_ok();
-                cache.insert(x.workspace_id.clone(), ok);
-                ok
-            }
-        };
-        if ok {
+        if can_view(&ctx, &user, &x.workspace_id, &mut cache).await {
             artifacts.push(x);
         }
     }
@@ -1195,17 +1186,19 @@ async fn bulk_links(
         .store()
         .links_touching(&mine, dir != "in", dir != "out")
         .await?;
+    let mine_set: std::collections::HashSet<&str> = mine.iter().map(String::as_str).collect();
+    let mut seen_other: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut other: Vec<String> = Vec::new();
     for l in &links {
         for o in [
-            Some(l.src_artifact_id.clone()),
-            (l.dst_kind == "artifact").then(|| l.dst_id.clone()),
+            Some(l.src_artifact_id.as_str()),
+            (l.dst_kind == "artifact").then_some(l.dst_id.as_str()),
         ]
         .into_iter()
         .flatten()
         {
-            if !mine.contains(&o) && !other.contains(&o) {
-                other.push(o);
+            if !mine_set.contains(o) && seen_other.insert(o) {
+                other.push(o.to_string());
             }
         }
     }

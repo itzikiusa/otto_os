@@ -114,69 +114,91 @@ async fn guard_inner<S>(State(state): State<S>, req: Request, next: Next) -> Res
 where
     S: HasGrants + Clone + Send + Sync + 'static,
 {
-    let Some(matched) = req.extensions().get::<MatchedPath>().cloned() else {
-        return forbidden("no matched route").into_response();
-    };
-    let template = matched.as_str();
-    let method = req.method().clone();
-
     let mut read_only_sid: Option<otto_core::Id> = None;
-    if let Some(ctx) = req.extensions().get::<AuthContext>() {
-        if ctx.mcp_only {
-            return if mcp_route_allowed(&method, template) {
-                next.run(req).await
-            } else {
-                forbidden(
-                    "mcp-restricted token: only /mcp/http and /mcp/otto-tools/invoke are permitted",
-                )
-                .into_response()
-            };
-        }
-        let human = crate::ui_bridge::is_human(ctx);
-        let class = if !human || ctx.device_id.is_some() {
-            route_class(&method, template)
-        } else {
-            None
+    let is_plugin_proxy;
+    let fast_decision = {
+        let Some(matched) = req.extensions().get::<MatchedPath>() else {
+            return forbidden("no matched route").into_response();
         };
-        if !human {
-            if let Some(class) = class {
-                if let Err(msg) = credential_class_gate(class, false) {
+        let template = matched.as_str();
+        let method = req.method();
+        if let Some(ctx) = req.extensions().get::<AuthContext>() {
+            if ctx.mcp_only {
+                return if mcp_route_allowed(method, template) {
+                    next.run(req).await
+                } else {
+                    forbidden(
+                        "mcp-restricted token: only /mcp/http and /mcp/otto-tools/invoke are permitted",
+                    )
+                    .into_response()
+                };
+            }
+            let human = crate::ui_bridge::is_human(ctx);
+            let class = if !human || ctx.device_id.is_some() {
+                route_class(method, template)
+            } else {
+                None
+            };
+            if !human {
+                if let Some(class) = class {
+                    if let Err(msg) = credential_class_gate(class, false) {
+                        return forbidden(msg).into_response();
+                    }
+                }
+            }
+            if ctx.device_id.is_some() {
+                use otto_phone::policy::{device_gate, Sensitivity as Sv};
+                let sv = match class {
+                    Some(RouteClass::Admin) => Sv::Admin,
+                    Some(RouteClass::Secret) => Sv::Secret,
+                    _ => Sv::Normal,
+                };
+                if let Err(msg) = device_gate(method, template, sv) {
                     return forbidden(msg).into_response();
                 }
             }
-        }
-        if ctx.device_id.is_some() {
-            use otto_phone::policy::{device_gate, Sensitivity as Sv};
-            let sv = match class {
-                Some(RouteClass::Admin) => Sv::Admin,
-                Some(RouteClass::Secret) => Sv::Secret,
-                _ => Sv::Normal,
-            };
-            if let Err(msg) = device_gate(&method, template, sv) {
-                return forbidden(msg).into_response();
+            if let Some(sid) = agent_session_of(ctx) {
+                if !crate::personal_agent_policy::read_only_route_allowed(method, template) {
+                    read_only_sid = Some(sid.clone());
+                }
+                if is_host_files_route(template) {
+                    return forbidden("an agent session credential cannot read host files")
+                        .into_response();
+                }
+            }
+            if let Some(scope) = &ctx.scope {
+                if scope.otp_pending {
+                    return forbidden("share requires email-OTP verification").into_response();
+                }
+                return if scope_allows(method, template, req.uri().path(), scope) {
+                    next.run(req).await
+                } else {
+                    forbidden("share token is scoped to a single session").into_response()
+                };
             }
         }
-        if let Some(sid) = agent_session_of(ctx) {
-            if !crate::personal_agent_policy::read_only_route_allowed(&method, template) {
-                read_only_sid = Some(sid.clone());
-            }
-            if is_host_files_route(template) {
-                return forbidden("an agent session credential cannot read host files")
-                    .into_response();
+        is_plugin_proxy = template.starts_with("/api/v1/plugins/")
+            && !matches!(
+                template,
+                "/api/v1/plugins/{slug}/restart" | "/api/v1/plugins/{slug}/logs"
+            );
+        if read_only_sid.is_none() {
+            if let Some(AuthUser(user)) = req.extensions().get::<AuthUser>() {
+                if user.is_root {
+                    if is_plugin_proxy || policy_for(method, template) != PolicyDecision::Deny {
+                        return next.run(req).await;
+                    }
+                    return forbidden("route not permitted").into_response();
+                }
             }
         }
-        if let Some(scope) = &ctx.scope {
-            if scope.otp_pending {
-                return forbidden("share requires email-OTP verification").into_response();
-            }
-            let allowed = scope_allows(&method, template, req.uri().path(), scope);
-            return if allowed {
-                next.run(req).await
-            } else {
-                forbidden("share token is scoped to a single session").into_response()
-            };
+        if is_plugin_proxy {
+            None
+        } else {
+            Some(policy_for(method, template))
         }
-    }
+    };
+
     if let Some(sid) = read_only_sid {
         if let Some(pool) = state.resource_pool() {
             let read_only = crate::personal_agent_policy::session_read_only(&pool, &sid)
@@ -191,12 +213,7 @@ where
         }
     }
 
-    if template.starts_with("/api/v1/plugins/")
-        && !matches!(
-            template,
-            "/api/v1/plugins/{slug}/restart" | "/api/v1/plugins/{slug}/logs"
-        )
-    {
+    if is_plugin_proxy {
         let Some(AuthUser(user)) = req.extensions().get::<AuthUser>() else {
             return ApiError(Error::Unauthorized).into_response();
         };
@@ -215,7 +232,7 @@ where
         if slug.is_empty() {
             return forbidden("malformed plugin route").into_response();
         }
-        let needed = if method == Method::GET {
+        let needed = if req.method() == Method::GET {
             Capability::View
         } else {
             Capability::Edit
@@ -229,7 +246,7 @@ where
         };
     }
 
-    match policy_for(&method, template) {
+    match fast_decision.unwrap_or(PolicyDecision::Deny) {
         PolicyDecision::Exempt => next.run(req).await,
         PolicyDecision::Deny => forbidden("route not permitted").into_response(),
         PolicyDecision::Require(feature, needed) => {
@@ -240,8 +257,14 @@ where
                 return next.run(req).await;
             }
             let user = user.clone();
+            let template = req
+                .extensions()
+                .get::<MatchedPath>()
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            let path = req.uri().path().to_string();
             let (feature, needed) = if let Some(pool) = state.resource_pool() {
-                match bound_session_feature(&pool, template, req.uri().path()).await {
+                match bound_session_feature(&pool, &template, &path).await {
                     Ok(Some(feature)) => (feature, Capability::View),
                     Ok(None) => (feature, needed),
                     Err(e) => return ApiError(e).into_response(),
@@ -250,12 +273,12 @@ where
                 (feature, needed)
             };
             let resource = if let Some(pool) = state.resource_pool() {
-                match indirect_resource_route(&pool, template, req.uri().path()).await {
+                match indirect_resource_route(&pool, &template, &path).await {
                     Ok(value) => value,
                     Err(e) => return ApiError(e).into_response(),
                 }
             } else {
-                resource_route(template, req.uri().path())
+                resource_route(&template, &path)
             };
             let needed = match (state.resource_pool(), resource) {
                 (Some(pool), Some((kind, id))) => {
@@ -280,7 +303,6 @@ where
                     needed.as_str()
                 ))
                 .into_response(),
-                // A repo error here is an authorization failure → fail closed.
                 Err(e) => ApiError(e).into_response(),
             }
         }

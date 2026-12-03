@@ -131,7 +131,11 @@
     // The pasteboard follows the app scheme, so the diagram does too (the
     // light theme's dark labels vanished on the dark board).
     const dark = ui.resolvedScheme === 'dark';
-    if (text === lastRendered && dark === lastRenderedDark) return; // nothing changed
+    if (text === lastRendered && dark === lastRenderedDark) {
+      // Undo back to the last valid diagram hits cache: clear any prior syntax error.
+      renderError = '';
+      return;
+    }
     const out = await renderMermaid(`cv-${sceneId ?? 'x'}-${token}`, text, { dark, isStale: () => token !== renderToken });
     if (token !== renderToken) return; // superseded
     if (out.error || !out.svg) {
@@ -158,15 +162,21 @@
   /** Exports always use the LIGHT theme: a downloaded diagram lands in docs
    *  and slides (the PNG gets a white backing), whatever the app scheme. */
   async function exportSvg(): Promise<SVGSVGElement | null> {
-    const src = (canvas.source ?? '').trim();
+    const src = (pendingCode ?? canvas.source ?? '').trim();
     if (!src) return null;
-    const out = await renderMermaid(`cv-export-${sceneId ?? 'x'}-${++exportSeq}`, src, { dark: false });
-    if (!out.svg) {
-      toasts.error('Couldn’t export the diagram', out.error);
-      return null;
+    let markup: string | undefined;
+    if (!lastRenderedDark && svgHtml && src === lastRendered) {
+      markup = svgHtml;
+    } else {
+      const out = await renderMermaid(`cv-export-${sceneId ?? 'x'}-${++exportSeq}`, src, { dark: false });
+      if (!out.svg) {
+        toasts.error('Couldn’t export the diagram', out.error);
+        return null;
+      }
+      markup = out.svg;
     }
     const host = document.createElement('div');
-    host.innerHTML = out.svg;
+    host.innerHTML = markup;
     return host.querySelector('svg');
   }
   async function downloadSvg(): Promise<void> {
@@ -186,7 +196,7 @@
     svgToPngDownload(svg, `${fileBase()}.png`);
   }
   async function copySource(): Promise<void> {
-    const ok = await copyText(canvas.source ?? '');
+    const ok = await copyText(pendingCode ?? canvas.source ?? '');
     if (ok) toasts.success('Copied', 'Mermaid source copied to clipboard.');
     else toasts.error('Couldn’t copy', 'Select the text and copy it manually.');
   }

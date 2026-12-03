@@ -70,6 +70,7 @@ matching the original's graceful behavior so a headless scheduler never crashes.
 import argparse
 import calendar
 import glob
+import heapq
 import json
 import os
 import re
@@ -461,28 +462,36 @@ def aggregate(sessions, provider, depth, note, start, end):
             friction_details.append(fd)
     friction_details = friction_details[:20]
 
-    # multi-session overlap (parallel sessions / "multi-clauding")
+    # multi-session overlap (parallel sessions / "multi-clauding"):
+    # O(N log N) sweep-line with a min-heap of active session end times.
     overlap_events = 0
     overlap_sessions = set()
-    for i, s1 in enumerate(sessions):
+    intervals = []
+    for idx, s in enumerate(sessions):
         try:
-            s1_start = parse_date(s1["meta"]["start_time"])
+            s_start = parse_date(s["meta"]["start_time"])
         except (ValueError, TypeError, KeyError):
             continue
-        s1_end = s1_start + timedelta(
-            minutes=max(s1["meta"].get("duration_minutes", 0), 1)
+        s_end = s_start + timedelta(
+            minutes=max(s["meta"].get("duration_minutes", 0), 1)
         )
-        for s2 in sessions[i + 1:]:
-            try:
-                s2_start = parse_date(s2["meta"]["start_time"])
-            except (ValueError, TypeError, KeyError):
-                continue
-            if s2_start < s1_end:
-                overlap_events += 1
-                overlap_sessions.add(s1["meta"]["session_id"])
-                overlap_sessions.add(s2["meta"]["session_id"])
-            else:
-                break
+        intervals.append((s_start, s_end, idx, s["meta"]["session_id"]))
+    intervals.sort(key=lambda item: (item[0], item[2]))
+    active = []  # min-heap of (end_time, idx, session_id)
+    unmarked_active = {}  # idx -> session_id for active sessions not yet in overlap_sessions
+    for s_start, s_end, idx, sid in intervals:
+        while active and active[0][0] <= s_start:
+            _, expired_idx, _ = heapq.heappop(active)
+            unmarked_active.pop(expired_idx, None)
+        if active:
+            overlap_events += len(active)
+            overlap_sessions.add(sid)
+            if unmarked_active:
+                overlap_sessions.update(unmarked_active.values())
+                unmarked_active.clear()
+        else:
+            unmarked_active[idx] = sid
+        heapq.heappush(active, (s_end, idx, sid))
     overlap_messages = sum(
         s["meta"].get("user_message_count", 0)
         for s in sessions

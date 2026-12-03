@@ -13,6 +13,7 @@ class Clock {
   /** Changes once a minute (A3): readers of minute-grain labels ("4h idle")
    *  re-run 60× less often than on the 1-second tick. */
   minuteMs = $state(Math.floor(Date.now() / 60_000) * 60_000);
+  private timer: ReturnType<typeof setInterval> | null = null;
 
   private tick(): void {
     this.ms = Date.now();
@@ -20,20 +21,45 @@ class Clock {
     if (m !== this.minuteMs) this.minuteMs = m;
   }
 
+  private start(): void {
+    if (this.timer !== null) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    this.timer = setInterval(() => {
+      if (typeof document !== 'undefined') {
+        if (document.hidden) {
+          this.stop();
+          return;
+        }
+        if (!document.hasFocus() && Date.now() - this.ms < UNFOCUSED_TICK_MS) return;
+      }
+      this.tick();
+    }, 1000);
+  }
+
+  private stop(): void {
+    if (this.timer !== null) {
+      if (typeof clearInterval === 'function') clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
   constructor() {
     if (typeof window !== 'undefined') {
-      // A hidden window paints nothing, so its labels needn't tick: skip the
-      // write (every reader's re-run) and catch up once on becoming visible.
-      // Unfocused (behind other apps all night) the labels still show, but a
-      // per-second re-run of every "5s ago" nobody reads is waste: 15 s steps.
-      setInterval(() => {
-        if (typeof document !== 'undefined' && (document.hidden || (!document.hasFocus() && Date.now() - this.ms < UNFOCUSED_TICK_MS))) return;
+      // A hidden window paints nothing, so pause the 1s interval completely and
+      // tick immediately when visible again. Unfocused windows step every 15 s.
+      this.start();
+      window.addEventListener('focus', () => {
         this.tick();
-      }, 1000);
-      window.addEventListener('focus', () => this.tick());
+        this.start();
+      });
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
-          if (!document.hidden) this.tick();
+          if (document.hidden) {
+            this.stop();
+          } else {
+            this.tick();
+            this.start();
+          }
         });
       }
     }

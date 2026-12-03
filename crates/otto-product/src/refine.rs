@@ -303,25 +303,17 @@ async fn send_message_inner(
         .await
         .map_err(ApiError)?;
 
-    // 3. The story bundle — best body (suggested → draft → source → title),
-    //    mockups/attachments (text inlined, paths confined to the data dir),
-    //    open questions and notes — bounded like the earlier Discovery Chat.
-    let context = crate::chat::assemble_context(&ctx, &thread.story_id).await;
-
-    // 3b. History — the last `HISTORY_TURN_CAP` messages (chronological),
-    //     without the message just persisted: the prompt appends it last.
-    let all_history = ctx
-        .refinement_repo()
-        .list_messages(&tid)
-        .await
-        .unwrap_or_default();
-    let mut history: Vec<RefinementMessage> = all_history
-        .iter()
-        .filter(|m| m.id != user_message.id)
-        .cloned()
-        .collect();
-    let older = history.len().saturating_sub(HISTORY_TURN_CAP);
-    history.drain(..older);
+    // 3. Gather story bundle + bounded tail history concurrently (last
+    //    `HISTORY_TURN_CAP` messages excluding the just-persisted user message).
+    let (context, history) = tokio::join!(
+        crate::chat::assemble_context(&ctx, &thread.story_id),
+        async {
+            ctx.refinement_repo()
+                .list_recent_messages(&tid, Some(&user_message.id), HISTORY_TURN_CAP)
+                .await
+                .unwrap_or_default()
+        },
+    );
 
     // 4. Build the one-shot prompt.
     let prompt = build_turn_prompt(&context, &history, &req.body);

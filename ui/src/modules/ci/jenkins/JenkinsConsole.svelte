@@ -82,10 +82,15 @@
   let pendingStageId: string | null | undefined = undefined;
   let refresh = $state(0);
   let status = $state<JenkinsStatus | null>(null);
+  let statusError = $state('');
   let queued = $state<JenkinsQueueState | null>(null);
   let phoneOpen = $state(false);
   let paramsOpen = $state(false);
+  let paramsBusy = $state(false);
+  let paramsError = $state('');
   let popAnchor = $state<HTMLElement | null>(null);
+  const folderLoading = new SvelteSet<string>();
+  let folderErrors = $state<Record<string, string>>({});
   let seq = 0;
   let replayOpen = $state(false);
   let diagnoseFor = $state<{ job: string; number: number } | null>(null);
@@ -108,22 +113,21 @@
   $effect(() => {
     const id = ctrlKey;
     untrack(() => {
+      seq++;
       const saved = getJenkinsViewState(id);
-      tree = [];
-      selected = null;
-      jobView = null;
-      number = null;
-      view = null;
-      stage = null;
-      buildTab = saved?.tab ?? 'log';
-      pendingStageId = saved?.stageId;
-      queued = null;
-      status = null;
-      diagnoseFor = null;
-      replayOpen = false;
-      // A hand-off for this controller lands it; any other switch lands as usual.
+      tree = []; selected = null; jobView = null; jobError = '';
+      number = null; view = null; viewError = ''; stage = null;
+      buildTab = saved?.tab ?? 'log'; pendingStageId = saved?.stageId;
+      queued = null; status = null; statusError = ''; missed = 0; missedError = '';
+      folderLoading.clear(); folderErrors = {};
+      paramsOpen = false; paramsBusy = false; paramsError = '';
+      diagnoseFor = null; replayOpen = false;
       handedOff = jenkinsOpen.pending?.controller === id;
       open.clear();
+      // A05: start an exact restored-job/build lookup in parallel with the job tree.
+      if (!handedOff && saved?.job) {
+        void selectJob(saved.job, saved.number ?? undefined, { restoring: true, restoreStageId: saved.stageId });
+      }
       void loadTree(true);
       void loadStatus();
     });
@@ -135,25 +139,53 @@
     treeLoading = tree.length === 0;
     try {
       const t = await jenkinsApi.jobs(id);
-      if (my !== seq) return;
+      if (my !== seq || ctrl.id !== id) return;
       tree = keepLoaded(t, tree);
       treeError = '';
       if (land && !handedOff) {
-        const saved = getJenkinsViewState(id);
-        if (saved?.job) {
-          void selectJob(saved.job, saved.number ?? findJob(t, saved.job)?.last_build?.number, {
-            restoring: true,
-            restoreStageId: saved.stageId,
-          });
+        if (selected) {
+          // Restored job already started loading in parallel; expand its folders now.
+          void loadAncestors(selected);
         } else {
-          const full = openingJob(t, recallSelection(`jenkins.job.${id}`));
-          if (full) void selectJob(full, findJob(t, full)?.last_build?.number);
+          const saved = getJenkinsViewState(id);
+          if (saved?.job) {
+            void selectJob(saved.job, saved.number ?? findJob(t, saved.job)?.last_build?.number, {
+              restoring: true,
+              restoreStageId: saved.stageId,
+            });
+          } else {
+            const full = openingJob(t, recallSelection(`jenkins.job.${id}`));
+            if (full) void selectJob(full, findJob(t, full)?.last_build?.number);
+          }
         }
       }
     } catch (e) {
-      if (my === seq) treeError = loadErrorText(e);
+      if (my === seq && ctrl.id === id) treeError = loadErrorText(e);
     } finally {
-      if (my === seq) treeLoading = false;
+      if (my === seq && ctrl.id === id) treeLoading = false;
+    }
+  }
+
+  async function loadFolder(j: JenkinsJob): Promise<void> {
+    if (folderLoading.has(j.full_name)) return;
+    const id = ctrl.id;
+    folderLoading.add(j.full_name);
+    if (folderErrors[j.full_name]) {
+      const next = { ...folderErrors };
+      delete next[j.full_name];
+      folderErrors = next;
+    }
+    try {
+      const children = await jenkinsApi.jobs(id, j.full_name, 2);
+      if (ctrl.id !== id) return;
+      j.children = children;
+      tree = [...tree];
+    } catch (e) {
+      if (ctrl.id === id) {
+        folderErrors = { ...folderErrors, [j.full_name]: loadErrorText(e) };
+      }
+    } finally {
+      folderLoading.delete(j.full_name);
     }
   }
 
@@ -164,22 +196,21 @@
     }
     open.add(j.full_name);
     if (j.children) return;
-    try {
-      j.children = await jenkinsApi.jobs(ctrl.id, j.full_name, 2);
-      tree = [...tree];
-    } catch (e) {
-      toastError(`Couldn’t load ${j.full_name}`, e);
-    }
+    await loadFolder(j);
   }
 
   /** A job deeper than the tree read (a hand-off): load its folders from the top. */
   async function loadAncestors(full: string): Promise<void> {
+    const id = ctrl.id;
     const parts = full.split('/');
     for (let i = 1; i < parts.length; i++) {
+      if (ctrl.id !== id) return;
       const node = findJob(tree, parts.slice(0, i).join('/'));
       if (!node || node.children) continue;
       try {
-        node.children = await jenkinsApi.jobs(ctrl.id, node.full_name, 2);
+        const children = await jenkinsApi.jobs(id, node.full_name, 2);
+        if (ctrl.id !== id) return;
+        node.children = children;
         tree = [...tree];
       } catch {
         return; // the row stays out of the tree; the build page still opens
@@ -192,13 +223,14 @@
     pick?: number,
     opts?: { restoring?: boolean; restoreStageId?: string | null | undefined },
   ): Promise<void> {
+    const id = ctrl.id;
     selected = full;
-    rememberSelection(`jenkins.job.${ctrl.id}`, full);
+    rememberSelection(`jenkins.job.${id}`, full);
     if (opts?.restoring) {
       pendingStageId = opts.restoreStageId;
     } else {
       pendingStageId = undefined;
-      setJenkinsViewState(ctrl.id, { job: full, number: pick ?? null, stageId: undefined });
+      setJenkinsViewState(id, { job: full, number: pick ?? null, stageId: undefined });
     }
     for (let p = parentOf(full); p; p = parentOf(p)) open.add(p);
     void loadAncestors(full);
@@ -207,21 +239,29 @@
     view = null;
     viewError = '';
     missed = 0;
-    await loadJob(pick, opts?.restoring);
+    if (pick !== undefined) {
+      // A05: when the build number is already known (restored view, tree click,
+      // handoff), fetch the build in parallel with the job summary.
+      await Promise.all([loadJob(pick, opts?.restoring, true), openBuild(pick, true, opts?.restoring)]);
+      return;
+    }
+    await loadJob(undefined, opts?.restoring, false);
   }
 
-  async function loadJob(pick?: number, restoring = false): Promise<void> {
+  async function loadJob(pick?: number, restoring = false, buildPrestarted = false): Promise<void> {
+    const id = ctrl.id;
     const full = selected;
     if (!full) return;
     try {
-      const v = await jenkinsApi.job(ctrl.id, full);
-      if (selected !== full) return;
+      const v = await jenkinsApi.job(id, full);
+      // UX #79: validate controllerId alongside job name on late responses.
+      if (ctrl.id !== id || selected !== full) return;
       jobView = v;
       jobError = '';
       const n = pick ?? v.builds[0]?.number ?? null;
-      if (n !== number || !view) void openBuild(n, true, restoring);
+      if (!buildPrestarted && (n !== number || !view)) void openBuild(n, true, restoring);
     } catch (e) {
-      if (selected === full) jobError = loadErrorText(e);
+      if (ctrl.id === id && selected === full) jobError = loadErrorText(e);
     }
   }
 
@@ -240,17 +280,19 @@
   }
 
   async function loadBuild(land = false): Promise<void> {
+    const id = ctrl.id;
     const full = selected;
     const n = number;
     if (!full || n === null) return;
     try {
-      const v = await jenkinsApi.build(ctrl.id, full, n);
-      if (selected !== full || number !== n) return;
+      const v = await jenkinsApi.build(id, full, n);
+      // UX #79: validate controllerId as well as jobName and buildNumber.
+      if (ctrl.id !== id || selected !== full || number !== n) return;
       const finished = view?.detail.building && !v.detail.building;
       view = v;
       viewError = '';
       missed = 0;
-      setJenkinsViewState(ctrl.id, { job: full, number: v.detail.number });
+      setJenkinsViewState(id, { job: full, number: v.detail.number });
       if (pendingStageId !== undefined) {
         const targetStageId = pendingStageId;
         pendingStageId = undefined;
@@ -276,7 +318,7 @@
         void loadTree();
       }
     } catch (e) {
-      if (selected !== full || number !== n) return;
+      if (ctrl.id !== id || selected !== full || number !== n) return;
       // A refresh that fails keeps the last view and tries again, slower.
       if (view) {
         missedError = loadErrorText(e);
@@ -295,11 +337,12 @@
   }
 
   async function loadJobBuilds(): Promise<void> {
+    const id = ctrl.id;
     const full = selected;
     if (!full) return;
     try {
-      const v = await jenkinsApi.job(ctrl.id, full);
-      if (selected === full) jobView = v;
+      const v = await jenkinsApi.job(id, full);
+      if (ctrl.id === id && selected === full) jobView = v;
     } catch {
       /* the list keeps its last good load */
     }
@@ -319,9 +362,13 @@
     const id = ctrl.id;
     try {
       const s = await jenkinsApi.status(id);
-      if (ctrl.id === id) status = s;
-    } catch {
-      status = null;
+      if (ctrl.id === id) {
+        status = s;
+        statusError = '';
+      }
+    } catch (e) {
+      // Codex UX #113: keep the last good status + QueuePopover mounted on outage.
+      if (ctrl.id === id) statusError = loadErrorText(e);
     }
   }
   // The strip refreshes every 15 s while the page is visible.
@@ -339,38 +386,48 @@
 
   function startBuild(): void {
     if (!selected || !jobView) return;
-    if (jobView.parameters.length > 0) paramsOpen = true;
-    else void confirmBuild({});
+    if (jobView.parameters.length > 0) {
+      paramsError = '';
+      paramsOpen = true;
+    } else void confirmBuild({});
   }
 
   async function confirmBuild(values: Record<string, string>): Promise<void> {
+    const targetCtrl = ctrl;
     const full = selected;
-    if (!full || !jobView) return;
+    if (!full || !jobView || paramsBusy) return;
     const secret = new Set(jobView.parameters.filter((p) => p.kind === 'password').map((p) => p.name));
     const what = Object.entries(values)
       .map(([k, v]) => `${k} = ${secret.has(k) ? '••• (set)' : v}`)
       .join('\n');
-    const ok = await confirmProd({ env: ctrl.environment, where: where(full), verb: 'Build', what: what || 'No parameters (the job’s defaults).', typed: prod ? jobLabel(full) : undefined });
-    // Cancel keeps the form and what was typed in it.
-    if (!ok) return;
-    paramsOpen = false;
+    paramsBusy = true;
+    paramsError = '';
     try {
-      const r = await jenkinsApi.startBuild(ctrl.id, full, values, full);
-      toasts.success('Build queued', full);
+      const ok = await confirmProd({ env: targetCtrl.environment, where: `${jobLabel(full)} on ${targetCtrl.name}`, verb: 'Build', what: what || 'No parameters (the job’s defaults).', typed: targetCtrl.environment === 'prod' ? jobLabel(full) : undefined });
+      // Cancel keeps the form and what was typed in it; switching controller mid-confirm aborts.
+      if (!ok || ctrl.id !== targetCtrl.id) return;
+      const r = await jenkinsApi.startBuild(targetCtrl.id, full, values, full);
+      if (ctrl.id === targetCtrl.id) paramsOpen = false;
+      toasts.success('Build queued', `${full} on ${targetCtrl.name}`);
+      if (ctrl.id !== targetCtrl.id) return;
       void loadStatus();
-      if (r.queue_id !== undefined) void follow(full, r.queue_id);
+      if (r.queue_id !== undefined) void follow(full, r.queue_id, targetCtrl.id);
     } catch (e) {
-      toastError(`Couldn’t start ${full}`, e);
+      // Codex UX #111: keep ParamsModal mounted with typed values & inline Retry on error.
+      if (ctrl.id === targetCtrl.id && paramsOpen) paramsError = loadErrorText(e);
+      else toastError(`Couldn’t start ${full}`, e);
+    } finally {
+      paramsBusy = false;
     }
   }
 
   /** Follow a triggered build's queue item until it has a number. */
-  async function follow(full: string, item: number): Promise<void> {
+  async function follow(full: string, item: number, controllerId: string): Promise<void> {
     for (;;) {
-      if (selected !== full) return;
+      if (ctrl.id !== controllerId || selected !== full) return;
       try {
-        const q = await jenkinsApi.queueItem(ctrl.id, item);
-        if (selected !== full) return;
+        const q = await jenkinsApi.queueItem(controllerId, item);
+        if (ctrl.id !== controllerId || selected !== full) return;
         if (q.cancelled) {
           queued = null;
           toasts.info('The queued build was canceled', full);
@@ -379,15 +436,20 @@
         if (q.build_number !== undefined) {
           queued = null;
           await loadJobBuilds();
+          // UX #80: re-validate controllerId and jobName after awaiting builds
+          // so a mid-handoff selection switch never opens the build on the wrong job.
+          if (ctrl.id !== controllerId || selected !== full) return;
           await openBuild(q.build_number, false);
-          void loadStatus();
+          if (ctrl.id === controllerId) void loadStatus();
           return;
         }
         if (!queued) announce(`${full} is queued`);
         queued = q;
       } catch (e) {
-        queued = null;
-        toastError('Couldn’t follow the queued build', e);
+        if (ctrl.id === controllerId && selected === full) {
+          queued = null;
+          toastError('Couldn’t follow the queued build', e);
+        }
         return;
       }
       await new Promise((r) => setTimeout(r, hidden() ? 5000 : 1000));
@@ -395,38 +457,58 @@
   }
 
   async function abort(): Promise<void> {
+    const id = ctrl.id;
     const full = selected;
     const n = number;
     if (!full || n === null) return;
     const ok = await confirmProd({ env: ctrl.environment, where: where(full, n), verb: 'Abort', what: 'The running build stops and Jenkins marks it Aborted.', typed: prod ? jobLabel(full) : undefined, danger: true });
-    if (!ok) return;
+    if (!ok || ctrl.id !== id) return;
     try {
-      await jenkinsApi.abort(ctrl.id, full, n, full);
+      await jenkinsApi.abort(id, full, n, full);
       toasts.success('Abort sent', where(full, n));
-      setTimeout(() => void loadBuild(), 1000);
+      setTimeout(() => {
+        if (ctrl.id === id && selected === full && number === n) void loadBuild();
+      }, 1000);
     } catch (e) {
       toastError(`Couldn’t abort ${full} #${n}`, e);
     }
   }
 
+  function isRebuildCauseFor(causes: readonly string[], sourceNumber: number): boolean {
+    const tags = [`replayed #${sourceNumber}`, `rebuilt #${sourceNumber}`, `rebuild of #${sourceNumber}`];
+    return causes.some((c) => {
+      const lc = c.toLowerCase();
+      return tags.some((t) => lc.includes(t));
+    });
+  }
+
   async function rebuild(): Promise<void> {
-    const full = selected;
-    const n = number;
+    const id = ctrl.id, full = selected, n = number;
     if (!full || n === null) return;
     const ok = await confirmProd({ env: ctrl.environment, where: where(full, n), verb: 'Rebuild', what: `Run #${n} again with the same script and parameters.`, typed: prod ? jobLabel(full) : undefined });
-    if (!ok) return;
+    if (!ok || ctrl.id !== id || selected !== full) return;
     try {
-      await jenkinsApi.rebuild(ctrl.id, full, n, full);
-      toasts.success('Rebuild queued', where(full, n));
-      // Jenkins answers Rebuild with no queue item: pick the new build up.
       const before = jobView?.builds[0]?.number ?? 0;
-      for (let i = 0; i < 20 && selected === full; i++) {
+      await jenkinsApi.rebuild(id, full, n, full);
+      toasts.success('Rebuild queued', where(full, n));
+      // UX #81: match candidate builds > `before` by their Jenkins cause instead of attaching to any concurrent build.
+      const checked = new Set<number>();
+      for (let i = 0; i < 20 && ctrl.id === id && selected === full; i++) {
         await new Promise((r) => setTimeout(r, 1000));
+        if (ctrl.id !== id || selected !== full) return;
         await loadJobBuilds();
-        const newest = jobView?.builds[0]?.number ?? 0;
-        if (newest > before) {
-          await openBuild(newest, false);
-          break;
+        if (ctrl.id !== id || selected !== full) return;
+        const candidates = (jobView?.builds ?? []).map((b) => b.number).filter((bn) => bn > before && !checked.has(bn)).sort((a, b) => a - b);
+        for (const bn of candidates) {
+          try {
+            const detail = await jenkinsApi.build(id, full, bn);
+            if (ctrl.id !== id || selected !== full) return;
+            if (isRebuildCauseFor(detail.detail.causes, n)) {
+              await openBuild(bn, false);
+              return;
+            }
+            if (detail.detail.causes.length > 0 || !detail.detail.building) checked.add(bn);
+          } catch { /* transient read error — retry candidate on next tick */ }
         }
       }
     } catch (e) {
@@ -470,15 +552,20 @@
     handedOff = true;
     phoneOpen = true;
     await selectJob(req.job, req.number);
-    if (req.number === undefined && req.queue_id !== undefined) void follow(req.job, req.queue_id);
+    if (ctrl.id !== req.controller) return;
+    if (req.number === undefined && req.queue_id !== undefined) void follow(req.job, req.queue_id, req.controller);
     else if (req.number === undefined) replayedUnseen(req.job);
   }
 
   function replayStarted(full: string, r: { queue_id?: number; number?: number }): void {
+    const id = ctrl.id;
     void loadStatus();
     if (r.number !== undefined || r.queue_id !== undefined) toasts.success('Replay started', where(full));
-    if (r.number !== undefined) void loadJobBuilds().then(() => openBuild(r.number!, false));
-    else if (r.queue_id !== undefined) void follow(full, r.queue_id);
+    if (r.number !== undefined) {
+      void loadJobBuilds().then(() => {
+        if (ctrl.id === id && selected === full) void openBuild(r.number!, false);
+      });
+    } else if (r.queue_id !== undefined) void follow(full, r.queue_id, id);
     else replayedUnseen(full);
   }
 
@@ -578,14 +665,25 @@
                 >
                   {#snippet trailing()}{#if j.last_build && !isContainer(j)}{rel(j.last_build.timestamp, { compact: true })}{/if}{/snippet}
                 </SideRow>
+                {#if isContainer(j) && open.has(j.full_name) && !j.children}
+                  {#if folderLoading.has(j.full_name)}
+                    <div class="folder-state" style="padding-inline-start: {(r.depth + 2) * 14 + 12}px">
+                      <LoadState variant="compact" what="folder" loading empty rows={2} />
+                    </div>
+                  {:else if folderErrors[j.full_name]}
+                    <div class="folder-state err" style="padding-inline-start: {(r.depth + 2) * 14 + 12}px">
+                      <LoadState variant="compact" what="folder" error={folderErrors[j.full_name]} onretry={() => void loadFolder(j)} empty={false} />
+                    </div>
+                  {/if}
+                {/if}
               {:else}
                 <p class="none">No jobs match “{filter}”. <button type="button" class="btn link small" onclick={() => (filter = '')}>Clear</button></p>
               {/each}
             </div>
             {#snippet footer()}
-              <button type="button" class="strip" aria-haspopup="dialog" onclick={(e) => { popAnchor = e.currentTarget; void loadStatus(); }} disabled={!status} data-testid="jk-strip">
+              <button type="button" class="strip" aria-haspopup="dialog" onclick={(e) => { popAnchor = e.currentTarget; void loadStatus(); }} disabled={!status && !statusError} data-testid="jk-strip">
                 {#if status}
-                  Queue {status.queue.length} · Agents {online}/{status.agents.agents.length} online
+                  Queue {status.queue.length} · Agents {online}/{status.agents.agents.length} online{#if statusError} · stale{/if}
                 {:else}
                   Queue and agents unavailable
                 {/if}
@@ -668,52 +766,22 @@
 </div>
 
 {#if paramsOpen && selected && jobView}
-  <ParamsModal job={selected} params={jobView.parameters} onsubmit={(v) => void confirmBuild(v)} onclose={() => (paramsOpen = false)} />
+  <ParamsModal job={selected} params={jobView.parameters} busy={paramsBusy} error={paramsError} onsubmit={(v) => void confirmBuild(v)} onclose={() => { paramsOpen = false; paramsError = ''; }} />
 {/if}
 {#if replayOpen && selected && number !== null && Replay.component}
   <Replay.component controller={ctrl} script={null} job={selected} {number} onclose={() => (replayOpen = false)} onstarted={replayStarted} />
 {/if}
-{#if popAnchor && status}
-  <QueuePopover {status} anchor={popAnchor} onclose={() => (popAnchor = null)} />
+{#if popAnchor && (status || statusError)}
+  <QueuePopover {status} error={statusError} onretry={() => void loadStatus()} anchor={popAnchor} onclose={() => (popAnchor = null)} />
 {/if}
 
 <style>
-  .jk {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-  }
-  .jk.prod :global(.jk-topbar) {
-    box-shadow: inset 0 2px 0 color-mix(in srgb, var(--danger) 60%, transparent);
-  }
-  .strip {
-    width: 100%;
-    border: 0;
-    background: transparent;
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    text-align: start;
-    padding: 4px 16px;
-    cursor: pointer;
-  }
-  .strip:hover:not(:disabled) {
-    color: var(--text);
-  }
-  .none {
-    margin: 0;
-    padding: 8px 16px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .queued {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 0;
-    padding: 8px 16px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    border-bottom: 1px solid var(--separator);
-  }
+  .jk { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  .jk.prod :global(.jk-topbar) { box-shadow: inset 0 2px 0 color-mix(in srgb, var(--danger) 60%, transparent); }
+  .strip { width: 100%; border: 0; background: transparent; color: var(--text-dim); font-size: var(--fs-xs); text-align: start; padding: 4px 16px; cursor: pointer; }
+  .strip:hover:not(:disabled) { color: var(--text); }
+  .none { margin: 0; padding: 8px 16px; font-size: var(--fs-s); color: var(--text-dim); }
+  .folder-state { display: flex; align-items: center; gap: 6px; padding-block: 4px; padding-inline-end: 12px; font-size: var(--fs-xs); color: var(--text-dim); }
+  .folder-state.err { color: var(--danger); }
+  .queued { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 16px; font-size: var(--fs-s); color: var(--text-dim); border-bottom: 1px solid var(--separator); }
 </style>

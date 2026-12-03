@@ -61,7 +61,7 @@ describe('Round 4 — Antigravity model catalog & Orchestrator entries', () => {
 describe('Round 4 — Incremental streaming markdown splitter', () => {
   it('splits completed paragraphs from active streaming tail without breaking open code fences or reference links', () => {
     const shortMd = 'Short paragraph still under threshold.\n\nTail words';
-    assert.deepEqual(splitStreamingMarkdown(shortMd), { blocks: [], tail: shortMd });
+    assert.deepEqual(splitStreamingMarkdown(shortMd), { blocks: [], tail: shortMd, openFence: null });
 
     const p1 = `${'First completed paragraph with prose and details. '.repeat(8).trim()}\n\n`;
     const p2 = '```rust\nfn demo() -> i32 { 42 }\n```\n\n';
@@ -80,7 +80,7 @@ describe('Round 4 — Incremental streaming markdown splitter', () => {
 
     // Reference-style link definitions fall back to single-pass rendering.
     const withRefDef = `${p1}See [guide][g].\n\n[g]: https://example.com`;
-    assert.deepEqual(splitStreamingMarkdown(withRefDef), { blocks: [], tail: withRefDef });
+    assert.deepEqual(splitStreamingMarkdown(withRefDef), { blocks: [], tail: withRefDef, openFence: null });
   });
 });
 

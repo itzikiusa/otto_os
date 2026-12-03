@@ -29,6 +29,21 @@ fn pairs() -> MutexGuard<'static, HashMap<String, Pair>> {
 // Never hold PAIRS while dispatching native operations: their window events
 // can re-enter Rust on the AppKit thread. Commands are serialized separately.
 static ACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Per-host monotonic generation counter to coalesce bursts of native resize
+/// events so only the latest bounds are laid out and emitted.
+static RESIZE_GEN: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const RESIZE_COALESCE_DELAY: std::time::Duration = std::time::Duration::from_millis(16);
+
+fn bump_resize_gen(gens: &mut HashMap<String, u64>, host: &str) -> u64 {
+    let next = gens.get(host).copied().unwrap_or(0).wrapping_add(1);
+    gens.insert(host.to_string(), next);
+    next
+}
+
+fn is_latest_resize_gen(gens: &HashMap<String, u64>, host: &str, gen: u64) -> bool {
+    gens.get(host).copied() == Some(gen)
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -767,25 +782,43 @@ pub fn intercept_close(app: &AppHandle, label: &str) -> bool {
     }
 }
 pub fn resized(app: &AppHandle, label: &str) {
-    let pair = pairs()
+    let host = pairs()
         .values()
         .find(|p| companion_label(p) == label || p.host == label)
-        .cloned();
-    if let Some(pair) = pair {
+        .map(|p| p.host.clone());
+    if let Some(host) = host {
+        let gen = {
+            let mut gens = RESIZE_GEN.lock().unwrap_or_else(|e| e.into_inner());
+            bump_resize_gen(&mut gens, &host)
+        };
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(RESIZE_COALESCE_DELAY).await;
+            let still_latest = || {
+                let gens = RESIZE_GEN.lock().unwrap_or_else(|e| e.into_inner());
+                is_latest_resize_gen(&gens, &host, gen)
+            };
+            if !still_latest() {
+                return;
+            }
             let _guard = ACTION.lock().await;
-            let current = pairs().get(&pair.host).cloned();
-            if let Some(mut pair) = current {
+            if !still_latest() {
+                return;
+            }
+            if let Some(mut pair) = pairs().get(&host).cloned() {
                 if matches!(layout_child(&app, &mut pair), Ok(true)) {
                     put(&pair);
+                    emit(&app, &pair);
                 }
-                emit(&app, &pair);
             }
         });
     }
 }
 pub fn destroyed(app: &AppHandle, label: &str) {
+    RESIZE_GEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(label);
     let pair = pairs().remove(label);
     if let Some(pair) = pair {
         // Never destroy a window from inside another window's Destroyed
@@ -884,5 +917,15 @@ mod tests {
             &json!({"ns":"otto-side","type":"workspace","id":"x".repeat(257)}),
             false
         ));
+    }
+    #[test]
+    fn resize_generations_coalesce_per_host() {
+        let mut gens = HashMap::new();
+        let g1 = bump_resize_gen(&mut gens, "main");
+        let g2 = bump_resize_gen(&mut gens, "main");
+        let other = bump_resize_gen(&mut gens, "w2");
+        assert!(!is_latest_resize_gen(&gens, "main", g1));
+        assert!(is_latest_resize_gen(&gens, "main", g2));
+        assert!(is_latest_resize_gen(&gens, "w2", other));
     }
 }

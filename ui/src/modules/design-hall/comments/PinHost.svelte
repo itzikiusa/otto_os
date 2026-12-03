@@ -13,6 +13,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { designBus } from '../../../lib/events.svelte';
   import { toastError } from '../../../lib/toastError';
+  import { toasts } from '../../../lib/toast.svelte';
   import type { CommentsStore } from './commentsStore.svelte';
   import { isTypingTarget, nudge, pinAt, pinWords, pinsFor } from './pins';
 
@@ -32,7 +33,23 @@
   let box = $state<{ left: number; top: number; width: number; height: number } | null>(null);
   let text = $state('');
   let posting = $state(false);
+  let draftVersionId = $state<string | null>(null);
   let composer = $state<HTMLTextAreaElement | null>(null);
+
+  // Never submit a pin placed on v1 onto v2 after switching versions (#103).
+  $effect(() => {
+    const cur = versionId;
+    untrack(() => {
+      if (store.draft && draftVersionId !== cur) {
+        const hadText = text.trim().length > 0;
+        store.draft = null;
+        draftVersionId = null;
+        if (hadText) {
+          toasts.info('Pin cleared on version switch', 'Drop a pin on this version to post your comment.');
+        }
+      }
+    });
+  });
 
   $effect(() => {
     const s = store;
@@ -110,6 +127,7 @@
     const pin = keyboard ? { x: 0.5, y: 0.5 } : pinAt(e.clientX, e.clientY, { left: h.left + box.left, top: h.top + box.top, width: box.width, height: box.height });
     if (!pin) return;
     store.draft = pin;
+    draftVersionId = versionId;
     store.selectedId = null;
     // A keyboard drop keeps focus on the layer so the arrows can move the pin.
     if (!keyboard) queueMicrotask(() => composer?.focus());
@@ -137,11 +155,19 @@
   async function post(): Promise<void> {
     const body = text.trim();
     if (!body || posting || !store.draft) return;
+    if (draftVersionId !== versionId) {
+      store.draft = null;
+      draftVersionId = null;
+      toasts.info('Pin cleared on version switch', 'Drop a pin on this version to post your comment.');
+      return;
+    }
+    const targetVersionId = draftVersionId;
     posting = true;
     try {
-      const c = await store.create(body, { pin: store.draft, versionId });
+      const c = await store.create(body, { pin: store.draft, versionId: targetVersionId });
       text = '';
       store.draft = null;
+      draftVersionId = null;
       store.selectedId = c.id;
     } catch (e) {
       toastError('Couldn’t post the comment', e);
@@ -152,6 +178,7 @@
 
   function cancel(): void {
     store.draft = null;
+    draftVersionId = null;
     text = '';
   }
 
@@ -188,7 +215,7 @@
   {@render children()}
   {#if box}
     <div class="layer" class:capture={store.mode} data-testid="design-pin-layer"
-      style:inset-inline-start="{box.left}px" style:inset-block-start="{box.top}px" style:inline-size="{box.width}px" style:block-size="{box.height}px">
+      style:left="{box.left}px" style:top="{box.top}px" style:width="{box.width}px" style:height="{box.height}px">
       {#if store.mode}
         <button class="drop" onclick={drop} onkeydown={onLayerKey} data-testid="design-pin-drop"
           aria-label="Drop a comment pin: click a spot on the design, or press Enter for the middle and move it with the arrow keys"
@@ -197,14 +224,14 @@
       {#each drawn as d (d.thread.root.id)}
         {@const p = d.thread.root.pin!}
         <button class="pin" class:muted={d.muted} class:sel={store.selectedId === d.thread.root.id}
-          style:inset-inline-start="{p.x * 100}%" style:inset-block-start="{p.y * 100}%"
+          style:left="{p.x * 100}%" style:top="{p.y * 100}%"
           onclick={() => select(d.thread.root.id)} data-testid="design-pin"
           aria-pressed={store.selectedId === d.thread.root.id}
           aria-label="Comment {d.thread.n} by {d.thread.root.author_name}{d.muted && d.thread.root.version_seq != null ? `, made on v${d.thread.root.version_seq}` : ''}, {pinWords(p)}"
           title={d.thread.root.body}>{d.thread.n}</button>
       {/each}
       {#if store.draft}
-        <span class="pin draft" aria-hidden="true" style:inset-inline-start="{store.draft.x * 100}%" style:inset-block-start="{store.draft.y * 100}%"><Icon name="plus" size={12} /></span>
+        <span class="pin draft" aria-hidden="true" style:left="{store.draft.x * 100}%" style:top="{store.draft.y * 100}%"><Icon name="plus" size={12} /></span>
       {/if}
     </div>
   {/if}

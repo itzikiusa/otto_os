@@ -438,147 +438,7 @@ pub async fn prepare_lsp_ws_session(
     let _ = ide.projects.ensure_hydrated(&db_pool).await;
 
     if let Some(conn_id) = ssh_conn_id {
-        if !root.starts_with('/') {
-            return Err(LspWsError::bad_request(
-                "remote SSH root must be an absolute path",
-            ));
-        }
-        let ssh_spec = match ctx.resolve_ssh_connection(user, &conn_id).await {
-            Ok(spec) => spec,
-            Err(Error::NotFound(m)) => return Err(LspWsError::not_found(m)),
-            Err(Error::Forbidden(m)) => return Err(LspWsError::forbidden(m)),
-            Err(Error::Invalid(m)) => return Err(LspWsError::bad_request(m)),
-            Err(e) => {
-                tracing::warn!(connection_id = %conn_id, "lsp ssh lookup failed: {e}");
-                return Err(LspWsError::internal("SSH connection lookup failed"));
-            }
-        };
-        let plugins = ide.plugins.clone();
-        let lang_cl = lang.clone();
-        let remote =
-            tokio::task::spawn_blocking(move || servers::resolve_remote_lang(&lang_cl, &plugins))
-                .await
-                .map_err(|_| LspWsError::internal("remote language lookup failed"))?;
-        let Some(remote) = remote else {
-            return Err(LspWsError::bad_request(format!(
-                "unknown language: '{lang}'"
-            )));
-        };
-        let trimmed = root.trim_end_matches('/');
-        let norm_root = if trimmed.is_empty() { "/" } else { trimmed }.to_string();
-        if remote.lang == "zig"
-            && !zig_lsp_execution_trusted_for_project(
-                &ide.environments,
-                &norm_root,
-                &norm_root,
-                Some(&conn_id),
-            )
-        {
-            return Err(LspWsError {
-                status: StatusCode::FORBIDDEN,
-                code: "zig_lsp_requires_trust",
-                message: format!(
-                    "ZLS evaluates build.zig during discovery; set {TRUST_ZIG_LSP_ENV}=1 in project environment settings to start ZLS"
-                ),
-            });
-        }
-        if remote.lang == "kotlin"
-            && !kotlin_lsp_execution_trusted(&ide.environments, &norm_root, Some(&conn_id))
-        {
-            return Err(LspWsError {
-                status: StatusCode::FORBIDDEN,
-                code: "kotlin_lsp_requires_trust",
-                message: format!(
-                    "The Kotlin language server runs Gradle/Maven build scripts during workspace import; set {TRUST_KOTLIN_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
-                ),
-            });
-        }
-        if remote.lang == "vue"
-            && !vue_lsp_execution_trusted(&ide.environments, &norm_root, Some(&conn_id))
-        {
-            return Err(LspWsError {
-                status: StatusCode::FORBIDDEN,
-                code: "vue_lsp_requires_trust",
-                message: format!(
-                    "vue-language-server loads project-configured Vue/TypeScript plugins from tsconfig.json; set {TRUST_VUE_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
-                ),
-            });
-        }
-        if matches!(remote.lang.as_str(), "csharp" | "fsharp")
-            && !lsp_execution_trusted_for_key(
-                &ide.environments,
-                &norm_root,
-                Some(&norm_root),
-                Some(&conn_id),
-                TRUST_DOTNET_LSP_ENV,
-            )
-        {
-            return Err(dotnet_lsp_untrusted());
-        }
-        let remote_vue_tsdk = if remote.lang == "vue" {
-            let ssh_target = crate::target::ResolvedTarget::Ssh {
-                spec: ssh_spec.clone(),
-                root: norm_root.clone(),
-                additional_roots: Vec::new(),
-                actor_id: user.id.to_string(),
-            };
-            let probe = ide
-                .targets
-                .exec_shell(
-                    &ssh_target,
-                    super::pool_spawn::build_remote_vue_tsdk_probe_script(),
-                    None,
-                    &std::collections::BTreeMap::new(),
-                    std::time::Duration::from_secs(5),
-                )
-                .await
-                .ok()
-                .filter(|o| o.success())
-                .and_then(|o| {
-                    o.stdout
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| l.starts_with('/'))
-                        .map(str::to_owned)
-                });
-            let Some(tsdk) = probe else {
-                return Err(LspWsError::unavailable(
-                    "vue-language-server on SSH host requires TypeScript (typescript/lib); install remote Node LSP via Toolchains & SDKs",
-                ));
-            };
-            Some(tsdk)
-        } else {
-            None
-        };
-        let remote_zig_home = if remote.lang == "zig" {
-            ide.environments
-                .cached_project_env(&format!("ssh:{conn_id}:{norm_root}"))
-                .and_then(|e| e.zig_home)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
-        return Ok(PreparedLspSession {
-            key: PoolKey {
-                owner: user.id.to_string(),
-                lang: remote.lang,
-                root: norm_root.clone(),
-                ssh: Some(ssh_spec),
-                go_build_tags: Vec::new(),
-            },
-            launch: SpawnLaunch {
-                cmd: remote.primary_cmd,
-                args: remote.primary_args,
-                fallback_cmd: remote.fallback_cmd,
-                fallback_args: remote.fallback_args,
-                project_root: Some(norm_root),
-                zig_home: remote_zig_home,
-                vue_tsdk: remote_vue_tsdk,
-                root_resolved: true,
-            },
-            file_hint,
-        });
+        return prepare_remote_ssh_lsp_session(ctx, user, &lang, &root, file_hint, conn_id).await;
     }
 
     // A local language server runs unsandboxed as the daemon's user: root
@@ -769,9 +629,14 @@ pub async fn prepare_lsp_ws_session(
         let eff_tags = ide
             .environments
             .effective_go_build_tags_for_local_root(&resolved_root);
-        ide.lsp_pool
-            .set_go_build_tags(&resolved_root, eff_tags.clone());
-        crate::go_build_tags::canonicalize_go_build_tags(&eff_tags)
+        let canon = crate::go_build_tags::canonicalize_go_build_tags(&eff_tags);
+        let current = crate::go_build_tags::canonicalize_go_build_tags(
+            &ide.lsp_pool.go_build_tags(&resolved_root),
+        );
+        if current != canon {
+            ide.lsp_pool.set_go_build_tags(&resolved_root, eff_tags);
+        }
+        canon
     } else {
         Vec::new()
     };
@@ -789,6 +654,158 @@ pub async fn prepare_lsp_ws_session(
             go_build_tags: canon_go_tags,
         },
         launch,
+        file_hint,
+    })
+}
+
+async fn prepare_remote_ssh_lsp_session(
+    ctx: &dyn IdeCtx,
+    user: &User,
+    lang: &str,
+    root: &str,
+    file_hint: Option<String>,
+    conn_id: String,
+) -> std::result::Result<PreparedLspSession, LspWsError> {
+    let ide = ctx.ide();
+    if !root.starts_with('/') {
+        return Err(LspWsError::bad_request(
+            "remote SSH root must be an absolute path",
+        ));
+    }
+    let ssh_spec = match ctx.resolve_ssh_connection(user, &conn_id).await {
+        Ok(spec) => spec,
+        Err(Error::NotFound(m)) => return Err(LspWsError::not_found(m)),
+        Err(Error::Forbidden(m)) => return Err(LspWsError::forbidden(m)),
+        Err(Error::Invalid(m)) => return Err(LspWsError::bad_request(m)),
+        Err(e) => {
+            tracing::warn!(connection_id = %conn_id, "lsp ssh lookup failed: {e}");
+            return Err(LspWsError::internal("SSH connection lookup failed"));
+        }
+    };
+    let plugins = ide.plugins.clone();
+    let lang_cl = lang.to_string();
+    let remote =
+        tokio::task::spawn_blocking(move || servers::resolve_remote_lang(&lang_cl, &plugins))
+            .await
+            .map_err(|_| LspWsError::internal("remote language lookup failed"))?;
+    let Some(remote) = remote else {
+        return Err(LspWsError::bad_request(format!(
+            "unknown language: '{lang}'"
+        )));
+    };
+    let trimmed = root.trim_end_matches('/');
+    let norm_root = if trimmed.is_empty() { "/" } else { trimmed }.to_string();
+    if remote.lang == "zig"
+        && !zig_lsp_execution_trusted_for_project(
+            &ide.environments,
+            &norm_root,
+            &norm_root,
+            Some(&conn_id),
+        )
+    {
+        return Err(LspWsError {
+            status: StatusCode::FORBIDDEN,
+            code: "zig_lsp_requires_trust",
+            message: format!(
+                "ZLS evaluates build.zig during discovery; set {TRUST_ZIG_LSP_ENV}=1 in project environment settings to start ZLS"
+            ),
+        });
+    }
+    if remote.lang == "kotlin"
+        && !kotlin_lsp_execution_trusted(&ide.environments, &norm_root, Some(&conn_id))
+    {
+        return Err(LspWsError {
+            status: StatusCode::FORBIDDEN,
+            code: "kotlin_lsp_requires_trust",
+            message: format!(
+                "The Kotlin language server runs Gradle/Maven build scripts during workspace import; set {TRUST_KOTLIN_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
+            ),
+        });
+    }
+    if remote.lang == "vue"
+        && !vue_lsp_execution_trusted(&ide.environments, &norm_root, Some(&conn_id))
+    {
+        return Err(LspWsError {
+            status: StatusCode::FORBIDDEN,
+            code: "vue_lsp_requires_trust",
+            message: format!(
+                "vue-language-server loads project-configured Vue/TypeScript plugins from tsconfig.json; set {TRUST_VUE_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
+            ),
+        });
+    }
+    if matches!(remote.lang.as_str(), "csharp" | "fsharp")
+        && !lsp_execution_trusted_for_key(
+            &ide.environments,
+            &norm_root,
+            Some(&norm_root),
+            Some(&conn_id),
+            TRUST_DOTNET_LSP_ENV,
+        )
+    {
+        return Err(dotnet_lsp_untrusted());
+    }
+    let remote_vue_tsdk = if remote.lang == "vue" {
+        let ssh_target = crate::target::ResolvedTarget::Ssh {
+            spec: ssh_spec.clone(),
+            root: norm_root.clone(),
+            additional_roots: Vec::new(),
+            actor_id: user.id.to_string(),
+        };
+        let probe = ide
+            .targets
+            .exec_shell(
+                &ssh_target,
+                super::pool_spawn::build_remote_vue_tsdk_probe_script(),
+                None,
+                &std::collections::BTreeMap::new(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .ok()
+            .filter(|o| o.success())
+            .and_then(|o| {
+                o.stdout
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| l.starts_with('/'))
+                    .map(str::to_owned)
+            });
+        let Some(tsdk) = probe else {
+            return Err(LspWsError::unavailable(
+                "vue-language-server on SSH host requires TypeScript (typescript/lib); install remote Node LSP via Toolchains & SDKs",
+            ));
+        };
+        Some(tsdk)
+    } else {
+        None
+    };
+    let remote_zig_home = if remote.lang == "zig" {
+        ide.environments
+            .cached_project_env(&format!("ssh:{conn_id}:{norm_root}"))
+            .and_then(|e| e.zig_home)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    Ok(PreparedLspSession {
+        key: PoolKey {
+            owner: user.id.to_string(),
+            lang: remote.lang,
+            root: norm_root.clone(),
+            ssh: Some(ssh_spec),
+            go_build_tags: Vec::new(),
+        },
+        launch: SpawnLaunch {
+            cmd: remote.primary_cmd,
+            args: remote.primary_args,
+            fallback_cmd: remote.fallback_cmd,
+            fallback_args: remote.fallback_args,
+            project_root: Some(norm_root),
+            zig_home: remote_zig_home,
+            vue_tsdk: remote_vue_tsdk,
+            root_resolved: true,
+        },
         file_hint,
     })
 }

@@ -18,17 +18,74 @@ use crate::types::{IdeFsEntry, IdeFsEntryKind};
 
 const CHECK_IGNORE_TIMEOUT: Duration = Duration::from_secs(2);
 const INDEX_CACHE_CAP: usize = 32;
+const GITIGNORE_CACHE_CAP: usize = 256;
 
+/// Compact sorted `.git/index` path table: single contiguous byte buffer + sorted
+/// `(start, end)` spans. Zero per-path `String` heap allocations and `O(log N)`
+/// file + directory prefix lookups.
 struct TrackedIndex {
-    files: HashSet<String>,
-    dirs: HashSet<String>,
+    buf: Vec<u8>,
+    spans: Vec<(u32, u32)>,
+}
+
+impl TrackedIndex {
+    fn empty() -> Self {
+        Self {
+            buf: Vec::new(),
+            spans: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn entry(&self, idx: usize) -> &[u8] {
+        let (s, e) = self.spans[idx];
+        &self.buf[s as usize..e as usize]
+    }
+
+    #[inline]
+    fn contains_file(&self, rel: &[u8]) -> bool {
+        self.spans
+            .binary_search_by(|&(s, e)| self.buf[s as usize..e as usize].cmp(rel))
+            .is_ok()
+    }
+
+    #[inline]
+    fn contains_dir(&self, rel: &[u8]) -> bool {
+        let mut stack = [0u8; 512];
+        let owned;
+        let prefix: &[u8] = if rel.len() < stack.len() {
+            stack[..rel.len()].copy_from_slice(rel);
+            stack[rel.len()] = b'/';
+            &stack[..rel.len() + 1]
+        } else {
+            let mut v = Vec::with_capacity(rel.len() + 1);
+            v.extend_from_slice(rel);
+            v.push(b'/');
+            owned = v;
+            &owned
+        };
+        let idx = self
+            .spans
+            .partition_point(|&(s, e)| &self.buf[s as usize..e as usize] < prefix);
+        if idx < self.spans.len() && self.entry(idx).starts_with(prefix) {
+            return true;
+        }
+        self.contains_file(rel)
+    }
 }
 
 type IndexMetaKey = (Option<SystemTime>, u64);
 type TrackedIndexCacheMap = HashMap<PathBuf, (IndexMetaKey, Arc<TrackedIndex>)>;
+type GitignoreCacheKey = (PathBuf, PathBuf);
+type GitignoreCacheMap = HashMap<GitignoreCacheKey, (IndexMetaKey, Option<Arc<Gitignore>>)>;
 
 fn tracked_index_cache() -> &'static Mutex<TrackedIndexCacheMap> {
     static CACHE: OnceLock<Mutex<TrackedIndexCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn gitignore_cache() -> &'static Mutex<GitignoreCacheMap> {
+    static CACHE: OnceLock<Mutex<GitignoreCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -66,10 +123,9 @@ fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Parse Git's binary `.git/index` (versions 2, 3, and 4) into sets of tracked
-/// relative file paths and ancestor directory prefixes. Returns `None` for
-/// unrecognized/exotic index formats (e.g. SHA-256 or unknown version) so the
-/// caller can fall back to `git check-ignore`.
+/// Parse Git's binary `.git/index` (versions 2, 3, and 4) into a compact sorted
+/// path table. Returns `None` for unrecognized/exotic index formats (e.g. SHA-256
+/// or unknown version) so the caller can fall back to `git check-ignore`.
 fn parse_git_index_tracked(data: &[u8]) -> Option<TrackedIndex> {
     if data.len() < 12 || &data[0..4] != b"DIRC" {
         return None;
@@ -79,10 +135,15 @@ fn parse_git_index_tracked(data: &[u8]) -> Option<TrackedIndex> {
         return None;
     }
     let count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
-    let mut files = HashSet::with_capacity(count.min(65_536));
-    let mut dirs = HashSet::with_capacity((count / 4).min(16_384));
+    let mut buf = Vec::with_capacity(
+        data.len()
+            .saturating_sub(count.saturating_mul(56))
+            .min(16 * 1024 * 1024),
+    );
+    let mut spans: Vec<(u32, u32)> = Vec::with_capacity(count.min(131_072));
     let mut pos = 12usize;
-    let mut prev_path = String::new();
+    let mut prev_span: (usize, usize) = (0, 0);
+    let mut is_sorted = true;
 
     for _ in 0..count {
         let entry_start = pos;
@@ -98,7 +159,8 @@ fn parse_git_index_tracked(data: &[u8]) -> Option<TrackedIndex> {
             }
             pos += 2;
         }
-        let path_str = if version == 4 {
+        let start = buf.len();
+        if version == 4 {
             // Prefix-compressed path: varint strip_len + NUL-terminated suffix.
             if pos >= data.len() {
                 return None;
@@ -115,42 +177,42 @@ fn parse_git_index_tracked(data: &[u8]) -> Option<TrackedIndex> {
                 strip_len = ((strip_len + 1) << 7) | ((b & 0x7f) as usize);
             }
             let nul_rel = data[pos..].iter().position(|&c| c == 0)?;
-            let suffix = std::str::from_utf8(&data[pos..pos + nul_rel]).ok()?;
+            let suffix = &data[pos..pos + nul_rel];
             pos += nul_rel + 1;
-            if strip_len > prev_path.len() {
+            let prev_len = prev_span.1 - prev_span.0;
+            if strip_len > prev_len {
                 return None;
             }
-            let keep = prev_path.len() - strip_len;
-            if !prev_path.is_char_boundary(keep) {
-                return None;
-            }
-            let mut full = String::with_capacity(keep + suffix.len());
-            full.push_str(&prev_path[..keep]);
-            full.push_str(suffix);
-            prev_path = full.clone();
-            full
+            let keep = prev_len - strip_len;
+            buf.reserve(keep + suffix.len());
+            buf.extend_from_within(prev_span.0..prev_span.0 + keep);
+            buf.extend_from_slice(suffix);
         } else {
             let nul_rel = data[pos..].iter().position(|&c| c == 0)?;
-            let name = std::str::from_utf8(&data[pos..pos + nul_rel]).ok()?;
+            buf.extend_from_slice(&data[pos..pos + nul_rel]);
             pos += nul_rel + 1;
             // v2/v3 entries are padded with NUL bytes to an 8-byte boundary from entry_start.
             let total = ((pos - entry_start) + 7) & !7;
             pos = entry_start + total;
-            name.to_owned()
-        };
-
-        // Record parent directory prefixes so tracked directories are never marked ignored.
-        let mut slash = path_str.as_str();
-        while let Some((parent, _)) = slash.rsplit_once('/') {
-            if !dirs.insert(parent.to_owned()) {
-                break;
-            }
-            slash = parent;
         }
-        files.insert(path_str);
+        let end = buf.len();
+        if end > u32::MAX as usize {
+            return None;
+        }
+        if !spans.is_empty() && buf[prev_span.0..prev_span.1] > buf[start..end] {
+            is_sorted = false;
+        }
+        spans.push((start as u32, end as u32));
+        prev_span = (start, end);
     }
 
-    Some(TrackedIndex { files, dirs })
+    if !is_sorted {
+        spans.sort_unstable_by(|&(as_, ae), &(bs, be)| {
+            buf[as_ as usize..ae as usize].cmp(&buf[bs as usize..be as usize])
+        });
+    }
+
+    Some(TrackedIndex { buf, spans })
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -159,10 +221,7 @@ fn load_tracked_index(git_dir: &Path) -> Option<Arc<TrackedIndex>> {
     let meta = match std::fs::metadata(&index_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Some(Arc::new(TrackedIndex {
-                files: HashSet::new(),
-                dirs: HashSet::new(),
-            }));
+            return Some(Arc::new(TrackedIndex::empty()));
         }
         Err(_) => return None,
     };
@@ -188,41 +247,75 @@ fn load_tracked_index(git_dir: &Path) -> Option<Arc<TrackedIndex>> {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn build_dir_gitignore(dir: &Path) -> Option<Gitignore> {
-    let gi_path = dir.join(".gitignore");
-    if !gi_path.is_file() {
+fn load_cached_gitignore(
+    root_dir: &Path,
+    gi_path: &Path,
+    use_builder: bool,
+) -> Option<Arc<Gitignore>> {
+    let meta = std::fs::metadata(gi_path).ok()?;
+    if !meta.is_file() {
         return None;
     }
-    let (gi, _err) = Gitignore::new(&gi_path);
-    (!gi.is_empty()).then_some(gi)
+    let meta_key: IndexMetaKey = (meta.modified().ok(), meta.len());
+    let cache_key = (root_dir.to_path_buf(), gi_path.to_path_buf());
+    if let Ok(guard) = gitignore_cache().lock() {
+        if let Some((cached_meta, cached_gi)) = guard.get(&cache_key) {
+            if *cached_meta == meta_key {
+                return cached_gi.clone();
+            }
+        }
+    }
+    let compiled = if use_builder {
+        let mut b = GitignoreBuilder::new(root_dir);
+        let _ = b.add(gi_path);
+        b.build().ok().filter(|gi| !gi.is_empty()).map(Arc::new)
+    } else {
+        let (gi, _err) = Gitignore::new(gi_path);
+        (!gi.is_empty()).then(|| Arc::new(gi))
+    };
+    if let Ok(mut guard) = gitignore_cache().lock() {
+        if guard.len() >= GITIGNORE_CACHE_CAP && !guard.contains_key(&cache_key) {
+            if let Some(k) = guard.keys().next().cloned() {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(cache_key, (meta_key, compiled.clone()));
+    }
+    compiled
 }
 
 #[allow(clippy::disallowed_methods)]
-fn build_info_exclude(repo_root: &Path, git_dir: &Path) -> Option<Gitignore> {
+fn build_dir_gitignore(dir: &Path) -> Option<Arc<Gitignore>> {
+    let gi_path = dir.join(".gitignore");
+    load_cached_gitignore(dir, &gi_path, false)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn build_info_exclude(repo_root: &Path, git_dir: &Path) -> Option<Arc<Gitignore>> {
     let exclude = git_dir.join("info/exclude");
-    if !exclude.is_file() {
-        return None;
-    }
-    let mut b = GitignoreBuilder::new(repo_root);
-    let _ = b.add(&exclude);
-    b.build().ok().filter(|gi| !gi.is_empty())
+    load_cached_gitignore(repo_root, &exclude, true)
 }
 
 #[cfg(not(test))]
-fn build_global_excludes() -> Option<Gitignore> {
-    let (gi, _err) = Gitignore::global();
-    (!gi.is_empty()).then_some(gi)
+fn build_global_excludes() -> Option<&'static Gitignore> {
+    static GLOBAL: OnceLock<Option<Gitignore>> = OnceLock::new();
+    GLOBAL
+        .get_or_init(|| {
+            let (gi, _err) = Gitignore::global();
+            (!gi.is_empty()).then_some(gi)
+        })
+        .as_ref()
 }
 
 #[cfg(test)]
-fn build_global_excludes() -> Option<Gitignore> {
+fn build_global_excludes() -> Option<&'static Gitignore> {
     None
 }
 
 fn match_in_stack(
     path: &Path,
     is_dir: bool,
-    dir_matchers: &[Option<Gitignore>],
+    dir_matchers: &[Option<Arc<Gitignore>>],
     info_exclude: Option<&Gitignore>,
     global: Option<&Gitignore>,
 ) -> bool {
@@ -274,7 +367,7 @@ fn eval_dir_ignored_sync(
         cur.push(comp);
         chain.push(cur.clone());
     }
-    let dir_matchers: Vec<Option<Gitignore>> =
+    let dir_matchers: Vec<Option<Arc<Gitignore>>> =
         chain.iter().map(|d| build_dir_gitignore(d)).collect();
     let info_exclude = build_info_exclude(repo_root, &git_dir);
     let global = build_global_excludes();
@@ -287,8 +380,8 @@ fn eval_dir_ignored_sync(
             &chain[idx],
             true,
             &dir_matchers[..idx],
-            info_exclude.as_ref(),
-            global.as_ref(),
+            info_exclude.as_deref(),
+            global,
         ) {
             parent_dir_ignored = true;
             break;
@@ -308,8 +401,8 @@ fn eval_dir_ignored_sync(
                 &full,
                 *is_dir,
                 &dir_matchers,
-                info_exclude.as_ref(),
-                global.as_ref(),
+                info_exclude.as_deref(),
+                global,
             )
         };
         if is_cand {
@@ -328,15 +421,17 @@ fn eval_dir_ignored_sync(
     let rel_prefix = rel_dir.to_string_lossy().replace('\\', "/");
     for idx in candidates {
         let (name, is_dir) = &items[idx];
-        let rel = if rel_prefix.is_empty() {
-            name.clone()
+        let rel_owned;
+        let rel: &[u8] = if rel_prefix.is_empty() {
+            name.as_bytes()
         } else {
-            format!("{rel_prefix}/{name}")
+            rel_owned = format!("{rel_prefix}/{name}");
+            rel_owned.as_bytes()
         };
         let is_tracked = if *is_dir {
-            tracked.dirs.contains(&rel) || tracked.files.contains(&rel)
+            tracked.contains_dir(rel)
         } else {
-            tracked.files.contains(&rel)
+            tracked.contains_file(rel)
         };
         if !is_tracked {
             out[idx] = true;
@@ -370,7 +465,145 @@ async fn run_check_ignore(cwd: &Path, input: Vec<u8>, timeout: Duration) -> Opti
     tokio::time::timeout(timeout, run).await.ok().flatten()
 }
 
+/// Synchronous in-process gitignore evaluation for a single directory, meant to run
+/// inside the caller's existing `spawn_blocking` hop. Returns `Some(cand_indices)`
+/// only when `.git/index` is in an unsupported format and the caller must run the
+/// async `finish_git_ignored_fallback` subprocess fallback.
+pub(super) fn mark_git_ignored_sync(dir: &Path, entries: &mut [IdeFsEntry]) -> Option<Vec<usize>> {
+    if entries.is_empty() {
+        return None;
+    }
+    let repo_root = find_git_repo_root(dir)?;
+    let items: Vec<(String, bool)> = entries
+        .iter()
+        .map(|e| (e.name.clone(), e.kind == IdeFsEntryKind::Dir))
+        .collect();
+    match eval_dir_ignored_sync(&repo_root, dir, &items) {
+        Ok(flags) => {
+            for (e, ign) in entries.iter_mut().zip(flags) {
+                e.ignored = ign;
+            }
+            None
+        }
+        Err(cand_indices) => Some(cand_indices),
+    }
+}
+
+pub(super) type RepoFallbackBatch = Vec<(PathBuf, Vec<(usize, Vec<usize>)>)>;
+
+/// Synchronous in-process gitignore evaluation for a batch of directories inside a
+/// single `spawn_blocking` hop. Returns `(repo_root, vec![(dir_idx, cand_indices)])`
+/// grouped by repository so fallback `git check-ignore --stdin -z` spawns at most
+/// ONCE per repository across the whole batch (`I09`).
+pub(super) fn mark_git_ignored_batch_sync(
+    dirs: &mut [(PathBuf, Vec<IdeFsEntry>)],
+) -> RepoFallbackBatch {
+    let mut fallbacks_by_repo: HashMap<PathBuf, Vec<(usize, Vec<usize>)>> = HashMap::new();
+    let mut repo_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    for (dir_idx, (dir, entries)) in dirs.iter_mut().enumerate() {
+        if entries.is_empty() {
+            continue;
+        }
+        let repo_root = if let Some(cached) = repo_cache.get(dir) {
+            cached.clone()
+        } else {
+            let found = find_git_repo_root(dir);
+            repo_cache.insert(dir.clone(), found.clone());
+            found
+        };
+        let Some(repo_root) = repo_root else {
+            continue;
+        };
+        let items: Vec<(String, bool)> = entries
+            .iter()
+            .map(|e| (e.name.clone(), e.kind == IdeFsEntryKind::Dir))
+            .collect();
+        match eval_dir_ignored_sync(&repo_root, dir, &items) {
+            Ok(flags) => {
+                for (e, ign) in entries.iter_mut().zip(flags) {
+                    e.ignored = ign;
+                }
+            }
+            Err(cand_indices) => {
+                fallbacks_by_repo
+                    .entry(repo_root)
+                    .or_default()
+                    .push((dir_idx, cand_indices));
+            }
+        }
+    }
+    fallbacks_by_repo.into_iter().collect()
+}
+
+/// Execute ONE batched NUL-delimited `git check-ignore --stdin -z` per distinct
+/// repository across all fallback directories in a batch (`I09`).
+pub(super) async fn finish_git_ignored_fallback_batch(
+    dirs: &mut [(PathBuf, Vec<IdeFsEntry>)],
+    grouped: RepoFallbackBatch,
+) {
+    for (repo_root, repo_dirs) in grouped {
+        let mut input = Vec::new();
+        let mut refs: Vec<(usize, usize, String)> = Vec::new();
+        for (dir_idx, cand_indices) in repo_dirs {
+            let (dir, entries) = &dirs[dir_idx];
+            let Ok(rel_dir) = dir.strip_prefix(&repo_root) else {
+                continue;
+            };
+            let rel_prefix = rel_dir.to_string_lossy().replace('\\', "/");
+            for idx in cand_indices {
+                let rel = if rel_prefix.is_empty() {
+                    entries[idx].name.clone()
+                } else {
+                    format!("{rel_prefix}/{}", entries[idx].name)
+                };
+                input.extend_from_slice(rel.as_bytes());
+                input.push(0);
+                refs.push((dir_idx, idx, rel));
+            }
+        }
+        if input.is_empty() {
+            continue;
+        }
+        let Some(stdout) = run_check_ignore(&repo_root, input, CHECK_IGNORE_TIMEOUT).await else {
+            continue;
+        };
+        let ignored: HashSet<&[u8]> = stdout
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .collect();
+        for (dir_idx, idx, rel) in refs {
+            dirs[dir_idx].1[idx].ignored = ignored.contains(rel.as_bytes());
+        }
+    }
+}
+
+pub(super) async fn finish_git_ignored_fallback(
+    dir: &Path,
+    entries: &mut [IdeFsEntry],
+    cand_indices: Vec<usize>,
+) {
+    if cand_indices.is_empty() {
+        return;
+    }
+    let mut input = Vec::new();
+    for &idx in &cand_indices {
+        input.extend_from_slice(entries[idx].name.as_bytes());
+        input.push(0);
+    }
+    let Some(stdout) = run_check_ignore(dir, input, CHECK_IGNORE_TIMEOUT).await else {
+        return;
+    };
+    let ignored: HashSet<&[u8]> = stdout
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for idx in cand_indices {
+        entries[idx].ignored = ignored.contains(entries[idx].name.as_bytes());
+    }
+}
+
 /// Set `ignored` on the entries of `dir` (all direct children of it) that git ignores.
+#[cfg(test)]
 pub(super) async fn mark_git_ignored(dir: &Path, entries: &mut [IdeFsEntry]) {
     if entries.is_empty() {
         return;
@@ -396,94 +629,7 @@ pub(super) async fn mark_git_ignored(dir: &Path, entries: &mut [IdeFsEntry]) {
             }
         }
         Some(Err(cand_indices)) => {
-            // Fallback only for unsupported `.git/index` formats on matched candidates.
-            let mut input = Vec::new();
-            for &idx in &cand_indices {
-                input.extend_from_slice(entries[idx].name.as_bytes());
-                input.push(0);
-            }
-            let Some(stdout) = run_check_ignore(dir, input, CHECK_IGNORE_TIMEOUT).await else {
-                return;
-            };
-            let ignored: HashSet<&[u8]> = stdout
-                .split(|b| *b == 0)
-                .filter(|s| !s.is_empty())
-                .collect();
-            for idx in cand_indices {
-                entries[idx].ignored = ignored.contains(entries[idx].name.as_bytes());
-            }
-        }
-    }
-}
-
-/// Mark `ignored` across many directories in-process (one blocking hop, zero `git`
-/// subprocesses in the common case).
-pub(super) async fn mark_git_ignored_batch(dirs: &mut [(PathBuf, Vec<IdeFsEntry>)]) {
-    if dirs.is_empty() {
-        return;
-    }
-    let work: Vec<(PathBuf, Vec<(String, bool)>)> = dirs
-        .iter()
-        .map(|(dir, entries)| {
-            (
-                dir.clone(),
-                entries
-                    .iter()
-                    .map(|e| (e.name.clone(), e.kind == IdeFsEntryKind::Dir))
-                    .collect(),
-            )
-        })
-        .collect();
-
-    let results = tokio::task::spawn_blocking(move || {
-        let mut repo_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-        work.into_iter()
-            .map(|(dir, items)| {
-                if items.is_empty() {
-                    return None;
-                }
-                let repo_root = if let Some(cached) = repo_cache.get(&dir) {
-                    cached.clone()
-                } else {
-                    let found = find_git_repo_root(&dir);
-                    repo_cache.insert(dir.clone(), found.clone());
-                    found
-                };
-                let repo_root = repo_root?;
-                Some((dir.clone(), eval_dir_ignored_sync(&repo_root, &dir, &items)))
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
-
-    for (dir_idx, res_opt) in results.into_iter().enumerate() {
-        let Some((dir, res)) = res_opt else {
-            continue;
-        };
-        match res {
-            Ok(flags) => {
-                for (e, ign) in dirs[dir_idx].1.iter_mut().zip(flags) {
-                    e.ignored = ign;
-                }
-            }
-            Err(cand_indices) => {
-                let mut input = Vec::new();
-                for &idx in &cand_indices {
-                    input.extend_from_slice(dirs[dir_idx].1[idx].name.as_bytes());
-                    input.push(0);
-                }
-                if let Some(stdout) = run_check_ignore(&dir, input, CHECK_IGNORE_TIMEOUT).await {
-                    let ignored: HashSet<&[u8]> = stdout
-                        .split(|b| *b == 0)
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    for idx in cand_indices {
-                        dirs[dir_idx].1[idx].ignored =
-                            ignored.contains(dirs[dir_idx].1[idx].name.as_bytes());
-                    }
-                }
-            }
+            finish_git_ignored_fallback(dir, entries, cand_indices).await;
         }
     }
 }

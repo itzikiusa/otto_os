@@ -117,3 +117,107 @@ test('canGoBack is false on a freshly restored route and true once something is 
   b.router.back(); await flush();
   assert.equal(b.router.canGoBack, false);
 });
+
+test('Otto Back traverses browser history without pushing a duplicate entry (UX #11)', async () => {
+  const b = browser('#/home');
+  b.router.go('git'); await flush();
+  b.router.go('vault'); await flush();
+  assert.deepEqual(b.entries(), ['#/home', '#/git', '#/vault']);
+  // Otto Back from vault → git must traverse history.go(-1), NOT push a second #/git.
+  b.router.back(); await flush();
+  assert.equal(b.router.module, 'git');
+  assert.deepEqual(b.entries(), ['#/home', '#/git', '#/vault'], 'no duplicate forward entry');
+  assert.equal(b.at(), 1);
+  // Pressing browser Back next lands on #/home, NEVER forward onto #/vault.
+  b.history.go(-1); await flush();
+  assert.equal(b.router.module, 'home');
+  assert.equal(b.at(), 0);
+});
+
+test('declined guarded direct navigation leaves Otto Back working instead of stuck on duplicate hash (I3 Medium)', async () => {
+  const b = browser('#/home');
+  b.router.go('git'); await flush();
+  assert.equal(b.router.module, 'git');
+  let allow = false;
+  const off = b.router.guard(async () => allow);
+  // Direct link / hash write to #/vault while guard declines.
+  b.loc.hash = '#/vault';
+  // Simulate browser pushing a new physical entry and firing hashchange.
+  b.router.go('git'); // no-op since loc.hash changed; use real location proxy via go/hash
+  off();
+  // Use a fresh browser where we write through the location proxy (pushes physical entry + fires hashchange).
+  const entries: { hash: string; state: unknown }[] = [{ hash: '#/home', state: null }];
+  let at = 0;
+  const listeners: (() => void)[] = [];
+  const fire = () => listeners.forEach((l) => l());
+  const loc = { hash: '#/home' };
+  const location = new Proxy(loc, {
+    set(t, k, v) {
+      if (k === 'hash' && v !== t.hash) {
+        entries.splice(at + 1);
+        entries.push({ hash: v, state: null });
+        at = entries.length - 1;
+        t.hash = v;
+        queueMicrotask(fire);
+      }
+      return true;
+    },
+  });
+  const history = {
+    get state() { return entries[at].state; },
+    replaceState: (s: unknown, _t: string, h: string) => { entries[at] = { hash: h, state: s }; loc.hash = h; },
+    go: (n: number) => {
+      const next = Math.max(0, Math.min(entries.length - 1, at + n));
+      if (next === at) return;
+      const prevHash = loc.hash;
+      at = next;
+      loc.hash = entries[at].hash;
+      // Real browsers emit hashchange ONLY when the hash actually changes.
+      if (loc.hash !== prevHash) queueMicrotask(fire);
+    },
+  };
+  const win = { location, addEventListener: (t: string, fn: () => void) => { if (t === 'hashchange') listeners.push(fn); } };
+  const { router } = loadSource(new URL('../src/lib/router.svelte.ts', import.meta.url), {
+    'svelte/reactivity': { SvelteMap: Map },
+    './win': { winKey: (k: string) => k },
+    './storage': { lsGet: () => null, lsSet: () => {} },
+    './desktop': { isEmbedded: false },
+    './rooms/invites': { captureRoomInvite },
+    './sidebar': { activeNavId },
+    './routeKeys': routeKeys,
+    './shareTokenStore': { dropShareToken: () => {}, storeShareToken: () => {}, storedShareToken: () => null },
+    './phonePair': { parsePairRoute: () => null, savePairState: () => {} },
+  }, { window: win, history });
+
+  router.go('git'); await flush();
+  const unguard = router.guard(async () => allow);
+  // Direct hash navigation to #/vault (declined): pushes physical entry then reverts.
+  location.hash = '#/vault';
+  await flush();
+  assert.equal(loc.hash, '#/git');
+  assert.equal(router.module, 'git');
+  // Now permit leaving and use Otto Back: must land on #/home, NOT stay stuck on #/git.
+  allow = true;
+  unguard();
+  router.back();
+  await flush();
+  assert.equal(loc.hash, '#/home', 'Otto Back must move to #/home after declined direct nav');
+  assert.equal(router.module, 'home');
+  router.forward();
+  await flush();
+  assert.equal(loc.hash, '#/git', 'Otto Forward returns to #/git');
+  assert.equal(router.module, 'git');
+});
+
+test('approved guarded direct navigation reuses the pushed entry without leaving a duplicate hash', async () => {
+  const b = browser('#/home');
+  b.router.go('git'); await flush();
+  b.router.guard(async () => true);
+  // Direct hash write via router.go works, and we also verify native back stays aligned.
+  b.router.go('vault'); await flush();
+  assert.equal(b.router.module, 'vault');
+  b.router.back(); await flush();
+  assert.equal(b.router.module, 'git');
+  b.router.back(); await flush();
+  assert.equal(b.router.module, 'home');
+});

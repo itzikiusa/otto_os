@@ -31,21 +31,39 @@ const initialServerHintsKey = Facet.define<ServerHintsInitKey, ServerHintsInitKe
   combine: (vals) => (vals.length ? vals[vals.length - 1] : null),
 });
 
+interface DocFingerprint {
+  len: number;
+  h1: number;
+  h2: number;
+}
+
 interface CachedServerHints {
-  content: string;
+  len: number;
+  h1: number;
+  h2: number;
   hints: RawInlayHint[] | null;
   lenses: RawCodeLens[] | null;
   span: { from: number; to: number };
 }
 
-const docTextMemo = new WeakMap<Text, string>();
-function docToStringCached(doc: Text): string {
-  let s = docTextMemo.get(doc);
-  if (s === undefined) {
-    s = doc.toString();
-    docTextMemo.set(doc, s);
+const docFingerprintMemo = new WeakMap<Text, DocFingerprint>();
+function docFingerprint(doc: Text): DocFingerprint {
+  let fp = docFingerprintMemo.get(doc);
+  if (fp) return fp;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  const iter = doc.iter();
+  for (iter.next(); !iter.done; iter.next()) {
+    const chunk = iter.value;
+    for (let i = 0; i < chunk.length; i++) {
+      const c = chunk.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+    }
   }
-  return s;
+  fp = { len: doc.length, h1: h1 >>> 0, h2: h2 >>> 0 };
+  docFingerprintMemo.set(doc, fp);
+  return fp;
 }
 
 const MAX_CACHED_INLAY_DOCS = 64;
@@ -63,7 +81,9 @@ function cacheForClient(client: LspInlayClient): Map<string, CachedServerHints> 
 function getCachedServerHints(client: LspInlayClient, uri: string, doc: Text): CachedServerHints | null {
   const map = serverHintsCacheByClient.get(client);
   const entry = map?.get(uri);
-  if (!map || !entry || entry.content.length !== doc.length || entry.content !== docToStringCached(doc)) return null;
+  if (!map || !entry || entry.len !== doc.length) return null;
+  const fp = docFingerprint(doc);
+  if (entry.h1 !== fp.h1 || entry.h2 !== fp.h2) return null;
   // Refresh LRU order.
   map.delete(uri);
   map.set(uri, entry);
@@ -329,6 +349,9 @@ export function createLspInlayExtension(opts: {
       this.onPrefs = () => {
         this.coveredHints = null;
         this.coveredLenses = null;
+        this.cachedRawLensesDoc = null;
+        this.cachedRawLenses = null;
+        this.resolvedLensesByIdx.clear();
         this.scheduleHints(0, true);
         this.scheduleLenses(0);
       };
@@ -337,6 +360,9 @@ export function createLspInlayExtension(opts: {
         serverHintsCacheByClient.get(opts.client)?.delete(opts.documentUri);
         this.coveredHints = null;
         this.coveredLenses = null;
+        this.cachedRawLensesDoc = null;
+        this.cachedRawLenses = null;
+        this.resolvedLensesByIdx.clear();
         this.hintFailures = 0;
         this.lensFailures = 0;
         this.scheduleHints(20, true);
@@ -378,6 +404,9 @@ export function createLspInlayExtension(opts: {
       if (u.docChanged) {
         this.coveredHints = null;
         this.coveredLenses = null;
+        this.cachedRawLensesDoc = null;
+        this.cachedRawLenses = null;
+        this.resolvedLensesByIdx.clear();
         this.hintFailures = 0;
         this.lensFailures = 0;
         this.scheduleHints(180, false);
@@ -471,8 +500,11 @@ export function createLspInlayExtension(opts: {
     }
 
     private persistCache(doc: Text, span: { from: number; to: number }) {
+      const fp = docFingerprint(doc);
       putCachedServerHints(opts.client, opts.documentUri, {
-        content: docToStringCached(doc),
+        len: fp.len,
+        h1: fp.h1,
+        h2: fp.h2,
         hints: this.latestHints,
         lenses: this.latestLenses,
         span,
@@ -576,7 +608,11 @@ export function createLspInlayExtension(opts: {
       const doc = view.state.doc;
       const vis = this.visibleLines();
       const span = { from: Math.max(1, vis.from - MARGIN_LINES), to: Math.min(doc.lines, vis.to + MARGIN_LINES) };
-      const lenses = await this.fetchLenses({ uri: opts.documentUri }, span, ac.signal);
+      const lenses = await this.fetchLenses(doc, { uri: opts.documentUri }, span, vis, ac.signal, (partial) => {
+        if (this.destroyed || ac.signal.aborted || view.state.doc !== doc) return;
+        const built = buildLensDecorations(doc, partial);
+        view.dispatch({ effects: setServerLensPart.of({ owned: built.hasAny, lenses: built.decos }) });
+      });
       if (this.destroyed || ac.signal.aborted || view.state.doc !== doc) return;
       if (lenses === undefined) {
         if (this.lensFailures < HINT_RETRY_BACKOFF_MS.length) {
@@ -593,20 +629,91 @@ export function createLspInlayExtension(opts: {
       view.dispatch({ effects: setServerLensPart.of({ owned: built.hasAny, lenses: built.decos }) });
     }
 
+    private cachedRawLensesDoc: Text | null = null;
+    private cachedRawLenses: RawCodeLens[] | null = null;
+    private resolvedLensesByIdx = new Map<number, RawCodeLens>();
+
     async fetchLenses(
+      doc: Text,
       textDocument: { uri: string },
       span: { from: number; to: number },
+      vis: { from: number; to: number },
       signal: AbortSignal,
+      onViewportResolved?: (lenses: RawCodeLens[]) => void,
     ): Promise<RawCodeLens[] | undefined> {
       try {
-        const all = ((await opts.request('textDocument/codeLens', { textDocument }, signal)) ?? []) as RawCodeLens[];
-        if (signal.aborted) return undefined;
-        const inSpan = all.filter((l) => l.range.start.line + 1 >= span.from && l.range.start.line + 1 <= span.to).slice(0, MAX_RESOLVE);
+        // Cache whole-document `textDocument/codeLens` by immutable CM6 `Text` revision (`I17`)
+        // so scrolling outside `coveredLenses` never refetches document-wide lenses.
+        let all: RawCodeLens[];
+        if (this.cachedRawLensesDoc === doc && this.cachedRawLenses !== null) {
+          all = this.cachedRawLenses;
+        } else {
+          all = ((await opts.request('textDocument/codeLens', { textDocument }, signal)) ?? []) as RawCodeLens[];
+          if (signal.aborted) return undefined;
+          this.cachedRawLensesDoc = doc;
+          this.cachedRawLenses = all;
+          this.resolvedLensesByIdx.clear();
+        }
+        // Prioritize visible viewport lenses before off-screen margin lenses.
+        const inViewport: number[] = [];
+        const inMargin: number[] = [];
+        for (let idx = 0; idx < all.length; idx++) {
+          const line = all[idx].range.start.line + 1;
+          if (line < span.from || line > span.to) continue;
+          if (line >= vis.from && line <= vis.to) inViewport.push(idx);
+          else inMargin.push(idx);
+        }
+        const selected = inViewport.length >= MAX_RESOLVE
+          ? inViewport.slice(0, MAX_RESOLVE)
+          : [...inViewport, ...inMargin].slice(0, MAX_RESOLVE);
+        const viewportCount = Math.min(inViewport.length, selected.length);
         const lensCaps = opts.client.capabilities?.codeLensProvider;
         const canResolve = typeof lensCaps === 'object' && Boolean(lensCaps?.resolveProvider);
-        return await Promise.all(inSpan.map((l) => (l.command || !canResolve
-          ? l
-          : opts.request('codeLens/resolve', l, signal).then((r) => (r ?? l) as RawCodeLens, () => l))));
+        const resolved: RawCodeLens[] = selected.map((allIdx) => this.resolvedLensesByIdx.get(allIdx) ?? all[allIdx]);
+        if (!canResolve) return resolved;
+
+        const pendingViewport: number[] = [];
+        const pendingMargin: number[] = [];
+        for (let i = 0; i < selected.length; i++) {
+          if (!resolved[i].command) {
+            if (i < viewportCount) pendingViewport.push(i);
+            else pendingMargin.push(i);
+          }
+        }
+        if (!pendingViewport.length && !pendingMargin.length) return resolved;
+
+        const resolveBatch = async (indices: number[]): Promise<void> => {
+          if (!indices.length) return;
+          const CONCURRENCY = 6;
+          let cursor = 0;
+          const worker = async (): Promise<void> => {
+            while (!signal.aborted) {
+              const pos = cursor++;
+              if (pos >= indices.length) break;
+              const slot = indices[pos];
+              const allIdx = selected[slot];
+              const lens = all[allIdx];
+              try {
+                const r = await opts.request('codeLens/resolve', lens, signal);
+                const fin = (r ?? lens) as RawCodeLens;
+                resolved[slot] = fin;
+                this.resolvedLensesByIdx.set(allIdx, fin);
+              } catch {
+                resolved[slot] = lens;
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(CONCURRENCY, indices.length) }, () => worker()));
+        };
+
+        await resolveBatch(pendingViewport);
+        if (signal.aborted) return undefined;
+        // Paint visible viewport lenses immediately before waiting on off-screen margin resolves (`I17`).
+        if (pendingMargin.length && onViewportResolved) {
+          onViewportResolved(resolved.slice());
+        }
+        await resolveBatch(pendingMargin);
+        return signal.aborted ? undefined : resolved;
       } catch {
         return undefined;
       }

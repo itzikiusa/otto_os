@@ -1,7 +1,7 @@
 //! The rules about shell steps: JX001 credentials and JX002 parameters
 //! interpolated by Groovy into a script, JX008 consecutive `sh` / `echo` steps.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{indent_at, Edit, Finding, Fix, Severity};
 use crate::dsl::{Call, Expr, Parsed, Quote, Span, Stmt, StrLit};
@@ -137,14 +137,17 @@ enum Kind {
 /// body, `def X` for the rest of its block and a bare `X = …` everywhere.
 /// `env_set`: names a script assigns as `env.X = …` (they hide a parameter).
 struct Scope {
-    bound: Vec<(String, Span, Kind)>,
+    bound: HashMap<String, Vec<(Span, Kind)>>,
     env_set: HashSet<String>,
 }
 
 impl Scope {
     fn of(p: &Parsed) -> Scope {
         let text = p.text();
-        let mut bound = Vec::new();
+        let mut bound: HashMap<String, Vec<(Span, Kind)>> = HashMap::new();
+        let mut add_bound = |name: String, region: Span, kind: Kind| {
+            bound.entry(name).or_default().push((region, kind));
+        };
         let mut env_set = HashSet::new();
         let mut env_bodies = Vec::new();
         p.for_each_call(&mut |c| {
@@ -162,7 +165,7 @@ impl Scope {
                                 .as_deref()
                                 .is_some_and(|n| n == "variable" || n.ends_with("Variable"));
                             if let (true, Expr::Str(s)) = (var, &a.value) {
-                                bound.push((s.value(text).to_string(), body, Kind::Cred));
+                                add_bound(s.value(text).to_string(), body, Kind::Cred);
                             }
                         }
                     }
@@ -171,7 +174,7 @@ impl Scope {
                     for e in items(c) {
                         if let Expr::Str(s) = e {
                             if let Some((name, _)) = s.value(text).split_once('=') {
-                                bound.push((name.trim().to_string(), body, Kind::Env));
+                                add_bound(name.trim().to_string(), body, Kind::Env);
                             }
                         }
                     }
@@ -201,10 +204,10 @@ impl Scope {
                                 for n in
                                     [name.clone(), format!("{name}_USR"), format!("{name}_PSW")]
                                 {
-                                    bound.push((n, block, Kind::Cred));
+                                    add_bound(n, block, Kind::Cred);
                                 }
                             } else {
-                                bound.push((name.clone(), block, Kind::Env));
+                                add_bound(name.clone(), block, Kind::Env);
                             }
                         }
                     }
@@ -219,7 +222,7 @@ impl Scope {
                         } else {
                             whole
                         };
-                        bound.push((name.clone(), region, Kind::Groovy));
+                        add_bound(name.clone(), region, Kind::Groovy);
                     }
                     Stmt::Assign {
                         target: Expr::Property { receiver, name, .. },
@@ -236,9 +239,11 @@ impl Scope {
 
     /// `name` is bound as one of `kinds` at offset `at`.
     fn has(&self, name: &str, at: usize, kinds: &[Kind]) -> bool {
-        self.bound
-            .iter()
-            .any(|(n, region, k)| n == name && region.contains(at) && kinds.contains(k))
+        self.bound.get(name).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|(region, k)| region.contains(at) && kinds.contains(k))
+        })
     }
 
     /// `${name}` at `at` reads an environment variable.

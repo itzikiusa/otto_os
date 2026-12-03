@@ -1,27 +1,10 @@
-//! `Host`-header allowlist (DNS-rebinding guard) + the host predicates the CORS
-//! layer shares.
+//! `Host`-header allowlist (DNS-rebinding guard) + shared CORS host predicates.
 //!
-//! The daemon's auth is a bearer header, but a few routes are public (`/meta`,
-//! first-run onboarding, the share/OTP flow, ingest). A DNS-rebinding page
-//! (`evil.example` re-resolved to 127.0.0.1) talks to the loopback listener
-//! *same-origin* with `Host: evil.example:7700` — so every request whose `Host`
-//! is a DNS name we don't own is refused before routing. Accepted:
-//!   - any IP literal (v4 or `[v6]`): an IP in `Host` means the browser was
-//!     pointed at that address, never re-resolved — not a rebinding vector;
-//!   - `localhost` / `*.localhost` (and Tauri's `tauri.localhost`);
-//!   - mDNS: ONLY the TLS listener's `otto.local` and this Mac's own Bonjour
-//!     name (`scutil --get LocalHostName`) — never any other `*.local`, which a
-//!     LAN peer could answer for and rebind (S8-11);
-//!   - Tailscale MagicDNS `*.ts.net` — narrowed to the names listed in
-//!     `OTTO_ALLOWED_HOSTS` when that lists any `.ts.net` name;
-//!   - the host of the **Public link domain** (`share_base_url` setting) — the
-//!     Cloudflare-tunnel hostname in the recommended remote setup, which
-//!     reaches loopback with `Host: otto.<your-domain>`;
-//!   - anything listed in `OTTO_ALLOWED_HOSTS` (comma-separated host names,
-//!     for any other DNS name in front of the daemon).
-//!
-//! A request with NO `Host` (in-process tests, HTTP/1.0 tools) passes: browsers
-//! always send one, so its absence is not a rebinding signal.
+//! Refuses unrecognized DNS names before routing. Accepted: IP literals,
+//! `localhost`/`*.localhost`, `otto.local` + this Mac's Bonjour `LocalHostName`
+//! (S8-11), `*.ts.net` (pinned if listed in `OTTO_ALLOWED_HOSTS`), the
+//! `share_base_url` host, and `OTTO_ALLOWED_HOSTS`. Missing `Host` passes only
+//! without `ConnectInfo` (tests / HTTP/1.0).
 
 use axum::extract::Request;
 use axum::http::{header, StatusCode};
@@ -29,8 +12,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 pub(crate) use otto_sessions::host_util::{
-    host_allowed_in, host_cow, host_of, is_ip_literal, is_loopback_name, parse_host_list,
-    tailscale_name_allowed, ClientIpTrust,
+    host_cow, host_of, is_ip_literal, is_loopback_name, parse_host_list, tailscale_name_allowed,
+    ClientIpTrust,
 };
 
 /// Extra host names from `OTTO_ALLOWED_HOSTS` (lower-cased, trimmed). Read once.
@@ -39,19 +22,13 @@ fn configured_hosts() -> &'static [String] {
     HOSTS.get_or_init(|| parse_host_list(&std::env::var("OTTO_ALLOWED_HOSTS").unwrap_or_default()))
 }
 
-/// This Mac's own mDNS names: the TLS listener's `otto.local` plus the Bonjour
-/// `LocalHostName` (`scutil --get LocalHostName` → `<name>.local`). Read once.
-///
-/// Only these are trusted (S8-11) — not every `*.local`: any LAN peer can
-/// answer mDNS for `evil.local` and rebind it to 127.0.0.1.
-///
-/// The one `scutil` spawn is warmed off the async workers at boot
-/// ([`warm_own_mdns_names`]); a request that races the warm-up pays it once.
+static OWN_MDNS_NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// This Mac's own mDNS names (`otto.local` + Bonjour `LocalHostName`). Warmed
+/// asynchronously off the boot/request path; never queried for loopback or IPs.
 #[allow(clippy::disallowed_methods)] // one-shot ~ms probe, memoized; warmed via spawn_blocking at boot
 fn own_mdns_names() -> &'static [String] {
-    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    NAMES.get_or_init(|| {
-        // Only the macOS branch below pushes; elsewhere the vec stays as-is.
+    OWN_MDNS_NAMES.get_or_init(|| {
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut names = vec!["otto.local".to_string()];
         #[cfg(target_os = "macos")]
@@ -70,17 +47,34 @@ fn own_mdns_names() -> &'static [String] {
     })
 }
 
-/// Resolve [`own_mdns_names`] on a blocking thread so the first guarded
-/// request doesn't run `scutil` on an async worker.
+/// Resolve [`own_mdns_names`] on a blocking thread so neither router build nor
+/// incoming requests wait on `scutil`.
 pub fn warm_own_mdns_names() {
-    tokio::task::spawn_blocking(|| {
-        let _ = own_mdns_names();
-    });
+    if OWN_MDNS_NAMES.get().is_none() && tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(|| {
+            let _ = own_mdns_names();
+        });
+    }
 }
 
-/// [`host_allowed_in`] with this Mac's own mDNS names.
+/// [`host_allowed_in`] with this Mac's own mDNS names; loopback, IP literals,
+/// Tailscale, `OTTO_ALLOWED_HOSTS`, `otto.local`, and non-`.local` names return
+/// without touching `scutil`.
 pub(crate) fn host_allowed_with(host: &str, extra: &[String]) -> bool {
-    host_allowed_in(host, extra, own_mdns_names())
+    if is_ip_literal(host)
+        || is_loopback_name(host)
+        || tailscale_name_allowed(host, extra)
+        || extra.iter().any(|h| h == host)
+    {
+        return true;
+    }
+    if !host.ends_with(".local") {
+        return false;
+    }
+    if host == "otto.local" {
+        return true;
+    }
+    own_mdns_names().iter().any(|h| h == host)
 }
 
 pub(crate) fn host_allowed(host: &str) -> bool {
@@ -179,8 +173,7 @@ pub struct HostGuardState {
 
 impl HostGuardState {
     pub fn new(pool: otto_state::DbPool) -> Self {
-        // Warm the mDNS-name lookup at router build, off the request path.
-        let _ = own_mdns_names();
+        warm_own_mdns_names();
         Self {
             pool,
             cache: Default::default(),
@@ -294,6 +287,7 @@ fn stamp_client_ip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use otto_sessions::host_util::host_allowed_in;
 
     #[test]
     fn host_parsing_strips_port_and_case() {

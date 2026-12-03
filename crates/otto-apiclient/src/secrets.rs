@@ -375,27 +375,60 @@ pub fn mask_variables(vars: &Value) -> Value {
     )
 }
 
-/// Replace every resolved secret (four or more characters) in a string.
+/// Replace every resolved secret (four or more characters) in a string,
+/// avoiding redundant allocations when secrets do not match.
 pub fn scrub_str(input: &str, secrets: &[String]) -> String {
-    secrets
-        .iter()
-        .filter(|secret| secret.len() >= 4)
-        .fold(input.to_string(), |out, secret| out.replace(secret, MASK))
+    if input.is_empty() || !secrets.iter().any(|s| s.len() >= 4) {
+        return input.to_string();
+    }
+    let mut out: Option<String> = None;
+    for secret in secrets {
+        if secret.len() < 4 {
+            continue;
+        }
+        let cur = out.as_deref().unwrap_or(input);
+        if cur.contains(secret.as_str()) {
+            out = Some(cur.replace(secret.as_str(), MASK));
+        }
+    }
+    out.unwrap_or_else(|| input.to_string())
+}
+
+/// In-place variant of [`scrub_str`]: zero allocations when no secret matches.
+pub fn scrub_string_in_place(text: &mut String, secrets: &[String]) {
+    if text.is_empty() {
+        return;
+    }
+    for secret in secrets {
+        if secret.len() >= 4 && text.contains(secret.as_str()) {
+            *text = text.replace(secret.as_str(), MASK);
+        }
+    }
 }
 
 /// Remove resolved secrets from every response echo channel.
 /// Scrub every output field, including script labels/errors and nested metadata.
 pub fn scrub_json(value: &mut Value, secrets: &[String]) {
+    if !secrets.iter().any(|s| s.len() >= 4) {
+        return;
+    }
+    scrub_json_inner(value, secrets);
+}
+
+fn scrub_json_inner(value: &mut Value, secrets: &[String]) {
     match value {
-        Value::String(text) => *text = scrub_str(text, secrets),
-        Value::Array(items) => items.iter_mut().for_each(|v| scrub_json(v, secrets)),
-        Value::Object(map) => map.values_mut().for_each(|v| scrub_json(v, secrets)),
+        Value::String(text) => scrub_string_in_place(text, secrets),
+        Value::Array(items) => items.iter_mut().for_each(|v| scrub_json_inner(v, secrets)),
+        Value::Object(map) => map.values_mut().for_each(|v| scrub_json_inner(v, secrets)),
         _ => {}
     }
 }
 
 pub fn scrub_secrets(resp: &mut ApiResponse, secrets: &[String]) {
-    resp.body = scrub_str(&resp.body, secrets);
+    let has_secrets = secrets.iter().any(|s| s.len() >= 4);
+    if has_secrets {
+        scrub_string_in_place(&mut resp.body, secrets);
+    }
     if let Some(headers) = resp.headers.as_array_mut() {
         for header in headers {
             let set_cookie = header
@@ -405,14 +438,18 @@ pub fn scrub_secrets(resp: &mut ApiResponse, secrets: &[String]) {
             if let Some(obj) = header.as_object_mut() {
                 if set_cookie {
                     obj.insert("value".into(), Value::String(MASK.into()));
-                } else if let Some(Value::String(value)) = obj.get_mut("value") {
-                    *value = scrub_str(value, secrets);
+                } else if has_secrets {
+                    if let Some(Value::String(value)) = obj.get_mut("value") {
+                        scrub_string_in_place(value, secrets);
+                    }
                 }
             }
         }
     }
-    for step in &mut resp.trace {
-        step.detail = scrub_str(&step.detail, secrets);
+    if has_secrets {
+        for step in &mut resp.trace {
+            scrub_string_in_place(&mut step.detail, secrets);
+        }
     }
 }
 
@@ -422,8 +459,11 @@ pub fn scrub_response_json(resp: &mut Value, secrets: &[String]) {
     let Some(obj) = resp.as_object_mut() else {
         return;
     };
-    if let Some(Value::String(body)) = obj.get_mut("body") {
-        *body = scrub_str(body, secrets);
+    let has_secrets = secrets.iter().any(|s| s.len() >= 4);
+    if has_secrets {
+        if let Some(Value::String(body)) = obj.get_mut("body") {
+            scrub_string_in_place(body, secrets);
+        }
     }
     if let Some(headers) = obj.get_mut("headers").and_then(Value::as_array_mut) {
         for header in headers {
@@ -434,16 +474,20 @@ pub fn scrub_response_json(resp: &mut Value, secrets: &[String]) {
             if let Some(h) = header.as_object_mut() {
                 if set_cookie {
                     h.insert("value".into(), Value::String(MASK.into()));
-                } else if let Some(Value::String(value)) = h.get_mut("value") {
-                    *value = scrub_str(value, secrets);
+                } else if has_secrets {
+                    if let Some(Value::String(value)) = h.get_mut("value") {
+                        scrub_string_in_place(value, secrets);
+                    }
                 }
             }
         }
     }
-    if let Some(trace) = obj.get_mut("trace").and_then(Value::as_array_mut) {
-        for step in trace {
-            if let Some(Value::String(detail)) = step.get_mut("detail") {
-                *detail = scrub_str(detail, secrets);
+    if has_secrets {
+        if let Some(trace) = obj.get_mut("trace").and_then(Value::as_array_mut) {
+            for step in trace {
+                if let Some(Value::String(detail)) = step.get_mut("detail") {
+                    scrub_string_in_place(detail, secrets);
+                }
             }
         }
     }
@@ -530,6 +574,9 @@ fn walk_json_jwts(value: &Value, path: &str, found: &mut Map<String, Value>) {
 
 /// Decode a bounded, allow-listed view of JWT claims found in a response body.
 pub fn jwt_claims(body: &str) -> Option<Value> {
+    if !body.contains("eyJ") {
+        return None;
+    }
     let mut found = Map::new();
     if let Ok(value) = serde_json::from_str::<Value>(body) {
         walk_json_jwts(&value, "", &mut found);
@@ -553,6 +600,9 @@ pub fn jwt_claims(body: &str) -> Option<Value> {
 /// Replace every JWT-shaped token (header.payload.signature, header starting `eyJ`)
 /// in `input` with [`MASK`]. Used after `jwt_claims` has captured the safe claims.
 pub fn mask_jwts(input: &str) -> String {
+    if !input.contains("eyJ") {
+        return input.to_string();
+    }
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(pos) = rest.find("eyJ") {

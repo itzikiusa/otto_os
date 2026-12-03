@@ -5,10 +5,10 @@
 //! `--grep`/`--author` limiting patterns the graph search bar issues. `blame`
 //! runs `--porcelain` and groups its output into per-run rows.
 
-use std::sync::Arc;
-
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Extension, Router};
@@ -18,8 +18,76 @@ use otto_core::domain::WorkspaceRole;
 use otto_core::{Error, Id, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::diff_cache::{ByteLru, SingleFlight};
 use crate::http::{repo_ctx, ApiResult, GitCtx};
 use crate::local::{GitCmd, LocalGit};
+
+fn log_pages_cache() -> &'static Mutex<ByteLru<Bytes>> {
+    static C: OnceLock<Mutex<ByteLru<Bytes>>> = OnceLock::new();
+    C.get_or_init(|| {
+        Mutex::new(ByteLru::new(
+            16 << 20,
+            4 << 20,
+            256,
+            Some(crate::status_cache::MEMO_TTL),
+        ))
+    })
+}
+
+fn log_page_flights() -> &'static SingleFlight<Bytes> {
+    static F: OnceLock<SingleFlight<Bytes>> = OnceLock::new();
+    F.get_or_init(SingleFlight::new)
+}
+
+/// Serialized JSON log page cached by `(repo_id, status_gen, opts)` with
+/// `SingleFlight` coalescing.
+pub(crate) async fn log_page_cached(
+    repo_id: &str,
+    git: &LocalGit,
+    opts: &LogOpts,
+) -> Result<Bytes> {
+    let gen = crate::status_cache::generation(repo_id);
+    let key = format!(
+        "{repo_id}\0{gen}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        opts.limit,
+        opts.skip,
+        u8::from(opts.all),
+        u8::from(opts.follow),
+        opts.path.as_deref().unwrap_or(""),
+        opts.grep.as_deref().unwrap_or(""),
+        opts.author.as_deref().unwrap_or(""),
+        opts.until.as_deref().unwrap_or(""),
+    );
+    if let Some(hit) = log_pages_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+    {
+        return Ok(hit);
+    }
+    let git = git.clone();
+    let opts = opts.clone();
+    let repo_id_owned = repo_id.to_string();
+    let cache_key = key.clone();
+    log_page_flights()
+        .run(&key, move || async move {
+            let commits = git.log_with(&opts).await?;
+            let est = commits.len() * 256;
+            let bytes = crate::local::off_runtime(est, move || serde_json::to_vec(&commits))
+                .await?
+                .map(Bytes::from)
+                .map_err(|e| Error::Internal(format!("log json: {e}")))?;
+            if crate::status_cache::generation(&repo_id_owned) == gen {
+                let sz = bytes.len() + cache_key.len();
+                log_pages_cache()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .put(cache_key, bytes.clone(), sz);
+            }
+            Ok(bytes)
+        })
+        .await
+}
 
 /// Everything `GET /repos/{id}/log` can ask for. `limit == 0` means NO `-n` at
 /// all (the whole reachable history) — same contract as [`LocalGit::log`].
@@ -143,6 +211,29 @@ impl LocalGit {
         if let Some(p) = &o.path {
             Self::guard_path(p)?;
         }
+        let validated_until = until_target(o)?;
+        // In-process `libgit2::Revwalk` fast path for unfiltered log queries —
+        // avoids spawning `git log` + parsing stdout (~1.5 ms vs ~13.5 ms) and
+        // serves both ordinary pages and `until` jump-to-commit from the exact
+        // same ref set (`refs/*`) and commit ordering.
+        if self.uses_default_git_bin()
+            && !o.follow
+            && o.path.is_none()
+            && o.grep.is_none()
+            && o.author.is_none()
+        {
+            if let Some(res) = crate::plumbing::log_fast(
+                self.path().to_path_buf(),
+                o.limit,
+                o.skip,
+                o.all,
+                validated_until.clone(),
+            )
+            .await
+            {
+                return res;
+            }
+        }
         let limit_s = o.limit.to_string();
         let skip_s = o.skip.to_string();
         let grep_arg = o.grep.as_deref().map(|g| format!("--grep={g}"));
@@ -181,7 +272,7 @@ impl LocalGit {
         // A LITERAL path (`app/[id]/page.tsx` is a file, not a glob that also
         // pulls `app/d/page.tsx`'s history into the list).
         let cmd = GitCmd::read(&args).maybe_path(o.path.as_deref());
-        let out = match until_target(o)? {
+        let out = match validated_until {
             // `-n` was left off above: the stop hook ends the walk instead.
             Some(target) => {
                 let min = o.limit as usize;
@@ -843,5 +934,100 @@ mod tests {
             .await
             .expect_err("an option-like rev is refused");
         assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn log_fast_all_includes_stash_and_custom_refs_matching_git_log_all() {
+        let (_tmp, dir) = repo();
+        write(&dir, "base.txt", "1\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "base"]);
+
+        // Commit reachable ONLY via a custom ref (`refs/custom/hidden`).
+        sh_git(&dir, &["checkout", "-b", "temp-custom"]);
+        write(&dir, "custom.txt", "custom\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "custom-ref-only"]);
+        let custom_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        sh_git(&dir, &["update-ref", "refs/custom/hidden", &custom_sha]);
+        sh_git(&dir, &["checkout", "main"]);
+        sh_git(&dir, &["branch", "-D", "temp-custom"]);
+
+        // Commit reachable ONLY via `refs/stash`.
+        write(&dir, "base.txt", "stashed-edit\n");
+        sh_git(&dir, &["stash", "push", "-m", "wip-stash"]);
+        let stash_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["rev-parse", "refs/stash"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Advance main so HEAD is distinct.
+        write(&dir, "main.txt", "main2\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "main-tip"]);
+
+        let git = LocalGit::new(&dir);
+        let fast = git
+            .log_with(&LogOpts {
+                limit: 50,
+                skip: 0,
+                all: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let cli_raw = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["log", "--all", "--date-order", "--format=%H"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let cli_set: std::collections::HashSet<String> = cli_raw
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let fast_set: std::collections::HashSet<String> =
+            fast.iter().map(|c| c.sha.clone()).collect();
+        assert_eq!(fast_set, cli_set, "log_fast must match git log --all");
+        assert!(fast_set.contains(&custom_sha), "must include custom ref");
+        assert!(fast_set.contains(&stash_sha), "must include refs/stash");
+
+        // Jump-to-commit (`until`) must agree with skip paging on the same ref set.
+        let jumped = git
+            .log_with(&LogOpts {
+                limit: 1,
+                skip: 0,
+                all: true,
+                until: Some(custom_sha[..10].to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let pos = fast.iter().position(|c| c.sha == custom_sha).unwrap();
+        assert_eq!(
+            jumped.iter().map(|c| &c.sha).collect::<Vec<_>>(),
+            fast[..=pos].iter().map(|c| &c.sha).collect::<Vec<_>>()
+        );
     }
 }

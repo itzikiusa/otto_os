@@ -60,7 +60,10 @@
   }
 
   const LIST_PAGE = 100;
+  const OKF_PAGE = 50;
   let shownOutgoing = $state(LIST_PAGE);
+  let shownOkfErrors = $state(OKF_PAGE);
+  let shownOkfWarnings = $state(OKF_PAGE);
   let backlinkFilter = $state('');
   let outgoingFilter = $state('');
   $effect(() => {
@@ -68,6 +71,11 @@
     shownOutgoing = LIST_PAGE;
     backlinkFilter = '';
     outgoingFilter = '';
+  });
+  $effect(() => {
+    void vault.okfReport;
+    shownOkfErrors = OKF_PAGE;
+    shownOkfWarnings = OKF_PAGE;
   });
 
   const filteredBacklinks = $derived.by(() => {
@@ -307,20 +315,27 @@
           {#if vault.okfReport.conformant}
             <div class="none ok"><Icon name="check" size={12} /> OKF conformant ({vault.okfReport.checked_notes} notes)</div>
           {/if}
-          {#each vault.okfReport.errors as f, i (i)}
+          {#each vault.okfReport.errors.slice(0, shownOkfErrors) as f, i (i)}
             <button type="button" class="item finding err" title={`Open ${f.path}`} onclick={(e) => openFinding(f.path, Boolean(e.metaKey || e.ctrlKey))}>
               <div class="t"><b>{f.rule}</b> {f.path}</div>
               <div class="ctx">{f.message}</div>
             </button>
           {/each}
-          {#each vault.okfReport.warnings.slice(0, 50) as f, i (i)}
+          {#if vault.okfReport.errors.length > shownOkfErrors}
+            <button type="button" class="more" onclick={() => (shownOkfErrors += OKF_PAGE * 2)}>
+              Show more errors ({(vault.okfReport.errors.length - shownOkfErrors).toLocaleString()} hidden)
+            </button>
+          {/if}
+          {#each vault.okfReport.warnings.slice(0, shownOkfWarnings) as f, i (i)}
             <button type="button" class="item finding warn" title={`Open ${f.path}`} onclick={(e) => openFinding(f.path, Boolean(e.metaKey || e.ctrlKey))}>
               <div class="t"><b>{f.rule}</b> {f.path}</div>
               <div class="ctx">{f.message}</div>
             </button>
           {/each}
-          {#if vault.okfReport.warnings.length > 50}
-            <div class="none">+{vault.okfReport.warnings.length - 50} more warnings</div>
+          {#if vault.okfReport.warnings.length > shownOkfWarnings}
+            <button type="button" class="more" onclick={() => (shownOkfWarnings += OKF_PAGE * 2)}>
+              Show more warnings ({(vault.okfReport.warnings.length - shownOkfWarnings).toLocaleString()} hidden)
+            </button>
           {/if}
         {/if}
       {/if}

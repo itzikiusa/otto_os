@@ -5,7 +5,7 @@
   // summary and summarizer; an approval's preview; the run's Result, Input
   // and (a goal run) Criteria. Its body loads on demand, at most once a second.
   import { LIST_DETAIL, type ListDetailCtx } from '../../../lib/components/side/context';
-  import { getContext, untrack } from 'svelte';
+  import { getContext, onDestroy, untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Tabs from '../../../lib/components/Tabs.svelte';
@@ -228,15 +228,21 @@
   const failed = $derived(!child && node?.status === 'error' && node.node_id !== cardNode && (body?.error ?? node.error) ? stepErrorDisplay((body?.error ?? node.error)!, showingThread) : null);
   // Result → Input: a text attachment previews in place; any downloads.
   let shown = $state<{ path: string; text: string | null; error: string | null } | null>(null);
+  let previewAc: AbortController | null = null;
+  onDestroy(() => previewAc?.abort());
   const previewable = (a: AttachmentRef) => /^text\/|json|xml|yaml|markdown/.test(a.mime);
   async function preview(path: string): Promise<void> {
+    previewAc?.abort();
     if (shown?.path === path) return void (shown = null);
+    const ac = new AbortController();
+    previewAc = ac;
+    const rid = run.id;
     shown = { path, text: null, error: null };
     try {
-      const r = await readRunContext(run.id, path);
-      if (shown?.path === path) shown.text = r.content;
+      const r = await readRunContext(rid, path, ac.signal);
+      if (!ac.signal.aborted && run.id === rid && shown?.path === path) shown.text = r.content;
     } catch (e) {
-      if (shown?.path === path) shown.error = loadErrorText(e);
+      if (!ac.signal.aborted && run.id === rid && shown?.path === path) shown.error = loadErrorText(e);
     }
   }
   async function download(a: AttachmentRef): Promise<void> {

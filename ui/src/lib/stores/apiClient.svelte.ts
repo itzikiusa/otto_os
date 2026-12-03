@@ -21,6 +21,7 @@ import type {
 import type { TestResult } from '../api/scripts';
 import type { ImportedDoc, ImportedEnvironment } from '../api/importers';
 import { ws } from './workspace.svelte';
+import { appLive } from '../live';
 import { announceModule } from '../lazyModule';
 import { announce } from '../announce.svelte';
 import { HistoryRefresh, HistoryDetail } from './apiHistory';
@@ -31,19 +32,21 @@ import { ApiTabs } from './apiClient/tabs.svelte';
 import { ApiDrafts } from './apiClient/drafts.svelte';
 import { ApiExecute } from './apiClient/execute.svelte';
 import { ApiCookies } from './apiClient/cookies.svelte';
-import { ApiCollectionsSync } from './apiClient/collectionsSync';
+import { ApiCollectionsSync, type PostmanSyncSummary } from './apiClient/collectionsSync';
 import { importCurl, toCurl } from './apiClient/curl';
 import { countOr0, RELOAD_FRESH_MS, summaryItems, type ApiCookie, type ApiDraft, type TabResponse } from './apiClient/model';
 
-export {
-  confirmNewHost, defaultSettings, draftSecrets, draftToExtras, historyResponse, HTTP_METHODS, MAX_TAB_RESPONSES,
-  requestItem,
-} from './apiClient/model';
-export type {
-  ApiCookie, ApiDraft, ApiRequestKind, ApiSettings, NewHostContext, TabResponse,
-} from './apiClient/model';
+export type { PostmanSyncSummary } from './apiClient/collectionsSync';
+export { confirmNewHost, defaultSettings, draftSecrets, draftToExtras, historyResponse, HTTP_METHODS, MAX_TAB_RESPONSES, requestItem } from './apiClient/model';
+export type { ApiCookie, ApiDraft, ApiRequestKind, ApiSettings, NewHostContext, TabResponse } from './apiClient/model';
 
 export class ApiClientStore {
+  constructor() {
+    const ref = new WeakRef(this);
+    const offConn = appLive.onConnection((up) => { const s = ref.deref(); if (!s) offConn(); else if (!up) s.wsHistoryLive = false; });
+    const offResync = appLive.onResync(() => { const s = ref.deref(); if (!s) offResync(); else s.reconcileHistoryAfterReconnect(); });
+  }
+
   // Raw: both lists are replaced wholesale (map/filter/spread), and a deep
   // proxy made every tree filter read 3k proxied rows per keystroke.
   collections: ApiCollection[] = $state.raw([]);
@@ -63,43 +66,28 @@ export class ApiClientStore {
    *  (over live rows a failed refresh is a toast instead). */
   historyLoadError: string | null = $state(null);
   historyAgentOnly = $state(false);
-  /** Workspace `ssh`-kind connections, for the Settings-tab "SSH tunnel" picker. */
+  /** Workspace `ssh`-kind connections, loaded lazily when Settings opens (perf A13). */
   sshConnections: Connection[] = $state.raw([]);
+  private sshLoadedFor: Id | null = null;
 
 
-  /** Bumped to ask ApiPage to show the request editor (it may be showing the
-   *  environments or an automation) — used by agent UI control
-   *  (lib/uiCommands/api.ts) so an agent-edited request is on screen. */
   requestViewTick = $state(0);
-  showRequestView(): void {
-    this.requestViewTick++;
-  }
+  showRequestView(): void { this.requestViewTick++; }
 
-  // Workspace `settings.api_client` — owned here, not by the shell's ws store
-  // (architecture-2-03). Writes are admin-gated atomic key patches.
+  // Workspace `settings.api_client` — owned here, not by the shell's ws store.
   private get wsSettings(): ApiClientWsSettings | undefined { return ws.current?.settings?.api_client; }
-  /** Opt-in for localhost/private-network targets (`allow_local`, off by default). */
   get allowLocal(): boolean { return this.wsSettings?.allow_local === true; }
-  /** History retention (`history_max_rows` / `history_max_days`; the daemon
-   *  trims after every run). 0 = no limit: pruning deletes runs, so it is opt-in. */
   get historyRetention(): { rows: number; days: number } {
     return { rows: countOr0(this.wsSettings?.history_max_rows), days: countOr0(this.wsSettings?.history_max_days) };
   }
-  /** Newest finished runs kept per automation (`automation_runs_keep`; 0 = all). */
   get runsKeep(): number { return countOr0(this.wsSettings?.automation_runs_keep); }
   setAllowLocal(allow: boolean): Promise<void> { return this.patchWsSettings({ allow_local: allow }); }
-  setHistoryRetention(rows: number, days: number): Promise<void> {
-    return this.patchWsSettings({ history_max_rows: rows, history_max_days: days });
-  }
+  setHistoryRetention(rows: number, days: number): Promise<void> { return this.patchWsSettings({ history_max_rows: rows, history_max_days: days }); }
   setRunsKeep(keep: number): Promise<void> { return this.patchWsSettings({ automation_runs_keep: keep }); }
   private async patchWsSettings(patch: ApiClientWsSettings): Promise<void> {
     if (ws.currentId && ws.current) await ws.patchSettings(ws.currentId, { api_client: patch });
   }
 
-  /** Load the current workspace's API client unless this document already
-   *  holds it (its tabs restored). An agent command can land before ApiPage's
-   *  own load effect has run, and editing a not-yet-restored blank tab would be
-   *  overwritten by the restore. */
   async ensureLoaded(): Promise<void> {
     const wid = this.wsId();
     if (wid && this.tabSet.wid !== wid) await this.loadAll();
@@ -154,6 +142,8 @@ export class ApiClientStore {
     this.history = [];
     this.historyLoaded = false;
     this.historyLoadError = null;
+    this.sshConnections = [];
+    this.sshLoadedFor = null;
     this.autos.resetRuns();
     this.storage = null; this.storageAt = null;
     this.tabSet.swapTo(wid);
@@ -184,16 +174,8 @@ export class ApiClientStore {
     this.environments.find((e) => e.is_active) ?? null,
   );
 
-  /** (part host) The current workspace id. */
-  wsId(): Id | null {
-    return ws.currentId;
-  }
-
-  /** (part host) `/workspaces/{wid}/api-client`, or null with no workspace. */
-  base(): string | null {
-    const id = this.wsId();
-    return id ? `/workspaces/${id}/api-client` : null;
-  }
+  wsId(): Id | null { return ws.currentId; }
+  base(): string | null { const id = this.wsId(); return id ? `/workspaces/${id}/api-client` : null; }
 
   /** Capture publication ownership; a server write may finish after this visit
    * ends, but its response/error must not change the newly displayed workspace. */
@@ -214,11 +196,17 @@ export class ApiClientStore {
   /** When this workspace's lists last loaded successfully (stale-while-
    *  revalidate for page re-entry — perf F4). Cleared on a failed load. */
   private loadedAt: { wid: Id; at: number } | null = null;
+  /** Coalesce concurrent non-forced essential loads for the same workspace (perf A13). */
+  private essentialsInflight: { wid: Id; generation: number; promise: Promise<void> } | null = null;
 
-  /** Load everything for the current workspace (collections + requests + envs + history).
-   *  Re-entering the API page within RELOAD_FRESH_MS of a successful load
-   *  skips the refetch (`force` overrides) — local edits update the store
-   *  directly and history arrives live over `api_history_appended`. */
+  /** (part host) Expire cached freshness for `wid` (e.g. background import finished). */
+  invalidateWorkspace(wid: Id): void {
+    if (this.loadedAt?.wid === wid) this.loadedAt = null;
+  }
+
+  /** Load essentials (collections + requests + envs) for the current workspace
+   *  without blocking readiness on History or SSH connections (perf A13).
+   *  History and SSH hydrate independently in parallel. */
   async loadAll(opts: { force?: boolean } = {}): Promise<void> {
     const current = this.workspaceOwner();
     const wid = this.wsId();
@@ -236,66 +224,83 @@ export class ApiClientStore {
     ) {
       return;
     }
-    this.loadedAt = null;
-    this.loading = true;
-    this.requestsLoadError = null;
-    this.envLoadError = null;
-    try {
-      const [collections, requests, environments] = await Promise.all([
-        api.get<ApiCollection[]>(`${base}/collections`),
-        api.get<ApiOverviewRequest[]>(`${base}/requests/summaries`),
-        api.get<ApiEnvironment[]>(`${base}/environments`),
-        this.loadHistory(),
-        this.loadSshConnections(),
-      ]);
-      if (!current()) return;
-      this.collections = collections;
-      this.requests = summaryItems(requests, wid);
-      this.environments = environments;
-      // Unlink restored drafts whose saved request no longer exists, so their
-      // "Save" creates anew instead of PATCHing a deleted id.
-      const live = new Set(this.requests.map((r) => r.id));
-      if (this.tabs.some((t) => t.requestId && !live.has(t.requestId))) {
-        this.tabs = this.tabs.map((t) =>
-          t.requestId && !live.has(t.requestId) ? { ...t, requestId: null } : t,
-        );
-        this.tabSet.persist();
-      }
-      this.loadedAt = { wid, at: Date.now() };
-      // Open tabs' saved rows (dirty dots, secret stripping) — one GET each.
-      for (const t of this.tabs) if (t.requestId) void this.ensureRequest(t.requestId);
-    } catch (e) {
-      if (current()) {
-        this.requestsLoadError = loadErrorText(e);
-        this.envLoadError = loadErrorText(e);
-      }
-    } finally {
-      if (current()) {
-        this.loading = false;
-        this.listsSettledFor = wid;
-      }
+    const gen = this.workspaceGeneration;
+    if (!opts.force && this.essentialsInflight?.wid === wid && this.essentialsInflight.generation === gen) {
+      return this.essentialsInflight.promise;
     }
+    // Hydrate history immediately in parallel without blocking essentials (perf A13);
+    // SSH connections load lazily when Settings opens.
+    if (!this.historyLoaded || opts.force) void this.hydrateHistory(wid, base, current);
+    let run!: Promise<void>;
+    run = (async () => {
+      this.loadedAt = null;
+      this.loading = true;
+      this.requestsLoadError = null;
+      this.envLoadError = null;
+      try {
+        const [collections, requests, environments] = await Promise.all([
+          api.get<ApiCollection[]>(`${base}/collections`),
+          api.get<ApiOverviewRequest[]>(`${base}/requests/summaries`),
+          api.get<ApiEnvironment[]>(`${base}/environments`),
+        ]);
+        if (!current()) return;
+        this.collections = collections;
+        this.requests = summaryItems(requests, wid);
+        this.environments = environments;
+        // Unlink restored drafts whose saved request no longer exists, so their
+        // "Save" creates anew instead of PATCHing a deleted id.
+        const live = new Set(this.requests.map((r) => r.id));
+        if (this.tabs.some((t) => t.requestId && !live.has(t.requestId))) {
+          this.tabs = this.tabs.map((t) =>
+            t.requestId && !live.has(t.requestId) ? { ...t, requestId: null } : t,
+          );
+          this.tabSet.persist();
+        }
+        this.loadedAt = { wid, at: Date.now() };
+        this.drafts.hydrateOpenTabs(current);
+      } catch (e) {
+        if (current()) {
+          this.requestsLoadError = loadErrorText(e);
+          this.envLoadError = loadErrorText(e);
+        }
+      } finally {
+        if (this.essentialsInflight?.promise === run) this.essentialsInflight = null;
+        if (current()) {
+          this.loading = false;
+          this.listsSettledFor = wid;
+        }
+      }
+    })();
+    this.essentialsInflight = { wid, generation: gen, promise: run };
+    return run;
   }
 
   /** Load the workspace's `ssh`-kind connections for the SSH-tunnel picker,
    *  reusing the shared `connectionList` cache when already loaded.
    *  Best-effort: a Viewer without connections access just sees an empty list. */
-  async loadSshConnections(): Promise<void> {
+  async loadSshConnections(opts: { force?: boolean } = {}): Promise<void> {
     const current = this.workspaceOwner();
     const wid = this.wsId();
     if (!wid) return;
+    if (!opts.force && this.sshLoadedFor === wid) return;
     try {
       try {
         const mod = await import('./connectionList.svelte');
         if (mod.connectionList?.loaded && !mod.connectionList.error) {
-          if (current()) this.sshConnections = mod.connectionList.rows.filter((c) => c.kind === 'ssh');
+          if (current()) {
+            this.sshConnections = mod.connectionList.rows.filter((c) => c.kind === 'ssh');
+            this.sshLoadedFor = wid;
+          }
           return;
         }
       } catch {
         /* connectionList unavailable (e.g. isolated unit sandbox) — fall back to direct GET */
       }
       const all = await api.get<Connection[]>(`/workspaces/${wid}/connections`);
-      if (current()) this.sshConnections = all.filter((c) => c.kind === 'ssh');
+      if (current()) {
+        this.sshConnections = all.filter((c) => c.kind === 'ssh');
+        this.sshLoadedFor = wid;
+      }
     } catch {
       if (current()) this.sshConnections = [];
     }
@@ -313,49 +318,28 @@ export class ApiClientStore {
   }
 
   async loadCollections(): Promise<void> {
-    const current = this.workspaceOwner();
-    const base = this.base();
+    const current = this.workspaceOwner(), base = this.base();
     if (!base) return;
     try {
       const rows = await api.get<ApiCollection[]>(`${base}/collections`);
-      if (!current()) return;
-      this.collections = rows;
-      this.requestsLoadError = null;
-    } catch (e) {
-      if (!current()) return;
-      this.refreshFailed('collections', 'requests', this.collections.length === 0 && this.requests.length === 0, e);
-    }
+      if (current()) { this.collections = rows; this.requestsLoadError = null; }
+    } catch (e) { if (current()) this.refreshFailed('collections', 'requests', this.collections.length === 0 && this.requests.length === 0, e); }
   }
-
   async loadRequests(): Promise<void> {
-    const current = this.workspaceOwner();
-    const base = this.base();
+    const current = this.workspaceOwner(), base = this.base();
     if (!base) return;
     try {
-      const wid = this.wsId();
-      const rows = await api.get<ApiOverviewRequest[]>(`${base}/requests/summaries`);
-      if (!current()) return;
-      if (wid) this.requests = summaryItems(rows, wid);
-      this.requestsLoadError = null;
-    } catch (e) {
-      if (!current()) return;
-      this.refreshFailed('requests', 'requests', this.collections.length === 0 && this.requests.length === 0, e);
-    }
+      const wid = this.wsId(), rows = await api.get<ApiOverviewRequest[]>(`${base}/requests/summaries`);
+      if (current()) { if (wid) this.requests = summaryItems(rows, wid); this.requestsLoadError = null; }
+    } catch (e) { if (current()) this.refreshFailed('requests', 'requests', this.collections.length === 0 && this.requests.length === 0, e); }
   }
-
   async loadEnvironments(): Promise<void> {
-    const current = this.workspaceOwner();
-    const base = this.base();
+    const current = this.workspaceOwner(), base = this.base();
     if (!base) return;
     try {
       const rows = await api.get<ApiEnvironment[]>(`${base}/environments`);
-      if (!current()) return;
-      this.environments = rows;
-      this.envLoadError = null;
-    } catch (e) {
-      if (!current()) return;
-      this.refreshFailed('environments', 'environments', this.environments.length === 0, e);
-    }
+      if (current()) { this.environments = rows; this.envLoadError = null; }
+    } catch (e) { if (current()) this.refreshFailed('environments', 'environments', this.environments.length === 0, e); }
   }
 
   private historyRefresh = new HistoryRefresh<ApiHistorySummary>({
@@ -377,15 +361,18 @@ export class ApiClientStore {
     error: (error) => toasts.error('Couldn’t load history request', loadErrorText(error)),
   });
 
-  async loadHistory(): Promise<void> {
-    await this.historyRefresh.request();
+  private async hydrateHistory(wid: Id, base: string, current: () => boolean): Promise<void> {
+    try {
+      const rows = await api.get<ApiHistorySummary[]>(`${base}/history/summaries`);
+      if (current() && this.wsId() === wid) { this.history = rows; this.historyLoaded = true; this.historyLoadError = null; }
+    } catch (e) {
+      if (!current() || this.wsId() !== wid) return;
+      if (this.history.length === 0) this.historyLoadError = loadErrorText(e);
+      else toasts.error('Couldn’t refresh history', loadErrorText(e));
+    }
   }
-
-  /** Retry a failed history load from its inline error. */
-  retryHistory(): void {
-    this.historyLoadError = null;
-    void this.loadHistory();
-  }
+  async loadHistory(): Promise<void> { await this.historyRefresh.request(); }
+  retryHistory(): void { this.historyLoadError = null; void this.loadHistory(); }
 
   /** Server-side history search — the sidebar list only holds the newest 100
    *  summaries. `q` matches method/URL (case-insensitive, literal); `status`
@@ -399,11 +386,15 @@ export class ApiClientStore {
     return api.get<ApiHistorySummary[]>(`/workspaces/${wid}/api-client/history/summaries?${query}`, signal);
   }
 
-  /** Direct sends and WS append events share one metadata-only refresh —
-   *  only once this workspace's list was asked for (loaded, failed, or in
-   *  flight): a store some other surface loaded has no list on screen, and
-   *  an automation run appends one entry per step (perf H1). */
+  private wsHistoryLive = false;
+  isHistoryWsLive(): boolean { return this.wsHistoryLive && appLive.connected(); }
+  reconcileHistoryAfterReconnect(): void {
+    if (this.wsId() && (this.historyLoaded || this.historyLoadError !== null || !this.historyRefresh.idle)) {
+      void this.historyRefresh.request();
+    }
+  }
   noteHistoryAppended(workspaceId: string, entryId?: string): void {
+    if (appLive.connected()) this.wsHistoryLive = true;
     if (workspaceId !== this.wsId()) return;
     if (!this.historyLoaded && this.historyLoadError === null && this.historyRefresh.idle) return;
     void this.historyRefresh.request(entryId);
@@ -449,25 +440,34 @@ export class ApiClientStore {
     }
   }
 
-  // ── Changes made elsewhere (perf2 N4) ─────────────────────────────────────
+  // ── Changes made elsewhere (perf2 N4 / A14) ───────────────────────────────
   private changeQueue: { kinds: Set<string>; requests: Map<Id, boolean>; wid: Id } | null = null;
   private changeTimer: ReturnType<typeof setTimeout> | null = null;
-  /** (part host) Imports in flight in this window — their echoes are skipped. */
+  /** (part host) Compatibility counter incremented by `collectionsSync.importParsed`. */
   bulkWrites = 0;
+  private bulkWritesByWs = new Map<Id, number>();
 
-  /** `api_client_changed`: a request / collection / environment / automation
-   *  changed (an agent's MCP tool, another user, or our own save echoing).
-   *  Another workspace's change just expires its 60 s reuse window; the
-   *  loaded workspace is patched — one GET per changed request, one list
-   *  reload per other kind — coalesced over 300 ms (an import is N events). */
+  private echoKey(wid: Id, id: Id, deleted: boolean): Id { return `${wid}\0${id}\0${deleted ? '1' : '0'}`; }
+
+  private async withBulkWrites<T>(targetWid: Id | null | undefined, fn: () => Promise<T>): Promise<T> {
+    const wid = targetWid ?? this.wsId();
+    if (!wid) return fn();
+    this.bulkWritesByWs.set(wid, (this.bulkWritesByWs.get(wid) ?? 0) + 1);
+    try { return await fn(); } finally {
+      const next = (this.bulkWritesByWs.get(wid) ?? 1) - 1;
+      if (next <= 0) this.bulkWritesByWs.delete(wid);
+      else this.bulkWritesByWs.set(wid, next);
+    }
+  }
+
   noteClientChanged(ev: { workspace_id: Id; kind: string; id: Id | null; deleted: boolean }): void {
     if (this.loadedAt?.wid !== ev.workspace_id || this.wsId() !== ev.workspace_id) {
       if (this.loadedAt?.wid === ev.workspace_id) this.loadedAt = null;
       if (ev.kind === 'automation') this.automationsLoadedAt = null;
       return;
     }
-    // A request/collection echo of our own import: its final reload covers it.
-    if (this.bulkWrites > 0 && (ev.kind === 'request' || ev.kind === 'collection')) return;
+    if ((this.bulkWritesByWs.get(ev.workspace_id) ?? 0) > 0 && (ev.kind === 'request' || ev.kind === 'collection')) return;
+    if (ev.kind === 'request' && ev.id && this.drafts.consumeOwnRequestEcho(this.echoKey(ev.workspace_id, ev.id, ev.deleted))) return;
     const q = this.changeQueue?.wid === ev.workspace_id
       ? this.changeQueue
       : (this.changeQueue = { kinds: new Set(), requests: new Map(), wid: ev.workspace_id });
@@ -482,25 +482,14 @@ export class ApiClientStore {
     this.changeQueue = null;
     if (!q || this.wsId() !== q.wid) return;
     const base = this.base();
-    if (q.kinds.has('request')) await this.loadRequests();
-    else {
-      for (const [id, deleted] of q.requests) {
-        if (deleted) {
-          this.dropRequest(id);
-          continue;
-        }
-        const known = this.fullRequests.get(id);
-        try {
-          const r = await api.get<ApiRequest>(`${base}/requests/${encodeURIComponent(id)}`);
-          if (this.base() !== base) return;
-          // Our own save echoing back: same row, nothing to patch.
-          if (known && known.updated_at === r.updated_at) continue;
-          this.upsertRequest(r);
-        } catch {
-          // Gone or unreadable: the next full load reconciles.
-          this.loadedAt = null;
-        }
-      }
+    if (!base) return;
+    const onErr = () => { this.loadedAt = null; };
+    if (q.kinds.has('request')) {
+      await this.loadRequests();
+      if (this.base() !== base) return;
+      await this.drafts.syncOpenRequestBodies(base, [...this.fullRequests.keys()], onErr);
+    } else if (q.requests.size > 0) {
+      await this.drafts.applyChangedRequests(base, q.requests, () => this.loadRequests(), onErr);
     }
     if (q.kinds.has('collection')) await this.loadCollections();
     if (q.kinds.has('environment')) await this.loadEnvironments();
@@ -510,13 +499,8 @@ export class ApiClientStore {
     }
   }
 
-  historySource(h: ApiHistorySummary): ApiHistorySummary['source'] {
-    return h.source;
-  }
-
-  async selectHistory(id: string): Promise<void> {
-    if (this.wsId()) await this.historyDetail.select(id);
-  }
+  historySource(h: ApiHistorySummary): ApiHistorySummary['source'] { return h.source; }
+  async selectHistory(id: string): Promise<void> { if (this.wsId()) await this.historyDetail.select(id); }
 
   // ── Cookie jar (daemon-global) + secure-all: ./apiClient/cookies.svelte.ts ──
   readonly cookieJar: ApiCookies = new ApiCookies(this);
@@ -529,15 +513,19 @@ export class ApiClientStore {
 
   // ── Collections ─────────────────────────────────────────────────────────
 
-  async saveCollection(req: UpsertApiCollectionReq, id?: Id): Promise<ApiCollection | null> {
-    const current = this.workspaceOwner();
-    const base = this.base();
-    if (!base) return null;
+  async saveCollection(req: UpsertApiCollectionReq, id?: Id, targetWid?: Id): Promise<ApiCollection | null> {
+    const current = targetWid ? () => this.wsId() === targetWid : this.workspaceOwner();
+    const wid = targetWid ?? this.wsId();
+    const base = wid ? `/workspaces/${wid}/api-client` : null;
+    if (!base || !wid) return null;
     try {
       const saved = id
         ? await api.patch<ApiCollection>(`${base}/collections/${id}`, req)
         : await api.post<ApiCollection>(`${base}/collections`, req);
-      if (!current()) return saved;
+      if (!current()) {
+        this.invalidateWorkspace(wid);
+        return saved;
+      }
       this.collections =
         id != null && this.collections.some((c) => c.id === saved.id)
           ? this.collections.map((c) => (c.id === saved.id ? saved : c))
@@ -552,16 +540,13 @@ export class ApiClientStore {
 
   // ── Import, Postman sync, git pull/push: ./apiClient/collectionsSync.ts ──
   readonly sync: ApiCollectionsSync = new ApiCollectionsSync(this);
-  importFile(file: Pick<File, 'name' | 'text'>): Promise<void> { return this.sync.importFile(file); }
-  importParsed(parsed: ImportedDoc, quiet = false): Promise<{ created: boolean; failed: number }> {
-    return this.sync.importParsed(parsed, quiet);
-  }
-  importEnvironment(env: ImportedEnvironment, quiet = false): Promise<boolean> { return this.sync.importEnvironment(env, quiet); }
-  postmanSync(apiKey: string, remember: boolean): Promise<boolean> { return this.sync.postmanSync(apiKey, remember); }
-  gitPullCollections(repoId: Id): Promise<void> { return this.sync.gitPullCollections(repoId); }
-  gitPushCollections(repoId: Id, message: string, branch: string | null): Promise<boolean> {
-    return this.sync.gitPushCollections(repoId, message, branch);
-  }
+  importFile(file: Pick<File, 'name' | 'text'>): Promise<void> { return this.withBulkWrites(this.wsId(), () => this.sync.importFile(file)); }
+  importParsed(parsed: ImportedDoc, quiet = false, targetWorkspaceId?: Id): Promise<{ created: boolean; failed: number }> { return this.withBulkWrites(targetWorkspaceId, () => this.sync.importParsed(parsed, quiet, targetWorkspaceId)); }
+  importEnvironment(env: ImportedEnvironment, quiet = false, targetWorkspaceId?: Id): Promise<boolean> { return this.sync.importEnvironment(env, quiet, targetWorkspaceId); }
+  postmanSync(apiKey: string, remember: boolean, targetWorkspaceId?: Id): Promise<boolean> { return this.withBulkWrites(targetWorkspaceId, () => this.sync.postmanSync(apiKey, remember, targetWorkspaceId)); }
+  postmanSyncDetailed(apiKey: string, remember: boolean, targetWorkspaceId?: Id): Promise<PostmanSyncSummary> { return this.withBulkWrites(targetWorkspaceId, () => this.sync.postmanSyncDetailed(apiKey, remember, targetWorkspaceId)); }
+  gitPullCollections(repoId: Id, targetWorkspaceId?: Id): Promise<void> { return this.withBulkWrites(targetWorkspaceId, () => this.sync.gitPullCollections(repoId, targetWorkspaceId)); }
+  gitPushCollections(repoId: Id, message: string, branch: string | null, targetWorkspaceId?: Id): Promise<boolean> { return this.sync.gitPushCollections(repoId, message, branch, targetWorkspaceId); }
 
   async deleteCollection(id: Id): Promise<void> {
     const current = this.workspaceOwner();
@@ -596,13 +581,15 @@ export class ApiClientStore {
 
   async saveRequest(req: UpsertApiRequestReq, id?: Id): Promise<ApiRequest | null> {
     const current = this.workspaceOwner();
+    const wid = this.wsId();
     const base = this.base();
-    if (!base) return null;
+    if (!base || !wid) return null;
     try {
       const saved = id
         ? await api.patch<ApiRequest>(`${base}/requests/${id}`, req)
         : await api.post<ApiRequest>(`${base}/requests`, req);
       if (!current()) return saved;
+      this.drafts.recordOwnRequestWrite(this.echoKey(wid, saved.id, false));
       this.upsertRequest(saved);
       return saved;
     } catch (e) {
@@ -614,11 +601,13 @@ export class ApiClientStore {
 
   async deleteRequest(id: Id): Promise<void> {
     const current = this.workspaceOwner();
+    const wid = this.wsId();
     const base = this.base();
-    if (!base) return;
+    if (!base || !wid) return;
     try {
       await api.del(`${base}/requests/${id}`);
       if (!current()) return;
+      this.drafts.recordOwnRequestWrite(this.echoKey(wid, id, true));
       this.dropRequest(id);
       if (this.draft.requestId === id) this.draft = { ...this.draft, requestId: null };
     } catch (e) {
@@ -629,15 +618,19 @@ export class ApiClientStore {
 
   // ── Environments ────────────────────────────────────────────────────────
 
-  async saveEnvironment(req: UpsertApiEnvironmentReq, id?: Id): Promise<ApiEnvironment | null> {
-    const current = this.workspaceOwner();
-    const base = this.base();
-    if (!base) return null;
+  async saveEnvironment(req: UpsertApiEnvironmentReq, id?: Id, targetWid?: Id): Promise<ApiEnvironment | null> {
+    const current = targetWid ? () => this.wsId() === targetWid : this.workspaceOwner();
+    const wid = targetWid ?? this.wsId();
+    const base = wid ? `/workspaces/${wid}/api-client` : null;
+    if (!base || !wid) return null;
     try {
       const saved = id
         ? await api.patch<ApiEnvironment>(`${base}/environments/${id}`, req)
         : await api.post<ApiEnvironment>(`${base}/environments`, req);
-      if (!current()) return saved;
+      if (!current()) {
+        this.invalidateWorkspace(wid);
+        return saved;
+      }
       this.environments = this.environments.some((e) => e.id === saved.id)
         ? this.environments.map((e) => (e.id === saved.id ? saved : e))
         : [...this.environments, saved];
@@ -649,17 +642,19 @@ export class ApiClientStore {
     }
   }
 
-  async deleteEnvironment(id: Id): Promise<void> {
+  async deleteEnvironment(id: Id): Promise<boolean> {
     const current = this.workspaceOwner();
     const base = this.base();
-    if (!base) return;
+    if (!base) return false;
     try {
       await api.del(`${base}/environments/${id}`);
-      if (!current()) return;
+      if (!current()) return true;
       this.environments = this.environments.filter((e) => e.id !== id);
+      return true;
     } catch (e) {
-      if (!current()) return;
+      if (!current()) return false;
       toasts.error('Couldn’t delete environment', loadErrorText(e));
+      return false;
     }
   }
 
@@ -751,6 +746,21 @@ export class ApiClientStore {
   noteRunProgress(runId: Id, status?: string): void { this.autos.noteRunProgress(runId, status); }
   getAutomationRun(id: Id): Promise<ApiAutomationRun | null> { return this.autos.getAutomationRun(id); }
   loadAutomationRuns(automationId?: Id, before?: Id): Promise<void> { return this.autos.loadAutomationRuns(automationId, before); }
+  /** Paginate older runs while distinguishing fetch failure from end-of-history (UX #72). */
+  async loadOlderAutomationRuns(automationId: Id, before: Id): Promise<{ ok: boolean; count: number; error: string | null }> {
+    const current = this.workspaceOwner(), base = this.base();
+    if (!base) return { ok: false, count: 0, error: 'No workspace selected' };
+    try {
+      const page = await api.get<ApiAutomationRun[]>(`${base}/automation-runs?${new URLSearchParams({ automation_id: automationId, before })}`);
+      if (!current()) return { ok: false, count: 0, error: null };
+      const seen = new Set(this.automationRuns.map((r) => r.id));
+      const fresh = page.filter((r) => !seen.has(r.id));
+      if (fresh.length > 0) this.automationRuns = [...this.automationRuns, ...fresh];
+      return { ok: true, count: page.length, error: null };
+    } catch (e) {
+      return { ok: false, count: 0, error: current() ? loadErrorText(e) : null };
+    }
+  }
   cancelAutomationRun(id: Id): Promise<void> { return this.autos.cancelAutomationRun(id); }
   runAutomation(id: Id, options: StartApiAutomationRunReq = {}): Promise<ApiRunResult | null> { return this.autos.runAutomation(id, options); }
 
@@ -769,6 +779,8 @@ export class ApiClientStore {
   private dropRequest(id: Id): void { this.drafts.dropRequest(id); }
   isDirty(d: ApiDraft): boolean { return this.drafts.isDirty(d); }
   loadHistoryIntoDraft(h: ApiHistoryEntry): Promise<void> { return this.drafts.loadHistoryIntoDraft(h); }
+  recordedHistoryEnv(tabId: string | null | undefined = this.draft?.tabId): Id | null { return this.drafts.recordedHistoryEnv(tabId); }
+  clearRecordedHistoryEnv(tabId: string | null | undefined = this.draft?.tabId): void { this.drafts.clearRecordedHistoryEnv(tabId); }
 }
 
 export const apiClient = new ApiClientStore();

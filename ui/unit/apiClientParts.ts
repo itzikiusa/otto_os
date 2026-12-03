@@ -5,6 +5,19 @@
 import * as id from '../src/lib/id.ts';
 import { transpileFileCached } from './sourceHarness.ts';
 
+function createLiveStub() {
+  let up = false;
+  const connFns = new Set<(connected: boolean) => void>();
+  const resyncFns = new Set<() => void>();
+  return {
+    connected: () => up,
+    onConnection: (fn: (connected: boolean) => void) => { connFns.add(fn); return () => connFns.delete(fn); },
+    onResync: (fn: () => void) => { resyncFns.add(fn); return () => resyncFns.delete(fn); },
+    setConnected: (next: boolean) => { if (next === up) return; up = next; for (const fn of connFns) fn(up); },
+    resync: () => { for (const fn of resyncFns) fn(); },
+  };
+}
+
 /** Import specifier (without extension) → source file. `model` first: the
  *  other parts read its helpers. */
 const PARTS = {
@@ -22,10 +35,16 @@ type Part = keyof typeof PARTS;
 export function apiClientParts() {
   const names = Object.keys(PARTS) as Part[];
   const exports = Object.fromEntries(names.map((k) => [k, {}])) as Record<Part, Record<string, any>>;
+  const appLive = createLiveStub();
   return {
+    appLive,
     /** strictRequire entries for the parts: the store imports them as
      *  `./apiClient/<k>`, the parts import each other as `./<k>`. */
-    entries: [...names.flatMap((k) => [[`/apiClient/${k}`, exports[k]], [`./${k}`, exports[k]]] as const), ['/id', id] as const],
+    entries: [
+      ...names.flatMap((k) => [[`/apiClient/${k}`, exports[k]], [`./${k}`, exports[k]]] as const),
+      ['/id', id] as const,
+      ['/live', { appLive }] as const,
+    ],
     /** Run every part in `context`'s sandbox; call before running the store. */
     load(context: Record<string, unknown>): void {
       for (const k of names) {

@@ -9,31 +9,36 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import { ApiError } from '../../../lib/api/client';
-  import { createArtifact } from '../../../lib/api/design';
   import * as mapi from '../../../lib/api/media';
   import { loadErrorText } from '../../../lib/loadError';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
-  import { startAssist } from '../assist/api';
   import Gen3dProviderList from './Gen3dProviderList.svelte';
   import Provider3DManagerModal from './Provider3DManagerModal.svelte';
   import {
     OTTO_FORGE_ID,
     licenseWarningFor,
-    localPrompt,
     pickDefault3dProvider,
     split3dProviders,
     type Gen3dContext,
     type Gen3dKind,
     type Gen3dQuality,
   } from './providers';
+  import {
+    LOCAL_FORMA_ID,
+    buildNative3dJobRequest,
+    runLocalBlenderAssist,
+    runLocalFormaAssist,
+    stageTitleFor,
+    validate3dImageFile,
+  } from './generateHelpers';
   import type {
     DesignArtifact,
-    DesignArtifactFormat,
     DesignAssistTurn,
     GameAssetPreset,
     Media3dControlType,
@@ -74,7 +79,11 @@
 
   let providers = $state<Media3dProvider[]>([]);
   let presets = $state<GameAssetPreset[]>([]);
-  let loadingMeta = $state(true);
+  let loadingProviders = $state(true);
+  let loadingPresets = $state(true);
+  let providersError = $state<string | null>(null);
+  let presetsError = $state<string | null>(null);
+  const loadingMeta = $derived(loadingProviders || loadingPresets);
   let selectedId = $state<string>(OTTO_FORGE_ID);
   let manageOpen = $state(false);
 
@@ -115,15 +124,7 @@
   let poller: Poller | null = null;
 
   const isStageTransform = $derived(stage !== 'generate');
-  const stageTitle = $derived(
-    stage === 'gameready'
-      ? 'Make Game-Ready (Retopo / Bake)'
-      : stage === 'rig'
-        ? 'Rig 3D Skeleton'
-        : stage === 'animate'
-          ? 'Animate 3D Model'
-          : 'Generate 3D asset',
-  );
+  const stageTitle = $derived(stageTitleFor(stage));
   const visibleProviders = $derived(
     isStageTransform
       ? providers.filter((p) => p.capabilities?.supported_stages?.includes(stage))
@@ -134,34 +135,60 @@
   const advancedPicks = $derived(split.shown.length > 1 ? split.advanced : [...split.shown, ...split.advanced]);
   const selectedBackend = $derived(visibleProviders.find((p) => p.id === selectedId) ?? null);
   const forgeMissing = $derived(!loadingMeta && selectedBackend?.id === OTTO_FORGE_ID && selectedBackend.enabled && !selectedBackend.ready);
-  const isLocal = $derived(!isStageTransform && selectedId === LOCAL_ID);
+  const isLocalForma = $derived(!isStageTransform && selectedId === LOCAL_FORMA_ID);
+  const isLocal = $derived(!isStageTransform && (selectedId === LOCAL_ID || selectedId === LOCAL_FORMA_ID));
   const selectedLicenseWarn = $derived(selectedBackend ? licenseWarningFor(selectedBackend) : null);
   const canSubmit = $derived.by(() => {
     if (busy || activeJob) return false;
     if (!ctx.canEdit) return false;
+    if (!isStageTransform && kind === 'image' && !image) return false;
     if (isLocal) {
       if (ctx.busy || ctx.dirty) return false;
       return kind === 'text' ? prompt.trim().length > 2 : !!image;
     }
     if (!selectedBackend || !selectedBackend.ready || !selectedBackend.enabled) return false;
     if (isStageTransform) return true;
-    return prompt.trim().length > 0 || !!image;
+    return kind === 'image' ? !!image : prompt.trim().length > 0 || !!image;
   });
 
-  async function loadProvidersAndPresets(): Promise<void> {
-    loadingMeta = true;
+  let metaSeq = 0;
+  async function loadProviders(): Promise<void> {
+    const my = ++metaSeq;
+    loadingProviders = true;
+    providersError = null;
     try {
-      const [ps, pr] = await Promise.all([mapi.list3dProviders(), mapi.list3dPresets()]);
+      const ps = await mapi.list3dProviders();
+      if (my !== metaSeq) return;
       providers = ps;
-      presets = pr;
       const pool = stage !== 'generate' ? ps.filter((p) => p.capabilities?.supported_stages?.includes(stage)) : ps;
       const picked = pickDefault3dProvider(pool);
-      if (selectedId === OTTO_FORGE_ID || !pool.some((p) => p.id === selectedId)) selectedId = picked;
-    } catch {
-      /* keep local Otto + Blender fallback usable */
+      const isPickedLocal = selectedId === LOCAL_ID || selectedId === LOCAL_FORMA_ID;
+      if (selectedId === OTTO_FORGE_ID || (!isPickedLocal && !pool.some((p) => p.id === selectedId))) selectedId = picked;
+    } catch (e) {
+      if (my === metaSeq) providersError = loadErrorText(e);
     } finally {
-      loadingMeta = false;
+      if (my === metaSeq) loadingProviders = false;
     }
+  }
+
+  let presetsSeq = 0;
+  async function loadPresets(): Promise<void> {
+    const my = ++presetsSeq;
+    loadingPresets = true;
+    presetsError = null;
+    try {
+      const pr = await mapi.list3dPresets();
+      if (my !== presetsSeq) return;
+      presets = pr;
+    } catch (e) {
+      if (my === presetsSeq) presetsError = loadErrorText(e);
+    } finally {
+      if (my === presetsSeq) loadingPresets = false;
+    }
+  }
+
+  async function loadProvidersAndPresets(): Promise<void> {
+    await Promise.allSettled([loadProviders(), loadPresets()]);
   }
 
   $effect(() => {
@@ -182,12 +209,9 @@
   }
 
   function acceptImageFile(f: File | null): void {
-    if (f && !/^image\/(png|jpeg|webp)$/.test(f.type)) {
-      error = 'Pick a PNG, JPEG or WebP image.';
-      return;
-    }
-    if (f && f.size > 12 * 1024 * 1024) {
-      error = 'That image is over 12 MB.';
+    const err = validate3dImageFile(f);
+    if (err) {
+      error = err;
       return;
     }
     error = null;
@@ -200,15 +224,6 @@
     e.preventDefault();
     dragOver = false;
     acceptImageFile(e.dataTransfer?.files?.[0] ?? null);
-  }
-
-  function fileToB64(f: Blob): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const fr = new FileReader();
-      fr.onerror = () => reject(fr.error);
-      fr.onload = () => resolve(String(fr.result).split(',')[1] ?? '');
-      fr.readAsDataURL(f);
-    });
   }
 
   function startJobPoll(jobId: string): void {
@@ -264,70 +279,21 @@
     error = null;
     try {
       if (isLocal) {
-        let refId: string | null = null;
-        if (image) {
-          const fmt = (image.type === 'image/jpeg' ? 'jpeg' : image.type === 'image/webp' ? 'webp' : 'png') as DesignArtifactFormat;
-          const res = await createArtifact({
-            workspace_id: artifact.workspace_id,
-            project_id: artifact.project_id ?? undefined,
-            studio: 'graphics',
-            format: fmt,
-            title: `${image.name.replace(/\.[a-z0-9]+$/i, '') || 'Reference'} (3D reference)`,
-            content_b64: await fileToB64(image),
-            tags: ['3d-reference'],
-            message: `Reference image for ${artifact.title}`,
-          });
-          refId = res.artifact.id;
-        }
-        const turn = await startAssist(artifact.id, {
-          prompt: localPrompt(kind, prompt, quality, refId ? 'R1' : null),
-          mode: 'refine',
-          references: refId ? [refId] : undefined,
-        });
-        onstarted(turn, prompt.trim() ? `Modeling “${prompt.trim().slice(0, 40)}”` : 'Modeling from the image');
+        const runner = isLocalForma ? runLocalFormaAssist : runLocalBlenderAssist;
+        const { turn, label } = await runner({ artifact, kind, prompt, quality, image });
+        onstarted(turn, label);
         onclose();
         return;
       }
 
-      const p = selectedBackend!;
-      const params: Record<string, unknown> = { steps, guidance_scale: guidance };
-      if (p.kind === 'hunyuan3d_omni') {
-        params.control_type = controlType;
-        params.use_ema = useEma;
-        params.flashvdm = flashvdm;
-        if (controlType === 'bbox') params.bbox = [bboxW, bboxH, bboxD];
-        if (controlType !== 'none' && controlType !== 'bbox' && controlFile) {
-          params.control_input_b64 = await fileToB64(controlFile);
-          params.control_filename = controlFile.name;
-        }
-      } else if (p.kind === 'trellis_2') {
-        params.resolution = trellisRes;
-        params.texture_size = trellisTex;
-        params.decimation_target = polyBudget;
-        params.pbr = trellisPbr;
-        params.remesh = trellisRemesh;
-      }
-
-      const parsedSeed = seed.trim() ? Number(seed.trim()) : null;
-      const job = await mapi.start3dJob({
-        workspace_id: artifact.workspace_id,
-        project_id: artifact.project_id ?? null,
-        stage,
-        source_artifact_id: isStageTransform ? artifact.id : null,
-        source_version_id: isStageTransform ? sourceVersionId : null,
-        target_artifact_id: isStageTransform || updateCurrentArtifact ? artifact.id : null,
-        title: title.trim() || (isStageTransform ? `${artifact.title} (${stage})` : prompt.trim().slice(0, 48) || `${artifact.title} (3D)`),
-        provider_id: p.id,
-        prompt: prompt.trim() || null,
-        image_b64: image ? await fileToB64(image) : null,
-        image_mime: image?.type || null,
-        output_format: outputFormat,
-        preset: presetId || null,
-        poly_budget: polyBudget,
-        seed: Number.isFinite(parsedSeed) ? parsedSeed : null,
-        params,
-        auto_save_artifact: true,
+      const req = await buildNative3dJobRequest({
+        provider: selectedBackend!,
+        artifact, stage, isStageTransform, sourceVersionId, updateCurrentArtifact,
+        title, prompt, image, outputFormat, presetId, polyBudget, seed,
+        steps, guidance, controlType, controlFile, bbox: [bboxW, bboxH, bboxD],
+        useEma, flashvdm, trellisRes, trellisTex, trellisPbr, trellisRemesh,
       });
+      const job = await mapi.start3dJob(req);
       activeJob = job;
       if (job.status === 'succeeded') {
         toasts.success('3D model generated', job.title);
@@ -382,7 +348,13 @@
         </p>
       {/if}
 
-      {#if !isLocal && presets.length > 0}
+      {#if providersError}
+        <LoadState what="3D providers" variant="compact" error={providersError} empty onretry={() => void loadProviders()} />
+      {/if}
+
+      {#if !isLocal && presetsError}
+        <LoadState what="game-asset presets" variant="compact" error={presetsError} empty onretry={() => void loadPresets()} />
+      {:else if !isLocal && presets.length > 0}
         <div class="g3-field">
           <span class="k">Game-asset preset</span>
           <div class="g3-presets" role="group" aria-label="Game asset presets">
@@ -427,6 +399,9 @@
         {/if}
         <div class="g3-dbody">
           <span class="k">Reference image {kind === 'image' ? '(required)' : '(optional)'}</span>
+          {#if !isStageTransform && kind === 'image' && !image}
+            <span class="g3-dim">Drop or choose a PNG, JPEG or WebP image to enable Image → 3D generation.</span>
+          {/if}
           <div class="g3-dacts">
             <label class="btn small">
               <Icon name="image" size={12} /> {image ? 'Replace image…' : 'Choose image…'}
@@ -513,6 +488,9 @@
             <option value="standard">Standard — cleaner model</option>
           </select>
         </div>
+        {#if isLocalForma}
+          <p class="g3-dim" data-testid="gen3d-forma-hint">Uses <code>forma</code> (or <code>npx -y forma-3d@latest</code>) with strict watertight verification &amp; 4-view preview. Optional MCP: <code>npx -y -p forma-3d@latest forma-3d-mcp</code>.</p>
+        {/if}
       {/if}
 
       {#if !isLocal}
@@ -539,6 +517,15 @@
       <details class="g3-adv" data-testid="gen3d-advanced">
         <summary>Advanced</summary>
         <Gen3dProviderList providers={advancedPicks} bind:selectedId legend="Other 3D generators" localId={isStageTransform ? null : LOCAL_ID} />
+        {#if !isStageTransform}
+          <label class="g3-forma" class:on={selectedId === LOCAL_FORMA_ID} data-testid="gen3d-local-forma">
+            <input type="radio" name="gen3d-prov" value={LOCAL_FORMA_ID} bind:group={selectedId} />
+            <span class="g3-fbody">
+              <span class="g3-fname">Local Forma (Fast · Low-Token) <Badge tone="ok" label="Recommended" /></span>
+              <span class="g3-dim">~17 ms pure-Rust 3D engine via <code>forma</code> / <code>npx -y forma-3d@latest</code> — higher geometric accuracy, watertight pass rates &amp; 3.5–15× fewer tokens than Blender.</span>
+            </span>
+          </label>
+        {/if}
         <button type="button" class="btn small ghost g3-manage" onclick={() => (manageOpen = true)} data-testid="gen3d-manage-providers">
           <Icon name="gear" size={12} /> Manage providers…
         </button>
@@ -625,6 +612,10 @@
   .g3-manage {
     margin-block-start: 8px;
   }
+  .g3-forma { display: flex; align-items: flex-start; gap: 10px; margin-block-start: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-m); cursor: pointer; }
+  .g3-forma.on { border-color: var(--accent-line-strong); background: var(--accent-soft); }
+  .g3-fbody { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
+  .g3-fname { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: var(--fs-m); font-weight: 600; }
   .g3-dim {
     margin: 0;
     font-size: var(--fs-xs);

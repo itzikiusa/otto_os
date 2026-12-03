@@ -10,6 +10,8 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { authedBlobUrl } from '../../../lib/api/client';
   import { downloadBlobUrl } from '../../../lib/downloadBlob';
+  import { copyWithToast } from '../../../lib/clipboard';
+  import { now } from '../../../lib/stores/now.svelte';
   import { toastError } from '../../../lib/toastError';
   import { jenkinsApi } from '../../../lib/api/jenkins';
   import type { JenkinsBuildSummary, JenkinsBuildView, JenkinsStage } from '../../../lib/api/types';
@@ -48,7 +50,7 @@
   }
   const d = $derived(view.detail);
   const st = $derived(buildStatus(d));
-  const elapsed = $derived(d.building ? Math.max(0, Date.now() - d.timestamp) : d.duration_ms);
+  const elapsed = $derived(d.building ? Math.max(0, now() - d.timestamp) : d.duration_ms);
   const tests = $derived(view.tests);
   const tabs = $derived([
     { id: 'log' as const, label: 'Log' },
@@ -101,7 +103,12 @@
     <span class="meta" title="Duration">{durationText(elapsed)}{d.building && d.estimated_duration_ms > 0 ? ` of about ${durationText(d.estimated_duration_ms)}` : ''}</span>
     {#if d.causes.length}<span class="meta">{d.causes.join(' · ')}</span>{/if}
     {#if d.branch || d.revision}
-      <span class="meta mono" title={d.revision}><Icon name="branch" size={12} /> {(d.branch ?? '').replace(/^refs\/remotes\/origin\//, '')}{d.revision ? ` @ ${d.revision.slice(0, 8)}` : ''}</span>
+      <span class="meta mono" title={d.revision}>
+        <Icon name="branch" size={12} /> {(d.branch ?? '').replace(/^refs\/remotes\/origin\//, '')}{d.revision ? ` @ ${d.revision.slice(0, 8)}` : ''}
+        {#if d.revision}
+          <button type="button" class="icon-btn" onclick={() => void copyWithToast(d.revision!, 'commit SHA')} aria-label="Copy commit SHA" title="Copy commit SHA {d.revision}"><Icon name="copy" size={12} /></button>
+        {/if}
+      </span>
     {/if}
     {#each shownParams as p, i (i)}<Badge variant="outline" label={p} title={p} />{/each}
     {#if ondiagnose && !d.building && (d.result === 'FAILURE' || d.result === 'UNSTABLE')}
@@ -190,7 +197,7 @@
           <ul class="list">
             <!-- By index: a build that checks the same repository out twice lists a commit twice. -->
             {#each d.changes as c, i (i)}
-              <li><span class="mono sha">{c.commit.slice(0, 8)}</span><span class="grow" dir="auto">{c.message}</span><span class="meta">{c.author}</span></li>
+              <li><button type="button" class="btn link small mono sha" onclick={() => void copyWithToast(c.commit, 'commit SHA')} title="Copy commit SHA {c.commit}">{c.commit.slice(0, 8)}</button><span class="grow" dir="auto">{c.message}</span><span class="meta">{c.author}</span></li>
             {/each}
           </ul>
         {/if}

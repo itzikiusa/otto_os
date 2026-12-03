@@ -436,6 +436,12 @@
     background: none;
     padding: 8px 0 10px;
   }
+  .md :global(.code-block.streaming-fence pre) {
+    padding: 8px 12px 10px;
+  }
+  .md :global(.streaming-fence code) {
+    white-space: pre;
+  }
   .md :global(.code-block code) {
     display: block;
     min-width: max-content;

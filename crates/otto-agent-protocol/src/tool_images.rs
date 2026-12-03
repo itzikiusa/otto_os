@@ -18,7 +18,7 @@ pub(crate) struct ToolOutput {
 
 impl ToolOutput {
     pub fn image(&mut self, mime: &str, data: &str) {
-        // Reject unsupported types / excess images before allocating a decode buffer.
+        // Reject unsupported types / excess images before touching the payload.
         if self.images.len() >= MAX_IMAGES
             || !matches!(
                 mime,
@@ -28,16 +28,10 @@ impl ToolOutput {
             self.line(OMITTED);
             return;
         }
-        let decoded = (data.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4)
-            .then(|| STANDARD.decode(data).ok())
-            .flatten();
-        if let Some(bytes) = decoded.filter(|b| {
-            !b.is_empty()
-                && b.len() <= MAX_IMAGE_BYTES
-                && self.bytes + b.len() <= MAX_TOTAL_BYTES
-                && image_mime(b) == Some(mime)
-        }) {
-            self.bytes += bytes.len();
+        if let Some(decoded_len) =
+            validate_base64_image(data, mime, MAX_TOTAL_BYTES.saturating_sub(self.bytes))
+        {
+            self.bytes += decoded_len;
             self.images.push(ToolOutputImage {
                 mime: mime.into(),
                 data_base64: data.into(),
@@ -129,6 +123,61 @@ impl ToolOutput {
             _ => self.line(&part.to_string()),
         }
     }
+}
+
+/// Validate a standard base64 image payload with zero heap allocation:
+/// 1) check exact decoded length against `MAX_IMAGE_BYTES` and `remaining_budget`,
+/// 2) decode only the first 16 base64 chars (12 bytes) on the stack to sniff
+///    the raster magic bytes (instant reject for wrong MIME / non-images),
+/// 3) stream-validate the rest in 4 KiB stack chunks via `STANDARD.decode_slice`
+///    (zero 1 MiB heap buffer allocation!).
+fn validate_base64_image(
+    data: &str,
+    expected_mime: &str,
+    remaining_budget: usize,
+) -> Option<usize> {
+    let raw = data.as_bytes();
+    if raw.len() < 4 || !raw.len().is_multiple_of(4) || raw.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4
+    {
+        return None;
+    }
+    let pad = if raw[raw.len() - 1] == b'=' {
+        if raw[raw.len() - 2] == b'=' {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let decoded_len = (raw.len() / 4) * 3 - pad;
+    if decoded_len == 0 || decoded_len > MAX_IMAGE_BYTES || decoded_len > remaining_budget {
+        return None;
+    }
+    // Sniff magic bytes from at most the first 16 base64 chars (12 bytes).
+    let head_len = raw.len().min(16);
+    let mut head = [0u8; 16];
+    let head_n = STANDARD.decode_slice(&raw[..head_len], &mut head).ok()?;
+    if image_mime(&head[..head_n]) != Some(expected_mime) {
+        return None;
+    }
+    // Validate remaining base64 chunks on the stack (no 1 MiB Vec allocation).
+    // Only the final chunk may carry '=' padding, so check intermediate chunks
+    // have no '=' (standard base64 forbids embedded padding).
+    let mut scratch = [0u8; 3072];
+    let mut offset = head_len;
+    let mut total = head_n;
+    while offset < raw.len() {
+        let end = (offset + 4096).min(raw.len());
+        let chunk = &raw[offset..end];
+        if end < raw.len() && chunk.last() == Some(&b'=') {
+            return None;
+        }
+        let n = STANDARD.decode_slice(chunk, &mut scratch).ok()?;
+        total += n;
+        offset = end;
+    }
+    (total == decoded_len).then_some(total)
 }
 
 /// A raster image's mime type by its first bytes.

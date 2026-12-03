@@ -1,7 +1,8 @@
 //! Breakpoint synchronization and `stopped` event stack/scope inspection for
 //! [`super::session::DapManager`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures_util::future::join_all;
 use otto_core::{Error, Result};
@@ -11,6 +12,18 @@ use super::adapters::{display_target_path, normalize_target_path};
 use super::session::{ActiveConnection, DapWireClient, SessionEntry};
 use super::session_inline::{fetch_scopes_with_variables, load_and_compute_inline_values};
 use crate::types::{IdeBreakpoint, IdeDebugState, IdeStackFrame, IdeTargetSpec, IdeThreadInfo};
+
+#[derive(Default)]
+struct SyncedWireBreakpoints {
+    by_path: HashMap<String, Vec<Value>>,
+    break_on_exceptions: Option<bool>,
+}
+
+fn synced_bp_cache() -> &'static Mutex<HashMap<(String, usize), SyncedWireBreakpoints>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, usize), SyncedWireBreakpoints>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub(super) async fn sync_all_breakpoints(
     entry: &SessionEntry,
@@ -64,8 +77,55 @@ pub(super) async fn sync_all_breakpoints(
     }
 
     let snap_before = entry.read_snapshot();
-    let need_halt_resume =
-        snap_before.state == IdeDebugState::Running && snap_before.adapter == "dlv";
+    let is_starting = snap_before.state == IdeDebugState::Starting;
+    let cache_key = (snap_before.id.clone(), Arc::as_ptr(&conn.wire) as usize);
+
+    // Determine which files actually changed since the last sync on this wire so
+    // toggling a breakpoint in one file doesn't resend `setBreakpoints` for every file.
+    let mut dirty_by_file: BTreeMap<String, Vec<(Option<usize>, Value)>> = BTreeMap::new();
+    let mut active_files = BTreeSet::new();
+    let mut clean_display_paths: BTreeSet<String> = BTreeSet::new();
+    let prev_exc_state: Option<bool> = {
+        let mut guard = synced_bp_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if is_starting {
+            guard.remove(&cache_key);
+        }
+        let prev = guard.get(&cache_key);
+        for (path, indexed_bps) in by_file {
+            if !indexed_bps.is_empty() {
+                active_files.insert(path.clone());
+            }
+            let payload_bps: Vec<Value> = indexed_bps.iter().map(|(_, v)| v.clone()).collect();
+            let unchanged = !is_starting
+                && prev
+                    .and_then(|s| s.by_path.get(&path))
+                    .is_some_and(|old| *old == payload_bps);
+            if unchanged {
+                clean_display_paths.insert(display_target_path(&target, &path));
+            } else {
+                dirty_by_file.insert(path, indexed_bps);
+            }
+        }
+        prev.and_then(|s| s.break_on_exceptions)
+    };
+
+    let mut adapter_bp_locs: HashMap<i64, (String, u32)> = conn
+        .wire
+        .bp_ids
+        .lock()
+        .map(|g| {
+            g.iter()
+                .filter(|(_, (p, _))| {
+                    clean_display_paths.contains(&display_target_path(&target, p))
+                })
+                .map(|(&k, v)| (k, v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let need_halt_resume = !dirty_by_file.is_empty()
+        && snap_before.state == IdeDebugState::Running
+        && snap_before.adapter == "dlv";
     if need_halt_resume {
         entry
             .suppress_transient_pause
@@ -81,21 +141,15 @@ pub(super) async fn sync_all_breakpoints(
         }
     }
 
-    let mut adapter_bp_locs: std::collections::HashMap<i64, (String, u32)> =
-        std::collections::HashMap::new();
     // js-debug: every child target binds the breakpoint on its own, so one
     // connection's "not bound (yet)" never unverifies another's binding.
     let keep_verified = entry.targets.enabled();
-    let mut active_files = BTreeSet::new();
-    let can_parallel =
-        !need_halt_resume && snap_before.state == IdeDebugState::Starting && by_file.len() > 1;
+    let can_parallel = !need_halt_resume && is_starting && dirty_by_file.len() > 1;
+    let mut synced_updates: Vec<(String, Vec<Value>)> = Vec::with_capacity(dirty_by_file.len());
 
     if can_parallel {
-        let mut tasks = Vec::with_capacity(by_file.len());
-        for (path, indexed_bps) in by_file {
-            if !indexed_bps.is_empty() {
-                active_files.insert(path.clone());
-            }
+        let mut tasks = Vec::with_capacity(dirty_by_file.len());
+        for (path, indexed_bps) in dirty_by_file {
             let payload_bps: Vec<Value> = indexed_bps.iter().map(|(_, v)| v.clone()).collect();
             let req_payload = json!({
                 "source": { "path": path },
@@ -104,10 +158,13 @@ pub(super) async fn sync_all_breakpoints(
             let wire = conn.wire.clone();
             tasks.push(async move {
                 let res = wire.request("setBreakpoints", Some(req_payload)).await;
-                (indexed_bps, res)
+                (path, payload_bps, indexed_bps, res)
             });
         }
-        for (indexed_bps, resp_res) in join_all(tasks).await {
+        for (path, payload_bps, indexed_bps, resp_res) in join_all(tasks).await {
+            if resp_res.is_ok() {
+                synced_updates.push((path, payload_bps));
+            }
             apply_set_breakpoints_result(
                 &mut bps,
                 &mut adapter_bp_locs,
@@ -117,10 +174,7 @@ pub(super) async fn sync_all_breakpoints(
             );
         }
     } else {
-        for (path, indexed_bps) in by_file {
-            if !indexed_bps.is_empty() {
-                active_files.insert(path.clone());
-            }
+        for (path, indexed_bps) in dirty_by_file {
             let payload_bps: Vec<Value> = indexed_bps.iter().map(|(_, v)| v.clone()).collect();
             let req_payload = json!({
                 "source": { "path": path },
@@ -154,6 +208,9 @@ pub(super) async fn sync_all_breakpoints(
                         .request("continue", Some(json!({ "threadId": 1 })))
                         .await;
                 }
+            }
+            if resp_res.is_ok() {
+                synced_updates.push((path, payload_bps));
             }
             apply_set_breakpoints_result(
                 &mut bps,
@@ -189,59 +246,81 @@ pub(super) async fn sync_all_breakpoints(
         .lock()
         .map(|g| *g)
         .unwrap_or(false);
-    let filters: Vec<String> = if break_exc {
-        if conn.exception_filters.is_empty() {
-            vec!["uncaught".into(), "all".into()]
+    let exc_dirty = is_starting || prev_exc_state != Some(break_exc);
+    if exc_dirty {
+        let filters: Vec<String> = if break_exc {
+            if conn.exception_filters.is_empty() {
+                vec!["uncaught".into(), "all".into()]
+            } else {
+                conn.exception_filters.clone()
+            }
         } else {
-            conn.exception_filters.clone()
+            Vec::new()
+        };
+        if break_exc || !conn.exception_filters.is_empty() {
+            // `filterOptions` too (additive per DAP; ignored without
+            // `supportsExceptionFilterOptions`): DotRush's monodbg reads only them.
+            let filter_options: Vec<_> = filters.iter().map(|f| json!({ "filterId": f })).collect();
+            let _ = conn
+                .wire
+                .request(
+                    "setExceptionBreakpoints",
+                    Some(json!({ "filters": filters, "filterOptions": filter_options })),
+                )
+                .await;
         }
-    } else {
-        Vec::new()
-    };
-    if break_exc || !conn.exception_filters.is_empty() {
-        // `filterOptions` too (additive per DAP; ignored without
-        // `supportsExceptionFilterOptions`): DotRush's monodbg reads only them.
-        let filter_options: Vec<_> = filters.iter().map(|f| json!({ "filterId": f })).collect();
-        let _ = conn
-            .wire
-            .request(
-                "setExceptionBreakpoints",
-                Some(json!({ "filters": filters, "filterOptions": filter_options })),
-            )
-            .await;
+        if snap_before.language == "zig" {
+            let fn_bps = if break_exc {
+                json!([
+                    { "name": "debug.defaultPanic" },
+                    { "name": "builtin.default_panic" },
+                    { "name": "debug.panicImpl" }
+                ])
+            } else {
+                json!([])
+            };
+            let _ = conn
+                .wire
+                .request(
+                    "setFunctionBreakpoints",
+                    Some(json!({ "breakpoints": fn_bps })),
+                )
+                .await;
+        } else if matches!(snap_before.language.as_str(), "c" | "cpp")
+            && !conn.exception_filters.iter().any(|f| f == "cpp_throw")
+        {
+            let fn_bps = if break_exc {
+                json!([{ "name": "__cxa_throw" }])
+            } else {
+                json!([])
+            };
+            let _ = conn
+                .wire
+                .request(
+                    "setFunctionBreakpoints",
+                    Some(json!({ "breakpoints": fn_bps })),
+                )
+                .await;
+        }
     }
-    if snap_before.language == "zig" {
-        let fn_bps = if break_exc {
-            json!([
-                { "name": "debug.defaultPanic" },
-                { "name": "builtin.default_panic" },
-                { "name": "debug.panicImpl" }
-            ])
-        } else {
-            json!([])
-        };
-        let _ = conn
-            .wire
-            .request(
-                "setFunctionBreakpoints",
-                Some(json!({ "breakpoints": fn_bps })),
-            )
-            .await;
-    } else if matches!(snap_before.language.as_str(), "c" | "cpp")
-        && !conn.exception_filters.iter().any(|f| f == "cpp_throw")
-    {
-        let fn_bps = if break_exc {
-            json!([{ "name": "__cxa_throw" }])
-        } else {
-            json!([])
-        };
-        let _ = conn
-            .wire
-            .request(
-                "setFunctionBreakpoints",
-                Some(json!({ "breakpoints": fn_bps })),
-            )
-            .await;
+
+    if !synced_updates.is_empty() || exc_dirty {
+        if let Ok(mut guard) = synced_bp_cache().lock() {
+            if guard.len() >= 64 && !guard.contains_key(&cache_key) {
+                if let Some(k) = guard.keys().next().cloned() {
+                    guard.remove(&k);
+                }
+            }
+            let rec = guard.entry(cache_key).or_default();
+            for (p, payload) in synced_updates {
+                if payload.is_empty() {
+                    rec.by_path.remove(&p);
+                } else {
+                    rec.by_path.insert(p, payload);
+                }
+            }
+            rec.break_on_exceptions = Some(break_exc);
+        }
     }
     Ok(())
 }

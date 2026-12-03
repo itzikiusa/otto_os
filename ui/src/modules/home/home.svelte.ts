@@ -245,8 +245,13 @@ class HomeStore {
 
   // ── Boxes ────────────────────────────────────────────────────────────────
 
-  private patchView(viewId: string, f: (v: HomeView) => HomeView): void {
+  private patchView(viewId: string, f: (v: HomeView) => HomeView, save = true): void {
     this.views = this.views.map((v) => (v.id === viewId ? f(v) : v));
+    if (save) this.persist();
+  }
+
+  /** Flush in-memory layout edits (e.g. after a pointer-drag resize ends). */
+  commitLayout(): void {
     this.persist();
   }
 
@@ -264,16 +269,20 @@ class HomeStore {
     this.patchView(viewId, (x) => ({ ...x, boxes: x.boxes.filter((b) => b.id !== boxId) }));
   }
 
-  resizeBox(viewId: string, boxId: string, w: number, h: number): void {
+  resizeBox(viewId: string, boxId: string, w: number, h: number, save = true): void {
     const cw = clamp(Math.round(w), MIN_W, COLS);
     const ch = clamp(Math.round(h), MIN_H, MAX_H);
     const v = this.views.find((x) => x.id === viewId);
     const b = v?.boxes.find((x) => x.id === boxId);
     if (!b || (b.w === cw && b.h === ch)) return;
-    this.patchView(viewId, (x) => ({
-      ...x,
-      boxes: x.boxes.map((bb) => (bb.id === boxId ? { ...bb, w: cw, h: ch } : bb)),
-    }));
+    this.patchView(
+      viewId,
+      (x) => ({
+        ...x,
+        boxes: x.boxes.map((bb) => (bb.id === boxId ? { ...bb, w: cw, h: ch } : bb)),
+      }),
+      save,
+    );
   }
 
   /** Move a box to `targetIndex` within its view (drag-reorder / menu). */

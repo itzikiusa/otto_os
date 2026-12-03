@@ -48,6 +48,7 @@
   let mintedLan = $state(false);
   /** Which share the URL/QR panel shows — revoking ANOTHER link keeps it. */
   let mintedShareId: string | null = null;
+  let mintedRole = $state<'viewer' | 'editor'>('viewer');
   let qrCanvas: HTMLCanvasElement | null = $state(null);
 
   // ── existing-shares state ────────────────────────────────────────────────────
@@ -133,10 +134,11 @@
     if (!ok) return;
     generating = true;
     mintedUrl = null;
+    const mintedForRole = role;
     try {
       const email = recipientEmail.trim();
       const body: CreateShareReq = {
-        role,
+        role: mintedForRole,
         // Plain share: use ttlSecs; OTP share: duration_secs governs the window.
         ...(email
           ? { recipient_email: email, duration_secs: Math.min(durationSecs, 43200) }
@@ -147,6 +149,7 @@
         `/sessions/${encodeURIComponent(sessionId)}/share`,
         body,
       );
+      mintedRole = mintedForRole;
       mintedUrl = resp.url;
       // Older daemons omit the flag — treat absence as reachable (old behaviour).
       mintedRemote = resp.reachable_remotely !== false;
@@ -404,13 +407,19 @@
           </div>
         {/if}
 
-        {#if role === 'viewer'}
+        {#if mintedRole === 'viewer'}
           <p class="sm-role-note">
             <Icon name="eye" size={12} /> Read-only link — the guest can watch but not type.
           </p>
         {:else}
           <p class="sm-role-note editor">
             <Icon name="edit" size={12} /> Editor link — the guest can type commands.
+          </p>
+        {/if}
+        {#if role !== mintedRole}
+          <p class="sm-role-note" role="note">
+            <Icon name="info" size={12} />
+            This link stays {mintedRole === 'editor' ? 'an Editor' : 'a Read-only'} link — generate a new link to use {role === 'editor' ? 'Editor' : 'Viewer'} access.
           </p>
         {/if}
       </div>

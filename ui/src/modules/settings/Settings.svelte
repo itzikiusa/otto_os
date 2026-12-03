@@ -51,15 +51,22 @@
 
   // Explicit exit: go back to where you were, or home (Agents) if there's no
   // history — so you don't have to click another module to leave Settings.
-  function exit(): void {
-    if (sheet) sheet.onclose();
-    else if (router.canBack) router.back();
+  async function exit(): Promise<void> {
+    if (sheet) {
+      if (!(await router.mayChangeWorkspace())) return;
+      sheet.onclose();
+    } else if (router.canBack) router.back();
     else router.go('agents');
   }
-  function goPage(id: string): void {
-    phoneOpen = true;
-    if (sheet) settingsUi.sheetPage = id;
-    else router.go(`settings/${id}`);
+  async function goPage(id: string): Promise<void> {
+    if (sheet) {
+      if (id !== pageId && !(await router.mayChangeWorkspace())) return;
+      phoneOpen = true;
+      settingsUi.sheetPage = id;
+    } else {
+      phoneOpen = true;
+      router.go(`settings/${id}`);
+    }
   }
   // Desktop / tablet: ONE header across the page (design.md §7.16) — the
   // section's own PageHeader is drawn above the nav and the section as

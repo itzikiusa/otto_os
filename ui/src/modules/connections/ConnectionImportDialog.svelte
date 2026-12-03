@@ -58,7 +58,9 @@
 
   // Step 2 — scan of one tool.
   let activeSource = $state<ImportSource | null>(null);
+  let activeSourceStatus = $state<SourceStatus | null>(null);
   let scanning = $state(false);
+  let scanError = $state('');
   let scanSeq = 0;
   let scanPath = $state<string | null>(null);
   let warnings = $state<string[]>([]);
@@ -127,8 +129,10 @@
     if (!s.present || scanning) return;
     const seq = ++scanSeq;
     activeSource = s.source;
+    activeSourceStatus = s;
     step = 'preview';
     scanning = true;
+    scanError = '';
     rows = [];
     keep = [];
     warnings = [];
@@ -147,10 +151,9 @@
       keep = res.connections.map((c) => c.supported);
     } catch (e) {
       if (seq !== scanSeq) return;
-      toastError('Couldn’t scan for connections', e);
-      // Drop back to the picker so the user can retry / choose another tool.
-      step = 'pick';
-      activeSource = null;
+      // Keep the tool + scan step mounted with an inline Retry instead of
+      // dropping back to the picker and losing context.
+      scanError = loadErrorText(e);
     } finally {
       if (seq === scanSeq) scanning = false;
     }
@@ -160,8 +163,10 @@
     if (creating) return;
     scanSeq++;
     scanning = false;
+    scanError = '';
     step = 'pick';
     activeSource = null;
+    activeSourceStatus = null;
     rows = [];
     keep = [];
     warnings = [];
@@ -242,6 +247,7 @@
   $effect(() => { if (loadingSources) announce('Looking for installed tools…'); });
   $effect(() => { if (sourcesError) announce(`Couldn’t look for installed tools. ${sourcesError}`, { assertive: true }); });
   $effect(() => { if (scanning) announce(`Scanning ${activeLabel}…`); });
+  $effect(() => { if (scanError) announce(`Couldn’t scan ${activeLabel}. ${scanError}`, { assertive: true }); });
 </script>
 
 <Modal title="Import connections" width={560} onclose={close}>
@@ -314,6 +320,14 @@
           <div class="indeterminate" role="progressbar" aria-label="Scanning {activeLabel}"></div>
           <span class="imp-loading-text">Scanning {activeLabel}…</span>
         </div>
+      {:else if scanError}
+        <LoadState
+          variant="compact"
+          what={`connections from ${activeLabel}`}
+          error={scanError}
+          empty
+          onretry={() => activeSourceStatus && void pick(activeSourceStatus)}
+        />
       {:else}
         {#if warnings.length > 0}
           <div class="prev-warn">
@@ -435,7 +449,7 @@
       <button
         class="btn primary"
         onclick={() => void create()}
-        disabled={creating || scanning || actionableCount === 0 || missingTarget}
+        disabled={creating || scanning || !!scanError || actionableCount === 0 || missingTarget}
         title={missingTarget
           ? 'Choose which connection to update for every "Update existing" row'
           : actionableCount === 0 && !scanning

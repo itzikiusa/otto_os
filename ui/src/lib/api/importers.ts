@@ -56,11 +56,17 @@ export function isImportedEnvironment(d: ImportedDoc): d is ImportedEnvironment 
 
 const kv = (key: string, value: string): ApiKeyVal => ({ key, value, enabled: true });
 
-export function detectAndParse(text: string, filename: string): ImportedDoc {
+export function detectAndParse(input: string | Record<string, unknown>, filename: string): ImportedDoc {
   let json: Record<string, unknown>;
-  try {
-    json = JSON.parse(text);
-  } catch {
+  if (typeof input === 'string') {
+    try {
+      json = JSON.parse(input);
+    } catch {
+      throw new Error('File is not valid JSON');
+    }
+  } else if (input && typeof input === 'object' && !Array.isArray(input)) {
+    json = input;
+  } else {
     throw new Error('File is not valid JSON');
   }
   if (json.info && Array.isArray(json.item)) return parsePostman(json);
@@ -166,12 +172,21 @@ function pmRequest(item: Record<string, unknown>, path: string[]): ImportedReque
       body_mode = lang === 'json' || body.trim().startsWith('{') || body.trim().startsWith('[') ? 'json' : 'raw';
     } else if (b.mode === 'urlencoded') {
       body_mode = 'form';
-      body = ((b.urlencoded as { key?: string; value?: string }[]) ?? [])
+      body = ((b.urlencoded as { key?: string; value?: string; disabled?: boolean }[]) ?? [])
+        .filter((p) => !p.disabled)
         .map((p) => `${encodeURIComponent(p.key ?? '')}=${encodeURIComponent(p.value ?? '')}`).join('&');
     } else if (b.mode === 'formdata') {
       body_mode = 'multipart';
-      body = JSON.stringify(((b.formdata as { key?: string; value?: string; type?: string }[]) ?? [])
-        .map((p) => ({ key: p.key ?? '', type: p.type === 'file' ? 'file' : 'text', value: p.value ?? '' })));
+      body = JSON.stringify(((b.formdata as { key?: string; value?: string; type?: string; src?: string; disabled?: boolean }[]) ?? [])
+        .filter((p) => !p.disabled)
+        .map((p) => {
+          if (p.type === 'file') {
+            const rawSrc = typeof p.src === 'string' ? p.src : '';
+            const filename = rawSrc.split(/[/\\]/).pop() || 'file';
+            return { key: p.key ?? '', type: 'file', value: '', filename, missing_content: true };
+          }
+          return { key: p.key ?? '', type: 'text', value: p.value ?? '' };
+        }));
     } else if (b.mode === 'graphql') {
       body_mode = 'graphql';
       body = String((b.graphql as { query?: string })?.query ?? '');
@@ -224,15 +239,56 @@ function pmExtras(
 }
 
 function pmAuth(auth: unknown): ApiAuth {
-  const a = auth as { type?: string; bearer?: { value?: string }[]; basic?: { key?: string; value?: string }[] } | undefined;
+  const a = auth as {
+    type?: string;
+    bearer?: { key?: string; value?: string }[];
+    basic?: { key?: string; value?: string }[];
+    apikey?: { key?: string; value?: string }[];
+    oauth2?: { key?: string; value?: string }[];
+  } | undefined;
   if (!a?.type) return { type: 'none' };
+  const field = (list: { key?: string; value?: string }[] | undefined, k: string) =>
+    String((list ?? []).find((x) => x.key === k)?.value ?? '');
   if (a.type === 'bearer') {
-    const token = (a.bearer ?? []).find((x) => x.value)?.value ?? '';
+    const token = (a.bearer ?? []).find((x) => x.key === 'token' || x.value)?.value ?? '';
     return { type: 'bearer', token: String(token) };
   }
   if (a.type === 'basic') {
-    const get = (k: string) => String((a.basic ?? []).find((x) => x.key === k)?.value ?? '');
-    return { type: 'basic', username: get('username'), password: get('password') };
+    return { type: 'basic', username: field(a.basic, 'username'), password: field(a.basic, 'password') };
+  }
+  if (a.type === 'apikey') {
+    const loc = field(a.apikey, 'in').toLowerCase() === 'query' ? 'query' : 'header';
+    return { type: 'api_key', in: loc, key: field(a.apikey, 'key'), value: field(a.apikey, 'value') };
+  }
+  if (a.type === 'oauth2') {
+    const accessToken = field(a.oauth2, 'accessToken');
+    const tokenType = field(a.oauth2, 'tokenType') || 'Bearer';
+    const tokenUrl = field(a.oauth2, 'accessTokenUrl');
+    const authUrl = field(a.oauth2, 'authUrl');
+    const clientId = field(a.oauth2, 'clientId');
+    const clientSecret = field(a.oauth2, 'clientSecret');
+    const scope = field(a.oauth2, 'scope');
+    const username = field(a.oauth2, 'username');
+    const password = field(a.oauth2, 'password');
+    const refreshToken = field(a.oauth2, 'refreshToken');
+    const rawGrant = field(a.oauth2, 'grant_type');
+    const grant = rawGrant === 'authorization_code' || rawGrant === 'password' || rawGrant === 'refresh_token' || rawGrant === 'client_credentials'
+      ? rawGrant
+      : 'client_credentials';
+    return {
+      type: 'oauth2',
+      grant,
+      ...(authUrl ? { authorization_url: authUrl } : {}),
+      token_url: tokenUrl,
+      client_id: clientId,
+      client_secret: clientSecret,
+      scope,
+      username,
+      password,
+      refresh_token: refreshToken,
+      access_token: accessToken,
+      token_type: tokenType,
+    };
   }
   return { type: 'none' };
 }
@@ -307,20 +363,34 @@ function parseHar(doc: Record<string, unknown>, filename: string): ImportedColle
 
 // ── Export → Postman v2.1 ─────────────────────────────────────────────────────
 
-/** Build a Postman v2.1 collection document for one root collection. */
+/** Build a Postman v2.1 collection document for one root collection in O(C + R). */
 export function collectionToPostman(
   rootId: string,
   collections: ApiCollection[],
   requests: ApiRequest[],
 ): Record<string, unknown> {
-  const root = collections.find((c) => c.id === rootId);
+  const childrenByParent = new Map<string | null, ApiCollection[]>();
+  let root: ApiCollection | undefined;
+  for (const c of collections) {
+    if (c.id === rootId) root = c;
+    const pid = c.parent_id ?? null;
+    let bucket = childrenByParent.get(pid);
+    if (!bucket) { bucket = []; childrenByParent.set(pid, bucket); }
+    bucket.push(c);
+  }
+  const reqsByCol = new Map<string | null, ApiRequest[]>();
+  for (const r of requests) {
+    const cid = r.collection_id ?? null;
+    let bucket = reqsByCol.get(cid);
+    if (!bucket) { bucket = []; reqsByCol.set(cid, bucket); }
+    bucket.push(r);
+  }
   const buildItems = (parentId: string): unknown[] => {
-    const folders = collections
-      .filter((c) => (c.parent_id ?? null) === parentId)
-      .map((c) => ({ name: c.name, item: buildItems(c.id) }));
-    const reqs = requests
-      .filter((r) => r.collection_id === parentId)
-      .map((r) => pmItem(r));
+    const folders = (childrenByParent.get(parentId) ?? []).map((c) => ({
+      name: c.name,
+      item: buildItems(c.id),
+    }));
+    const reqs = (reqsByCol.get(parentId) ?? []).map((r) => pmItem(r));
     return [...folders, ...reqs];
   };
   return {
@@ -348,6 +418,22 @@ function pmItem(r: ApiRequest): Record<string, unknown> {
       request.body = { mode: 'urlencoded', urlencoded: r.body.split('&').filter(Boolean).map((p) => {
         const [k, v] = p.split('='); return { key: decodeURIComponent(k ?? ''), value: decodeURIComponent(v ?? '') };
       }) };
+    } else if (r.body_mode === 'multipart') {
+      try {
+        const rows = JSON.parse(r.body) as { key?: string; type?: string; value?: string; filename?: string }[];
+        if (Array.isArray(rows)) {
+          request.body = {
+            mode: 'formdata',
+            formdata: rows.map((row) =>
+              row.type === 'file'
+                ? { key: row.key ?? '', type: 'file', src: row.filename || '' }
+                : { key: row.key ?? '', type: 'text', value: row.value ?? '' },
+            ),
+          };
+        }
+      } catch {
+        request.body = { mode: 'raw', raw: r.body };
+      }
     } else if (r.body_mode === 'graphql') {
       request.body = { mode: 'graphql', graphql: { query: r.body } };
     }
@@ -358,6 +444,28 @@ function pmItem(r: ApiRequest): Record<string, unknown> {
   const authVal = (v: unknown): string => (isSecretRef(v as never) ? '{{otto:secret}}' : String(v ?? ''));
   if (auth.type === 'bearer') request.auth = { type: 'bearer', bearer: [{ key: 'token', value: authVal(auth.token) }] };
   else if (auth.type === 'basic') request.auth = { type: 'basic', basic: [{ key: 'username', value: auth.username }, { key: 'password', value: authVal(auth.password) }] };
+  else if (auth.type === 'api_key') {
+    request.auth = {
+      type: 'apikey',
+      apikey: [
+        { key: 'key', value: auth.key },
+        { key: 'value', value: authVal(auth.value) },
+        { key: 'in', value: auth.in },
+      ],
+    };
+  } else if (auth.type === 'oauth2') {
+    const fields: { key: string; value: string }[] = [
+      { key: 'grant_type', value: auth.grant },
+      { key: 'accessTokenUrl', value: auth.token_url },
+      { key: 'clientId', value: auth.client_id },
+      { key: 'tokenType', value: auth.token_type || 'Bearer' },
+    ];
+    if (auth.authorization_url) fields.push({ key: 'authUrl', value: auth.authorization_url });
+    if (auth.scope) fields.push({ key: 'scope', value: auth.scope });
+    if (auth.client_secret) fields.push({ key: 'clientSecret', value: authVal(auth.client_secret) });
+    if (auth.access_token) fields.push({ key: 'accessToken', value: authVal(auth.access_token) });
+    request.auth = { type: 'oauth2', oauth2: fields };
+  }
 
   const item: Record<string, unknown> = { name: r.name, request };
 

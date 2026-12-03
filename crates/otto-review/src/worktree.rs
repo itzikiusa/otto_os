@@ -37,6 +37,32 @@ fn unregister_live_worktree(dir_name: &str) {
         .remove(dir_name);
 }
 
+/// Pending review working directories collected during boot DB settlement so
+/// stale worktree/ref cleanup runs after the daemon is listening instead of
+/// stalling startup.
+fn pending_boot_sweep_cwds() -> &'static Mutex<Vec<PathBuf>> {
+    static PENDING: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(crate) fn queue_boot_sweep_cwds(cwds: Vec<PathBuf>) {
+    if cwds.is_empty() {
+        return;
+    }
+    pending_boot_sweep_cwds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(cwds);
+}
+
+pub(crate) fn drain_boot_sweep_cwds() -> Vec<PathBuf> {
+    std::mem::take(
+        &mut *pending_boot_sweep_cwds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    )
+}
+
 /// A throwaway checkout of a PR's head, created for a review run.
 pub struct PrWorktree {
     pub path: String,
@@ -380,8 +406,18 @@ pub async fn sweep_orphaned_worktrees_in(
         }
     }
 
-    for repo_path in repos_to_prune {
-        prune_repo_review_refs(&repo_path, active_review_ids, &live_snapshot, &mut report).await;
+    let pruned = futures_util::future::join_all(repos_to_prune.into_iter().map(|repo_path| {
+        let live_snapshot = &live_snapshot;
+        async move {
+            let mut sub = OrphanSweepReport::default();
+            prune_repo_review_refs(&repo_path, active_review_ids, live_snapshot, &mut sub).await;
+            sub
+        }
+    }))
+    .await;
+    for sub in pruned {
+        report.branches_deleted += sub.branches_deleted;
+        report.refs_deleted += sub.refs_deleted;
     }
     report
 }

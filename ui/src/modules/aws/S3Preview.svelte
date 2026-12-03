@@ -7,6 +7,8 @@
   // PDFs via <object> (the viewer runs no document script). Object URLs are
   // revoked on change and on destroy.
   import { awsApi, awsDownloadBlob } from '../../lib/api/aws';
+  import { copyWithToast } from '../../lib/clipboard';
+  import Icon from '../../lib/components/Icon.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import JsonTree from '../../lib/components/JsonTree.svelte';
@@ -52,12 +54,20 @@
   const size = $derived(data?.size ?? obj.size);
   const tooBig = $derived((kind === 'image' || kind === 'pdf') && size > INLINE_CAP);
 
-  const json = $derived.by<unknown>(() => {
+  const json = $derived.by<{ value: unknown; ndjson: boolean } | undefined>(() => {
     if (kind !== 'json' || !data?.text) return undefined;
     try {
-      return JSON.parse(data.text);
+      return { value: JSON.parse(data.text), ndjson: false };
     } catch {
-      return undefined;
+      // Fallback: try NDJSON / JSONL (one JSON document per non-empty line).
+      const lines = data.text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      if (lines.length < 2) return undefined;
+      try {
+        const parsed = lines.slice(0, 500).map((l) => JSON.parse(l));
+        return { value: parsed, ndjson: true };
+      } catch {
+        return undefined;
+      }
     }
   });
   let csvRaw = $state(false);
@@ -171,11 +181,18 @@
     <button class="btn small" onclick={ondownload}>Download</button>
   </div>
 {:else if kind === 'json' && json !== undefined}
-  <div class="pv-body mono"><JsonTree value={json} /></div>
+  <div class="pv-tools">
+    {#if json.ndjson}<span class="pv-dim">NDJSON ({Array.isArray(json.value) ? json.value.length : 0} lines)</span>{/if}
+    <span class="pv-grow"></span>
+    <button type="button" class="btn small" onclick={() => data?.text && void copyWithToast(data.text, 'preview content')}><Icon name="copy" size={12} /> Copy</button>
+  </div>
+  <div class="pv-body mono"><JsonTree value={json.value} /></div>
 {:else if kind === 'csv' && csv.length}
   <div class="pv-tools">
     <button class="btn small" onclick={() => (csvRaw = !csvRaw)}>{csvRaw ? 'Table' : 'Raw'}</button>
     <span class="pv-dim">{csv.length >= 200 ? 'First 200 rows' : `${csv.length} rows`}</span>
+    <span class="pv-grow"></span>
+    <button type="button" class="btn small" onclick={() => data?.text && void copyWithToast(data.text, 'preview content')}><Icon name="copy" size={12} /> Copy</button>
   </div>
   {#if csvRaw}
     <pre class="pv-body pv-text">{data?.text ?? ''}</pre>
@@ -192,6 +209,12 @@
     </div>
   {/if}
 {:else}
+  {#if data?.text}
+    <div class="pv-tools">
+      <span class="pv-grow"></span>
+      <button type="button" class="btn small" onclick={() => data?.text && void copyWithToast(data.text, 'preview content')}><Icon name="copy" size={12} /> Copy</button>
+    </div>
+  {/if}
   <pre class="pv-body pv-text">{data?.text ?? ''}</pre>
 {/if}
 {#if !loading && !error && data?.truncated && (kind === 'text' || kind === 'json' || kind === 'csv')}
@@ -219,6 +242,9 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+  .pv-grow {
+    flex: 1;
   }
   .pv-body {
     font-size: var(--fs-s);

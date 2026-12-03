@@ -3,6 +3,7 @@
   // `step{N}-…`, read in place; "All run files" widens to every file of the
   // run (folders open in place). A binary file (its read has no text) offers
   // Download.
+  import { onDestroy } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { authedBlobUrl } from '../../../lib/api/client';
@@ -63,13 +64,21 @@
     return () => ac.abort();
   });
 
+  let showAc: AbortController | null = null;
+  onDestroy(() => showAc?.abort());
+  const previewBytes = $derived(open?.read?.content ? new TextEncoder().encode(open.read.content).length : 0);
+
   async function show(path: string): Promise<void> {
+    showAc?.abort();
+    const ac = new AbortController();
+    showAc = ac;
+    const rid = runId;
     open = { path, read: null, error: null };
     try {
-      const read = await readRunContext(runId, path);
-      if (open?.path === path) open.read = read;
+      const read = await readRunContext(rid, path, ac.signal);
+      if (!ac.signal.aborted && runId === rid && open?.path === path) open.read = read;
     } catch (e) {
-      if (open?.path === path) open.error = loadErrorText(e);
+      if (!ac.signal.aborted && runId === rid && open?.path === path) open.error = loadErrorText(e);
     }
   }
 
@@ -107,7 +116,7 @@
     <div class="prev-head">
       <span class="prev-path ellipsis" dir="ltr" title={path}>{path}</span>
       {#if open.read?.content}
-        <span class="fsize">{formatBytes(new TextEncoder().encode(open.read.content).length)}</span>
+        <span class="fsize">{formatBytes(previewBytes)}</span>
         <button type="button" class="btn small" onclick={() => void copyWithToast(open!.read!.content, 'File preview')}>
           <Icon name="copy" size={12} />Copy preview
         </button>

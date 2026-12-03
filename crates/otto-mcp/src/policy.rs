@@ -54,33 +54,32 @@ fn injection_rank(level: &str) -> u8 {
     }
 }
 
-/// Simple `*`-glob match (only `*` wildcards, case-sensitive).
+/// Simple `*`-glob match (only `*` wildcards, case-sensitive), zero allocations.
 fn glob_match(pat: &str, s: &str) -> bool {
-    let parts: Vec<&str> = pat.split('*').collect();
-    if parts.len() == 1 {
-        return pat == s;
-    }
-    let mut idx = 0usize;
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        if i == 0 {
-            if !s[idx..].starts_with(part) {
-                return false;
-            }
-            idx += part.len();
-        } else if i == parts.len() - 1 {
-            if !s[idx..].ends_with(part) {
-                return false;
-            }
-        } else if let Some(found) = s[idx..].find(part) {
-            idx += found + part.len();
+    let (p, t) = (pat.as_bytes(), s.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
         } else {
             return false;
         }
     }
-    true
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Every key a rule's `match` object may use, with what its value must be.
@@ -221,14 +220,19 @@ pub fn matching_rule<'a>(rules: &'a [McpPolicy], ctx: &PolicyCtx) -> Option<&'a 
         if !r.enabled {
             continue;
         }
+        let rank = effect_rank(&r.effect);
+        // No rule with rank <= current best can beat it under most-restrictive-wins.
+        if best.is_some_and(|(_, br)| br >= rank) {
+            continue;
+        }
         if !rule_matches(&r.match_json, ctx) {
             continue;
         }
-        let rank = effect_rank(&r.effect);
-        match best {
-            Some((_, br)) if br >= rank => {}
-            _ => best = Some((r, rank)),
+        // `deny` (rank 3) is the maximum severity; stop immediately.
+        if rank == 3 {
+            return Some(r);
         }
+        best = Some((r, rank));
     }
     best.map(|(r, _)| r)
 }

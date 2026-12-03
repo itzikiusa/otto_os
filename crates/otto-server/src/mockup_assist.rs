@@ -218,10 +218,14 @@ impl AssistTarget for MockupTurn<'_> {
         write_source(&self.work_file, self.current.as_bytes()).await?;
         if self.format == DesignFormat::Scene3d {
             let dir = std::path::PathBuf::from(&self.dir_str);
-            tokio::task::spawn_blocking(move || otto_skills::stage_blender_skills(&dir))
-                .await
-                .map_err(|e| Error::Internal(format!("stage blender skills task failed: {e}")))?
-                .map_err(|e| Error::Internal(format!("stage blender skills: {e}")))?;
+            tokio::task::spawn_blocking(move || {
+                otto_skills::stage_forma_skill(&dir)?;
+                otto_skills::stage_blender_skills(&dir)?;
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("stage 3d skills task failed: {e}")))?
+            .map_err(|e| Error::Internal(format!("stage 3d skills: {e}")))?;
         }
         otto_sessions::trust::ensure_trusted(&self.provider, &self.dir_str);
         Ok(())
@@ -599,7 +603,7 @@ fn build_mockup_prompt(
         }
         DesignFormat::Scene3d => {
             let skill = bundled_skill_section("otto-design-3d");
-            let blender = otto_skills::blender_skills_prompt_section();
+            let skills_3d = otto_skills::three_d_skills_prompt_section(user_prompt);
             format!(
                 "OTTO_TASK: mockup_assist\n\
                  You are producing a 3D SCENE (an `otto-scene3d` JSON document) for the product story \
@@ -619,7 +623,7 @@ fn build_mockup_prompt(
                  - Use `groups` to organise props; keep a floor plane, a directional key light with \
                  shadow, and an ambient fill so the blockout reads well.\n\n\
                  {skill}\
-                 {blender}\
+                 {skills_3d}\
                  The file currently contains:\n{current}\n\n\
                  Reply with ONE short sentence describing what you changed.\n\n\
                  Request: {user_prompt}\n"
@@ -697,8 +701,18 @@ mod tests {
         assert!(p.contains("otto-scene3d"));
         assert!(p.contains("DEGREES"));
         assert!(p.contains("attachment_id"));
-        assert!(p.contains("EMBEDDED BLENDER SKILLS"));
-        assert!(p.contains("SKILL `blender-core`"));
+        assert!(p.contains("EMBEDDED FORMA 3D SKILL"));
+        assert!(p.contains("npx -y forma-3d@latest"));
+        assert!(p.contains("EMBEDDED BLENDER SKILLS (on-demand"));
+        assert!(!p.contains("SKILL `blender-core`"));
+        let pb = build_mockup_prompt(
+            "sculpt a character in blender",
+            DesignFormat::Scene3d,
+            "scene.json",
+            "{}",
+            "S",
+        );
+        assert!(pb.contains("SKILL `blender-core`"));
     }
 
     #[test]

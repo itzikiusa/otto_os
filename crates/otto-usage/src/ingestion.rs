@@ -18,9 +18,22 @@ pub(crate) struct DurableEvent {
     pub event: crate::UsageEvent,
 }
 
+/// Borrowed view of [`DurableEvent`] for zero-clone pre-transaction JSON
+/// serialization in [`IngestionJournal::commit`].
+#[derive(Serialize)]
+struct DurableEventRef<'a> {
+    event_id: &'a str,
+    #[serde(flatten)]
+    event: &'a crate::UsageEvent,
+}
+
 /// Undelivered rows the outbox holds before it refuses new source batches
 /// (the tailer then stops reading until delivery drains it).
 pub(crate) const OUTBOX_MAX: u64 = 100_000;
+
+/// Multi-row SQLite statement chunk size (2 binds/row → 100 binds/stmt, well
+/// below SQLite's variable limit while cutting per-row round-trips ~50×).
+const BATCH_ROWS: usize = 50;
 
 pub(crate) struct IngestionJournal {
     pool: SqlitePool,
@@ -80,6 +93,19 @@ impl IngestionJournal {
         checkpoint: Value,
         events: &[crate::UsageEvent],
     ) -> Result<(), sqlx::Error> {
+        // Pre-serialize outbox payloads before locking `parts` or opening the
+        // SQLite write transaction so writer-lock hold time stays minimal.
+        let mut serialized_events: Vec<(String, String)> = Vec::with_capacity(events.len());
+        for event in events {
+            let event_id = otto_core::new_id();
+            let row = DurableEventRef {
+                event_id: &event_id,
+                event,
+            };
+            let payload =
+                serde_json::to_string(&row).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+            serialized_events.push((event_id, payload));
+        }
         // Only changed leaves/chunks hit disk. Flattening a bounded checkpoint
         // runs on a blocking pool, not on a Tokio worker; idle scans skip commit.
         let (tops, next) = tokio::task::spawn_blocking(move || {
@@ -104,41 +130,53 @@ impl IngestionJournal {
                     .cloned()
             })
             .collect();
+        let changed: Vec<(&str, &str)> = next
+            .iter()
+            .filter(|(key, value)| previous.get(*key) != Some(*value))
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        if stale.is_empty() && changed.is_empty() && serialized_events.is_empty() {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
-        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox")
-            .fetch_one(&mut *tx)
-            .await?;
-        // Backpressure keeps disk bounded; never drop accepted spend. Caller
-        // retains this source batch and retries without reading further bytes.
-        if pending.saturating_add(events.len() as i64) > OUTBOX_MAX as i64 {
-            return Err(sqlx::Error::Protocol(
-                "usage outbox full; source checkpoint retained".into(),
-            ));
-        }
-        for key in &stale {
-            sqlx::query("DELETE FROM checkpoint_parts WHERE path=?")
-                .bind(key)
-                .execute(&mut *tx)
+        if !serialized_events.is_empty() {
+            let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox")
+                .fetch_one(&mut *tx)
                 .await?;
-        }
-        for (key, value) in &next {
-            if previous.get(key) != Some(value) {
-                sqlx::query("INSERT INTO checkpoint_parts(path,payload) VALUES(?,?) ON CONFLICT(path) DO UPDATE SET payload=excluded.payload")
-                    .bind(key).bind(value).execute(&mut *tx).await?;
+            // Backpressure keeps disk bounded; never drop accepted spend. Caller
+            // retains this source batch and retries without reading further bytes.
+            if pending.saturating_add(serialized_events.len() as i64) > OUTBOX_MAX as i64 {
+                return Err(sqlx::Error::Protocol(
+                    "usage outbox full; source checkpoint retained".into(),
+                ));
             }
         }
-        for event in events {
-            let row = DurableEvent {
-                event_id: otto_core::new_id(),
-                event: event.clone(),
-            };
-            let payload =
-                serde_json::to_string(&row).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
-            sqlx::query("INSERT INTO outbox(event_id,payload) VALUES(?,?)")
-                .bind(&row.event_id)
-                .bind(payload)
-                .execute(&mut *tx)
-                .await?;
+        for chunk in stale.chunks(BATCH_ROWS) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("DELETE FROM checkpoint_parts WHERE path IN (");
+            let mut sep = qb.separated(", ");
+            for key in chunk {
+                sep.push_bind(key);
+            }
+            qb.push(")");
+            qb.build().execute(&mut *tx).await?;
+        }
+        for chunk in changed.chunks(BATCH_ROWS) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("INSERT INTO checkpoint_parts(path, payload) ");
+            qb.push_values(chunk, |mut b, (key, value)| {
+                b.push_bind(*key).push_bind(*value);
+            });
+            qb.push(" ON CONFLICT(path) DO UPDATE SET payload = excluded.payload");
+            qb.build().execute(&mut *tx).await?;
+        }
+        for chunk in serialized_events.chunks(BATCH_ROWS) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("INSERT INTO outbox(event_id, payload) ");
+            qb.push_values(chunk, |mut b, (event_id, payload)| {
+                b.push_bind(event_id).push_bind(payload);
+            });
+            qb.build().execute(&mut *tx).await?;
         }
         tx.commit().await?;
         for key in &stale {
@@ -507,5 +545,52 @@ mod tests {
         std::fs::write(&path, b"not a SQLite database").unwrap();
         assert!(IngestionJournal::open(&path).await.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"not a SQLite database");
+    }
+
+    #[tokio::test]
+    async fn batched_commit_handles_multi_chunk_checkpoints_and_outbox_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite3");
+        let journal = IngestionJournal::open(&path).await.unwrap();
+
+        // 130 checkpoint keys + 125 events => spans 3 BATCH_ROWS (50) chunks each.
+        let mut cursors = serde_json::Map::new();
+        for i in 0..130usize {
+            cursors.insert(format!("/path/{i:03}"), json!(i));
+        }
+        let events: Vec<crate::UsageEvent> = (0..125u64)
+            .map(|i| {
+                let mut e = event();
+                e.input_tokens = i + 1;
+                e
+            })
+            .collect();
+        journal
+            .commit(json!({"cursors": cursors}), &events)
+            .await
+            .unwrap();
+        assert_eq!(journal.pending_count().await.unwrap(), 125);
+        let pending = journal.pending(200).await.unwrap();
+        assert_eq!(pending.len(), 125);
+        assert_eq!(pending[0].event.input_tokens, 1);
+        assert_eq!(pending[124].event.input_tokens, 125);
+
+        // Shrink to 60 keys (removes 70 stale keys across 2 DELETE chunks) and update 60 keys.
+        let mut shrunk = serde_json::Map::new();
+        for i in 0..60usize {
+            shrunk.insert(format!("/path/{i:03}"), json!(i + 1000));
+        }
+        journal
+            .commit(json!({"cursors": shrunk.clone()}), &[])
+            .await
+            .unwrap();
+        journal.pool.close().await;
+
+        let reopened = IngestionJournal::open(&path).await.unwrap();
+        assert_eq!(
+            reopened.checkpoint().await.unwrap(),
+            Some(json!({"cursors": shrunk}))
+        );
+        assert_eq!(reopened.pending_count().await.unwrap(), 125);
     }
 }

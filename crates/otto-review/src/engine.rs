@@ -114,6 +114,76 @@ pub fn append_skill_references(out: &mut String, skill_md: &std::path::Path) {
     }
 }
 
+#[cfg(unix)]
+fn file_stamp(p: &std::path::Path) -> Option<(u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.mtime(), m.mtime_nsec()))
+}
+
+#[cfg(not(unix))]
+fn file_stamp(p: &std::path::Path) -> Option<(u64, u64, i64)> {
+    let m = std::fs::metadata(p).ok()?;
+    let mt = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((m.len(), mt, 0))
+}
+
+#[cfg(unix)]
+type SkillStamp = (Option<(u64, i64, i64)>, Option<(u64, i64, i64)>);
+#[cfg(not(unix))]
+type SkillStamp = (Option<(u64, u64, i64)>, Option<(u64, u64, i64)>);
+
+/// Mtime-cached read of a `SKILL.md` file (plus optional `references/` dir
+/// stamp) so multi-lens reviews don't re-read the same skill files from disk
+/// on every lens expansion.
+#[allow(clippy::disallowed_methods)]
+fn cached_skill_file(
+    md: &std::path::Path,
+    include_refs: bool,
+    load: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    type Cache = Mutex<HashMap<(PathBuf, bool), (SkillStamp, String)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    const MAX_ENTRIES: usize = 128;
+
+    let md_stamp = file_stamp(md);
+    let refs_stamp = if include_refs {
+        md.parent().and_then(|d| file_stamp(&d.join("references")))
+    } else {
+        None
+    };
+    let stamp = (md_stamp, refs_stamp);
+    let key = (md.to_path_buf(), include_refs);
+
+    let cache = CACHE.get_or_init(Default::default);
+    if md_stamp.is_some() {
+        if let Some((cached_stamp, body)) =
+            cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key)
+        {
+            if *cached_stamp == stamp {
+                return Some(body.clone());
+            }
+        }
+    }
+    let body = load()?;
+    if md_stamp.is_some() {
+        let mut map = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_ENTRIES && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, (stamp, body.clone()));
+    }
+    Some(body)
+}
+
 /// Resolve a skill's full instructional text for inlining into a review prompt:
 /// its `SKILL.md` body plus every `references/*.md` beside it, so the method
 /// travels *in the prompt* and runs on any provider (claude/codex/agy/…), not
@@ -129,12 +199,17 @@ pub fn resolve_skill_inline(library: &otto_context::Library, name: &str) -> Stri
         return String::new();
     }
     // 1. Otto Library (multi-file skills with references on disk).
-    if let Some(skill) = library.get_skill(name) {
-        let mut out = skill.body;
-        if let Some(md) = library.skill_path(name) {
+    if let Some(md) = library.skill_path(name) {
+        if let Some(body) = cached_skill_file(&md, true, || {
+            let skill = library.get_skill(name)?;
+            let mut out = skill.body;
             append_skill_references(&mut out, &md);
+            Some(out)
+        }) {
+            return body;
         }
-        return out;
+    } else if let Some(skill) = library.get_skill(name) {
+        return skill.body;
     }
     // 2. Compiled-in bundled skill body (no separate references).
     if let Some(body) = otto_skills::product::skill_body(name) {
@@ -158,7 +233,8 @@ pub fn resolve_skill_inline(library: &otto_context::Library, name: &str) -> Stri
                 .join(".claude/skills")
                 .join(name)
                 .join("SKILL.md");
-            if let Ok(body) = std::fs::read_to_string(&md) {
+            if let Some(body) = cached_skill_file(&md, false, || std::fs::read_to_string(&md).ok())
+            {
                 return body;
             }
         }

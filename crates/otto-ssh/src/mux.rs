@@ -267,7 +267,14 @@ impl Drop for MuxMaster {
         if let Ok(child) = self.child.get_mut() {
             let _ = child.start_kill();
         }
-        let _ = std::fs::remove_file(&self.ctl_path);
+        let ctl_path = self.ctl_path.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = tokio::fs::remove_file(ctl_path).await;
+            });
+        } else {
+            let _ = std::fs::remove_file(ctl_path);
+        }
     }
 }
 
@@ -609,7 +616,11 @@ impl MuxPool {
         cfg: &SshTunnelConfig,
         key: &BastionKey,
     ) -> std::result::Result<MuxMaster, MuxOpenError> {
-        let dir = ensure_mux_dir(self.dir_override.as_deref()).map_err(MuxOpenError::Fallback)?;
+        let dir_override = self.dir_override.clone();
+        let dir = tokio::task::spawn_blocking(move || ensure_mux_dir(dir_override.as_deref()))
+            .await
+            .map_err(|e| MuxOpenError::Fallback(Error::Internal(format!("ssh mux dir task: {e}"))))?
+            .map_err(MuxOpenError::Fallback)?;
         let ctl_path = next_socket_path(&dir, key);
         let target = ssh_target(cfg);
         let args = master_args(cfg, &ctl_path);

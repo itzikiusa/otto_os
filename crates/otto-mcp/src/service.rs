@@ -697,11 +697,14 @@ impl McpService {
     /// [`health_check`](Self::health_check) (the UI's Health button) always
     /// probes. Governed calls also record health as they succeed or fail.
     pub async fn health_sweep(&self) {
+        const SWEEP_CONCURRENCY: usize = 8;
         self.reap_idle_clients();
         let servers = match self.registry().list_all_managed().await {
             Ok(s) => s,
             Err(_) => return,
         };
+        let sem = Arc::new(tokio::sync::Semaphore::new(SWEEP_CONCURRENCY));
+        let mut set = tokio::task::JoinSet::new();
         for s in servers {
             if !s.enabled {
                 continue;
@@ -716,19 +719,34 @@ impl McpService {
                 live.as_ref().is_some_and(|c| c.has_live_session()),
                 used_ago,
             );
-            match (action, live) {
-                (SweepAction::Skip, _) => {}
-                (SweepAction::PingLive, Some(client)) => {
-                    let start = Instant::now();
-                    let res = client.list_tools().await.map(|_| ());
-                    let latency = start.elapsed().as_millis() as i64;
-                    let _ = self.record_health(&s, res, Some(latency)).await;
-                }
-                _ => {
-                    let _ = self.health_check(&s.id).await;
-                }
+            if action == SweepAction::Skip {
+                continue;
             }
+            let svc = self.clone();
+            let sem = sem.clone();
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                match (action, live) {
+                    (SweepAction::PingLive, Some(client)) => {
+                        let start = Instant::now();
+                        // Prefer cheap JSON-RPC `ping` over full `tools/list`; fall
+                        // back to `list_tools` for servers that don't handle `ping`.
+                        let res = match client.ping().await {
+                            Ok(()) => Ok(()),
+                            Err(_) => client.list_tools().await.map(|_| ()),
+                        };
+                        let latency = start.elapsed().as_millis() as i64;
+                        let _ = svc.record_health(&s, res, Some(latency)).await;
+                    }
+                    _ => {
+                        let _ = svc.health_check(&s.id).await;
+                    }
+                }
+            });
         }
+        while set.join_next().await.is_some() {}
         let _ = self.approvals().expire_stale().await;
     }
 

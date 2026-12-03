@@ -232,6 +232,16 @@ impl LocalGit {
         Ok(rows)
     }
 
+    /// Like [`Self::worktree_list_detailed`] but skips probing the main
+    /// worktree's status — `repo_overview` supplies the main worktree's counts
+    /// from its concurrent `status_body` read.
+    pub(crate) async fn worktree_list_detailed_skip_main(&self) -> Result<Vec<WorktreeInfo>> {
+        let (rows, refs) = tokio::join!(self.worktree_list_skip_main(), self.worktree_refs());
+        let mut rows = rows?;
+        self.enrich_with(&mut rows, refs).await;
+        Ok(rows)
+    }
+
     /// Fill upstream / ahead / behind / on_remote / base / unmerged / unpushed
     /// and `risks` for every row. Best-effort: a failed count stays `None`
     /// (unknown), which never reads as "safe".
@@ -264,9 +274,15 @@ impl LocalGit {
     }
 
     /// Local branch tracking and remote branches (including `origin/HEAD`
-    /// symref so default branch needs no extra `git` spawns), in ONE
-    /// `git for-each-ref` call.
+    /// symref so default branch needs no extra `git` spawns). Uses in-process
+    /// `libgit2` first, falling back to `git for-each-ref`.
     async fn worktree_refs(&self) -> WorktreeRefs {
+        if self.uses_default_git_bin() {
+            if let Some(fast) = crate::plumbing::worktree_refs_fast(self.path().to_path_buf()).await
+            {
+                return fast;
+            }
+        }
         let out = self
             .run_read(&[
                 "for-each-ref",

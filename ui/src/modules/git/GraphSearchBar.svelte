@@ -150,6 +150,9 @@
   }
 
   function pick(c: CommitInfo): void {
+    // Gate pointer/keyboard activation on a settled query so clicking a stale
+    // row while the next search is debouncing/in-flight never jumps to it.
+    if (!queryComplete) return;
     activeSha = c.sha;
     listOpen = false;
     gitBridge.focusCommit(repoId, c.sha);
@@ -257,7 +260,7 @@
   {#if listOpen && results.length > 0}
     <!-- Anchored to the input (not free coordinates) and height-capped, so a
          200-row result set stays scrollable inside the viewport. -->
-    <ul class="gsb-results" bind:this={listEl} style="max-height:{listMaxH}px" role="listbox" aria-label="Matching commits">
+    <ul class="gsb-results" class:stale={!queryComplete} bind:this={listEl} style="max-height:{listMaxH}px" role="listbox" aria-label="Matching commits">
       {#each results as c (c.sha)}
         {@const isActive = activeSha === c.sha}
         <li role="option" aria-selected={isActive}>
@@ -265,8 +268,9 @@
             type="button"
             class="gsb-result"
             class:active={isActive}
+            disabled={!queryComplete}
             data-gsb-sha={c.sha}
-            onmouseenter={() => (activeSha = c.sha)}
+            onmouseenter={() => { if (queryComplete) activeSha = c.sha; }}
             onclick={() => pick(c)}
           >
             <span class="mono gsb-sha">{c.short_sha}</span>
@@ -372,6 +376,12 @@
     border: 1px solid var(--glass-border);
     border-radius: var(--radius-l);
     box-shadow: var(--glass-shadow);
+  }
+  .gsb-results.stale {
+    opacity: 0.6;
+  }
+  .gsb-result:disabled {
+    cursor: default;
   }
   .gsb-result {
     display: grid;

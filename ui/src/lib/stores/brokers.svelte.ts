@@ -222,22 +222,24 @@ class BrokersStore {
       `/workspaces/${ws.currentId}/brokers/clusters`,
       req,
     );
-    await this.refresh();
+    this.clusters = [...this.clusters.filter((c) => c.id !== cluster.id), cluster];
     this.select(cluster.id);
     return cluster;
   }
 
   async update(id: Id, req: UpsertClusterReq): Promise<BrokerCluster> {
     const cluster = await api.patch<BrokerCluster>(`/brokers/clusters/${id}`, req);
-    await this.refresh();
+    this.clusters = this.clusters.some((c) => c.id === id)
+      ? this.clusters.map((c) => (c.id === id ? cluster : c))
+      : [...this.clusters, cluster];
     return cluster;
   }
 
   async remove(id: Id): Promise<void> {
     await api.del(`/brokers/clusters/${id}`);
+    this.clusters = this.clusters.filter((c) => c.id !== id);
     this.clusterTabs.delete(id);
     this.close(id);
-    await this.refresh();
   }
 }
 

@@ -1,7 +1,7 @@
 ---
-description: Use when creating or editing a 3D SCENE for an Otto Product story from an agent session — the Design tab's `scene3d` format (a `scene.json` file the arena's three.js viewport renders and the inspector round-trips) — or when asked for a game-level blockout, a product shot, a kiosk/booth/room layout, a 3D concept for a story. Covers the exact `otto-scene3d` v1 schema with a full example, blockout conventions (metres, y-up, floor at y=0), lighting recipes, naming/grouping rules, the validation limits, how GLB models are referenced (attachment_id, never a URL), and when to prefer the Blender MCP tools / the server-side Blender render+script export instead of editing the file.
+description: Use when creating or editing a 3D SCENE for an Otto Product story from an agent session — the Design tab's `scene3d` format (a `scene.json` file the arena's three.js viewport renders and the inspector round-trips) — or when asked for a game-level blockout, a product shot, a kiosk/booth/room layout, a 3D concept for a story. Covers the exact `otto-scene3d` v1 schema with a full example, blockout conventions (metres, y-up, floor at y=0), lighting recipes, naming/grouping rules, the validation limits, how GLB models are referenced (attachment_id, never a URL), and when to reach for Forma (`forma-3d`, recommended first for parametric/hard-surface/product/architectural meshes) or Blender (`blender-core`) instead of primitives.
 category: development
-version: 2
+version: 3
 ---
 
 # Otto Design — 3D scenes (`scene3d`) — in-place agent
@@ -139,14 +139,25 @@ Tone mapping is ACES, so intensities above ~3 on a sun start to clip whites.
    a `.glb`, you get its `attachment_id`). If the user asks for a model you don't
    have, blockout it with primitives and leave a `notes` TODO naming the asset.
 
-## Blender: when to reach for it
+## Forma & Blender: when to reach for real meshes
 
-The arena renders `scene3d` without Blender. Use Blender only for things
-primitives cannot do — real meshes, materials/UVs, a photoreal render:
+The arena renders `scene3d` directly without external tools. Reach for **Forma** or **Blender** when primitives are not enough and you need real meshes:
+
+### Forma (`forma-3d`) — recommended first for parametric, hard-surface, product & architectural assets
+
+For parametric parts, mechanical/hard-surface models, enclosures, furniture, product mockups, and architectural props, prefer **Forma** (`./skills/forma-3d/SKILL.md`) over Blender: it delivers **higher geometric accuracy, higher watertight pass rates, and higher volumetric IoU** alongside ~17 ms evaluation, ~6–14 MB RAM, zero GPU, and 3.5–15× fewer tokens.
+
+- Auto-detect native `forma` on `PATH` (check `forma --version`; update or prefer `@latest` when newer features are needed), or run zero-install **`npx -y forma-3d@latest`** so Forma stays automatically up to date.
+- Optional stdio MCP server: **`npx -y -p forma-3d@latest forma-3d-mcp`** (4 tools: `eval`, `inspect`, `tx`, `export`).
+- Build with `eval --strict --out model.glb --render preview.png --draw blueprint.svg script.forma`, visually verify `preview.png`, upload `model.glb` as an attachment, and reference it from `scene.json` as a `gltf` object (`attachment_id`).
+
+### Blender (`blender-core`) — organic sculpting, character rigging/animation & Cycles photoreal shading
+
+Use Blender when you need organic sculpting, characters, rigging/skinning, keyframe animation, hair/cloth simulation, UV/texture painting, or complex Cycles photoreal shading:
 
 - **Blender MCP tools present** in your session (an MCP server named *Blender*,
   tools like `execute_blender_code`, `get_scene_info`, `import/export`)? Prefer
-  them for modelling/rendering work: follow the embedded **`blender-core`** skill
+  them for Blender modelling/rendering work: follow the embedded **`blender-core`** skill
   and the 27 specialized `blender-*` workflow skills staged in `./skills/blender-*/`
   and `./.claude/skills/blender-*/` (modeling, UVs, PBR materials, texturing,
   baking, Geometry Nodes, rigging, animation, lighting, rendering, export, and QA;
@@ -164,6 +175,7 @@ primitives cannot do — real meshes, materials/UVs, a photoreal render:
 
 ## Related
 
+- Parametric / hard-surface / product / architectural 3D meshes → skill **`forma-3d`** (`./skills/forma-3d/SKILL.md`).
 - 2D screens/boards/diagrams → skill **`otto-design-2d`** (`design.html`,
   `design.excalidraw`, `design.mmd`).
 - The general Design-tab mechanics (formats, files, how the turn commits) →

@@ -4,8 +4,10 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::SqlitePool;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
+use sqlx::{ConnectOptions, Connection, SqlitePool};
 
 use otto_core::{Error, Result};
 
@@ -14,9 +16,9 @@ use crate::DbPool;
 mod pre13;
 pub(crate) mod template;
 
-/// Single writer connection: SQLite only permits one writer at a time anyway,
-/// so a second writer only duplicates page cache and adds busy-handler churn.
-const WRITE_CONNECTIONS: u32 = 1;
+/// Two writer connections: lets a short metadata write queue behind a commit
+/// without starving other callers on the sqlx pool acquire path.
+const WRITE_CONNECTIONS: u32 = 2;
 /// Read-only connections: WAL lets all of them run beside the writer.
 const READ_CONNECTIONS: u32 = 8;
 
@@ -28,21 +30,29 @@ pub async fn open(path: &Path) -> Result<DbPool> {
             .map_err(|e| Error::Internal(format!("create data dir: {e}")))?;
     }
 
-    template::seed_fresh_if_configured(path).await;
+    let migrator = crate::migrations::open_migrator();
+    let seeded_from_template = template::seed_fresh(path).await;
+    let mut virgin_migrated = false;
+    if !seeded_from_template && is_virgin_db_path(path) {
+        apply_virgin_migrations(path, migrator).await?;
+        virgin_migrated = true;
+        template::spawn_warm_default_template();
+    }
 
     // Shared options for both pools. Raised statement cache (512 vs sqlx's 100
-    // default) stops prepared-statement eviction across Otto's 200+ queries.
+    // default) stops prepared-statement eviction across Otto's 200+ queries;
+    // 128 MiB mmap covers hot B-tree pages without inflating virtual/RSS footprint.
     let base_opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
         .map_err(|e| Error::Internal(format!("sqlite options: {e}")))?
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5))
         .statement_cache_capacity(512)
-        .pragma("mmap_size", "268435456")
+        .pragma("mmap_size", "134217728")
         .pragma("temp_store", "MEMORY");
-    // Writer gets a 16 MiB page cache; WAL + synchronous=NORMAL avoids an fsync
-    // on every commit while surviving app/OS crashes; 4000-page autocheckpoint
-    // (~16 MiB) avoids frequent mid-burst checkpoints; 64 MiB journal_size_limit
-    // caps high-water WAL size on disk (14-daemon-perf P3).
+    // Writer gets a balanced 16 MiB page cache (2 writers × 16 MiB = 32 MiB max);
+    // WAL + synchronous=NORMAL avoids an fsync on every commit while surviving
+    // app/OS crashes; 4000-page autocheckpoint (~16 MiB) avoids frequent
+    // mid-burst checkpoints; 64 MiB journal_size_limit caps WAL size on disk.
     let opts = base_opts
         .clone()
         .create_if_missing(true)
@@ -52,14 +62,15 @@ pub async fn open(path: &Path) -> Result<DbPool> {
         .pragma("wal_autocheckpoint", "4000")
         .pragma("cache_size", "-16384");
     // Readers share the file (backed by the OS page cache) and never write:
-    // 4 MiB per reader avoids 8×16 MiB userspace cache duplication, `read_only`
-    // + `query_only=ON` make any mis-routed write fail loudly, and write-only
+    // 8 MiB per reader keeps aggregate demand-filled cache lean (8 × 8 MiB = 64 MiB
+    // max) while avoiding B-tree thrashing on large DBs; `read_only` +
+    // `query_only=ON` make any mis-routed write fail loudly, and write-only
     // pragmas (`journal_mode`, `synchronous`, `wal_autocheckpoint`) are skipped.
     let read_opts = base_opts
         .create_if_missing(false)
         .read_only(true)
         .pragma("query_only", "ON")
-        .pragma("cache_size", "-4096");
+        .pragma("cache_size", "-8192");
 
     let pool = SqlitePoolOptions::new()
         .max_connections(WRITE_CONNECTIONS)
@@ -71,36 +82,14 @@ pub async fn open(path: &Path) -> Result<DbPool> {
 
     restrict_db_file_mode(path);
 
-    // Applied versions this binary doesn't know are a NEWER build's additive
-    // migrations (they are append-only): `open_migrator()` enables
-    // `ignore_missing` so a rollback to the previous app — or a manual
-    // `ottod.prev` restore — must boot against that schema instead of exiting
-    // with sqlx's `VersionMissing` and crash-looping under KeepAlive. Checksums
-    // of the versions it DOES know are still validated.
-    let migrator = crate::migrations::open_migrator();
-    // A schema migration is the one boot step that rewrites the user's whole
-    // database irreversibly, and a deploy that rolls back to the previous app
-    // can't un-apply it. Snapshot first — only when something is pending, so
-    // an ordinary restart never pays the copy — and BEFORE the renumber
-    // repairs below, so the copy is a true "before" image.
-    snapshot_before_migrations(&pool, path, migrator).await;
+    // Every boot sweeps any leftover `.partial` snapshots and tightens an old
+    // world-readable `backups/` directory; when `backups/` does not exist this
+    // is a single stat(2).
+    maintain_backups_dir(path);
 
-    // Must run BEFORE the migrator runs — repairs DBs bricked by the vault-docs
-    // migration renumber before sqlx validates recorded checksums by version.
-    repair_renumbered_vault_migrations(&pool).await?;
-    repair_renumbered_migrations(&pool, RENUMBERED).await?;
-
-    warn_unknown_applied_versions(&pool, migrator).await;
-    pre13::prepare(&pool).await.inspect_err(|error| {
-        tracing::error!(%error, "pre13 preservation failed; migrations not started to protect improvement edit history");
-    })?;
-    migrator
-        .run(&pool)
-        .await
-        .map_err(|e| Error::Internal(format!("migrate: {e}")))?;
-    pre13::restore(&pool).await.inspect_err(|error| {
-        tracing::error!(%error, "pre13 restoration failed; startup stopped and rescue table retained for retry");
-    })?;
+    if !virgin_migrated {
+        ensure_migrated(&pool, path, migrator).await?;
+    }
 
     // Lazily connected: the file (and its WAL) exist by now.
     let read = SqlitePoolOptions::new()
@@ -108,6 +97,250 @@ pub async fn open(path: &Path) -> Result<DbPool> {
         .test_before_acquire(false)
         .connect_lazy_with(read_opts);
     Ok(DbPool::split(read, pool))
+}
+
+fn is_virgin_db_path(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.len() == 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Apply all embedded up-migrations to a brand-new, empty SQLite connection in
+/// a single transaction, recording the exact `_sqlx_migrations` ledger rows
+/// sqlx expects.
+pub(super) async fn apply_virgin_migrations_on_conn(
+    conn: &mut SqliteConnection,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<()> {
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| Error::Internal(format!("migrate: begin virgin tx: {e}")))?;
+    let res = async {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _sqlx_migrations ( \
+                version BIGINT PRIMARY KEY, \
+                description TEXT NOT NULL, \
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                success BOOLEAN NOT NULL, \
+                checksum BLOB NOT NULL, \
+                execution_time BIGINT NOT NULL \
+            )",
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| Error::Internal(format!("migrate: create ledger: {e}")))?;
+        for m in migrator
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+        {
+            let started = std::time::Instant::now();
+            sqlx::raw_sql(m.sql.clone())
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| Error::Internal(format!("migrate: {}: {e}", m.version)))?;
+            let elapsed = started.elapsed().as_nanos() as i64;
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations \
+                 (version, description, success, checksum, execution_time) \
+                 VALUES (?1, ?2, TRUE, ?3, ?4)",
+            )
+            .bind(m.version)
+            .bind(m.description.as_ref())
+            .bind(m.checksum.as_ref())
+            .bind(elapsed)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| Error::Internal(format!("migrate: record {}: {e}", m.version)))?;
+        }
+        sqlx::query("COMMIT")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| Error::Internal(format!("migrate: commit virgin tx: {e}")))?;
+        Ok(())
+    }
+    .await;
+    if res.is_err() {
+        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+    }
+    res
+}
+
+/// Replay all embedded migrations on a virgin (non-existent or 0-byte) database
+/// file using `journal_mode=MEMORY` and `synchronous=OFF` for the one-shot
+/// schema creation, then immediately switch to `journal_mode=WAL` and
+/// `synchronous=NORMAL`. Safe because a virgin file holds zero prior user data.
+async fn apply_virgin_migrations(path: &Path, migrator: &sqlx::migrate::Migrator) -> Result<()> {
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Memory)
+        .synchronous(SqliteSynchronous::Off)
+        .foreign_keys(true)
+        .pragma("temp_store", "MEMORY")
+        .connect()
+        .await
+        .map_err(|e| Error::Internal(format!("sqlite virgin connect: {e}")))?;
+    let res = apply_virgin_migrations_on_conn(&mut conn, migrator).await;
+    if let Err(err) = res {
+        let _ = conn.close().await;
+        for sfx in ["", "-wal", "-shm", "-journal"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(sfx);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+        }
+        return Err(err);
+    }
+    sqlx::query("PRAGMA journal_mode = WAL")
+        .execute(&mut conn)
+        .await
+        .map_err(|e| Error::Internal(format!("migrate: restore wal: {e}")))?;
+    sqlx::query("PRAGMA synchronous = NORMAL")
+        .execute(&mut conn)
+        .await
+        .map_err(|e| Error::Internal(format!("migrate: restore synchronous: {e}")))?;
+    conn.close()
+        .await
+        .map_err(|e| Error::Internal(format!("sqlite virgin close: {e}")))?;
+    Ok(())
+}
+
+fn maintain_backups_dir(path: &Path) {
+    let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|f| f.to_str())) else {
+        return;
+    };
+    let backups = dir.join("backups");
+    if backups.is_dir() {
+        sweep_partial_snapshots(&backups, file);
+        restrict_backups_dir_mode(&backups);
+    }
+}
+
+/// Inspect `_sqlx_migrations` once (read-only). When every embedded migration is
+/// already applied with a matching SHA-384 checksum and no dirty, renumbered,
+/// or pre13-rescue rows exist, returns immediately without taking any SQLite
+/// write lock or invoking sqlx's migrator. Otherwise executes the full
+/// snapshot → repair → pre13 → migrate → restore pipeline.
+async fn ensure_migrated(
+    pool: &SqlitePool,
+    path: &Path,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<()> {
+    let markers: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master \
+         WHERE name IN ('_sqlx_migrations', '_otto_pre13_improvement_edits')",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Error::Internal(format!("migrate probe: {e}")))?;
+    let has_migrations_table = markers.iter().any(|n| n == "_sqlx_migrations");
+    let has_pre13_marker = markers.iter().any(|n| n == "_otto_pre13_improvement_edits");
+
+    if !has_migrations_table {
+        pre13::prepare(pool).await.inspect_err(|error| {
+            tracing::error!(%error, "pre13 preservation failed; migrations not started to protect improvement edit history");
+        })?;
+        migrator
+            .run(pool)
+            .await
+            .map_err(|e| Error::Internal(format!("migrate: {e}")))?;
+        pre13::restore(pool).await.inspect_err(|error| {
+            tracing::error!(%error, "pre13 restoration failed; startup stopped and rescue table retained for retry");
+        })?;
+        return Ok(());
+    }
+
+    let rows: Vec<(i64, String, bool, Vec<u8>)> =
+        sqlx::query_as("SELECT version, description, success, checksum FROM _sqlx_migrations")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| Error::Internal(format!("read _sqlx_migrations: {e}")))?;
+
+    let mut applied_by_version: std::collections::HashMap<i64, (&str, &[u8])> =
+        std::collections::HashMap::with_capacity(rows.len());
+    let mut applied_ok: Vec<i64> = Vec::with_capacity(rows.len());
+    let mut has_dirty = false;
+    for (version, description, success, checksum) in &rows {
+        if *success {
+            applied_ok.push(*version);
+            applied_by_version.insert(*version, (description.as_str(), checksum.as_slice()));
+        } else {
+            has_dirty = true;
+        }
+    }
+
+    let embedded_versions: Vec<i64> = migrator
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .map(|m| m.version)
+        .collect();
+    let unknown = unknown_applied_versions(&applied_ok, &embedded_versions);
+    if !unknown.is_empty() {
+        tracing::warn!(
+            "database carries {} migration(s) newer than this build {:?} — running on a \
+             newer (additive) schema, e.g. after a rollback; they are left in place",
+            unknown.len(),
+            unknown
+        );
+    }
+
+    let needs_vault_repair = (applied_by_version
+        .get(&103)
+        .is_some_and(|(d, _)| *d == "vault docs")
+        && !applied_by_version.contains_key(&105))
+        || (applied_by_version
+            .get(&104)
+            .is_some_and(|(d, _)| *d == "vault docs runs")
+            && !applied_by_version.contains_key(&106));
+    let needs_renumber_repair = RENUMBERED.iter().any(|(old, desc, new)| {
+        applied_by_version
+            .get(old)
+            .is_some_and(|(d, _)| *d == *desc)
+            && !applied_by_version.contains_key(new)
+    });
+    let all_embedded_match = migrator
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .all(|m| {
+            applied_by_version
+                .get(&m.version)
+                .is_some_and(|(_, csum)| *csum == m.checksum.as_ref())
+        });
+
+    if !has_dirty
+        && !has_pre13_marker
+        && !needs_vault_repair
+        && !needs_renumber_repair
+        && all_embedded_match
+    {
+        return Ok(());
+    }
+
+    snapshot_before_migrations_with_applied(pool, path, &applied_ok, &embedded_versions).await;
+    if needs_vault_repair {
+        repair_renumbered_vault_migrations(pool).await?;
+    }
+    if needs_renumber_repair {
+        repair_renumbered_migrations(pool, RENUMBERED).await?;
+    }
+    let needs_pre13 = has_pre13_marker || !applied_by_version.contains_key(&13);
+    if needs_pre13 {
+        pre13::prepare(pool).await.inspect_err(|error| {
+            tracing::error!(%error, "pre13 preservation failed; migrations not started to protect improvement edit history");
+        })?;
+    }
+    migrator
+        .run(pool)
+        .await
+        .map_err(|e| Error::Internal(format!("migrate: {e}")))?;
+    if needs_pre13 {
+        pre13::restore(pool).await.inspect_err(|error| {
+            tracing::error!(%error, "pre13 restoration failed; startup stopped and rescue table retained for retry");
+        })?;
+    }
+    Ok(())
 }
 
 /// `chmod 0600` the database and its WAL/SHM side files (best-effort): they
@@ -148,28 +381,6 @@ fn unknown_applied_versions(applied: &[i64], embedded: &[i64]) -> Vec<i64> {
         .collect();
     unknown.sort_unstable();
     unknown
-}
-
-/// Log (WARN) the applied migrations this binary doesn't know, so a rollback
-/// running on a newer schema is visible in `ottod.log` rather than silent.
-async fn warn_unknown_applied_versions(pool: &SqlitePool, migrator: &sqlx::migrate::Migrator) {
-    let Ok(applied) =
-        sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations WHERE success = 1")
-            .fetch_all(pool)
-            .await
-    else {
-        return; // fresh database (no table yet)
-    };
-    let embedded: Vec<i64> = migrator.iter().map(|m| m.version).collect();
-    let unknown = unknown_applied_versions(&applied, &embedded);
-    if !unknown.is_empty() {
-        tracing::warn!(
-            "database carries {} migration(s) newer than this build {:?} — running on a \
-             newer (additive) schema, e.g. after a rollback; they are left in place",
-            unknown.len(),
-            unknown
-        );
-    }
 }
 
 /// One-time data repair for DBs bricked by the vault-docs migration **renumber**
@@ -421,52 +632,69 @@ fn restrict_snapshot_mode(path: &Path) {
     let _ = path;
 }
 
+/// APFS Copy-on-Write file clone via macOS `clonefile(2)` (libSystem).
+/// O(1) metadata clone on APFS (<5 ms even for 500 MB+ DBs); returns an OS
+/// error (e.g. `ENOTSUP` / `EXDEV`) on non-APFS or cross-volume targets so the
+/// caller can fall back to `VACUUM INTO`.
+#[cfg(target_os = "macos")]
+pub(super) fn clonefile_path(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+    }
+    let src_c = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in src path"))?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dst path"))?;
+    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings for the
+    // duration of the syscall and `flags` is 0.
+    let rc = unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Flush WAL cleanly via `PRAGMA wal_checkpoint(TRUNCATE)` and take an instant
+/// APFS CoW snapshot into `partial`. Returns `Err` if the checkpoint was busy
+/// or `clonefile(2)` failed so the caller can fall back to `VACUUM INTO`.
+#[cfg(target_os = "macos")]
+async fn try_clonefile_snapshot(
+    pool: &SqlitePool,
+    src: &Path,
+    partial: &Path,
+) -> std::result::Result<(), String> {
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(pool)
+            .await
+            .map_err(|e| format!("wal_checkpoint(TRUNCATE): {e}"))?;
+    if busy != 0 || (log > 0 && log != checkpointed) {
+        return Err(format!(
+            "wal_checkpoint(TRUNCATE) incomplete (busy={busy}, log={log}, checkpointed={checkpointed})"
+        ));
+    }
+    clonefile_path(src, partial).map_err(|e| format!("clonefile: {e}"))
+}
+
 /// When migrations are pending on an EXISTING database, write a consistent
-/// copy (`VACUUM INTO`) to `<dir>/backups/` and keep the newest
+/// copy (instant APFS `clonefile(2)` after `wal_checkpoint(TRUNCATE)` on macOS,
+/// falling back to `VACUUM INTO`) to `<dir>/backups/` and keep the newest
 /// [`KEEP_MIGRATION_SNAPSHOTS`]. Best-effort by design: a full disk must not
 /// brick the daemon, so a failed snapshot is logged loudly and boot goes on.
-async fn snapshot_before_migrations(
+async fn snapshot_before_migrations_with_applied(
     pool: &SqlitePool,
     path: &Path,
-    migrator: &sqlx::migrate::Migrator,
+    applied: &[i64],
+    embedded: &[i64],
 ) {
     let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|f| f.to_str())) else {
         return;
     };
     let backups = dir.join("backups");
-    // Every boot, not only a migrating one: a snapshot interrupted by a kill
-    // (SIGKILL, power loss) leaves only its `.partial` file — several hundred
-    // MB that a rollback to a build with nothing pending would otherwise
-    // keep until some later migrating deploy. Never a name the retention
-    // below counts as a good copy.
-    sweep_partial_snapshots(&backups, file);
-    restrict_backups_dir_mode(&backups);
-    let has_table: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations')",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap_or(false);
-    if !has_table {
-        return; // fresh database — nothing to protect
-    }
-    let applied: Vec<i64> =
-        match sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = 1")
-            .fetch_all(pool)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("migrate snapshot: cannot read applied migrations: {e}");
-                return;
-            }
-        };
-    let embedded: Vec<i64> = migrator
-        .iter()
-        .filter(|m| !m.migration_type.is_down_migration())
-        .map(|m| m.version)
-        .collect();
-    let pending = pending_versions(&applied, &embedded);
+    let pending = pending_versions(applied, embedded);
     let (Some(&last_applied), false) = (applied.iter().max(), pending.is_empty()) else {
         return;
     };
@@ -480,22 +708,40 @@ async fn snapshot_before_migrations(
     let target = backups.join(snapshot_name(file, last_applied, chrono::Utc::now()));
     let partial = partial_snapshot_path(&target);
     let started = std::time::Instant::now();
-    // `VACUUM INTO` reads one consistent snapshot through the writer and never
-    // touches the live file; the target must not exist (the stamp is unique).
-    // It writes `<name>.partial` and is renamed only once complete, so a
-    // kill mid-copy can't leave a truncated file under a retained name.
-    let res = sqlx::query("VACUUM INTO ?")
-        .bind(partial.to_string_lossy().into_owned())
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|_| {
-            restrict_snapshot_mode(&partial);
-            std::fs::rename(&partial, &target).map_err(|e| format!("rename: {e}"))
-        });
+    // On macOS, flush WAL and take an O(1) APFS CoW clone into `<name>.partial`
+    // first; only fall back to `VACUUM INTO` if the WAL is busy or the volume
+    // doesn't support `clonefile(2)`. Either way, chmod 0600 + atomic rename
+    // only runs once the partial file is complete.
+    #[cfg(target_os = "macos")]
+    let cow_method = match try_clonefile_snapshot(pool, path, &partial).await {
+        Ok(()) => Some("clonefile"),
+        Err(reason) => {
+            let _ = std::fs::remove_file(&partial);
+            tracing::debug!("migrate snapshot: APFS clonefile fallback to VACUUM INTO ({reason})");
+            None
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let cow_method: Option<&'static str> = None;
+
+    let copy_res: std::result::Result<&'static str, String> = match cow_method {
+        Some(method) => Ok(method),
+        None => sqlx::query("VACUUM INTO ?")
+            .bind(partial.to_string_lossy().into_owned())
+            .execute(pool)
+            .await
+            .map(|_| "VACUUM INTO")
+            .map_err(|e| e.to_string()),
+    };
+    let res = copy_res.and_then(|method| {
+        restrict_snapshot_mode(&partial);
+        std::fs::rename(&partial, &target)
+            .map(|()| method)
+            .map_err(|e| format!("rename: {e}"))
+    });
     match res {
-        Ok(_) => tracing::info!(
-            "migrate snapshot: {} pending migration(s) {:?}; saved {} in {} ms",
+        Ok(method) => tracing::info!(
+            "migrate snapshot ({method}): {} pending migration(s) {:?}; saved {} in {} ms",
             pending.len(),
             pending,
             target.display(),
@@ -504,7 +750,7 @@ async fn snapshot_before_migrations(
         Err(e) => {
             let _ = std::fs::remove_file(&partial);
             tracing::error!(
-                "migrate snapshot: VACUUM INTO {} failed: {e} — migrating WITHOUT a snapshot",
+                "migrate snapshot: {} failed: {e} — migrating WITHOUT a snapshot",
                 target.display()
             );
             return;
@@ -887,5 +1133,92 @@ mod tests {
             .unwrap();
         // No _sqlx_migrations table yet (fresh DB) — must not error.
         repair_renumbered_vault_migrations(&pool).await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn apfs_clonefile_snapshot_flushes_wal_and_produces_consistent_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("otto.db");
+        let db = open(&path).await.unwrap();
+        // Write a row that lives in the WAL until checkpointed.
+        sqlx::query("CREATE TABLE cow_probe (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+            .execute(db.writer())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO cow_probe (id, val) VALUES (1, 'from-wal')")
+            .execute(db.writer())
+            .await
+            .unwrap();
+        let partial = dir.path().join("otto.db.pre-1.partial");
+        try_clonefile_snapshot(db.writer(), &path, &partial)
+            .await
+            .expect("APFS clonefile snapshot succeeds");
+        // Distinct inode from the live DB file (CoW clone, not hard link).
+        let src_ino = std::fs::metadata(&path).unwrap().ino();
+        let dst_ino = std::fs::metadata(&partial).unwrap().ino();
+        assert_ne!(src_ino, dst_ino, "clonefile must allocate a fresh inode");
+        // Verify the snapshot contains the WAL-flushed row cleanly.
+        let snap_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&partial)
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
+        let val: String = sqlx::query_scalar("SELECT val FROM cow_probe WHERE id = 1")
+            .fetch_one(&snap_pool)
+            .await
+            .unwrap();
+        assert_eq!(val, "from-wal");
+        // Mutating the live DB after cloning never alters the snapshot.
+        sqlx::query("UPDATE cow_probe SET val = 'mutated' WHERE id = 1")
+            .execute(db.writer())
+            .await
+            .unwrap();
+        let snap_after: String = sqlx::query_scalar("SELECT val FROM cow_probe WHERE id = 1")
+            .fetch_one(&snap_pool)
+            .await
+            .unwrap();
+        assert_eq!(snap_after, "from-wal");
+        // Existing destination fails clonefile cleanly so fallback can handle it.
+        assert!(clonefile_path(&path, &partial).is_err());
+    }
+
+    #[tokio::test]
+    async fn virgin_open_restores_wal_normal_and_warm_restart_catches_checksum_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("virgin.db");
+        let pool = open(&path).await.unwrap();
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(pool.writer())
+            .await
+            .unwrap();
+        let sync: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(pool.writer())
+            .await
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        assert_eq!(sync, 1, "synchronous must be NORMAL (1) after virgin open");
+        drop(pool);
+
+        // Warm restart takes the verified read-only fast path cleanly.
+        let warm = open(&path).await.unwrap();
+        // Tamper a recorded checksum -> next open must fall through to sqlx and reject it.
+        sqlx::query(
+            "UPDATE _sqlx_migrations SET checksum = X'DEADBEEF' \
+             WHERE version = (SELECT MIN(version) FROM _sqlx_migrations)",
+        )
+        .execute(warm.writer())
+        .await
+        .unwrap();
+        drop(warm);
+        assert!(
+            open(&path).await.is_err(),
+            "corrupted migration checksum must never pass the fast path"
+        );
     }
 }

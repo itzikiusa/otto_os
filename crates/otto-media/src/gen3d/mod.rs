@@ -263,7 +263,9 @@ pub async fn run_cli_argv(
     });
 
     let started = Instant::now();
-    loop {
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let status = loop {
         // A stopped CLI's reader is aborted: it holds the progress sender, and
         // a child outside the group could keep stderr open.
         if cancel.load(Ordering::Relaxed) {
@@ -279,40 +281,42 @@ pub async fn run_cli_argv(
                 timeout.as_secs()
             )));
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if let Some(h) = stdout_handle {
-                    let _ = h.await;
+        tokio::select! {
+            res = child.wait() => {
+                match res {
+                    Ok(status) => break status,
+                    Err(e) => {
+                        let _ = child.kill().await;
+                        stderr_handle.inspect(|h| h.abort());
+                        return Err(Error::Upstream(format!("waiting on 3D CLI: {e}")));
+                    }
                 }
-                let (tail, error) = match stderr_handle {
-                    Some(h) => h.await.unwrap_or_default(),
-                    None => Default::default(),
-                };
-                if status.success() {
-                    return Ok(());
-                }
-                // The engine's own `{"error"}` line is the message, as it wrote it.
-                if let Some(e) = error.filter(|e| !e.trim().is_empty()) {
-                    return Err(Error::Upstream(e));
-                }
-                let detail = if tail.is_empty() {
-                    format!("{status}")
-                } else {
-                    format!("{status}: {tail}")
-                };
-                return Err(Error::Upstream(format!(
-                    "the local generator CLI failed ({detail})"
-                )));
             }
-            Ok(None) => {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Err(e) => {
-                let _ = child.kill().await;
-                return Err(Error::Upstream(format!("waiting on 3D CLI: {e}")));
-            }
+            _ = tick.tick() => {}
         }
+    };
+    if let Some(h) = stdout_handle {
+        let _ = h.await;
     }
+    let (tail, error) = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => Default::default(),
+    };
+    if status.success() {
+        return Ok(());
+    }
+    // The engine's own `{"error"}` line is the message, as it wrote it.
+    if let Some(e) = error.filter(|e| !e.trim().is_empty()) {
+        return Err(Error::Upstream(e));
+    }
+    let detail = if tail.is_empty() {
+        format!("{status}")
+    } else {
+        format!("{status}: {tail}")
+    };
+    Err(Error::Upstream(format!(
+        "the local generator CLI failed ({detail})"
+    )))
 }
 
 /// SIGTERM the CLI's process group, give the CLI [`CLI_STOP_GRACE`] to exit,

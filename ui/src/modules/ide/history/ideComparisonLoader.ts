@@ -32,10 +32,31 @@ export type {
   IdeHistoryRestoreResp as HistoryRestoreResp,
 };
 
+export interface IdeCompareFileSnapshot {
+  content: string;
+  exists: boolean;
+  truncated: boolean;
+  binary: boolean;
+}
+
+/** Bounded registry of recently loaded truncated >4 MiB comparison payloads (`#46`)
+ *  so `writeCurrentAndSyncIde` can refuse or confirm before writing an incomplete prefix. */
+const truncatedComparePayloads = new Set<string>();
+const MAX_TRACKED_TRUNCATED_PAYLOADS = 12;
+
+function rememberTruncatedComparePayload(content: string): void {
+  if (!content) return;
+  if (truncatedComparePayloads.size >= MAX_TRACKED_TRUNCATED_PAYLOADS) {
+    const oldest = truncatedComparePayloads.values().next().value;
+    if (oldest !== undefined) truncatedComparePayloads.delete(oldest);
+  }
+  truncatedComparePayloads.add(content);
+}
+
 async function readDiskFile(
   absPath: string,
   signal?: AbortSignal,
-): Promise<{ content: string; exists: boolean }> {
+): Promise<IdeCompareFileSnapshot> {
   const clean = ide.resolvePath(absPath);
   try {
     const root = ideGit.rootContainingPath(clean)?.path || ide.target.root;
@@ -43,11 +64,18 @@ async function readDiskFile(
       `/ide/fs/file?${ide.targetQuery({ root, path: clean })}`,
       signal,
     );
-    return { content: res.content, exists: true };
+    return {
+      content: res.content,
+      exists: true,
+      truncated: Boolean(res.truncated),
+      binary: Boolean(res.binary),
+    };
   } catch (e) {
     // Only a missing file is "absent": a read failure must not become an empty file (a 0-byte
     // Local History label, or a comparison showing the file as deleted).
-    if (e instanceof ApiError && e.status === 404) return { content: '', exists: false };
+    if (e instanceof ApiError && e.status === 404) {
+      return { content: '', exists: false, truncated: false, binary: false };
+    }
     throw e;
   }
 }
@@ -62,13 +90,31 @@ export function openTabBuffer(absPath: string): string | null {
 export async function readCurrentDiskOrTab(
   absPath: string,
   signal?: AbortSignal,
-): Promise<{ content: string; exists: boolean }> {
+  opts?: { allowTruncated?: boolean },
+): Promise<IdeCompareFileSnapshot> {
   const clean = ide.resolvePath(absPath);
   const openTab = ide.tabs.find((t) => t.path === clean && !t.loading && !t.error);
-  if (openTab) {
-    return { content: ide.getBuffer(clean), exists: true };
+  const snap: IdeCompareFileSnapshot = openTab
+    ? {
+        content: ide.getBuffer(clean),
+        exists: true,
+        truncated: Boolean(openTab.truncated),
+        binary: Boolean(openTab.binary),
+      }
+    : await readDiskFile(clean, signal);
+
+  if (snap.binary && !opts?.allowTruncated) {
+    throw new Error(`Binary file “${ideBasename(clean)}” cannot be compared as text.`);
   }
-  return readDiskFile(clean, signal);
+  if (snap.truncated) {
+    rememberTruncatedComparePayload(snap.content);
+    // `#46`: Do not feed a truncated >4 MiB prefix into Compare with File as if
+    // it were the full file (accepting changes would overwrite the destination).
+    if (!opts?.allowTruncated) {
+      throw new Error(`“${ideBasename(clean)}” exceeds the 4 MiB comparison limit and cannot be compared safely.`);
+    }
+  }
+  return snap;
 }
 
 export async function refreshTreeForRestoredPath(
@@ -108,8 +154,20 @@ export async function writeCurrentAndSyncIde(
   nextContent: string,
   wasMissing = false,
   diskBaseline: string | null = null,
+  sourceTruncated = false,
 ): Promise<string | null> {
   const clean = ide.resolvePath(absPath);
+  if (sourceTruncated || truncatedComparePayloads.has(nextContent)) {
+    const proceed = await confirmer.ask(
+      `The compared source exceeds 4 MiB and was truncated. Overwriting “${ideBasename(clean)}” will write only the truncated prefix.`,
+      {
+        title: 'Truncated comparison source',
+        confirmLabel: 'Overwrite with truncated prefix',
+        danger: true,
+      },
+    );
+    if (!proceed) return null;
+  }
   const tab = ide.tabs.find((t) => t.path === clean);
   if (tab && !tab.loading && !tab.error) {
     if (tab.readOnly || tab.truncated) {

@@ -49,12 +49,27 @@
     return parts.length > 0 ? parts.join(' · ') : 'Cell value';
   });
 
+  /** Zero-copy UTF-8 byte length (avoids allocating a multi-MB Uint8Array via TextEncoder). */
+  function utf8ByteLength(s: string): number {
+    let bytes = 0;
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff) {
+        bytes += 4;
+        i++; // skip low surrogate
+      } else bytes += 3;
+    }
+    return bytes;
+  }
+
   const byteLen = $derived.by(() => {
     const v = flow.viewer;
     if (!v) return 0;
     if (bytes) return bytes.length;
     if (v.isNull) return 0;
-    return new TextEncoder().encode(v.raw).length;
+    return utf8ByteLength(v.raw);
   });
 
   // JSON Pretty/Minify toggle (for both complex objects and JSON strings).

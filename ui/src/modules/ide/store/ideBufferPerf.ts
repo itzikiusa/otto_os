@@ -420,33 +420,30 @@ export class IdeBufferPerfController {
       if (delayMs <= 0) void run(); else job.timer = setTimeout(() => void run(), delayMs);
     });
   }
+  private canOmitCleanLocalContent(host: IdeBufferHost, path: string, content?: string): boolean {
+    if (host.target.kind !== 'local' || !path || path.startsWith('untitled:') || /^(?:jdt|jar):/i.test(path)) return false;
+    const tab = host.tabs.find((t) => t.path === path);
+    if (!tab || tab.truncated || tab.dirty || this.isTabDirty(tab)) return false;
+    return (content === undefined || content === tab.savedContent) && (!host.projectRoots || !isPathExternal(path, host.projectRoots));
+  }
   scheduleGutter(host: IdeBufferHost, path: string, content?: string, immediate = false): Promise<void> {
     return this.runDebouncedJob(host, this.gutterJobs, path, false,
       (sig) => MAKEFILE_PATH.test(path)
         ? import('../../../lib/components/makefileModel').then((m) => ({ items: m.makefileRunItems(content ?? this.getBuffer(host, path), path) }))
-        : api.bg.post<{ items: IdeGutterItem[] }>('/ide/gutter', { target: host.targetPayload, path, content: content ?? this.getBuffer(host, path) }, sig),
+        : api.bg.post<{ items: IdeGutterItem[] }>('/ide/gutter', this.canOmitCleanLocalContent(host, path, content) ? { target: host.targetPayload, path } : { target: host.targetPayload, path, content: content ?? this.getBuffer(host, path) }, sig),
       (resp) => { host.gutterByPath = { ...host.gutterByPath, [path]: resp.items ?? [] }; },
       immediate ? 0 : BG_ANALYZE_DEBOUNCE_MS);
   }
   scheduleSymbols(host: IdeBufferHost, path: string, content?: string, immediate = false): Promise<void> {
     return this.runDebouncedJob(host, this.symbolJobs, path, true,
-      // A Makefile's targets and variables, a config file's keys: read here, from the buffer.
       (sig): Promise<{ symbols: IdeSymbolNode[]; problems?: IdeDiagnostic[] }> => {
-        const text = content ?? this.getBuffer(host, path);
-        const cfg = configOutlineKind(path, host.tabs.find((t) => t.path === path)?.language);
-        if (cfg) {
-          return import('../../../lib/components/configModel').then(async (m) => ({
-            symbols: m.configSymbols(cfg, text),
-            problems: cfg === 'yaml' ? await m.yamlProblems(path, text) : undefined,
-          }));
-        }
-        return MAKEFILE_PATH.test(path)
-          ? import('../../../lib/components/makefileModel').then((m) => ({ symbols: m.makefileSymbols(text) }))
-          : api.bg.post<{ symbols: IdeSymbolNode[] }>('/ide/lsp/symbols', { target: host.targetPayload, path, content: text }, sig);
+        const text = content ?? this.getBuffer(host, path), cfg = configOutlineKind(path, host.tabs.find((t) => t.path === path)?.language);
+        if (cfg) return import('../../../lib/components/configModel').then(async (m) => ({ symbols: m.configSymbols(cfg, text), problems: cfg === 'yaml' ? await m.yamlProblems(path, text) : undefined }));
+        if (MAKEFILE_PATH.test(path)) return import('../../../lib/components/makefileModel').then((m) => ({ symbols: m.makefileSymbols(text) }));
+        return api.bg.post<{ symbols: IdeSymbolNode[] }>('/ide/lsp/symbols', this.canOmitCleanLocalContent(host, path, content) ? { target: host.targetPayload, path } : { target: host.targetPayload, path, content: text }, sig);
       },
       (resp) => {
         host.symbolsByPath = { ...host.symbolsByPath, [path]: resp.symbols ?? [] };
-        // A YAML file's parse errors replace its previous ones in Problems.
         if (resp.problems) host.problems = [...host.problems.filter((d) => !(d.path === path && d.source === 'yaml')), ...resp.problems];
       },
       immediate ? 0 : BG_ANALYZE_DEBOUNCE_MS);
@@ -479,10 +476,8 @@ export async function enforceTabCap(
         continue;
       }
       const saved = await host.saveFile(victim.path, false, { silent: true });
-      if (!saved) {
-        keep.add(victim.path);
-        continue;
-      }
+      const latestVictim = host.tabs.find((t) => t.path === victim.path);
+      if (!saved || !latestVictim || perf.isTabDirty(latestVictim)) { keep.add(victim.path); continue; }
     }
     host.tabs = host.tabs.filter((t) => t.path !== victim.path);
     evicted.push(victim.path);
@@ -497,14 +492,17 @@ export async function performCloseTab(host: IdeBufferHost, perf: IdeBufferPerfCo
   if (!tab) return;
   if (perf.isTabDirty(tab)) {
     const prefs = readIdePreferences();
-    if (prefs.autoSave && !tab.readOnly && host.canEditCollab && !perf.conflictedPaths.has(path)) {
-      await host.saveFile(path, false, { silent: true });
-    }
-    if (perf.isTabDirty(tab)) {
-      const res = await confirmer.choose(`“${tab.name}” has unsaved changes.`, {
-        title: 'Unsaved changes', options: [{ label: 'Save', value: 'save', kind: 'primary' }, { label: 'Discard changes', value: 'discard', kind: 'danger' }],
-      });
-      if (!res.value || (res.value === 'save' && !(await host.saveFile(path)))) return;
+    if (prefs.autoSave && !tab.readOnly && host.canEditCollab && !perf.conflictedPaths.has(path)) { await host.saveFile(path, false, { silent: true }); perf.flush(host, path); }
+    const afterAuto = host.tabs.find((t) => t.path === path);
+    if (!afterAuto) return;
+    if (perf.isTabDirty(afterAuto)) {
+      const res = await confirmer.choose(`“${afterAuto.name}” has unsaved changes.`, { title: 'Unsaved changes', options: [{ label: 'Save', value: 'save', kind: 'primary' }, { label: 'Discard changes', value: 'discard', kind: 'danger' }] });
+      if (!res.value) return;
+      if (res.value === 'save') {
+        const saved = await host.saveFile(path); perf.flush(host, path);
+        const latest = host.tabs.find((t) => t.path === path);
+        if (!saved || !latest || perf.isTabDirty(latest)) return; // `#45`: keep tab open if newer keystrokes arrived during save
+      }
     }
   }
   const idx = host.tabs.findIndex((t) => t.path === path);

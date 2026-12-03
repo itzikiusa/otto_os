@@ -23,61 +23,114 @@
     loading: boolean;
     error: string | null;
     pulling: boolean;
+    contextKey?: string;
+    contextLabel?: string;
     onrefresh: () => void;
     onpull: () => void;
     onrunimage: (reference: string) => void;
   }
 
-  let { images, loading, error, pulling, onrefresh, onpull, onrunimage }: Props = $props();
+  let {
+    images,
+    loading,
+    error,
+    pulling,
+    contextKey = '',
+    contextLabel = 'the local Docker engine',
+    onrefresh,
+    onpull,
+    onrunimage,
+  }: Props = $props();
+
+  type ImageSortKey = 'repo' | 'tag' | 'status' | 'created' | 'size';
 
   let query = $state('');
   let onlyDangling = $state(false);
+  let sortKey = $state<ImageSortKey>('created');
+  let sortDir = $state<'asc' | 'desc'>('desc');
   let busyId = $state<string | null>(null);
   let pruning = $state(false);
   let inspected = $state<ImageSummary | null>(null);
 
-  const visible = $derived(filterImages(images, query, onlyDangling));
+  $effect(() => {
+    void contextKey;
+    inspected = null;
+  });
+
+  function toggleSort(key: ImageSortKey): void {
+    if (sortKey === key) {
+      sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      sortKey = key;
+      sortDir = key === 'created' || key === 'size' ? 'desc' : 'asc';
+    }
+  }
+
+  function statusRank(img: ImageSummary): number {
+    if (img.in_use) return 0;
+    if (img.dangling) return 2;
+    return 1;
+  }
+
+  const visible = $derived.by(() => {
+    const list = filterImages(images, query, onlyDangling);
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      if (sortKey === 'size') return (a.size_bytes - b.size_bytes) * dir;
+      if (sortKey === 'created') return (a.created - b.created) * dir;
+      if (sortKey === 'status') return (statusRank(a) - statusRank(b)) * dir;
+      const na = imageDisplayName(a);
+      const nb = imageDisplayName(b);
+      if (sortKey === 'tag') return na.tag.localeCompare(nb.tag) * dir;
+      return (na.repo.localeCompare(nb.repo) || na.tag.localeCompare(nb.tag)) * dir;
+    });
+  });
   const totalBytes = $derived(images.reduce((sum, i) => sum + i.size_bytes, 0));
+  const visibleBytes = $derived(visible.reduce((sum, i) => sum + i.size_bytes, 0));
 
   async function removeImage(img: ImageSummary): Promise<void> {
+    const startContext = contextKey;
     const { repo, tag } = imageDisplayName(img);
     const label = repo === '<untagged>' ? img.short_id : `${repo}:${tag}`;
     const ok = await confirmer.ask(
       img.in_use
-        ? `“${label}” is referenced by a container. Force removing it may leave stopped containers unable to restart.`
-        : `Remove image “${label}” (${formatBytes(img.size_bytes)}) from the local Docker engine?`,
+        ? `“${label}” on ${contextLabel} is referenced by a container. Force removing it may leave stopped containers unable to restart.`
+        : `Remove image “${label}” (${formatBytes(img.size_bytes)}) from ${contextLabel}?`,
       {
         title: 'Remove image',
         confirmLabel: img.in_use ? 'Force remove image' : 'Remove image',
         danger: true,
       },
     );
-    if (!ok) return;
+    if (!ok || contextKey !== startContext) return;
     busyId = img.id;
     try {
       await containersApi.removeImage(img.id, { force: img.in_use });
+      if (contextKey !== startContext) return;
       toasts.success('Image removed', label);
       onrefresh();
     } catch (e) {
-      toastError('Couldn’t remove image', e);
+      if (contextKey === startContext) toastError('Couldn’t remove image', e);
     } finally {
       busyId = null;
     }
   }
 
   async function pruneImages(): Promise<void> {
+    const startContext = contextKey;
     const ok = await confirmer.ask(
-      'Remove all dangling (untagged) images not used by any container? This frees local disk space.',
+      `Remove all dangling (untagged) images not used by any container on ${contextLabel}? This frees local disk space.`,
       {
         title: 'Prune dangling images',
         confirmLabel: 'Prune images',
         danger: true,
       },
     );
-    if (!ok) return;
+    if (!ok || contextKey !== startContext) return;
     pruning = true;
     try {
       const res = await containersApi.pruneImages({ danglingOnly: true });
+      if (contextKey !== startContext) return;
       const count = res.deleted.length;
       toasts.success(
         count > 0 ? `Pruned ${plural(count, 'image')}` : 'No dangling images to prune',
@@ -85,7 +138,7 @@
       );
       onrefresh();
     } catch (e) {
-      toastError('Couldn’t prune images', e);
+      if (contextKey === startContext) toastError('Couldn’t prune images', e);
     } finally {
       pruning = false;
     }
@@ -184,12 +237,32 @@
         <table class="ct-table">
           <thead>
             <tr>
-              <th>Repository</th>
-              <th>Tag</th>
+              <th aria-sort={sortKey === 'repo' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('repo')}>
+                  Repository {sortKey === 'repo' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th aria-sort={sortKey === 'tag' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('tag')}>
+                  Tag {sortKey === 'tag' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
               <th>ID</th>
-              <th>Status</th>
-              <th>Created</th>
-              <th class="ct-num">Size</th>
+              <th aria-sort={sortKey === 'status' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('status')}>
+                  Status {sortKey === 'status' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th aria-sort={sortKey === 'created' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('created')}>
+                  Created {sortKey === 'created' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th class="ct-num" aria-sort={sortKey === 'size' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn ct-sort-num" onclick={() => toggleSort('size')}>
+                  Size {sortKey === 'size' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
               <th class="ct-col-act"><span class="sr-only">Actions</span></th>
             </tr>
           </thead>
@@ -260,9 +333,13 @@
         </table>
       </div>
       <div class="ct-res-foot">
-        <span>{plural(visible.length, 'image')}</span>
+        <span>{plural(visible.length, 'image')}{visible.length !== images.length ? ` of ${images.length}` : ''}</span>
         <span>·</span>
-        <span>Total {formatBytes(totalBytes)}</span>
+        <span>
+          {visible.length !== images.length
+            ? `Showing ${formatBytes(visibleBytes)} of ${formatBytes(totalBytes)}`
+            : `Total ${formatBytes(totalBytes)}`}
+        </span>
       </div>
     {/if}
   </LoadState>
@@ -372,6 +449,23 @@
     padding: 8px 10px;
     border-block-end: 1px solid var(--border);
     white-space: nowrap;
+  }
+  .ct-sort-btn {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .ct-sort-btn:hover {
+    color: var(--text);
+  }
+  .ct-sort-num {
+    margin-inline-start: auto;
   }
   .ct-table td {
     padding: 6px 10px;

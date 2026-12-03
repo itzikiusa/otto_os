@@ -296,12 +296,19 @@ impl ExportBudget {
     }
 }
 
-async fn read_asset(
+/// Bounded concurrency for resolving site artifact references and assets.
+const MAX_REF_CONCURRENCY: usize = 8;
+/// Soft byte cap for a single concurrent blob-read batch (a single asset up to
+/// `MAX_ASSET_BYTES` still runs alone in its own batch).
+const MAX_ASSET_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(test)]
+async fn read_asset_shared(
     svc: &DesignService,
     sha: &str,
     key: &str,
-    mode: &AssetMode,
-    budget: &mut ExportBudget,
+    files_mode: bool,
+    budget: &std::sync::Mutex<ExportBudget>,
 ) -> Result<Vec<u8>, Error> {
     let size = svc.blobs().size(sha).await?;
     if size > MAX_ASSET_BYTES as u64 {
@@ -309,8 +316,11 @@ async fn read_asset(
             "site asset exceeds the per-file limit".into(),
         ));
     }
-    if matches!(mode, AssetMode::Files) {
-        budget.reserve(key, size as usize)?;
+    if files_mode {
+        budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(key, size as usize)?;
     }
     svc.blobs().get_limited(sha, size as usize).await
 }
@@ -433,6 +443,121 @@ async fn resolve_brand(
     Ok((value, Some(r)))
 }
 
+struct RefMeta {
+    idx: usize,
+    uri: String,
+    role: &'static str,
+    invalid_uri: bool,
+    artifact_id: String,
+    version: Option<DesignVersion>,
+    title: String,
+    policy: String,
+    missing: bool,
+    poster_blob: Option<String>,
+    poster_warn: Option<String>,
+    blob_sha: Option<String>,
+    blob_size: Option<Result<u64, Error>>,
+}
+
+enum RefAsset {
+    None,
+    Bytes(Result<Vec<u8>, Error>),
+    SkippedTooLarge,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_ref_meta(
+    ctx: Arc<dyn DesignCtx>,
+    user: User,
+    sem: Arc<tokio::sync::Semaphore>,
+    idx: usize,
+    uri: String,
+    role: &'static str,
+    old_pin: Option<PinnedRef>,
+    has_pinned: bool,
+) -> RefMeta {
+    let Some(u) = DesignUri::parse(&uri) else {
+        return RefMeta {
+            idx,
+            uri,
+            role,
+            invalid_uri: true,
+            artifact_id: String::new(),
+            version: None,
+            title: String::new(),
+            policy: String::new(),
+            missing: true,
+            poster_blob: None,
+            poster_warn: None,
+            blob_sha: None,
+            blob_size: None,
+        };
+    };
+    let _permit = sem.acquire().await.ok();
+    let svc = ctx.design();
+    let pinned_vid = old_pin.as_ref().and_then(|p| p.version_id.clone());
+    let art = viewable(&ctx, &svc, &user, &u.artifact_id).await;
+    let version = match &art {
+        Some(_)
+            if has_pinned
+                && old_pin
+                    .as_ref()
+                    .is_none_or(|p| p.version_id.is_none() || p.missing) =>
+        {
+            None
+        }
+        Some(a) => version_for(&svc, a, &u.version, pinned_vid.as_deref()).await,
+        None => None,
+    };
+    let title = old_pin
+        .as_ref()
+        .map(|p| p.title.clone())
+        .unwrap_or_else(|| art.as_ref().map(|a| a.title.clone()).unwrap_or_default());
+    let policy = u.policy_for("embeds").to_string();
+    let missing = art.is_none() || version.is_none();
+    let mut poster_warn = None;
+    let poster_blob = if role == "embed" && !missing {
+        match old_pin.as_ref() {
+            Some(p) if p.poster_pinned => p.poster_blob.clone(),
+            Some(_) => {
+                // Old publications never retained their poster. Do not
+                // silently substitute a newer, unrelated thumbnail.
+                poster_warn = Some(format!(
+                    "the original poster for {uri} was not captured; a stand-in is shown"
+                ));
+                None
+            }
+            None if !has_pinned => art.as_ref().and_then(|a| a.thumb_blob.clone()),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let blob_sha = match role {
+        "embed" => poster_blob.clone(),
+        _ => version.as_ref().map(|v| v.blob_sha256.clone()),
+    };
+    let blob_size = match &blob_sha {
+        Some(sha) => Some(svc.blobs().size(sha).await),
+        None => None,
+    };
+    RefMeta {
+        idx,
+        uri,
+        role,
+        invalid_uri: false,
+        artifact_id: u.artifact_id,
+        version,
+        title,
+        policy,
+        missing,
+        poster_blob,
+        poster_warn,
+        blob_sha,
+        blob_size,
+    }
+}
+
 /// Resolve the brand kit + every rendered reference of `doc` (a site
 /// version) into a [`Resolved`], placing images per `mode`.
 #[allow(clippy::too_many_arguments)]
@@ -473,142 +598,273 @@ async fn resolve(
             all.len()
         ));
     }
-    let mut budget = ExportBudget::new(MAX_EXPORT_BYTES);
-    for (uri, role) in all.into_iter().take(MAX_REFS) {
-        let Some(u) = DesignUri::parse(&uri) else {
-            warnings.push(format!("{uri} is not a valid design reference"));
-            continue;
-        };
-        let old_pin = pinned.and_then(|pins| pins.iter().find(|p| p.uri == uri && p.role == role));
-        let pinned_vid = old_pin.and_then(|p| p.version_id.clone());
-        let art = viewable(ctx, svc, user, &u.artifact_id).await;
-        let version = match &art {
-            Some(_)
-                if pinned.is_some()
-                    && old_pin.is_none_or(|p| p.version_id.is_none() || p.missing) =>
-            {
-                None
+
+    // Phase 1: resolve reference metadata and blob sizes in parallel without
+    // loading blob payloads into RAM.
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_REF_CONCURRENCY));
+    let has_pinned = pinned.is_some();
+    let items: Vec<(String, &'static str)> = all.into_iter().take(MAX_REFS).collect();
+    let count = items.len();
+    let mut meta_set = tokio::task::JoinSet::new();
+    for (idx, (uri, role)) in items.into_iter().enumerate() {
+        let old_pin = pinned
+            .and_then(|pins| pins.iter().find(|p| p.uri == uri && p.role == role))
+            .cloned();
+        meta_set.spawn(resolve_ref_meta(
+            Arc::clone(ctx),
+            user.clone(),
+            Arc::clone(&sem),
+            idx,
+            uri,
+            role,
+            old_pin,
+            has_pinned,
+        ));
+    }
+    let mut ordered: Vec<Option<RefMeta>> = (0..count).map(|_| None).collect();
+    while let Some(res) = meta_set.join_next().await {
+        let meta = res.map_err(|e| Error::Internal(format!("resolve site reference: {e}")))?;
+        let idx = meta.idx;
+        ordered[idx] = Some(meta);
+    }
+
+    // Phase 2: check budgets BEFORE reading blobs and consume asset bytes in
+    // bounded batches so 60 large references can never buffer >1 GiB in RAM.
+    let mut metas: Vec<RefMeta> = ordered.into_iter().flatten().collect();
+    let mut export_budget = ExportBudget::new(MAX_EXPORT_BYTES);
+    let mut cursor = 0usize;
+    while cursor < metas.len() {
+        let mut batch_reads: Vec<(usize, String, usize)> = Vec::new();
+        let mut batch_skipped: Vec<(usize, RefAsset)> = Vec::new();
+        let mut batch_bytes = 0usize;
+        let mut batch_end = cursor;
+
+        while batch_end < metas.len() {
+            let meta = &metas[batch_end];
+            if meta.invalid_uri {
+                batch_end += 1;
+                continue;
             }
-            Some(a) => version_for(svc, a, &u.version, pinned_vid.as_deref()).await,
-            None => None,
-        };
-        let title = old_pin
-            .map(|p| p.title.clone())
-            .unwrap_or_else(|| art.as_ref().map(|a| a.title.clone()).unwrap_or_default());
-        let seq = version.as_ref().map(|v| v.seq);
-        let policy = u.policy_for("embeds").to_string();
-        let mut missing = art.is_none() || version.is_none();
-        let poster_blob = if role == "embed" && !missing {
-            match old_pin {
-                Some(p) if p.poster_pinned => p.poster_blob.clone(),
-                Some(_) => {
-                    // Old publications never retained their poster. Do not
-                    // silently substitute a newer, unrelated thumbnail.
-                    warnings.push(format!(
-                        "the original poster for {uri} was not captured; a stand-in is shown"
+            let Some(sha) = &meta.blob_sha else {
+                batch_end += 1;
+                continue;
+            };
+            let size = match &meta.blob_size {
+                Some(Ok(sz)) => *sz,
+                Some(Err(_)) | None => {
+                    batch_skipped.push((
+                        batch_end,
+                        RefAsset::Bytes(Err(Error::NotFound("site asset blob missing".into()))),
                     ));
-                    None
+                    batch_end += 1;
+                    continue;
                 }
-                None if pinned.is_none() => art.as_ref().and_then(|a| a.thumb_blob.clone()),
-                None => None,
-            }
-        } else {
-            None
-        };
-        match role {
-            "embed" => {
-                // The poster is the 3D artifact's rendered thumbnail.
-                let mut poster: Option<String> = None;
-                if let Some(sha) = &poster_blob {
-                    let asset = read_asset(
-                        svc,
-                        sha,
-                        &format!("{}:{seq:?}:poster", u.artifact_id),
-                        &mode,
-                        &mut budget,
-                    )
-                    .await;
-                    if let Err(Error::PayloadTooLarge(message)) = &asset {
-                        return Err(Error::PayloadTooLarge(message.clone()).into());
-                    }
-                    if let Ok(bytes) = asset {
-                        if let Some((ext, mime)) = sniff_image(&bytes) {
-                            let name = format!(
-                                "assets/{}-v{}-poster.{ext}",
-                                u.artifact_id,
-                                seq.unwrap_or(0)
-                            );
-                            poster = place(&mut mode, &mut files, name, mime, bytes, &mut warnings);
-                        }
-                    }
-                }
-                if missing {
-                    warnings.push(format!(
-                        "the 3D embed {uri} is missing — a stand-in card is shown"
-                    ));
-                }
-                embeds.insert(
-                    uri.clone(),
-                    EmbedInfo {
-                        title: title.clone(),
-                        seq,
-                        policy: policy.clone(),
-                        poster,
-                        broken: missing,
-                    },
+            };
+            if size > MAX_ASSET_BYTES as u64 {
+                return Err(
+                    Error::PayloadTooLarge("site asset exceeds the per-file limit".into()).into(),
                 );
             }
-            _ => {
-                if let Some(v) = &version {
-                    let asset = read_asset(
-                        svc,
-                        &v.blob_sha256,
-                        &format!("{}:{}", u.artifact_id, v.id),
-                        &mode,
-                        &mut budget,
-                    )
-                    .await;
-                    if let Err(Error::PayloadTooLarge(message)) = &asset {
-                        return Err(Error::PayloadTooLarge(message.clone()).into());
+            let size = size as usize;
+            let need_read = match mode {
+                // Local publish pins never inline embed posters; only images
+                // need sniffing to flag non-image references.
+                AssetMode::Pins => meta.role != "embed",
+                AssetMode::Files => true,
+                AssetMode::Inline(remaining) => {
+                    if size > remaining {
+                        batch_skipped.push((batch_end, RefAsset::SkippedTooLarge));
+                        batch_end += 1;
+                        continue;
                     }
-                    match asset {
-                        Ok(bytes) => match sniff_image(&bytes) {
-                            Some((ext, mime)) => {
-                                let name = format!("assets/{}-v{}.{ext}", u.artifact_id, v.seq);
-                                if let Some(url) =
-                                    place(&mut mode, &mut files, name, mime, bytes, &mut warnings)
-                                {
-                                    assets.insert(uri.clone(), url);
-                                }
-                            }
-                            None => {
-                                missing = true;
-                                warnings
-                                    .push(format!("{uri} is not a PNG, JPEG, GIF or WebP image"));
-                            }
-                        },
-                        Err(_) => missing = true,
+                    if !batch_reads.is_empty() && batch_bytes + size > remaining {
+                        break;
                     }
+                    true
                 }
-                if missing && !matches!(mode, AssetMode::Pins) {
-                    warnings.push(format!(
-                        "the image {uri} is missing — a placeholder is shown"
-                    ));
+            };
+            if !need_read {
+                batch_end += 1;
+                continue;
+            }
+            if batch_reads.len() >= MAX_REF_CONCURRENCY
+                || (!batch_reads.is_empty() && batch_bytes + size > MAX_ASSET_BATCH_BYTES)
+            {
+                break;
+            }
+            if matches!(mode, AssetMode::Files) {
+                let seq = meta.version.as_ref().map(|v| v.seq);
+                let key = match meta.role {
+                    "embed" => format!("{}:{seq:?}:poster", meta.artifact_id),
+                    _ => format!(
+                        "{}:{}",
+                        meta.artifact_id,
+                        meta.version.as_ref().map(|v| v.id.as_str()).unwrap_or("")
+                    ),
+                };
+                export_budget.reserve(&key, size)?;
+            }
+            batch_reads.push((batch_end, sha.clone(), size));
+            batch_bytes += size;
+            batch_end += 1;
+        }
+
+        let mut loaded: HashMap<usize, RefAsset> = batch_skipped.into_iter().collect();
+        if !batch_reads.is_empty() {
+            let mut read_set = tokio::task::JoinSet::new();
+            for (idx, sha, size) in batch_reads {
+                let ctx_c = Arc::clone(ctx);
+                read_set.spawn(async move {
+                    let svc_c = ctx_c.design();
+                    (idx, svc_c.blobs().get_limited(&sha, size).await)
+                });
+            }
+            while let Some(res) = read_set.join_next().await {
+                let (idx, bytes_res) =
+                    res.map_err(|e| Error::Internal(format!("read site asset: {e}")))?;
+                if let Err(Error::PayloadTooLarge(message)) = &bytes_res {
+                    let msg = message.clone();
+                    read_set.abort_all();
+                    return Err(Error::PayloadTooLarge(msg).into());
                 }
+                loaded.insert(idx, RefAsset::Bytes(bytes_res));
             }
         }
-        refs.push(PinnedRef {
-            role: role.to_string(),
-            uri,
-            artifact_id: u.artifact_id,
-            version_id: version.map(|v| v.id),
-            seq,
-            title,
-            policy,
-            missing,
-            poster_pinned: role == "embed",
-            poster_blob,
-        });
+
+        for (idx, slot) in metas.iter_mut().enumerate().take(batch_end).skip(cursor) {
+            let meta = std::mem::replace(
+                slot,
+                RefMeta {
+                    idx,
+                    uri: String::new(),
+                    role: "",
+                    invalid_uri: true,
+                    artifact_id: String::new(),
+                    version: None,
+                    title: String::new(),
+                    policy: String::new(),
+                    missing: true,
+                    poster_blob: None,
+                    poster_warn: None,
+                    blob_sha: None,
+                    blob_size: None,
+                },
+            );
+            if meta.invalid_uri {
+                warnings.push(format!("{} is not a valid design reference", meta.uri));
+                continue;
+            }
+            let asset = loaded.remove(&idx).unwrap_or(RefAsset::None);
+            let RefMeta {
+                uri,
+                role,
+                artifact_id,
+                version,
+                title,
+                policy,
+                mut missing,
+                poster_blob,
+                poster_warn,
+                ..
+            } = meta;
+            let seq = version.as_ref().map(|v| v.seq);
+            if let Some(warn) = poster_warn {
+                warnings.push(warn);
+            }
+            match role {
+                "embed" => {
+                    let mut poster: Option<String> = None;
+                    match asset {
+                        RefAsset::Bytes(Ok(bytes)) => {
+                            if let Some((ext, mime)) = sniff_image(&bytes) {
+                                let name = format!(
+                                    "assets/{}-v{}-poster.{ext}",
+                                    artifact_id,
+                                    seq.unwrap_or(0)
+                                );
+                                poster =
+                                    place(&mut mode, &mut files, name, mime, bytes, &mut warnings);
+                            }
+                        }
+                        RefAsset::SkippedTooLarge => {
+                            warnings.push(format!(
+                                "assets/{}-v{}-poster is too large to inline in the preview",
+                                artifact_id,
+                                seq.unwrap_or(0)
+                            ));
+                        }
+                        RefAsset::Bytes(Err(_)) | RefAsset::None => {}
+                    }
+                    if missing {
+                        warnings.push(format!(
+                            "the 3D embed {uri} is missing — a stand-in card is shown"
+                        ));
+                    }
+                    embeds.insert(
+                        uri.clone(),
+                        EmbedInfo {
+                            title: title.clone(),
+                            seq,
+                            policy: policy.clone(),
+                            poster,
+                            broken: missing,
+                        },
+                    );
+                }
+                _ => {
+                    if let Some(v) = &version {
+                        match asset {
+                            RefAsset::Bytes(Ok(bytes)) => match sniff_image(&bytes) {
+                                Some((ext, mime)) => {
+                                    let name = format!("assets/{}-v{}.{ext}", artifact_id, v.seq);
+                                    if let Some(url) = place(
+                                        &mut mode,
+                                        &mut files,
+                                        name,
+                                        mime,
+                                        bytes,
+                                        &mut warnings,
+                                    ) {
+                                        assets.insert(uri.clone(), url);
+                                    }
+                                }
+                                None => {
+                                    missing = true;
+                                    warnings.push(format!(
+                                        "{uri} is not a PNG, JPEG, GIF or WebP image"
+                                    ));
+                                }
+                            },
+                            RefAsset::SkippedTooLarge => {
+                                warnings.push(format!(
+                                    "assets/{}-v{} is too large to inline in the preview",
+                                    artifact_id, v.seq
+                                ));
+                            }
+                            RefAsset::Bytes(Err(_)) | RefAsset::None => missing = true,
+                        }
+                    }
+                    if missing && !matches!(mode, AssetMode::Pins) {
+                        warnings.push(format!(
+                            "the image {uri} is missing — a placeholder is shown"
+                        ));
+                    }
+                }
+            }
+            refs.push(PinnedRef {
+                role: role.to_string(),
+                uri,
+                artifact_id,
+                version_id: version.map(|v| v.id),
+                seq,
+                title,
+                policy,
+                missing,
+                poster_pinned: role == "embed",
+                poster_blob,
+            });
+        }
+        cursor = batch_end;
     }
     Ok(Resolved {
         theme,
@@ -678,7 +934,10 @@ async fn export_route(
                 MAX_EXPORT_BYTES / (1024 * 1024)
             ))));
         }
-        let zip = super::zip::write(&files, super::zip::dos_datetime(v.created_at));
+        let dos_dt = super::zip::dos_datetime(v.created_at);
+        let zip = tokio::task::spawn_blocking(move || super::zip::write(&files, dos_dt))
+            .await
+            .map_err(|e| SiteErr(Error::Internal(format!("zip export worker: {e}"))))?;
         let publish = svc
             .store()
             .insert_publish(NewPublish {
@@ -1282,17 +1541,141 @@ mod tests {
         let svc = DesignService::new(otto_state::db::test_pool().await, dir.path(), None);
         let sha = svc.blobs().put(b"12345678").await.unwrap();
         let next = svc.blobs().put(b"12345").await.unwrap();
-        let mut budget = ExportBudget::new(12);
+        let budget = std::sync::Mutex::new(ExportBudget::new(12));
         assert_eq!(
-            read_asset(&svc, &sha, "first", &AssetMode::Files, &mut budget)
+            read_asset_shared(&svc, &sha, "first", true, &budget)
                 .await
                 .unwrap(),
             b"12345678"
         );
         assert!(matches!(
-            read_asset(&svc, &next, "next", &AssetMode::Files, &mut budget).await,
+            read_asset_shared(&svc, &next, "next", true, &budget).await,
             Err(Error::PayloadTooLarge(_))
         ));
-        assert_eq!(budget.used, 8);
+        assert_eq!(budget.lock().unwrap().used, 8);
+    }
+
+    #[tokio::test]
+    async fn inline_preview_checks_budget_before_reading_excess_blobs() {
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let ctx: Arc<dyn DesignCtx> = Arc::new(TestCtx {
+            pool: otto_state::db::test_pool().await,
+            dir: Arc::clone(&dir),
+            roles: Arc::new(Roles),
+        });
+        let svc = ctx.design();
+        let _ = svc.store().ensure_fts().await;
+        let user = User {
+            id: "u1".into(),
+            username: "u1".into(),
+            display_name: "U1".into(),
+            is_root: false,
+            disabled: false,
+            created_at: chrono::Utc::now(),
+        };
+        let mk_input = |format: &str, studio: &str, title: &str, content: Vec<u8>| {
+            crate::service::CreateInput {
+                workspace_id: "w1".into(),
+                project_id: None,
+                studio: Some(studio.into()),
+                format: format.into(),
+                title: title.into(),
+                tags: Vec::new(),
+                meta: json!({}),
+                content: Some(content),
+                story_id: None,
+                derived_from: None,
+                created_by: user.id.clone(),
+                author: crate::service::Author::user(&user.id),
+                message: None,
+                source: None,
+                created_at: None,
+                version_kind: None,
+                validate: false,
+                provenance: None,
+            }
+        };
+        // First image (64 bytes PNG) fits in the 100-byte preview budget.
+        let mut png1 = b"\x89PNG\r\n\x1a\n".to_vec();
+        png1.resize(64, b'a');
+        let img1 = svc
+            .create_artifact(mk_input("png", "graphics", "Img 1", png1))
+            .await
+            .unwrap()
+            .artifact;
+        // Second blob is 200 bytes of non-PNG bytes: if resolve read it before
+        // checking the remaining 36-byte preview budget, sniff_image would emit
+        // "is not a PNG, JPEG, GIF or WebP image". Checking budget first skips
+        // the read entirely and emits the "too large to inline" warning instead.
+        let img2 = svc
+            .create_artifact(mk_input("png", "graphics", "Img 2", vec![b'X'; 200]))
+            .await
+            .unwrap()
+            .artifact;
+        let doc_val = json!({
+            "type": "otto-site",
+            "version": 1,
+            "title": "Budget Test",
+            "pages": [{
+                "id": "home",
+                "title": "Home",
+                "slug": "",
+                "sections": [{
+                    "id": "hero",
+                    "block": "hero/split",
+                    "props": { "headline": "Hi" },
+                    "blocks": [
+                        { "id": "b1", "block": "embed/image", "props": { "src": format!("otto://design/{}", img1.id), "alt": "1" } },
+                        { "id": "b2", "block": "embed/image", "props": { "src": format!("otto://design/{}", img2.id), "alt": "2" } }
+                    ]
+                }]
+            }]
+        });
+        let saved_site = svc
+            .create_artifact(mk_input(
+                "otto-site",
+                "site",
+                "Budget Test",
+                doc_val.to_string().into_bytes(),
+            ))
+            .await
+            .unwrap();
+        let (site, site_v) = (saved_site.artifact, saved_site.version);
+        let doc = SiteDoc::parse(doc_val.to_string().as_bytes()).unwrap();
+        let resolved = resolve(
+            &ctx,
+            &svc,
+            &user,
+            &site,
+            &site_v,
+            &doc,
+            None,
+            AssetMode::Inline(100),
+        )
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+        assert!(resolved
+            .assets
+            .contains_key(&format!("otto://design/{}", img1.id)));
+        assert!(!resolved
+            .assets
+            .contains_key(&format!("otto://design/{}", img2.id)));
+        assert!(
+            resolved
+                .warnings
+                .iter()
+                .any(|w| w.contains("too large to inline in the preview")),
+            "expected budget warning, got {:?}",
+            resolved.warnings
+        );
+        assert!(
+            !resolved
+                .warnings
+                .iter()
+                .any(|w| w.contains("is not a PNG, JPEG, GIF or WebP image")),
+            "blob exceeding preview budget must not be read or sniffed: {:?}",
+            resolved.warnings
+        );
     }
 }

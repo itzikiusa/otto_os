@@ -33,6 +33,8 @@
 
   let status = $state<UsageStatus | null>(null);
   let summary = $state<UsageSummary | null>(null);
+  /** The day window that `summary` actually belongs to (UX #132). */
+  let settledDays = $state<number | null>(null);
   let loading = $state(true);
   let error = $state('');
 
@@ -68,6 +70,7 @@
       if (mine !== seq) return true;
       status = st;
       summary = sum;
+      settledDays = sum ? span : null;
       error = '';
       return true;
     } catch (e) {
@@ -115,11 +118,12 @@
   });
   const providers = $derived([...(summary?.providers ?? [])].sort((a, b) => b.cost_usd - a.cost_usd));
   const maxProv = $derived(Math.max(...providers.map((p) => p.cost_usd), 0.0001));
+  const shownDays = $derived(summary && settledDays !== null ? settledDays : days);
 </script>
 
 <div class="usage">
   <div class="bar">
-    <span class="dim">last {days === 1 ? 'day' : `${days} days`}</span>
+    <span class="dim">last {shownDays === 1 ? 'day' : `${shownDays} days`}{#if summary && settledDays !== null && settledDays !== days} (showing {settledDays}d){/if}</span>
     <span class="spacer"></span>
     <div class="seg" role="radiogroup" aria-label="Window">
       {#each DAYS as d (d)}

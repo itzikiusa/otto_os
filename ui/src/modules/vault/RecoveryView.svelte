@@ -126,14 +126,18 @@
       let hash = '';
       let liveRaw: string | null = null;
       try {
-        const url = await authedBlobUrl(assetPath(workspace, id, entry.path));
-        try {
-          const bytes = await (await fetch(url)).arrayBuffer();
-          const digest = await crypto.subtle.digest('SHA-256', bytes);
-          hash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
-        } finally { URL.revokeObjectURL(url); }
         if (/\.md$/i.test(entry.path)) {
-          liveRaw = await vaultNote(workspace, id, entry.path).then((n) => n.raw).catch(() => null);
+          // Single request: vaultNote already returns both raw text and SHA-256 meta.hash.
+          const n = await vaultNote(workspace, id, entry.path);
+          hash = n.meta.hash;
+          liveRaw = n.raw;
+        } else {
+          const url = await authedBlobUrl(assetPath(workspace, id, entry.path));
+          try {
+            const bytes = await (await fetch(url)).arrayBuffer();
+            const digest = await crypto.subtle.digest('SHA-256', bytes);
+            hash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+          } finally { URL.revokeObjectURL(url); }
         }
       } catch (e) { if (!(e instanceof ApiError && e.status === 404)) throw e; }
       if (request !== detailSeq || vault.current?.id !== id || vault.wsId !== workspace) return;

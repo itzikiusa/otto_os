@@ -35,8 +35,7 @@ pub(super) fn detect_go(path: &str, dir: &str, content: &str, out: &mut Vec<IdeG
         }
     }
 
-    let mut brace_depth: i32 = 0;
-    let mut active_test_fn: Option<(String, i32)> = None;
+    let mut active_test_fn: Option<(String, i32, bool)> = None;
 
     for (idx, line) in content.lines().enumerate() {
         let line_no = (idx + 1) as u32;
@@ -45,7 +44,12 @@ pub(super) fn detect_go(path: &str, dir: &str, content: &str, out: &mut Vec<IdeG
             continue;
         }
 
-        if let Some(cap) = re_fn.captures(line) {
+        let matched_fn = if trimmed.starts_with("func ") || trimmed.starts_with("func\t") {
+            re_fn.captures(line)
+        } else {
+            None
+        };
+        if let Some(cap) = matched_fn {
             let fn_name = &cap[1];
             let params = cap[2].trim();
 
@@ -78,7 +82,7 @@ pub(super) fn detect_go(path: &str, dir: &str, content: &str, out: &mut Vec<IdeG
                     || params.contains("*testing.M")
                     || params.contains("*testing.F"))
             {
-                active_test_fn = Some((fn_name.to_string(), brace_depth));
+                active_test_fn = Some((fn_name.to_string(), 0, false));
                 let pattern = format!("^{fn_name}$");
                 let mut args = vec!["test".into()];
                 if let Some(ref tf) = tags_flag {
@@ -135,53 +139,62 @@ pub(super) fn detect_go(path: &str, dir: &str, content: &str, out: &mut Vec<IdeG
                     },
                 });
             }
-        } else if let Some((parent_fn, _)) = &active_test_fn {
-            if let Some(sub_cap) = re_subtest.captures(line) {
-                if let Some(sub_name) = sub_cap
-                    .get(1)
-                    .or_else(|| sub_cap.get(2))
-                    .map(|m| m.as_str().trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    let go_sub = regex::escape(&sub_name.replace(' ', "_"));
-                    let pattern = format!("^{parent_fn}$/^{go_sub}$");
-                    let mut args = vec!["test".into()];
-                    if let Some(ref tf) = tags_flag {
-                        args.push(tf.clone());
+        } else if let Some((parent_fn, _, _)) = &active_test_fn {
+            if line.contains(".Run") {
+                if let Some(sub_cap) = re_subtest.captures(line) {
+                    if let Some(sub_name) = sub_cap
+                        .get(1)
+                        .or_else(|| sub_cap.get(2))
+                        .map(|m| m.as_str().trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let go_sub = regex::escape(&sub_name.replace(' ', "_"));
+                        let pattern = format!("^{parent_fn}$/^{go_sub}$");
+                        let mut args = vec!["test".into()];
+                        if let Some(ref tf) = tags_flag {
+                            args.push(tf.clone());
+                        }
+                        args.extend(["-v".into(), "-run".into(), pattern.clone(), ".".into()]);
+                        out.push(IdeGutterItem {
+                            line: line_no,
+                            kind: IdeGutterKind::Test,
+                            label: format!("{parent_fn}/{sub_name}"),
+                            language: "go".into(),
+                            note: None,
+                            run_spec: IdeQuickRunSpec {
+                                runner: IdeRunnerKind::GoTest,
+                                command: Some("go".into()),
+                                args,
+                                cwd: Some(dir.to_string()),
+                                target_path: Some(path.to_string()),
+                                test_filter: Some(pattern.clone()),
+                                debug_program: Some(dir.to_string()),
+                                debug_test_name: Some(pattern),
+                                test_path: None,
+                            },
+                        });
                     }
-                    args.extend(["-v".into(), "-run".into(), pattern.clone(), ".".into()]);
-                    out.push(IdeGutterItem {
-                        line: line_no,
-                        kind: IdeGutterKind::Test,
-                        label: format!("{parent_fn}/{sub_name}"),
-                        language: "go".into(),
-                        note: None,
-                        run_spec: IdeQuickRunSpec {
-                            runner: IdeRunnerKind::GoTest,
-                            command: Some("go".into()),
-                            args,
-                            cwd: Some(dir.to_string()),
-                            target_path: Some(path.to_string()),
-                            test_filter: Some(pattern.clone()),
-                            debug_program: Some(dir.to_string()),
-                            debug_test_name: Some(pattern),
-                            test_path: None,
-                        },
-                    });
                 }
             }
         }
 
-        let code_only = strip_line_comment(line);
-        for ch in code_only.chars() {
-            if ch == '{' {
-                brace_depth += 1;
-            } else if ch == '}' {
-                brace_depth -= 1;
-                if active_test_fn
-                    .as_ref()
-                    .is_some_and(|(_, d)| brace_depth <= *d)
-                {
+        if let Some((_, ref mut rel_depth, ref mut saw_open)) = active_test_fn {
+            if line.as_bytes().iter().any(|&b| b == b'{' || b == b'}') {
+                let code_only = strip_line_comment(line);
+                let mut closed = false;
+                for ch in code_only.chars() {
+                    if ch == '{' {
+                        *rel_depth += 1;
+                        *saw_open = true;
+                    } else if ch == '}' {
+                        *rel_depth -= 1;
+                        if *saw_open && *rel_depth <= 0 {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed {
                     active_test_fn = None;
                 }
             }

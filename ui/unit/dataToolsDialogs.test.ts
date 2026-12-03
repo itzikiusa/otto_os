@@ -40,7 +40,7 @@ for (const draft of ['DELETE FROM imported', 'INSERT INTO audit VALUES (1)', 'SE
       runQuery: async () => { queries.push(database.tab.statement); },
     };
     const context = component('../src/modules/database/ImportDialog.svelte', { source: 'host', file: null,
-      database, importing: false, importAbort: null, progress: null,
+      database, importing: false, importAbort: null, progress: null, targetNode: null,
       filePath: '/fixture/import.csv', table: 'imported', batchSize: '500', format: 'csv', canImport: true,
       toasts: { success() {}, info() {}, error(message: string) { assert.fail(message); } },
       postNdjsonStream: async (_url: string, body: unknown, onmessage: (v: unknown) => void) => {
@@ -176,7 +176,7 @@ test('successful import after a connection change never refreshes another connec
   const database = { selectedConnId: 'A', selectedObjectPath: 'db:app/table:imported', importDialogOpen: true,
     tab: { statement: 'DELETE FROM imported' }, refreshObject: async () => { refreshes++; }, runQuery: async () => { queries++; } };
   const c = component('../src/modules/database/ImportDialog.svelte', { source: 'host', file: null,
-    database, importing: false, importAbort: null, progress: null,
+    database, importing: false, importAbort: null, progress: null, targetNode: null,
     filePath: '/fixture/import.csv', table: 'imported', batchSize: '500', format: 'csv', canImport: true,
     toasts: { success() {}, info() {}, error(message: string) { assert.fail(message); } },
     postNdjsonStream: async (_url: string, _body: unknown, onmessage: (v: unknown) => void) => { await pending.promise; onmessage({ done: true, rows: 1 }); },
@@ -227,7 +227,7 @@ function guardedImport() {
   const database = { selectedConnId: 'A', selectedConn: { id: 'A', name: 'Production A', environment: 'prod' }, selectedObjectPath: null,
     importDialogOpen: true, tab: { statement: '' } };
   const c = component('../src/modules/database/ImportDialog.svelte', { source: 'host', file: null,
-    database, importing: false, importAbort: null, progress: null,
+    database, importing: false, importAbort: null, progress: null, targetNode: null,
     filePath: '/fixture/import.csv', table: 'imported', batchSize: '500', format: 'csv', canImport: true,
     toasts: { success() {}, info() {}, error(message: string) { assert.fail(message); } },
     confirmer: { promptText: (text: string) => { prompts.push(text); prompted.resolve(); return approval.promise; } },
@@ -260,7 +260,7 @@ test('old import completion leaves a replacement table dialog open', async () =>
   const pending = deferred<void>();
   const database = { selectedConnId: 'A', importTable: 'first_table', selectedObjectPath: null, importDialogOpen: true, tab: { statement: '' } };
   const c = component('../src/modules/database/ImportDialog.svelte', { source: 'host', file: null,
-    database, importing: false, importAbort: null, progress: null,
+    database, importing: false, importAbort: null, progress: null, targetNode: null,
     filePath: '/fixture/import.csv', table: 'first_table', batchSize: '500', format: 'csv', canImport: true,
     toasts: { success() {}, info() {}, error(message: string) { assert.fail(message); } },
     postNdjsonStream: async (_url: string, _body: unknown, onmessage: (v: unknown) => void) => { await pending.promise; onmessage({ done: true, rows: 1 }); },
@@ -372,7 +372,7 @@ test('an uploaded file goes to import-upload as the raw body, and a guarded conn
   };
   const context = component('../src/modules/database/ImportDialog.svelte', {
     source: 'upload', file: upload,
-    database, importing: false, importAbort: null, progress: null,
+    database, importing: false, importAbort: null, progress: null, targetNode: null,
     filePath: '', table: 'events', batchSize: '500', format: 'parquet', canImport: true,
     URLSearchParams,
     toasts: { success() {}, info() {}, error(message: string) { assert.fail(message); } },

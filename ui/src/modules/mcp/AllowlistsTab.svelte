@@ -30,30 +30,62 @@
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
   let saving = $state(false);
+  // Codex UX #125: track which workspace successfully loaded and its canonical
+  // snapshot so Save stays disabled on load failure, workspace switch, or clean draft.
+  let loadedWsId = $state<string | null>(null);
+  let baselineSnapshot = $state('');
+  let loadSeq = 0;
+
+  function serializeRows(list: Row[]): string {
+    return JSON.stringify(
+      list.map((r) => ({
+        server_id: r.server_id,
+        tool_name: r.tool_name.trim(),
+        mode: r.mode,
+      })),
+    );
+  }
+
+  const loadedForWorkspace = $derived(loadedWsId === wsId && !loading && !loadError);
+  const dirty = $derived(loadedForWorkspace && serializeRows(rows) !== baselineSnapshot);
 
   async function load(): Promise<void> {
+    const seq = ++loadSeq;
+    const targetWs = wsId;
     loading = true;
+    loadedWsId = null;
+    loadError = null;
     try {
-      const entries = await mcpCpApi.cpAllowlist(wsId);
-      rows = entries.map((e) => ({
+      const entries = await mcpCpApi.cpAllowlist(targetWs);
+      if (seq !== loadSeq || targetWs !== wsId) return;
+      const nextRows = entries.map((e) => ({
         server_id: e.server_id,
         tool_name: e.tool_name ?? '',
         mode: e.mode,
       }));
+      rows = nextRows;
+      baselineSnapshot = serializeRows(nextRows);
+      loadedWsId = targetWs;
       loadError = null;
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (seq === loadSeq && targetWs === wsId) {
+        loadError = loadErrorText(e);
+        loadedWsId = null;
+      }
     } finally {
-      loading = false;
+      if (seq === loadSeq && targetWs === wsId) loading = false;
     }
   }
 
   $effect(() => {
     void wsId;
+    rows = [];
+    baselineSnapshot = '';
     void load();
   });
 
   function addRow(): void {
+    if (!loadedForWorkspace) return;
     rows = [...rows, { server_id: servers[0]?.id ?? '', tool_name: '', mode: 'allow' }];
   }
   let grid = $state<HTMLElement | null>(null);
@@ -77,6 +109,8 @@
   }
 
   async function save(): Promise<void> {
+    if (!loadedForWorkspace || !dirty || saving) return;
+    const targetWs = wsId;
     const entries = rows
       .filter((r) => r.server_id)
       .map((r) => ({
@@ -86,9 +120,9 @@
       }));
     saving = true;
     try {
-      await mcpCpApi.cpSetAllowlist(wsId, { entries });
+      await mcpCpApi.cpSetAllowlist(targetWs, { entries });
       toasts.success('Allowlist saved', plural(entries.length, 'entry', 'entries'));
-      await load();
+      if (targetWs === wsId) await load();
     } catch (e) {
       toastError('Couldn’t save the allowlist', e);
     } finally {
@@ -104,10 +138,15 @@
       match falls back to the server’s default tool access.
     </span>
     <span class="grow"></span>
-    <button class="btn small" bind:this={addBtn} onclick={addRow} disabled={servers.length === 0}>
+    <button class="btn small" bind:this={addBtn} onclick={addRow} disabled={servers.length === 0 || !loadedForWorkspace}>
       <Icon name="plus" size={13} /> Add entry
     </button>
-    <button class="btn primary small" onclick={() => void save()} disabled={saving}>
+    <button
+      class="btn primary small"
+      onclick={() => void save()}
+      disabled={saving || !dirty}
+      title={!loadedForWorkspace ? 'Load the allowlist before saving' : !dirty ? 'No unsaved changes' : undefined}
+    >
       {saving ? 'Saving…' : 'Save'}
     </button>
   </div>

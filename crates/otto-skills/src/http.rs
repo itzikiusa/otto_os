@@ -195,12 +195,10 @@ pub fn router(ctx: Arc<dyn ContextCtx>) -> Router {
 // ---------------------------------------------------------------------------
 
 /// Map an [`InstallState`] to its wire `state` string + installed version.
-fn state_view(st: Option<InstallState>, on_disk: Option<u32>) -> (String, Option<u32>) {
+fn state_view(st: Option<InstallState>) -> (String, Option<u32>) {
     match st {
         None | Some(InstallState::NotInstalled) => ("not_installed".to_string(), None),
-        // The bundle carries no installed version for this state: read it off
-        // the installed SKILL.md so a badge can say "Installed v3".
-        Some(InstallState::UpToDate) => ("up_to_date".to_string(), on_disk),
+        Some(InstallState::UpToDate { installed }) => ("up_to_date".to_string(), Some(installed)),
         Some(InstallState::UpdateAvailable { installed, .. }) => {
             ("update_available".to_string(), Some(installed))
         }
@@ -226,12 +224,7 @@ fn bundled_views(library: &Library) -> Vec<BundledView> {
         .into_iter()
         .map(|b| {
             let st = install_state(library, &b.name);
-            let on_disk = if matches!(st, Some(InstallState::UpToDate)) {
-                crate::installed_version(library, &b.name)
-            } else {
-                None
-            };
-            let (state, installed_version) = state_view(st, on_disk);
+            let (state, installed_version) = state_view(st);
             let update_available = matches!(st, Some(InstallState::UpdateAvailable { .. }));
             BundledView {
                 name: b.name,
@@ -355,7 +348,7 @@ fn install_many_into_dirs(
             continue;
         }
         match install_state(library, &b.name) {
-            Some(InstallState::UpToDate) => {
+            Some(InstallState::UpToDate { .. }) => {
                 // Reconcile the provider mirrors: a copy that already matches
                 // is not rewritten; one the person edited is kept aside first.
                 match user_skills::install_into_dirs(
@@ -584,7 +577,9 @@ mod tests {
             .any(|failure| failure.name == skill.name));
         assert_eq!(
             install_state(&lib, &skill.name),
-            Some(InstallState::UpToDate)
+            Some(InstallState::UpToDate {
+                installed: skill.version
+            })
         );
         std::fs::remove_file(&blocked).unwrap();
         let retry = install_many_into_dirs(&lib, Some(&skill.category), true, false, &providers);
@@ -687,7 +682,9 @@ mod tests {
         );
         assert_eq!(
             install_state(&lib, &skill.name),
-            Some(InstallState::UpToDate)
+            Some(InstallState::UpToDate {
+                installed: skill.version
+            })
         );
     }
 

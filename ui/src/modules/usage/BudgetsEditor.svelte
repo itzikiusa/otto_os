@@ -14,24 +14,68 @@
 
   let { onclose }: { onclose: () => void } = $props();
 
+  type WsBudgetRow = UsageBudgetConfig['workspaces'][number] & { _uid: number };
+  type ProviderBudgetRow = UsageBudgetConfig['providers'][number] & { _uid: number };
+  interface LocalBudgetConfig {
+    enforce: boolean;
+    block_on_exceed: boolean;
+    window_days: number;
+    workspaces: WsBudgetRow[];
+    providers: ProviderBudgetRow[];
+  }
+  let nextRowUid = 1;
+  function makeInitialConfig(): LocalBudgetConfig {
+    const base: UsageBudgetConfig = usage.budgets
+      ? structuredClone($state.snapshot(usage.budgets.config))
+      : { enforce: false, block_on_exceed: false, window_days: 30, workspaces: [], providers: [] };
+    return {
+      enforce: base.enforce,
+      block_on_exceed: base.block_on_exceed,
+      window_days: base.window_days,
+      workspaces: base.workspaces.map((w) => ({ ...w, _uid: nextRowUid++ })),
+      providers: base.providers.map((p) => ({ ...p, _uid: nextRowUid++ })),
+    };
+  }
+
   // svelte-ignore state_referenced_locally
-  let budgetCfg: UsageBudgetConfig = $state(
-    usage.budgets ? structuredClone($state.snapshot(usage.budgets.config)) : { enforce: false, block_on_exceed: false, window_days: 30, workspaces: [], providers: [] },
-  );
+  let budgetCfg: LocalBudgetConfig = $state(makeInitialConfig());
   let budgetsDirty = $state(false);
   let budgetValidated = $state(false);
   $effect(() => guardUnsaved(() => budgetsDirty, { what: 'your budgets', allow: (to) => to === 'usage' || to.startsWith('usage/') }));
   const budgetWindowInvalid = $derived(!Number.isInteger(budgetCfg.window_days) || budgetCfg.window_days < 1 || budgetCfg.window_days > 3650);
+  const duplicateProviders = $derived.by(() => {
+    const seen = new Set<string>();
+    const dupes = new Set<string>();
+    for (const b of budgetCfg.providers) {
+      if (!b.provider) continue;
+      if (seen.has(b.provider)) dupes.add(b.provider);
+      else seen.add(b.provider);
+    }
+    return dupes;
+  });
+  const duplicateWorkspaces = $derived.by(() => {
+    const seen = new Set<string>();
+    const dupes = new Set<string>();
+    for (const b of budgetCfg.workspaces) {
+      if (!b.workspace_id) continue;
+      if (seen.has(b.workspace_id)) dupes.add(b.workspace_id);
+      else seen.add(b.workspace_id);
+    }
+    return dupes;
+  });
+  const duplicateError = $derived.by(() => {
+    if (duplicateProviders.size > 0) return 'Use one cap per provider. Remove the duplicate row or choose another provider.';
+    if (duplicateWorkspaces.size > 0) return 'Use one cap per workspace. Remove the duplicate row or choose another workspace.';
+    return '';
+  });
   const budgetValidation = $derived.by(() => {
     if (budgetWindowInvalid) return 'Choose a whole number of days from 1 to 3650.';
     if ([...budgetCfg.workspaces, ...budgetCfg.providers].some((b) => b.monthly_usd != null && (!Number.isFinite(b.monthly_usd) || b.monthly_usd < 0)))
       return 'Caps must be zero or a positive amount in US dollars.';
-    const providers = budgetCfg.providers.filter((b) => b.provider && b.monthly_usd > 0).map((b) => b.provider);
-    if (new Set(providers).size !== providers.length) return 'Use one cap per provider. Remove the duplicate row or choose another provider.';
-    const workspaces = budgetCfg.workspaces.filter((b) => b.workspace_id && b.monthly_usd > 0).map((b) => b.workspace_id);
-    if (new Set(workspaces).size !== workspaces.length) return 'Use one cap per workspace. Remove the duplicate row or choose another workspace.';
+    if (duplicateError) return duplicateError;
     return '';
   });
+  const showValidation = $derived(Boolean(budgetValidation) && (budgetValidated || Boolean(duplicateError)));
 
   // Workspace name for a budget row's id; the hidden scratch workspace is not
   // in `ws.workspaces`, so name it explicitly.
@@ -45,19 +89,19 @@
 
   function addWsBudget(): void {
     budgetsDirty = true;
-    budgetCfg.workspaces = [...budgetCfg.workspaces, { workspace_id: '', monthly_usd: 0 }];
+    budgetCfg.workspaces = [...budgetCfg.workspaces, { workspace_id: '', monthly_usd: 0, _uid: nextRowUid++ }];
   }
   function addProviderBudget(): void {
     budgetsDirty = true;
-    budgetCfg.providers = [...budgetCfg.providers, { provider: '', monthly_usd: 0 }];
+    budgetCfg.providers = [...budgetCfg.providers, { provider: '', monthly_usd: 0, _uid: nextRowUid++ }];
   }
-  function removeWsBudget(i: number): void {
+  function removeWsBudget(uid: number): void {
     budgetsDirty = true;
-    budgetCfg.workspaces = budgetCfg.workspaces.filter((_, j) => j !== i);
+    budgetCfg.workspaces = budgetCfg.workspaces.filter((w) => w._uid !== uid);
   }
-  function removeProviderBudget(i: number): void {
+  function removeProviderBudget(uid: number): void {
     budgetsDirty = true;
-    budgetCfg.providers = budgetCfg.providers.filter((_, j) => j !== i);
+    budgetCfg.providers = budgetCfg.providers.filter((p) => p._uid !== uid);
   }
 
   async function close(): Promise<void> {
@@ -68,12 +112,20 @@
 
   async function saveBudgets(): Promise<void> {
     if (usage.savingBudgets || budgetValidation) return;
-    const submitted = JSON.stringify(budgetCfg);
+    const strip = (c: LocalBudgetConfig): UsageBudgetConfig => ({
+      enforce: c.enforce,
+      block_on_exceed: c.block_on_exceed,
+      window_days: c.window_days,
+      workspaces: c.workspaces.map(({ workspace_id, monthly_usd }) => ({ workspace_id, monthly_usd })),
+      providers: c.providers.map(({ provider, monthly_usd }) => ({ provider, monthly_usd })),
+    });
+    const wire = strip(budgetCfg);
+    const submitted = JSON.stringify(wire);
     const cfg: UsageBudgetConfig = {
-      ...budgetCfg,
-      window_days: budgetCfg.window_days || 30,
-      workspaces: budgetCfg.workspaces.filter((b) => b.workspace_id && b.monthly_usd > 0),
-      providers: budgetCfg.providers.filter((b) => b.provider && b.monthly_usd > 0),
+      ...wire,
+      window_days: wire.window_days || 30,
+      workspaces: wire.workspaces.filter((b) => b.workspace_id && b.monthly_usd > 0),
+      providers: wire.providers.filter((b) => b.provider && b.monthly_usd > 0),
     };
     if (cfg.enforce && cfg.block_on_exceed && !usage.budgets?.config.block_on_exceed) {
       const over = (usage.budgets?.rows ?? []).filter((r) => r.exceeded).map((r) => (r.scope === 'workspace' ? wsName(r.key) : (r.label ?? r.key)));
@@ -81,7 +133,7 @@
       if (!(await confirmer.ask(detail, { title: 'Enable hard budget blocking?', confirmLabel: 'Enable blocking', danger: true }))) return;
     }
     // Edits made while the save was in flight stay open and unsaved.
-    if ((await usage.saveBudgets(cfg)) && JSON.stringify(budgetCfg) === submitted) {
+    if ((await usage.saveBudgets(cfg)) && JSON.stringify(strip(budgetCfg)) === submitted) {
       budgetsDirty = false;
       onclose();
     }
@@ -114,7 +166,7 @@
       max="3650"
       step="1"
       aria-invalid={budgetValidated && budgetWindowInvalid}
-      aria-describedby={budgetValidated && budgetValidation ? 'budget-validation' : undefined}
+      aria-describedby={showValidation ? 'budget-validation' : undefined}
       onblur={() => (budgetValidated = true)}
       bind:value={budgetCfg.window_days}
       oninput={() => (budgetsDirty = true)}
@@ -127,9 +179,16 @@
       <span id="budget-ws-head">Per workspace</span>
       <button class="btn small ghost" onclick={addWsBudget}><Icon name="plus" size={12} /> Add workspace cap</button>
     </div>
-    {#each budgetCfg.workspaces as b, i (i)}
+    {#each budgetCfg.workspaces as b (b._uid)}
       <div class="editor-line">
-        <select class="input" aria-label="Workspace" bind:value={b.workspace_id} onchange={() => (budgetsDirty = true)}>
+        <select
+          class="input"
+          aria-label="Workspace"
+          aria-invalid={Boolean(b.workspace_id && duplicateWorkspaces.has(b.workspace_id))}
+          aria-describedby={showValidation ? 'budget-validation' : undefined}
+          bind:value={b.workspace_id}
+          onchange={() => (budgetsDirty = true)}
+        >
           <option value="">Choose a workspace…</option>
           {#each ws.workspaces as w (w.id)}
             <option value={w.id}>{w.name}</option>
@@ -145,11 +204,11 @@
           aria-label="Cap in US dollars"
           bind:value={b.monthly_usd}
           aria-invalid={budgetValidated && b.monthly_usd != null && (!Number.isFinite(b.monthly_usd) || b.monthly_usd < 0)}
-          aria-describedby={budgetValidated && budgetValidation ? 'budget-validation' : undefined}
+          aria-describedby={showValidation ? 'budget-validation' : undefined}
           onblur={() => (budgetValidated = true)}
           oninput={() => (budgetsDirty = true)}
         />
-        <button class="icon-btn rm-btn" onclick={() => removeWsBudget(i)} title="Remove this cap" aria-label="Remove this workspace cap">
+        <button class="icon-btn rm-btn" onclick={() => removeWsBudget(b._uid)} title="Remove this cap" aria-label="Remove this workspace cap">
           <Icon name="trash" size={14} />
         </button>
       </div>
@@ -163,9 +222,16 @@
       <span>Per provider</span>
       <button class="btn small ghost" onclick={addProviderBudget}><Icon name="plus" size={12} /> Add provider cap</button>
     </div>
-    {#each budgetCfg.providers as b, i (i)}
+    {#each budgetCfg.providers as b (b._uid)}
       <div class="editor-line">
-        <select class="input" aria-label="Provider" bind:value={b.provider} onchange={() => (budgetsDirty = true)}>
+        <select
+          class="input"
+          aria-label="Provider"
+          aria-invalid={Boolean(b.provider && duplicateProviders.has(b.provider))}
+          aria-describedby={showValidation ? 'budget-validation' : undefined}
+          bind:value={b.provider}
+          onchange={() => (budgetsDirty = true)}
+        >
           <option value="">Choose a provider…</option>
           {#each providerChoices as p (p)}
             <option value={p}>{p}</option>
@@ -181,11 +247,11 @@
           aria-label="Cap in US dollars"
           bind:value={b.monthly_usd}
           aria-invalid={budgetValidated && b.monthly_usd != null && (!Number.isFinite(b.monthly_usd) || b.monthly_usd < 0)}
-          aria-describedby={budgetValidated && budgetValidation ? 'budget-validation' : undefined}
+          aria-describedby={showValidation ? 'budget-validation' : undefined}
           onblur={() => (budgetValidated = true)}
           oninput={() => (budgetsDirty = true)}
         />
-        <button class="icon-btn rm-btn" onclick={() => removeProviderBudget(i)} title="Remove this cap" aria-label="Remove this provider cap">
+        <button class="icon-btn rm-btn" onclick={() => removeProviderBudget(b._uid)} title="Remove this cap" aria-label="Remove this provider cap">
           <Icon name="trash" size={14} />
         </button>
       </div>
@@ -194,7 +260,7 @@
     {/each}
   </div>
 
-  {#if budgetValidated && budgetValidation}<p id="budget-validation" use:announceShown={{ text: budgetValidation, assertive: true }}>{budgetValidation}</p>{/if}
+  {#if showValidation}<p id="budget-validation" use:announceShown={{ text: budgetValidation, assertive: true }}>{budgetValidation}</p>{/if}
   <div class="editor-actions">
     <span class="dim small">Rows without a scope or a cap above $0 are dropped on save.</span>
     <button class="btn" onclick={close}>{budgetsDirty ? 'Discard changes' : 'Cancel'}</button>

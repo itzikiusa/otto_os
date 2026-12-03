@@ -5,7 +5,7 @@
   // reads it from agy's files (GET /runtime-sessions/{id}/swarm?member=),
   // polled while the member runs. T3 Code's NativeChildWorkDialog
   // (MIT, Copyright (c) 2026 T3 Tools Inc.) shows the same per-child steps.
-  import { api } from '../../../lib/api/client';
+  import { api, isAbortError } from '../../../lib/api/client';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
@@ -24,18 +24,32 @@
   let error = $state<string | null>(null);
   let loading = $state(true);
   let poller: Poller | null = null;
+  let activeCtl: AbortController | null = null;
 
   async function load(): Promise<boolean> {
+    activeCtl?.abort();
+    const ctl = new AbortController();
+    activeCtl = ctl;
+    const reqSession = sessionId;
+    const reqMember = member;
     try {
-      const s = await api.get<RuntimeSwarm>(`/runtime-sessions/${encodeURIComponent(sessionId)}/swarm?member=${encodeURIComponent(member)}`);
-      data = s.members.find((m) => m.name === member) ?? null;
+      const s = await api.get<RuntimeSwarm>(
+        `/runtime-sessions/${encodeURIComponent(reqSession)}/swarm?member=${encodeURIComponent(reqMember)}`,
+        ctl.signal,
+      );
+      if (ctl.signal.aborted || activeCtl !== ctl) return true;
+      data = s.members.find((m) => m.name === reqMember) ?? null;
       error = null;
       return true;
     } catch (e) {
+      if (isAbortError(e) || ctl.signal.aborted || activeCtl !== ctl) return true;
       error = loadErrorText(e);
       return false;
     } finally {
-      loading = false;
+      if (activeCtl === ctl) {
+        activeCtl = null;
+        loading = false;
+      }
     }
   }
   $effect(() => {
@@ -44,13 +58,18 @@
     loading = true;
     if (!live) {
       void load();
-      return;
+      return () => {
+        activeCtl?.abort();
+        activeCtl = null;
+      };
     }
     const p = pollWhileVisible(load, { ms: POLL_MS });
     poller = p;
     return () => {
       p.stop();
       poller = null;
+      activeCtl?.abort();
+      activeCtl = null;
     };
   });
 

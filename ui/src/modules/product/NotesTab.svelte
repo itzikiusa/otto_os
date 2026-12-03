@@ -49,16 +49,29 @@
   // ── Inline edit state ──────────────────────────────────────────────────────
   let editingId = $state<string | null>(null);
   let editBody = $state('');
+  let editInitial = $state('');
 
-  function startEdit(n: ProductNote): void {
+  $effect(() => {
+    product.selectedId;
+    editingId = null;
+    editBody = '';
+    editInitial = '';
+  });
+
+  async function startEdit(n: ProductNote): Promise<void> {
+    if (editingId && editingId !== n.id && editBody !== editInitial) {
+      if (!(await confirmer.ask('Discard your unsaved changes to the current note?', { title: 'Discard note edits?', confirmLabel: 'Discard', danger: true }))) return;
+    }
     editingId = n.id;
     editBody = n.body;
+    editInitial = n.body;
   }
   // Inline-edit focus contract (lib/inlineEdit.ts): the editor takes focus on
   // open; Cancel and a successful save hand it back to the note's Edit button.
   function cancelEdit(): void {
     const id = editingId;
     editingId = null;
+    editInitial = '';
     if (id) void refocusEditTrigger(`note-${id}`);
   }
 
@@ -93,12 +106,15 @@
     savingId = nid;
     try {
       await product.updateNote(nid, { body });
-      editingId = null;
-      void refocusEditTrigger(`note-${nid}`);
+      if (editingId === nid) {
+        editingId = null;
+        editInitial = '';
+        void refocusEditTrigger(`note-${nid}`);
+      }
     } catch (e) {
       toastError('Couldn’t save note', e);
     } finally {
-      savingId = null;
+      if (savingId === nid) savingId = null;
     }
   }
 

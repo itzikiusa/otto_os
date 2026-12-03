@@ -940,9 +940,9 @@ fn build_prompt(p: &PromptInput) -> String {
         }
     }
     if p.adapter.format == "scene3d" {
-        let blender = otto_skills::blender_skills_prompt_section();
-        if !blender.is_empty() {
-            s.push_str(&format!("\n{blender}"));
+        let skills_3d = otto_skills::three_d_skills_prompt_section(p.user_prompt);
+        if !skills_3d.is_empty() {
+            s.push_str(&format!("\n{skills_3d}"));
         }
     }
     s.push_str(&format!(
@@ -1327,9 +1327,70 @@ async fn assemble(
         }
     }
 
-    // 2. Explicit `references` / `derived_from` links, and the link panels.
-    let links_out = svc.store().links_out(&a.id).await.unwrap_or_default();
-    let links_in = svc.store().links_in(&a.id).await.unwrap_or_default();
+    // 2. Fetch outgoing + incoming links concurrently alongside independent
+    //    context sources (story ids, project, team rules, memories, render
+    //    thumbnail, reviewer comments).
+    let mem_query_text = {
+        let mut t = prompt_terms(prompt, 3);
+        t.extend(prompt_terms(&a.title, 2));
+        t.join(" ")
+    };
+    let memories_fut = async {
+        let mut out = Vec::new();
+        for q in [Some(mem_query_text).filter(|t| !t.is_empty()), None] {
+            let hits = ctx
+                .memory()
+                .search(
+                    &a.workspace_id,
+                    otto_memory::MemoryQuery {
+                        text: q,
+                        collection: Some("design".into()),
+                        k: MAX_MEMORIES,
+                        mode: otto_memory::SearchMode::Keyword,
+                        viewer: Some(user.id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_or_default();
+            for h in hits {
+                let line = if h.memory.title.trim().is_empty() {
+                    h.memory.body.clone()
+                } else {
+                    format!("{}: {}", h.memory.title.trim(), h.memory.body.trim())
+                };
+                let line = line.replace('\n', " ");
+                if !out.contains(&line) && out.len() < MAX_MEMORIES {
+                    out.push(line);
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+        out
+    };
+    let project_fut = async {
+        match &a.project_id {
+            Some(p) => svc.store().get_project(p).await.ok().flatten(),
+            None => None,
+        }
+    };
+    let (links_out, links_in, story_ids, project_opt, rules, memories, render_src, reviewer_notes) = tokio::join!(
+        async { svc.store().links_out(&a.id).await.unwrap_or_default() },
+        async { svc.store().links_in(&a.id).await.unwrap_or_default() },
+        async { svc.store().story_ids_for(&a.id).await.unwrap_or_default() },
+        project_fut,
+        async {
+            ctx.improve_engine()
+                .design_rules_active(&a.workspace_id)
+                .await
+                .unwrap_or_default()
+        },
+        memories_fut,
+        thumb_path(svc, a),
+        otto_design::comments::brief_for(svc.store(), &a.id),
+    );
     let mut ids: Vec<String> = links_out
         .iter()
         .filter(|l| l.dst_kind == "artifact")
@@ -1473,7 +1534,7 @@ async fn assemble(
 
     // Story (acceptance criteria live in the imported source body).
     let mut story = None;
-    for sid in svc.store().story_ids_for(&a.id).await.unwrap_or_default() {
+    for sid in story_ids {
         let Ok(st) = ctx.product_repo().get_story(&sid).await else {
             continue;
         };
@@ -1494,11 +1555,9 @@ async fn assemble(
 
     // Brand kit: the project's, else a `uses_tokens` link.
     let mut brand_art: Option<DesignArtifact> = None;
-    if let Some(p) = &a.project_id {
-        if let Ok(Some(proj)) = svc.store().get_project(p).await {
-            if let Some(b) = &proj.brand_kit_id {
-                brand_art = svc.store().get_artifact(b).await.ok().flatten();
-            }
+    if let Some(proj) = project_opt {
+        if let Some(b) = &proj.brand_kit_id {
+            brand_art = svc.store().get_artifact(b).await.ok().flatten();
         }
     }
     if brand_art.is_none() {
@@ -1528,51 +1587,6 @@ async fn assemble(
         }
     }
 
-    // Team rules (approved) + the `design` memory collection.
-    let rules = ctx
-        .improve_engine()
-        .design_rules_active(&a.workspace_id)
-        .await
-        .unwrap_or_default();
-    let mut memories = Vec::new();
-    let text = {
-        let mut t = prompt_terms(prompt, 3);
-        t.extend(prompt_terms(&a.title, 2));
-        t.join(" ")
-    };
-    for q in [Some(text).filter(|t| !t.is_empty()), None] {
-        let hits = ctx
-            .memory()
-            .search(
-                &a.workspace_id,
-                otto_memory::MemoryQuery {
-                    text: q,
-                    collection: Some("design".into()),
-                    k: MAX_MEMORIES,
-                    mode: otto_memory::SearchMode::Keyword,
-                    viewer: Some(user.id.clone()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap_or_default();
-        for h in hits {
-            let line = if h.memory.title.trim().is_empty() {
-                h.memory.body.clone()
-            } else {
-                format!("{}: {}", h.memory.title.trim(), h.memory.body.trim())
-            };
-            let line = line.replace('\n', " ");
-            if !memories.contains(&line) && memories.len() < MAX_MEMORIES {
-                memories.push(line);
-            }
-        }
-        if !memories.is_empty() {
-            break;
-        }
-    }
-
-    let render_src = thumb_path(svc, a).await;
     let brief = BriefInput {
         artifact_id: a.id.clone(),
         title: a.title.clone(),
@@ -1590,7 +1604,7 @@ async fn assemble(
         memories,
         selection: selection.cloned(),
         has_render: render_src.is_some(),
-        reviewer_notes: otto_design::comments::brief_for(svc.store(), &a.id).await,
+        reviewer_notes,
     };
     Ok(Assembled {
         brief,
@@ -1640,18 +1654,22 @@ async fn write_context(dir: &FsPath, ctxin: &Assembled) -> Result<(), Error> {
 }
 
 /// Stage format-specific embedded skill packages into the turn working dir.
-/// For 3D scenes (`scene3d`), materializes all embedded `blender-*` skills into
-/// `skills/blender-*/` and `.claude/skills/blender-*/` so Blender MCP / bpy
-/// turns can load references and run helper scripts directly.
+/// For 3D scenes (`scene3d`), materializes `forma-3d` and all embedded
+/// `blender-*` skills into `skills/` and `.claude/skills/` so Forma and
+/// Blender MCP / bpy turns can load references and scripts directly.
 async fn stage_format_skills(dir: &FsPath, format: &str) -> Result<(), Error> {
     if format != "scene3d" {
         return Ok(());
     }
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || otto_skills::stage_blender_skills(&dir))
-        .await
-        .map_err(|e| Error::Internal(format!("stage blender skills task failed: {e}")))?
-        .map_err(|e| Error::Internal(format!("stage blender skills: {e}")))?;
+    tokio::task::spawn_blocking(move || {
+        otto_skills::stage_forma_skill(&dir)?;
+        otto_skills::stage_blender_skills(&dir)?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("stage 3d skills task failed: {e}")))?
+    .map_err(|e| Error::Internal(format!("stage 3d skills: {e}")))?;
     Ok(())
 }
 
@@ -2788,6 +2806,7 @@ mod tests {
         assert!(c.contains("MODE: critique") && c.contains("do NOT modify"));
         assert!(c.contains("do not cite any"));
         assert!(!c.contains("TEAM RULES"));
+        assert!(!c.contains("EMBEDDED FORMA 3D SKILL"));
         assert!(!c.contains("EMBEDDED BLENDER SKILLS"));
 
         let s3d = adapter_for(
@@ -2807,9 +2826,25 @@ mod tests {
             selection: None,
         });
         assert!(p3d.contains("SKILL `otto-design-3d`"));
+        assert!(p3d.contains("EMBEDDED FORMA 3D SKILL"));
+        assert!(p3d.contains("npx -y forma-3d@latest"));
         assert!(p3d.contains("EMBEDDED BLENDER SKILLS"));
         assert!(p3d.contains("SKILL `blender-core`"));
         assert!(p3d.contains("blender-pbr-materials"));
+
+        let pforma = build_prompt(&PromptInput {
+            user_prompt: "build a parametric aluminum enclosure in forma",
+            mode: Mode::Refine,
+            title: "Enclosure",
+            studio: "3d",
+            adapter: &s3d,
+            direction: None,
+            refs: &[],
+            rules: &[],
+            selection: None,
+        });
+        assert!(pforma.contains("SKILL `forma-3d`"));
+        assert!(!pforma.contains("SKILL `blender-core`"));
     }
 
     #[test]

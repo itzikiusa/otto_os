@@ -192,28 +192,51 @@ pub fn uses_env_secret(
     env_blob: &BTreeMap<String, String>,
     secret_keys: &[String],
 ) -> bool {
-    let mut probe = vars.clone();
-    let mut any = false;
-    for key in secret_keys {
-        let Some(secret) = env_blob.get(key) else {
-            continue;
-        };
-        if vars.get(key).and_then(Value::as_str) == Some(secret.as_str()) {
-            probe.insert(key.clone(), Value::String(SECRET_PROBE.into()));
-            any = true;
-        }
-    }
+    let any = secret_keys.iter().any(|key| {
+        env_blob
+            .get(key)
+            .is_some_and(|secret| vars.get(key).and_then(Value::as_str) == Some(secret.as_str()))
+    });
     if !any {
         return false;
     }
-    let body = if req.body_mode == "form" {
-        percent_decode(&req.body)
+    let mut probe = vars.clone();
+    for key in secret_keys {
+        if let Some(secret) = env_blob.get(key) {
+            if vars.get(key).and_then(Value::as_str) == Some(secret.as_str()) {
+                probe.insert(key.clone(), Value::String(SECRET_PROBE.into()));
+            }
+        }
+    }
+    fn str_uses_probe(s: &str, probe: &serde_json::Map<String, Value>) -> bool {
+        s.contains("{{") && substitute_cow(s, probe).contains(SECRET_PROBE)
+    }
+    fn value_uses_probe(v: &Value, probe: &serde_json::Map<String, Value>) -> bool {
+        match v {
+            Value::String(s) => str_uses_probe(s, probe),
+            Value::Array(items) => items.iter().any(|item| value_uses_probe(item, probe)),
+            Value::Object(map) => map
+                .iter()
+                .any(|(k, val)| str_uses_probe(k, probe) || value_uses_probe(val, probe)),
+            _ => false,
+        }
+    }
+    if str_uses_probe(&req.url, &probe)
+        || value_uses_probe(&req.query, &probe)
+        || value_uses_probe(&req.headers, &probe)
+        || value_uses_probe(&req.auth, &probe)
+    {
+        return true;
+    }
+    if req.body_mode == "form" {
+        if req.body.contains("{{") || req.body.contains("%7b") || req.body.contains("%7B") {
+            str_uses_probe(&percent_decode(&req.body), &probe)
+        } else {
+            false
+        }
     } else {
-        req.body.clone()
-    };
-    let text = serde_json::to_string(&json!([req.url, req.query, req.headers, body, req.auth]))
-        .unwrap_or_default();
-    substitute(&text, &probe).contains(SECRET_PROBE)
+        str_uses_probe(&req.body, &probe)
+    }
 }
 
 /// Hosts an environment's secrets are bound to: the hosts of the workspace's
@@ -450,6 +473,87 @@ pub async fn find_unbound_secret(
     .await
 }
 
+/// Result of one combined secret-binding inspection: whether any secret leaves
+/// its bound host, whether an environment secret is expanded, and the
+/// prefetched marker owners + Keychain blobs so subsequent binding recording
+/// and auth resolution do not hit SQLite or Keychain a second time.
+pub(crate) struct SecretCheckResult {
+    pub unbound: Option<UnboundSecret>,
+    pub uses_env_secret: bool,
+    pub marker_owners: Vec<(ApiRequest, Option<BTreeMap<String, String>>)>,
+}
+
+/// Combined single-pass secret check used by `execute_service`, `run_saved`,
+/// and `prepare_stream_leased` so `uses_env_secret`, owner request lookups,
+/// and Keychain blob reads each run once per send.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn inspect_secret_bindings(
+    agent: bool,
+    repo: &ApiClientRepo,
+    secrets: Option<&Arc<dyn SecretStore>>,
+    wid: &Id,
+    req: &ExecuteApiReq,
+    vars: &serde_json::Map<String, Value>,
+    bind_vars: &serde_json::Map<String, Value>,
+    env_blob: &BTreeMap<String, String>,
+    secret_keys: &[String],
+    bound_hosts: Option<&BTreeSet<String>>,
+) -> EngineResult<SecretCheckResult> {
+    let uses_env = uses_env_secret(req, vars, env_blob, secret_keys);
+    let owners = marker_owners(repo, wid, req).await;
+    let mut prefetched = Vec::with_capacity(owners.len());
+    for owner in owners {
+        let blob = match secrets {
+            Some(store) => Some(
+                api_secrets::load_blob_async(store, &api_secrets::request_ref(&owner.id)).await,
+            ),
+            None => None,
+        };
+        prefetched.push((owner, blob));
+    }
+    let Some(target) = host_of(&substitute_cow(&req.url, vars)) else {
+        return Ok(SecretCheckResult {
+            unbound: None,
+            uses_env_secret: uses_env,
+            marker_owners: prefetched,
+        });
+    };
+    let mut unbound = None;
+    for (owner, blob) in &prefetched {
+        if !marker_send_bound(agent, owner, blob.as_ref(), bind_vars, &target) {
+            let bound = if strict_agent_binding(agent, blob.as_ref()) {
+                agent_marker_hosts(owner, blob.as_ref()).into_iter().next()
+            } else {
+                marker_bound_host(owner, blob.as_ref(), bind_vars)
+            };
+            unbound = Some(UnboundSecret {
+                target: target.clone(),
+                bound,
+            });
+            break;
+        }
+    }
+    if unbound.is_none() && uses_env {
+        let bound = match bound_hosts {
+            Some(hosts) => hosts.contains(&target),
+            None => bound_env_secret_hosts(repo, wid, bind_vars)
+                .await?
+                .contains(&target),
+        };
+        if !bound {
+            unbound = Some(UnboundSecret {
+                target,
+                bound: None,
+            });
+        }
+    }
+    Ok(SecretCheckResult {
+        unbound,
+        uses_env_secret: uses_env,
+        marker_owners: prefetched,
+    })
+}
+
 /// [`find_unbound_secret`] for an `agent` caller or a person: an agent's
 /// `$secret` markers are held to [`agent_marker_hosts`] ([`marker_send_bound`]).
 #[allow(clippy::too_many_arguments)]
@@ -465,40 +569,20 @@ pub async fn find_unbound_secret_as(
     secret_keys: &[String],
     bound_hosts: Option<&BTreeSet<String>>,
 ) -> EngineResult<Option<UnboundSecret>> {
-    let Some(target) = host_of(&substitute(&req.url, vars)) else {
-        return Ok(None);
-    };
-    for owner in marker_owners(repo, wid, req).await {
-        let blob = match secrets {
-            Some(store) => Some(
-                api_secrets::load_blob_async(store, &api_secrets::request_ref(&owner.id)).await,
-            ),
-            None => None,
-        };
-        if !marker_send_bound(agent, &owner, blob.as_ref(), bind_vars, &target) {
-            let bound = if strict_agent_binding(agent, blob.as_ref()) {
-                agent_marker_hosts(&owner, blob.as_ref()).into_iter().next()
-            } else {
-                marker_bound_host(&owner, blob.as_ref(), bind_vars)
-            };
-            return Ok(Some(UnboundSecret { target, bound }));
-        }
-    }
-    if uses_env_secret(req, vars, env_blob, secret_keys) {
-        let bound = match bound_hosts {
-            Some(hosts) => hosts.contains(&target),
-            None => bound_env_secret_hosts(repo, wid, bind_vars)
-                .await?
-                .contains(&target),
-        };
-        if !bound {
-            return Ok(Some(UnboundSecret {
-                target,
-                bound: None,
-            }));
-        }
-    }
-    Ok(None)
+    Ok(inspect_secret_bindings(
+        agent,
+        repo,
+        secrets,
+        wid,
+        req,
+        vars,
+        bind_vars,
+        env_blob,
+        secret_keys,
+        bound_hosts,
+    )
+    .await?
+    .unbound)
 }
 
 /// What a PERSON's send records as the binding of a marker owned by `owner`
@@ -523,6 +607,104 @@ pub fn person_send_binding(
     confirmed_url.map(str::to_string)
 }
 
+/// Record [`person_send_binding`] using already-prefetched marker owners and
+/// Keychain blobs; skips locking and Keychain I/O when the binding and sent
+/// host are already recorded.
+pub(crate) async fn record_person_bindings_with(
+    secrets: &Arc<dyn SecretStore>,
+    req: &ExecuteApiReq,
+    vars: &serde_json::Map<String, Value>,
+    bind_vars: &serde_json::Map<String, Value>,
+    confirmed_url: Option<&str>,
+    prefetched: &[(ApiRequest, Option<BTreeMap<String, String>>)],
+) {
+    if prefetched.is_empty() {
+        return;
+    }
+    let Some(target) = host_of(&substitute_cow(&req.url, vars)) else {
+        return;
+    };
+    for (owner, cached_blob) in prefetched {
+        if let Some(blob) = cached_blob {
+            let needs_rebind =
+                person_send_binding(owner, blob, &target, bind_vars, confirmed_url).is_some();
+            let needs_sent = api_secrets::has_secret_values(blob)
+                && marker_bound_host(owner, Some(blob), bind_vars).as_deref() == Some(&target)
+                && !api_secrets::sent_hosts(blob).contains(&target);
+            if !needs_rebind && !needs_sent {
+                continue;
+            }
+        }
+        let _guard = api_secrets::request_guard(&owner.id).await;
+        let own_ref = api_secrets::request_ref(&owner.id);
+        let Ok(mut blob) = api_secrets::load_blob_checked_async(secrets, &own_ref).await else {
+            continue;
+        };
+        let rebind = person_send_binding(owner, &blob, &target, bind_vars, confirmed_url);
+        if let Some(url) = &rebind {
+            api_secrets::set_bound_url(&mut blob, url);
+        }
+        let sent = person_sent_host(owner, &mut blob, &target, bind_vars);
+        if rebind.is_some() || sent {
+            let _ = api_secrets::store_blob_async(secrets, &own_ref, &blob).await;
+        }
+    }
+}
+
+/// Resolve `$secret` auth markers reusing already-prefetched `(owner, blob)`
+/// entries from [`inspect_secret_bindings`] so SQLite and Keychain are not
+/// queried twice on the hot send path. Any uncached or foreign ref falls back
+/// to the exact same DB verification / rejection rules as [`resolve_exec_auth`].
+pub(crate) async fn resolve_exec_auth_with_prefetched(
+    repo: &ApiClientRepo,
+    secrets: &Arc<dyn SecretStore>,
+    wid: &Id,
+    req: &ExecuteApiReq,
+    prefetched: &[(ApiRequest, Option<BTreeMap<String, String>>)],
+) -> Result<ExecuteApiReq, String> {
+    let mut out = req.clone();
+    let Some(obj) = out.auth.as_object_mut() else {
+        return Ok(out);
+    };
+    let marked: Vec<(String, String)> = obj
+        .iter()
+        .filter_map(|(k, v)| api_secrets::marker_ref(v).map(|r| (k.clone(), r.to_string())))
+        .collect();
+    if marked.is_empty() {
+        return Ok(out);
+    }
+    let mut blobs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (field, r) in &marked {
+        let rid = api_secrets::parse_request_ref(r)
+            .ok_or_else(|| "auth contains an unsupported secret ref".to_string())?;
+        if blobs.contains_key(r) {
+            continue;
+        }
+        if let Some((_, Some(blob))) = prefetched.iter().find(|(o, _)| o.id == rid) {
+            blobs.insert(r.clone(), blob.clone());
+            continue;
+        }
+        let request = repo
+            .get_request(&rid.to_string())
+            .await
+            .map_err(|_| "auth references a secret for an unknown request".to_string())?;
+        if &request.workspace_id != wid {
+            return Err("auth references a secret outside this workspace".to_string());
+        }
+        let _ = field;
+        blobs.insert(r.clone(), api_secrets::load_blob_async(secrets, r).await);
+    }
+    for (field, r) in marked {
+        let value = blobs
+            .get(&r)
+            .and_then(|b| b.get(&field))
+            .cloned()
+            .unwrap_or_default();
+        obj.insert(field, Value::String(value));
+    }
+    Ok(out)
+}
+
 /// Record [`person_send_binding`] for every marker `req` carries, under each
 /// owner's credential lock. Best-effort: a locked or unreadable Keychain
 /// leaves the binding as it was (the send itself was already allowed).
@@ -535,24 +717,12 @@ pub async fn record_person_bindings(
     bind_vars: &serde_json::Map<String, Value>,
     confirmed_url: Option<&str>,
 ) {
-    let Some(target) = host_of(&substitute(&req.url, vars)) else {
-        return;
-    };
-    for owner in marker_owners(repo, wid, req).await {
-        let _guard = api_secrets::request_guard(&owner.id).await;
-        let own_ref = api_secrets::request_ref(&owner.id);
-        let Ok(mut blob) = api_secrets::load_blob_checked_async(secrets, &own_ref).await else {
-            continue;
-        };
-        let rebind = person_send_binding(&owner, &blob, &target, bind_vars, confirmed_url);
-        if let Some(url) = &rebind {
-            api_secrets::set_bound_url(&mut blob, url);
-        }
-        let sent = person_sent_host(&owner, &mut blob, &target, bind_vars);
-        if rebind.is_some() || sent {
-            let _ = api_secrets::store_blob_async(secrets, &own_ref, &blob).await;
-        }
-    }
+    let owners: Vec<(ApiRequest, Option<BTreeMap<String, String>>)> = marker_owners(repo, wid, req)
+        .await
+        .into_iter()
+        .map(|o| (o, None))
+        .collect();
+    record_person_bindings_with(secrets, req, vars, bind_vars, confirmed_url, &owners).await;
 }
 
 /// Record `target` as a host a person's send resolved the marker's binding

@@ -20,60 +20,107 @@
     networks: readonly NetworkSummary[];
     loading: boolean;
     error: string | null;
+    contextKey?: string;
+    contextLabel?: string;
     onrefresh: () => void;
   }
 
-  let { networks, loading, error, onrefresh }: Props = $props();
+  let {
+    networks,
+    loading,
+    error,
+    contextKey = '',
+    contextLabel = 'the local Docker engine',
+    onrefresh,
+  }: Props = $props();
+
+  type NetworkSortKey = 'name' | 'driver' | 'subnet' | 'containers' | 'kind';
 
   let query = $state('');
+  let sortKey = $state<NetworkSortKey>('name');
+  let sortDir = $state<'asc' | 'desc'>('asc');
   let busyId = $state<string | null>(null);
   let pruning = $state(false);
   let inspected = $state<NetworkSummary | null>(null);
 
-  const visible = $derived(filterNetworks(networks, query));
+  $effect(() => {
+    void contextKey;
+    inspected = null;
+  });
+
+  function toggleSort(key: NetworkSortKey): void {
+    if (sortKey === key) {
+      sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      sortKey = key;
+      sortDir = key === 'containers' ? 'desc' : 'asc';
+    }
+  }
+
+  function kindRank(net: NetworkSummary): number {
+    if (net.built_in) return 0;
+    if (net.internal) return 1;
+    return 2;
+  }
+
+  const visible = $derived.by(() => {
+    const list = filterNetworks(networks, query);
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      if (sortKey === 'driver') return a.driver.localeCompare(b.driver) * dir;
+      if (sortKey === 'subnet') return (a.subnet ?? '').localeCompare(b.subnet ?? '') * dir;
+      if (sortKey === 'containers') return (a.containers.length - b.containers.length) * dir;
+      if (sortKey === 'kind') return (kindRank(a) - kindRank(b)) * dir;
+      return a.name.localeCompare(b.name) * dir;
+    });
+  });
 
   async function removeNetwork(net: NetworkSummary): Promise<void> {
+    const startContext = contextKey;
     const ok = await confirmer.ask(
-      `Remove network “${net.name}”? Containers relying on this network won’t be able to reconnect to it until recreated.`,
+      `Remove network “${net.name}” on ${contextLabel}? Containers relying on this network won’t be able to reconnect to it until recreated.`,
       {
         title: 'Remove network',
         confirmLabel: 'Remove network',
         danger: true,
       },
     );
-    if (!ok) return;
+    if (!ok || contextKey !== startContext) return;
     busyId = net.id;
     try {
       await containersApi.removeNetwork(net.id);
+      if (contextKey !== startContext) return;
       toasts.success('Network removed', net.name);
       onrefresh();
     } catch (e) {
-      toastError('Couldn’t remove network', e);
+      if (contextKey === startContext) toastError('Couldn’t remove network', e);
     } finally {
       busyId = null;
     }
   }
 
   async function pruneNetworks(): Promise<void> {
+    const startContext = contextKey;
     const ok = await confirmer.ask(
-      'Remove all custom Docker networks not used by at least one container? Built-in networks (bridge, host, none) are kept.',
+      `Remove all custom Docker networks not used by at least one container on ${contextLabel}? Built-in networks (bridge, host, none) are kept.`,
       {
         title: 'Prune unused networks',
         confirmLabel: 'Prune networks',
         danger: true,
       },
     );
-    if (!ok) return;
+    if (!ok || contextKey !== startContext) return;
     pruning = true;
     try {
       const res = await containersApi.pruneNetworks();
+      if (contextKey !== startContext) return;
       const count = res.deleted.length;
       toasts.success(
         count > 0 ? `Pruned ${plural(count, 'network')}` : 'No unused networks to prune',
       );
       onrefresh();
     } catch (e) {
-      toastError('Couldn’t prune networks', e);
+      if (contextKey === startContext) toastError('Couldn’t prune networks', e);
     } finally {
       pruning = false;
     }
@@ -147,11 +194,31 @@
         <table class="ct-table">
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Driver</th>
-              <th>Subnet</th>
-              <th class="ct-num">Containers</th>
-              <th>Kind</th>
+              <th aria-sort={sortKey === 'name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('name')}>
+                  Name {sortKey === 'name' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th aria-sort={sortKey === 'driver' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('driver')}>
+                  Driver {sortKey === 'driver' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th aria-sort={sortKey === 'subnet' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('subnet')}>
+                  Subnet {sortKey === 'subnet' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th class="ct-num" aria-sort={sortKey === 'containers' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn ct-sort-num" onclick={() => toggleSort('containers')}>
+                  Containers {sortKey === 'containers' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th aria-sort={sortKey === 'kind' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('kind')}>
+                  Kind {sortKey === 'kind' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
               <th class="ct-col-act"><span class="sr-only">Actions</span></th>
             </tr>
           </thead>
@@ -204,7 +271,7 @@
         </table>
       </div>
       <div class="ct-res-foot">
-        <span>{plural(visible.length, 'network')}</span>
+        <span>{plural(visible.length, 'network')}{visible.length !== networks.length ? ` of ${networks.length}` : ''}</span>
       </div>
     {/if}
   </LoadState>
@@ -310,6 +377,23 @@
     padding: 8px 10px;
     border-block-end: 1px solid var(--border);
     white-space: nowrap;
+  }
+  .ct-sort-btn {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .ct-sort-btn:hover {
+    color: var(--text);
+  }
+  .ct-sort-num {
+    margin-inline-start: auto;
   }
   .ct-table td {
     padding: 6px 10px;

@@ -67,6 +67,7 @@
     e.preventDefault();
   }
   let client = $state<RoomClient | null>(null), joining = $state(false), name = $state(''), error = $state(''), ended = $state('');
+  let chatDraft = $state('');
   let waitingForRecap = $state(false);
   let recapForceReady = $state(false);
   $effect(() => {
@@ -168,8 +169,11 @@
     if (data.type === 'credit') return {type: 'credit', window: data.window};
     if (data.type === 'ack') return {type: 'ack', bytes: data.bytes};
     if (data.type === 'scrollback' || data.type === 'resync') return {type: data.type, lines: data.lines};
-    // Find-bar scrollback search: read-only, any admitted member.
-    if (data.type === 'search') return {type: 'search', query: (frame as {query?: string}).query ?? ''};
+    // Find-bar scrollback search: read-only, any admitted member (propagate case/regex flags).
+    if (data.type === 'search') {
+      const s = frame as {query?: string; case_sensitive?: boolean; regex?: boolean};
+      return {type: 'search', query: s.query ?? '', ...(s.case_sensitive !== undefined ? {case_sensitive: s.case_sensitive} : {}), ...(s.regex !== undefined ? {regex: s.regex} : {})};
+    }
     if (!canType || room?.grant_epoch === undefined) return null;
     if (data.type === 'input') return {type: 'input', data: data.data, grant_epoch: room.grant_epoch};
     if (data.type === 'resize') return {type: 'resize', cols: data.cols, rows: data.rows, grant_epoch: room.grant_epoch};
@@ -200,7 +204,8 @@
       } else if (!send({type: 'end'})) finishing = false;
       return;
     }
-    send({type: 'leave'});
+    if (!send({type: 'leave'})) return;
+    chatDraft = '';
     client?.dispose(); room = null; connection = 'ended'; ended = host ? 'The room has ended. The session is still running.' : 'You left the room.'; forgetRoom(roomId);
   }
   async function makeInvite() {
@@ -250,7 +255,7 @@
     {:else if !room}{#if error}<p class="error">{error}</p>{/if}
       {#if connection === 'connecting'}<div><EmptyState variant="page" icon="people" title="Connecting to the room…" body="Joining the host’s session. This usually takes a few seconds." /></div>
       {:else}<EmptyState variant="page" icon="people" tone="error" title="Connection interrupted" body="Terminal access is paused until your room connection is restored." actionLabel="Retry" onaction={() => client?.connect()} />{/if}
-    {:else if room.admission === 'pending'}<EmptyState variant="page" icon="people" title="Waiting for the host" body="Your request has been sent. Terminal content, people and messages remain private until you are admitted." actionLabel="Cancel request" onaction={leave} />
+    {:else if room.admission === 'pending'}{#if error}<div class="error">{error}<button class="btn small" onclick={dismissError}>Dismiss</button></div>{/if}<EmptyState variant="page" icon="people" title="Waiting for the host" body="Your request has been sent. Terminal content, people and messages remain private until you are admitted." actionLabel="Cancel request" onaction={leave} />
     {:else}
       <!-- One banner for the whole outage (announced by connectionLine): Reconnect
            stays mounted while the attempt runs, so its focus is never dropped. -->
@@ -266,7 +271,7 @@
       {#if error}<div class="error">{error}<button class="btn small" onclick={dismissError}>Dismiss</button></div>{/if}
       <RoomRecap bind:this={recapPanel} {room} {connected} {send} audioSources={() => mediaPanel?.getRecapAudioSources() ?? new Map()} screenStreams={() => mediaPanel?.getPresentationStreams() ?? new Map()} />
 <div class="room-workspace"><main><RoomMedia bind:this={mediaPanel} {room} {send} {connected} />{#if room.session_id && client && connected}<div class="view-switch" role="group" aria-label="Session view"><button class="btn small" aria-pressed={view === 'terminal'} onclick={() => view = 'terminal'}>Terminal</button><button class="btn small" aria-pressed={view === 'chat'} onclick={() => view = 'chat'}>Chat</button></div>{/if}
-          <div class="session-area">{#if view === 'chat' && room.session_id && client && connected}<div class="chat-pane"><LazyMount lazy={RoomConversationLazy} what="the conversation" variant="panel" props={{ origin: client.origin, credential: client.credential, sessionId: room.session_id, grantEpoch: canType && room.grant_epoch !== undefined ? room.grant_epoch : null }} /></div>{/if}
+          <div class="session-area">{#if view === 'chat' && room.session_id && client && connected}<div class="chat-pane"><LazyMount lazy={RoomConversationLazy} what="the conversation" variant="panel" props={{ origin: client.origin, credential: client.credential, sessionId: room.session_id, grantEpoch: canType && room.grant_epoch !== undefined ? room.grant_epoch : null, draft: chatDraft, ondraft: (next: string) => (chatDraft = next) }} /></div>{/if}
           <div class="terminal-pane" aria-hidden={view === 'chat' ? 'true' : undefined} inert={view === 'chat'}>{#if room.session_id && client && connected}<Terminal bind:this={termRef} sessionId={room.session_id} socketFactory={() => client!.terminal()} transformFrame={terminalFrame} onImagePaste={pasteImage} readOnly={!canType} readOnlyReason={self?.role === 'viewer' ? 'View only. The host decides who can control the terminal.' : `${driver?.name ?? 'The host'} currently controls the terminal.`} showToolbar={false} scrollback={PRIMARY_SCROLLBACK} preferDom />{/if}</div></div></main>
         <DetailPane module="rooms" pane="people" title="People & chat" open={peopleOpen} onclose={() => (peopleOpen = false)} ontoggle={() => (peopleOpen = !peopleOpen)} testid="room-people">
           <div class="people"><RoomParticipants {room} {send} disabled={!connected} /></div>

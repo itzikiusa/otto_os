@@ -72,17 +72,19 @@
     return Number.isFinite(n) && n > 0 ? null : 'Enter a positive number (default 500).';
   }
 
+  // Preserve the selected tree node's database/schema scope (falling back to activeDb) (#61).
+  const targetNode = $derived(database.objects.importNode ?? database.activeDb ?? null);
   // Reading a daemon-host file is the host owner's power: root only (S6-302).
   // An uploaded file is the caller's own bytes: the connection's edit access.
-  const canWrite = $derived(!!database.selectedConnId && resourceAccess.can('connection',database.selectedConnId,'db_data','database','edit',databaseAccessChild(database.activeDb)));
+  const canWrite = $derived(!!database.selectedConnId && resourceAccess.can('connection',database.selectedConnId,'db_data','database','edit',databaseAccessChild(targetNode)));
   const canImport = $derived(canWrite && (source === 'upload' || auth.isRoot));
   const hasSource = $derived(source === 'upload' ? !!file : !!filePath.trim());
-  $effect(()=>{if(database.selectedConnId)void resourceAccess.load('connection',database.selectedConnId,databaseAccessChild(database.activeDb));});
+  $effect(()=>{if(database.selectedConnId)void resourceAccess.load('connection',database.selectedConnId,databaseAccessChild(targetNode));});
   const connName = $derived(database.selectedConn?.name ?? 'this connection');
 
   /** `dbImport` with a cancel signal: stream the NDJSON lines into `progress`
    *  and resolve with the final {done…}/{error} line (mirrors api/client). */
-  async function importStream(id: string, body: ImportReq): Promise<ImportResult> {
+  async function importStream(id: string, body: ImportReq & { node?: string }): Promise<ImportResult> {
     importAbort = new AbortController();
     let last: ImportResult = {};
     await postNdjsonStream(
@@ -100,9 +102,15 @@
   /** Upload `file` as the request body (`POST …/db/import-upload`). Errors
    *  come back as `{error}` like the host-path stream, so the typed write
    *  confirmation flow below handles both sources alike. */
-  async function importUpload(id: string, upload: File, q: { format: ImportFormat; table: string; batch_size: number; confirm_write?: boolean }): Promise<ImportResult> {
+  async function importUpload(id: string, upload: File, q: { format: ImportFormat; table: string; node?: string; batch_size: number; confirm_write?: boolean }): Promise<ImportResult> {
     importAbort = new AbortController();
-    const params = new URLSearchParams({ format: q.format, table: q.table, batch_size: String(q.batch_size), confirm_write: String(!!q.confirm_write) });
+    const params = new URLSearchParams({
+      format: q.format,
+      table: q.table,
+      batch_size: String(q.batch_size),
+      confirm_write: String(!!q.confirm_write),
+      ...(q.node ? { node: q.node } : {}),
+    });
     try {
       const res = await postFile<ImportResult>(`/connections/${id}/db/import-upload?${params}`, upload, upload.type || 'application/octet-stream', importAbort.signal);
       progress = res;
@@ -148,6 +156,7 @@
     if ((upload ? false : !path) || (source === 'upload' && !upload) || !tbl || batchSizeError(batchSize)) return;
     const rawSize = String(batchSize ?? '').trim();
     const size = rawSize ? Number(rawSize) : 500;
+    const importNode = targetNode ?? undefined;
 
     importing = true;
     progress = null;
@@ -157,8 +166,15 @@
       // SAME typed-confirmation flow the query path uses and retry with confirm.
       const send = (confirm_write?: boolean) =>
         upload
-          ? importUpload(id, upload, { format: importFormat, table: tbl, batch_size: size, confirm_write })
-          : importStream(id, { local_path: path, format: importFormat, table: tbl, batch_size: size, ...(confirm_write ? { confirm_write } : {}) });
+          ? importUpload(id, upload, { format: importFormat, table: tbl, node: importNode, batch_size: size, confirm_write })
+          : importStream(id, {
+              local_path: path,
+              format: importFormat,
+              table: tbl,
+              ...(importNode ? { node: importNode } : {}),
+              batch_size: size,
+              ...(confirm_write ? { confirm_write } : {}),
+            });
       let res = await send();
 
       if (typeof res.error === 'string' && res.error.startsWith('write_blocked:')) {

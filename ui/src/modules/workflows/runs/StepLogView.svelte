@@ -17,14 +17,27 @@
   let preEl = $state<HTMLElement | null>(null);
 
   const recent = $derived(logs.length > WINDOW ? logs.slice(-WINDOW) : logs);
-  const filtered = $derived.by(() => {
+  // Filter across the FULL log when searching so earlier errors aren't hidden by
+  // the tail window; cap displayed matches to WINDOW to keep the <pre> bounded.
+  const matchInfo = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return recent;
-    return recent.filter((line) => line.toLowerCase().includes(q));
+    if (!q) return { lines: recent, totalMatches: recent.length, active: false };
+    const matched = logs.filter((line) => line.toLowerCase().includes(q));
+    return {
+      lines: matched.length > WINDOW ? matched.slice(-WINDOW) : matched,
+      totalMatches: matched.length,
+      active: true,
+    };
   });
+  const filtered = $derived(matchInfo.lines);
   const text = $derived(filtered.join('\n'));
   const summary = $derived.by(() => {
-    if (query.trim()) return `${filtered.length} matching of ${recent.length}`;
+    if (matchInfo.active) {
+      if (matchInfo.totalMatches > WINDOW) {
+        return `Showing last ${WINDOW} of ${matchInfo.totalMatches} matches (${logs.length} lines)`;
+      }
+      return `${matchInfo.totalMatches} matching of ${logs.length}`;
+    }
     if (logs.length > WINDOW) return `Showing last ${WINDOW} of ${logs.length}`;
     return `${logs.length} ${logs.length === 1 ? 'line' : 'lines'}`;
   });

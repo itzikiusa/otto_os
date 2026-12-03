@@ -98,8 +98,39 @@ struct ScanState {
     saw_mysql: bool,
 }
 
-fn is_sensitive_key(key_lower: &str) -> bool {
-    SENSITIVE_KEY_PARTS.iter().any(|p| key_lower.contains(p))
+/// Zero-allocation case-insensitive ASCII substring check (`needle_lower` is
+/// already lowercase ASCII).
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i + 1..i + nb.len()]
+                .iter()
+                .zip(&nb[1..])
+                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    SENSITIVE_KEY_PARTS
+        .iter()
+        .any(|p| contains_ascii_icase(key, p))
 }
 
 fn is_auth_scheme(val: &str) -> bool {
@@ -180,8 +211,7 @@ fn flush_word(w: &str, out: &mut String, st: &mut ScanState, keep_emails: bool) 
     st.strong = core.starts_with("--") && STRONG_FLAGS.iter().any(|f| core.eq_ignore_ascii_case(f));
     st.weak =
         WEAK_TRIGGERS.iter().any(|t| core.eq_ignore_ascii_case(t)) || is_auth_header_scheme(w);
-    st.sensitive_colon =
-        ends_colon && !core.contains("://") && is_sensitive_key(&core.to_ascii_lowercase());
+    st.sensitive_colon = ends_colon && !core.contains("://") && is_sensitive_key(core);
     st.user_flag = core.eq_ignore_ascii_case("-u") || core.eq_ignore_ascii_case("--user");
     let base = core.rsplit('/').next().unwrap_or(core);
     let base_b = base.as_bytes();
@@ -341,8 +371,7 @@ fn redact_single_eq_pair(seg: &str) -> Option<String> {
     if key.is_empty() || value_core.is_empty() {
         return None;
     }
-    let key_lower = key.to_ascii_lowercase();
-    if !is_sensitive_key(&key_lower) {
+    if !is_sensitive_key(key) {
         return None;
     }
     Some(format!(
@@ -353,18 +382,28 @@ fn redact_single_eq_pair(seg: &str) -> Option<String> {
 }
 
 fn redact_amp_pairs(s: &str) -> Option<String> {
-    let mut changed = false;
-    let parts: Vec<String> = s
-        .split('&')
-        .map(|seg| match redact_single_eq_pair(seg) {
-            Some(r) => {
-                changed = true;
-                r
+    let mut out: Option<String> = None;
+    let mut pos = 0usize;
+    for (idx, seg) in s.split('&').enumerate() {
+        if let Some(r) = redact_single_eq_pair(seg) {
+            let buf = out.get_or_insert_with(|| {
+                let mut b = String::with_capacity(s.len());
+                b.push_str(&s[..pos]);
+                b
+            });
+            if idx > 0 && !buf.ends_with('&') {
+                buf.push('&');
             }
-            None => seg.to_string(),
-        })
-        .collect();
-    changed.then(|| parts.join("&"))
+            buf.push_str(&r);
+        } else if let Some(buf) = out.as_mut() {
+            if idx > 0 {
+                buf.push('&');
+            }
+            buf.push_str(seg);
+        }
+        pos += seg.len() + usize::from(idx > 0);
+    }
+    out
 }
 
 /// Compact `KEY:value` (no space after `:`), e.g. `X-Api-Key:sk_...`,
@@ -373,18 +412,28 @@ fn redact_colon_kv(w: &str) -> Option<String> {
     if !w.contains(':') || w.contains("://") {
         return None;
     }
-    let mut changed = false;
-    let parts: Vec<String> = w
-        .split(',')
-        .map(|seg| match redact_single_colon_pair(seg) {
-            Some(r) => {
-                changed = true;
-                r
+    let mut out: Option<String> = None;
+    let mut pos = 0usize;
+    for (idx, seg) in w.split(',').enumerate() {
+        if let Some(r) = redact_single_colon_pair(seg) {
+            let buf = out.get_or_insert_with(|| {
+                let mut b = String::with_capacity(w.len());
+                b.push_str(&w[..pos]);
+                b
+            });
+            if idx > 0 && !buf.ends_with(',') {
+                buf.push(',');
             }
-            None => seg.to_string(),
-        })
-        .collect();
-    changed.then(|| parts.join(","))
+            buf.push_str(&r);
+        } else if let Some(buf) = out.as_mut() {
+            if idx > 0 {
+                buf.push(',');
+            }
+            buf.push_str(seg);
+        }
+        pos += seg.len() + usize::from(idx > 0);
+    }
+    out
 }
 
 fn redact_single_colon_pair(seg: &str) -> Option<String> {
@@ -396,17 +445,15 @@ fn redact_single_colon_pair(seg: &str) -> Option<String> {
     if key.is_empty() || value_core.is_empty() {
         return None;
     }
-    let key_lower = key.to_ascii_lowercase();
-    if !is_sensitive_key(&key_lower) {
+    if !is_sensitive_key(key) {
         return None;
     }
-    let val_lower = value_core.to_ascii_lowercase();
-    if is_literal_non_secret(&val_lower) {
+    if is_literal_non_secret(value_core) {
         return None;
     }
     // `Authorization:Bearer` (space before token) is handled by `st.weak` on
     // the next word, not by redacting the scheme name itself.
-    if key_lower == "authorization" && is_auth_scheme(&val_lower) {
+    if key.eq_ignore_ascii_case("authorization") && is_auth_scheme(value_core) {
         return None;
     }
     Some(format!("{raw_key}:{}", replace_inner(value, value_core)))

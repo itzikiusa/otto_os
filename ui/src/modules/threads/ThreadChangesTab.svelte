@@ -17,7 +17,7 @@
   import { plural } from '../../lib/plural';
   import { onTabKey } from '../../lib/tabKeys';
   import { git } from '../../lib/stores/git.svelte';
-  import type { CommitInfo, DiffResp, RepoStatusResp } from '../../lib/api/types';
+  import type { CommitInfo, DiffLine, DiffResp, RepoStatusResp } from '../../lib/api/types';
   import { assembleComposerMessage, diffContext, type ComposerContext } from './runtime/composerContext';
   import { runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { toastError } from '../../lib/toastError';
@@ -324,9 +324,63 @@
     reviewNotes.add(threadId, { repoId: repo.id, target: diffTarget ?? 'working', path: activeFileDiff.path, comment, ...noteAnchor(pendingLines) });
     pending = null;
   }
+  function splitRowNotes(pair: { left: DiffLine | null; right: DiffLine | null }): ReviewNote[] {
+    if (!pair.left && !pair.right) return [];
+    if (!pair.left) return notesForLine(noteIdx, pair.right!);
+    // Shared context rows point left and right to the same DiffLine — deduplicate.
+    if (!pair.right || pair.left === pair.right) return notesForLine(noteIdx, pair.left);
+    const leftNotes = notesForLine(noteIdx, pair.left);
+    const rightNotes = notesForLine(noteIdx, pair.right);
+    if (leftNotes.length === 0) return rightNotes;
+    if (rightNotes.length === 0) return leftNotes;
+    const seen = new Set(leftNotes.map((n) => n.id));
+    return [...leftNotes, ...rightNotes.filter((n) => !seen.has(n.id))];
+  }
+
   function plainLines(): void {
-    if (pending) addDiff({ hunk: pending.hunk, ...(pending.from === pending.to ? { line: pending.from } : {}) });
+    if (pending) {
+      const start = Math.min(pending.from, pending.to);
+      const end = Math.max(pending.from, pending.to);
+      if (start === end) {
+        addDiff({ hunk: pending.hunk, line: start });
+      } else {
+        addDiffRange(pending.hunk, start, end);
+      }
+    }
     pending = null;
+  }
+
+  function addDiffRange(hunkIdx: number, start: number, end: number): void {
+    if (!repo || !activeFileDiff || !threadId || diffLoading || !oncontext) return;
+    const hunk = activeFileDiff.hunks[hunkIdx];
+    if (!hunk) return;
+    const slice = hunk.lines.slice(start, end + 1);
+    if (slice.length === 0) return;
+    const target = diffTarget ?? 'working';
+    const anchor = noteAnchor(slice);
+    const rangeTag = anchor.newLines || (anchor.oldLines ? `old ${anchor.oldLines}` : `${start + 1}–${end + 1}`);
+    const body = [
+      hunk.header,
+      ...slice.map((l) => {
+        const nums = [
+          l.old_line != null ? `old ${l.old_line}` : '',
+          l.new_line != null ? `new ${l.new_line}` : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
+        return `[${nums}] ${l.origin === 'add' ? '+' : l.origin === 'del' ? '-' : ' '}${l.content.replace(/\n$/, '')}`;
+      }),
+    ].join('\n');
+    oncontext(
+      {
+        id: `diff:${repo.id}:${target}:${activeFileDiff.path}:${hunk.header}:range:${start}-${end}`,
+        kind: 'diff',
+        label: `${activeFileDiff.path}:${rangeTag}`,
+        path: activeFileDiff.path,
+        text: `Repository: ${repo.id}\nDiff: ${target === 'working' ? 'Working tree (uncommitted)' : target}\nFile: ${activeFileDiff.path}${activeFileDiff.old_path ? `\nPrevious path: ${activeFileDiff.old_path}` : ''}\n\n${body}`,
+      },
+      threadId,
+    );
   }
   const notesContext = (drafts: readonly ReviewNote[]): ComposerContext => ({ id: `notes:${newId()}`, kind: 'review-comment', label: `Review · ${plural(drafts.length, 'note')}`, text: reviewMessage(drafts) });
   let sendingNotes = $state(false);
@@ -467,17 +521,20 @@
     </div>
 
     {#if threadId}
-      <DiffReviewBar
-        {notes}
-        onsend={() => void sendNotes()}
-        ondraft={oncontext ? addNotesToDraft : undefined}
-        sending={sendingNotes}
-        onclear={() => threadId && reviewNotes.clear(threadId)}
-        onrestore={(list) => threadId && reviewNotes.restore(threadId, list)}
-        onedit={(id, comment) => threadId && reviewNotes.update(threadId, id, { comment, state: 'draft', chip: undefined })}
-        onresolve={(id, r) => threadId && reviewNotes.update(threadId, id, { state: r ? 'resolved' : 'sent' })}
-        ondelete={(id) => threadId && reviewNotes.remove(threadId, id)}
-      />
+      {#key threadId}
+        {@const notesThreadId = threadId}
+        <DiffReviewBar
+          {notes}
+          onsend={() => void sendNotes()}
+          ondraft={oncontext ? addNotesToDraft : undefined}
+          sending={sendingNotes}
+          onclear={() => reviewNotes.clear(notesThreadId)}
+          onrestore={(list) => reviewNotes.restore(notesThreadId, list)}
+          onedit={(id, comment) => reviewNotes.update(notesThreadId, id, { comment, state: 'draft', chip: undefined })}
+          onresolve={(id, r) => reviewNotes.update(notesThreadId, id, { state: r ? 'resolved' : 'sent' })}
+          ondelete={(id) => reviewNotes.remove(notesThreadId, id)}
+        />
+      {/key}
     {/if}
 
     {#if activeScope === 'commits'}
@@ -609,9 +666,8 @@
                     {/each}
                   {:else}
                     {#each buildSplitRows(hunk.lines) as pair, pIdx (pIdx)}
-                      {@const endLine = pair.right ?? pair.left}
                       {@const endIdx = pair.right ? pair.rightIdx : pair.leftIdx}
-                      <div class="tch-split-row" class:picked={picked(hIdx, endIdx)}>
+                      <div class="tch-split-row" class:picked={(pair.leftIdx >= 0 && picked(hIdx, pair.leftIdx)) || (pair.rightIdx >= 0 && picked(hIdx, pair.rightIdx))}>
                         <div class="tch-half {pair.left?.origin ?? 'empty'}">
                           {#if oncontext && threadId && pair.left}
                             <button type="button" class="tch-ln tch-line-add" aria-label="Note on {activeFileDiff.path} old line {pair.left.old_line}" title="Add a note (⇧-click another line for a range)" onclick={(e) => lineClick(e, hIdx, pair.leftIdx)}>{pair.left.old_line ?? '+'}</button>
@@ -625,7 +681,7 @@
                           <span class="tch-code">{@html pair.right ? highlightLine(pair.right.content || ' ', activeLang) : ''}</span>
                         </div>
                       </div>
-                      {#if endLine}{#each notesForLine(noteIdx, endLine) as n (n.id)}{@render noteCard(n)}{/each}{/if}
+                      {#each splitRowNotes(pair) as n (n.id)}{@render noteCard(n)}{/each}
                       {#if editorAt(hIdx, endIdx) || (pair.left && pair.right && editorAt(hIdx, pair.leftIdx))}<DiffNoteEditor where={pendingWhere} onsave={saveNote} oncancel={() => (pending = null)} onplain={oncontext ? plainLines : undefined} />{/if}
                     {/each}
                   {/if}

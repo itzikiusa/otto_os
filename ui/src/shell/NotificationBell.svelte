@@ -41,6 +41,8 @@
   let caretSide = $state<'left' | 'right' | 'top'>('left');
   /** Notice ids whose full detail is expanded. */
   let expanded = $state<Set<string>>(new Set());
+  /** Grouped row keys whose older notices are disclosed. */
+  let expandedGroups = $state<Set<string>>(new Set());
 
   const PANEL_W = 360;
   const EDGE = 8;
@@ -51,6 +53,8 @@
   const CARET_MIN = 22;
   /** Bodies longer than this get a clamped preview + "Show details". */
   const LONG_BODY = 140;
+  /** Minimum visible dwell (ms) at >=50% intersection before a row counts as read. */
+  const VIEW_DWELL_MS = 600;
 
   // Clamp the panel into the viewport (never flip without a floor) and cap its
   // height to the room left below its top, so the list always scrolls in view.
@@ -179,19 +183,38 @@
     void notifications.ensureLoaded();
   });
 
-  // Track which unread rows actually entered the panel viewport so closing
-  // marks only viewed rows read while leaving off-screen notices unread until
-  // scrolled into view or cleared with explicit "Mark all read".
+  // Track which unread rows stayed meaningfully visible (>=50% intersection for
+  // a brief dwell) so quick open/close or a 1px sliver never marks unseen rows read.
   $effect(() => {
     if (!open || !listEl || typeof IntersectionObserver === 'undefined') return;
     void notifications.rows;
+    const dwellTimers = new Map<Element, ReturnType<typeof setTimeout>>();
+    const cancelDwell = (target: Element): void => {
+      const timer = dwellTimers.get(target);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        dwellTimers.delete(target);
+      }
+    };
     const io = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const raw = (entry.target as HTMLElement).dataset.unreadIds;
-          if (!raw) continue;
-          for (const id of raw.split(',')) if (id) viewedIds.add(id);
+          if (entry.isIntersecting && entry.intersectionRatio >= 0.5) {
+            if (!dwellTimers.has(entry.target)) {
+              const target = entry.target as HTMLElement;
+              dwellTimers.set(
+                target,
+                setTimeout(() => {
+                  dwellTimers.delete(target);
+                  const raw = target.dataset.unreadIds;
+                  if (!raw) return;
+                  for (const id of raw.split(',')) if (id) viewedIds.add(id);
+                }, VIEW_DWELL_MS),
+              );
+            }
+          } else {
+            cancelDwell(entry.target);
+          }
         }
       },
       { root: listEl, threshold: 0.5 },
@@ -199,13 +222,18 @@
     for (const el of listEl.querySelectorAll<HTMLElement>('[data-unread-ids]')) {
       io.observe(el);
     }
-    return () => io.disconnect();
+    return () => {
+      for (const timer of dwellTimers.values()) clearTimeout(timer);
+      dwellTimers.clear();
+      io.disconnect();
+    };
   });
 
   function toggle(): void {
     if (open) close();
     else {
       expanded = new Set();
+      expandedGroups = new Set();
       viewedIds.clear();
       open = true;
     }
@@ -249,6 +277,23 @@
     if (next.has(id)) next.delete(id);
     else next.add(id);
     expanded = next;
+  }
+
+  function toggleGroup(key: string): void {
+    const next = new Set(expandedGroups);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    expandedGroups = next;
+  }
+
+  function activateNotice(notice: Notice): void {
+    if (notice.action) {
+      void notifications.markRead(notice.id);
+      close(false);
+      void notifications.runAction(notice);
+    } else {
+      void notifications.markRead(notice.id);
+    }
   }
 
   function activate(row: NoticeRow): void {
@@ -468,8 +513,57 @@
                         {/if}
                       </span>
                     </button>
+                    {#if row.notices.length > 1}
+                      {@const older = row.notices.slice(1)}
+                      {@const groupOpen = expandedGroups.has(row.key)}
+                      <button
+                        type="button"
+                        class="nb-disclose nb-group-toggle"
+                        aria-expanded={groupOpen}
+                        onclick={() => toggleGroup(row.key)}
+                      >
+                        <Icon name={groupOpen ? 'chevronUp' : 'chevronDown'} size={12} />
+                        {groupOpen ? 'Hide earlier notices' : `Show ${plural(older.length, 'earlier notice')}`}
+                      </button>
+                      {#if groupOpen}
+                        <div class="nb-group-list" role="region" aria-label={`Earlier notices for ${row.title}`}>
+                          {#each older as item (item.id)}
+                            {@const itemAct = actionLabel(item)}
+                            <div class="nb-sub-item" class:unread={!item.read}>
+                              <span class="nb-sub-dot" aria-hidden="true"></span>
+                              <div class="nb-sub-main">
+                                <div class="nb-sub-head">
+                                  <span class="nb-sub-title">{item.title}</span>
+                                  <time class="nb-time" datetime={item.created_at} title={new Date(item.created_at).toLocaleString()}>{rel(item.created_at, { compact: true })}</time>
+                                </div>
+                                {#if item.body && item.body !== item.title}
+                                  <div class="nb-sub-body">{item.body}</div>
+                                {/if}
+                                {#if itemAct}
+                                  <div class="nb-sub-actions">
+                                    <button type="button" class="btn ghost small nb-sub-act" onclick={() => activateNotice(item)}>
+                                      {itemAct}
+                                    </button>
+                                  </div>
+                                {/if}
+                              </div>
+                              <button
+                                type="button"
+                                class="nb-sub-dismiss"
+                                onclick={() => void notifications.dismiss(item.id)}
+                                aria-label={`Dismiss ${item.title}`}
+                                title={`Dismiss ${item.title}`}
+                              >
+                                <Icon name="x" size={12} />
+                              </button>
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                    {/if}
                     {#if long}
                       <button
+                        type="button"
                         class="nb-disclose"
                         aria-expanded={expanded.has(n.id)}
                         onclick={() => toggleDetails(n.id)}
@@ -480,20 +574,21 @@
                       {#if expanded.has(n.id)}
                         <div class="nb-detail">
                           <pre>{n.body}</pre>
-                          <button class="btn ghost small nb-copy" onclick={() => copyDetail(n)}>
+                          <button type="button" class="btn ghost small nb-copy" onclick={() => copyDetail(n)}>
                             <Icon name="copy" size={12} /> Copy
                           </button>
                         </div>
                       {/if}
                     {/if}
                     <button
+                      type="button"
                       class="nb-dismiss"
                       onclick={() =>
                         row.notices.length > 1
                           ? notifications.dismissMany(row.notices.map((x) => x.id))
                           : notifications.dismiss(n.id)}
-                      aria-label={`Dismiss ${row.title}`}
-                      title={`Dismiss ${row.title}`}
+                      aria-label={row.notices.length > 1 ? `Dismiss all ${row.notices.length} notifications for ${row.title}` : `Dismiss ${row.title}`}
+                      title={row.notices.length > 1 ? `Dismiss all ${row.notices.length} notifications for ${row.title}` : `Dismiss ${row.title}`}
                     >
                       <Icon name="x" size={12} />
                     </button>
@@ -510,250 +605,78 @@
 </div>
 
 <style>
-  .bell-wrap {
-    position: relative;
-    display: flex;
-    align-items: center;
-  }
-  .bell-btn {
-    position: relative;
-    width: 28px;
-    height: 28px;
-  }
-  .bell-btn.has-unread {
-    color: var(--text);
-  }
-  /* Coloured by the most severe UNREAD notice: accent for info, then warning /
-     danger. The semantic colours are text-safe on --bg, so --bg on them is too. */
-  .count-bubble {
-    position: absolute;
-    top: -2px;
-    inset-inline-end: -3px;
-    min-width: 16px;
-    height: 16px;
-    padding: 0 4px;
-    border-radius: var(--radius-m);
-    background: var(--accent-solid);
-    color: var(--accent-contrast);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    line-height: 16px;
-    text-align: center;
-    box-shadow: 0 0 0 1.5px var(--bg);
-  }
-  .count-bubble.sev-warn {
-    background: var(--warning);
-    color: var(--bg);
-  }
-  .count-bubble.sev-error {
-    background: var(--danger);
-    color: var(--bg);
-  }
+  .bell-wrap { position: relative; display: flex; align-items: center; }
+  .bell-btn { position: relative; width: 28px; height: 28px; }
+  .bell-btn.has-unread { color: var(--text); }
+  /* Coloured by the most severe UNREAD notice: accent for info, then warning / danger. */
+  .count-bubble { position: absolute; top: -2px; inset-inline-end: -3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: var(--radius-m); background: var(--accent-solid); color: var(--accent-contrast); font-size: var(--fs-xs); font-weight: 600; line-height: 16px; text-align: center; box-shadow: 0 0 0 1.5px var(--bg); }
+  .count-bubble.sev-warn { background: var(--warning); color: var(--bg); }
+  .count-bubble.sev-error { background: var(--danger); color: var(--bg); }
 
   /* Below the global context menu (9998/9999) so the ⋯ menu opens on top. */
-  .bell-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: calc(var(--z-popover-backdrop) - 2);
-  }
-  .nb-pop {
-    /* top/left/width/max-height come from place() — clamped to the viewport. */
-    position: fixed;
-    z-index: calc(var(--z-popover-backdrop) - 1);
-    display: flex;
-    flex-direction: column;
-  }
-  .panel {
-    display: flex;
-    flex-direction: column;
-    flex: 1 1 auto;
-    min-height: 0;
-    /* Raised glass (tokens.css .glass-raised). */
-    border-radius: var(--radius-l);
-    overflow: hidden;
-  }
+  .bell-backdrop { position: fixed; inset: 0; z-index: calc(var(--z-popover-backdrop) - 2); }
+  .nb-pop { position: fixed; z-index: calc(var(--z-popover-backdrop) - 1); display: flex; flex-direction: column; }
+  .panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; border-radius: var(--radius-l); overflow: hidden; }
 
-  /* The caret: a rotated square matched to the panel's surface/border without
-     a second backdrop-filter so the popover renders as one single blur layer. */
-  .nb-caret {
-    position: absolute;
-    width: 14px;
-    height: 14px;
-    z-index: 1;
-    background: var(--glass-tint-raised);
-    border: 1px solid var(--glass-border);
-    box-shadow: none;
-    transform: rotate(45deg);
-  }
+  /* The caret: a rotated square matched to the panel's surface/border without a second backdrop-filter. */
+  .nb-caret { position: absolute; width: 14px; height: 14px; z-index: 1; background: var(--glass-tint-raised); border: 1px solid var(--glass-border); box-shadow: none; transform: rotate(45deg); }
   .nb-caret.at-left {
     left: -6px; /* ui-guards: allow — physical: --caret and the side come from measured screen geometry */
-    top: calc(var(--caret) - 7px);
-    border-width: 0 0 1px 1px;
-    clip-path: polygon(0 0, 0 100%, 100% 100%);
+    top: calc(var(--caret) - 7px); border-width: 0 0 1px 1px; clip-path: polygon(0 0, 0 100%, 100% 100%);
   }
   .nb-caret.at-right {
     right: -6px; /* ui-guards: allow — physical: --caret and the side come from measured screen geometry */
-    top: calc(var(--caret) - 7px);
-    border-width: 1px 1px 0 0;
-    clip-path: polygon(0 0, 100% 0, 100% 100%);
+    top: calc(var(--caret) - 7px); border-width: 1px 1px 0 0; clip-path: polygon(0 0, 100% 0, 100% 100%);
   }
   .nb-caret.at-top {
     top: -6px;
     left: calc(var(--caret) - 7px); /* ui-guards: allow — physical: --caret and the side come from measured screen geometry */
-    border-width: 1px 0 0 1px;
-    clip-path: polygon(0 0, 100% 0, 0 100%);
+    border-width: 1px 0 0 1px; clip-path: polygon(0 0, 100% 0, 0 100%);
   }
 
-  @media (prefers-reduced-motion: no-preference) {
-    .nb-pop {
-      animation: otto-fade-in var(--dur-fast) var(--ease-out);
-    }
-  }
-
-  .panel-head {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    padding-block: 8px;
-    padding-inline: 14px 8px;
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-  .panel-title {
-    font-size: var(--fs-m);
-    font-weight: 600;
-    color: var(--text);
-  }
-  .nb-more-btn {
-    padding: 0 6px;
-  }
-
-  .panel-list {
-    overflow-y: auto;
-    flex: 1;
-    min-height: 0;
-    padding-block: 4px;
-  }
-
-  .panel-empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    padding: 36px 24px;
-    color: var(--text-dim);
-  }
-  .panel-empty p {
-    margin: 0;
-    font-size: var(--fs-m);
-  }
-
-  .nb-section {
-    padding: 8px 14px 2px;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    color: var(--text-dim);
-  }
-
-  .nb-item {
-    position: relative;
-    margin: 0 4px;
-    border-radius: var(--radius-m);
-  }
-  .nb-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    width: 100%;
-    min-height: 48px;
-    padding-block: 8px;
-    /* The trailing gutter holds the dismiss button. */
-    padding-inline: 4px 28px;
-    border: none;
-    border-radius: inherit;
-    background: transparent;
-    color: var(--text);
-    text-align: start;
-    font: inherit;
-    cursor: pointer;
-  }
-  .nb-row:hover {
-    background: var(--hover);
-  }
-  .nb-row:focus-visible {
-    outline: 2px solid var(--accent-text);
-    outline-offset: -2px;
-  }
-  .nb-dot {
-    width: 7px;
-    height: 7px;
-    margin-top: 6px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    background: transparent;
-  }
-  .nb-item.unread .nb-dot {
-    background: var(--accent);
-  }
-  .nb-lead {
-    display: grid;
-    place-items: center;
-    width: 18px;
-    height: 18px;
-    flex-shrink: 0;
-    color: var(--text-dim);
-  }
-  .nb-sev {
-    display: inline-grid;
-    place-items: center;
-    flex-shrink: 0;
-  }
-  .nb-sev.warn {
-    color: var(--warning);
-  }
-  .nb-sev.err {
-    color: var(--danger);
-  }
-  .nb-main {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    flex: 1;
-    min-width: 0;
-  }
-  .nb-line {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-  .nb-title {
-    flex: 0 1 auto;
-    min-width: 0;
-    font-size: var(--fs-m);
-    color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .nb-item.unread .nb-title {
-    color: var(--text);
-    font-weight: 600;
-  }
-  .nb-count {
-    flex-shrink: 0;
-    padding: 0 4px;
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    line-height: 16px;
-  }
+  @media (prefers-reduced-motion: no-preference) { .nb-pop { animation: otto-fade-in var(--dur-fast) var(--ease-out); } }
+  .panel-head { display: flex; align-items: center; gap: 2px; padding-block: 8px; padding-inline: 14px 8px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .panel-title { font-size: var(--fs-m); font-weight: 600; color: var(--text); }
+  .nb-more-btn { padding: 0 6px; }
+  .panel-list { overflow-y: auto; flex: 1; min-height: 0; padding-block: 4px; }
+  .panel-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 36px 24px; color: var(--text-dim); }
+  .panel-empty p { margin: 0; font-size: var(--fs-m); }
+  .nb-section { padding: 8px 14px 2px; font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
+  .nb-item { position: relative; margin: 0 4px; border-radius: var(--radius-m); }
+  .nb-row { display: flex; align-items: flex-start; gap: 8px; width: 100%; min-height: 48px; padding-block: 8px; padding-inline: 4px 28px; border: none; border-radius: inherit; background: transparent; color: var(--text); text-align: start; font: inherit; cursor: pointer; }
+  .nb-row:hover { background: var(--hover); }
+  .nb-row:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+  .nb-dot { width: 7px; height: 7px; margin-top: 6px; border-radius: 50%; flex-shrink: 0; background: transparent; }
+  .nb-item.unread .nb-dot { background: var(--accent); }
+  .nb-lead { display: grid; place-items: center; width: 18px; height: 18px; flex-shrink: 0; color: var(--text-dim); }
+  .nb-sev { display: inline-grid; place-items: center; flex-shrink: 0; }
+  .nb-sev.warn { color: var(--warning); }
+  .nb-sev.err { color: var(--danger); }
+  .nb-main { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
+  .nb-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .nb-title { flex: 0 1 auto; min-width: 0; font-size: var(--fs-m); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nb-item.unread .nb-title { color: var(--text); font-weight: 600; }
+  .nb-count { flex-shrink: 0; padding: 0 4px; border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-xs); line-height: 16px; }
   .nb-time { margin-inline-start: auto; flex-shrink: 0; padding-inline-start: 6px; font-size: var(--fs-xs); color: var(--text-dim); }
   .nb-text { font-size: var(--fs-s); color: var(--text-dim); line-height: 1.4; word-break: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
   .nb-text.one { -webkit-line-clamp: 1; line-clamp: 1; }
   .nb-disclose { display: inline-flex; align-items: center; gap: 4px; margin: -4px 0 6px; margin-inline-start: 40px; padding: 2px 4px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--accent-text); font-size: var(--fs-xs); cursor: pointer; }
   .nb-disclose:hover { background: var(--hover); }
+  .nb-disclose:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -1px; }
+  .nb-group-list { display: flex; flex-direction: column; gap: 4px; margin: 0 8px 8px; margin-inline-start: 40px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); }
+  .nb-sub-item { display: flex; align-items: flex-start; gap: 6px; padding: 4px 2px; border-block-start: 1px solid var(--separator); }
+  .nb-sub-item:first-child { border-block-start: none; padding-block-start: 0; }
+  .nb-sub-dot { width: 6px; height: 6px; margin-block-start: 6px; border-radius: 50%; flex-shrink: 0; background: transparent; }
+  .nb-sub-item.unread .nb-sub-dot { background: var(--accent); }
+  .nb-sub-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .nb-sub-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .nb-sub-title { font-size: var(--fs-xs); font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nb-sub-body { font-size: var(--fs-xs); color: var(--text-dim); line-height: 1.35; word-break: break-word; }
+  .nb-sub-actions { margin-block-start: 2px; }
+  .nb-sub-act { padding: 1px 6px; font-size: var(--fs-xs); color: var(--accent-text); }
+  .nb-sub-dismiss { display: grid; place-items: center; width: 20px; height: 20px; flex-shrink: 0; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; }
+  .nb-sub-dismiss:hover { background: var(--hover); color: var(--text); }
+  .nb-sub-dismiss:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -1px; }
   .nb-detail { position: relative; margin: 0 8px 8px; margin-inline-start: 40px; }
   .nb-detail pre { margin: 0; max-height: 160px; overflow: auto; padding: 8px 10px; padding-inline-end: 64px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
   .nb-copy { position: absolute; top: 4px; inset-inline-end: 4px; }

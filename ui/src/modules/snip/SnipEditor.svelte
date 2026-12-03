@@ -10,31 +10,42 @@
   import { onMount, tick, untrack } from 'svelte';
   import { router } from '../../lib/router.svelte';
   import { snipApi } from '../../lib/snip';
-  import { ApiError } from '../../lib/api/client';
+  import { ApiError, authedBlobUrl } from '../../lib/api/client';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import { isTauri, ui } from '../../lib/stores/ui.svelte';
-  import {
-    PALETTE,
-    STROKES,
-    FONTS,
-    type Anno,
-    type Tool,
-    render,
-    renderOver,
-    drawSelection,
-    hitTest,
-    hitHandle,
-    moveAnno,
-    resizeAnno,
-    bounds,
-    flatten,
-    annosHash,
-    uploadNeeded,
-  } from './annotations';
+  import type { Anno, Tool } from './annotations';
   import LoadState from '../../lib/components/LoadState.svelte'; import Skeleton from '../../lib/components/Skeleton.svelte'; import { announceShown } from '../../lib/announce.svelte';
+
+  // Keep toolbar constants inline so `./annotations` (canvas renderer + PNG
+  // export worker wiring) loads dynamically in parallel with the image fetch,
+  // cutting the eager `page:snip` bundle well below budget.
+  const PALETTE = ['#e5484d', '#f76b15', '#ffe629', '#46a758', '#0090ff', '#8e4ec6', '#1c2024', '#ffffff'] as const;
+  const STROKES = [3, 5, 9] as const;
+  const FONTS = [16, 24, 36] as const;
+  type AnnoMod = typeof import('./annotations');
+  let annoMod: AnnoMod | null = null;
+  let annoModPromise: Promise<AnnoMod> | null = null;
+  function ensureAnnoMod(): Promise<AnnoMod> {
+    if (annoMod) return Promise.resolve(annoMod);
+    annoModPromise ??= import('./annotations').then((m) => {
+      annoMod = m;
+      if (!savedHash) savedHash = m.annosHash([]);
+      return m;
+    }).catch((err) => {
+      annoModPromise = null;
+      throw err;
+    });
+    return annoModPromise;
+  }
+  function uploadNeeded(list: Anno[], saved: string): string | null {
+    return annoMod ? annoMod.uploadNeeded(list, saved) : (list.length > 0 ? JSON.stringify(list) : null);
+  }
+  async function flatten(image: HTMLImageElement, list: Anno[]): Promise<Blob> {
+    return (await ensureAnnoMod()).flatten(image, list);
+  }
 
   // The shell keys this editor by id; cleanup saves belong to that mounted image.
   const snipId = router.parts[1] ?? '';
@@ -52,7 +63,7 @@
   // proxies only cost a proxy per point of every pen stroke (S3).
   let annos: Anno[] = $state.raw([]);
   let selected: number | null = $state(null); // Anno id
-  let tool: Tool = $state('rect');
+  let tool = $state<Tool>('rect');
   let color: string = $state(PALETTE[0]);
   let strokeIx = $state(1);
   let fontIx = $state(1);
@@ -73,12 +84,14 @@
   let leavePending: Promise<boolean> | null = null;
   let allowClose = false;
   // Fingerprint of the annotations last saved successfully — an unchanged
-  // state is never re-encoded or re-uploaded. `annosHash([])` = the original.
-  let savedHash = annosHash([]);
+  // state is never re-encoded or re-uploaded. Populated once `./annotations` loads.
+  let savedHash = '';
 
-  // In-progress drawing state (not reactive — pointermove is hot).
+  // In-progress drawing / drag state (non-reactive — pointermove is 120 Hz hot).
   let drafting: Anno | null = null;
   let dragMode: 'draw' | 'move' | 'resize' | null = null;
+  let dragAnno: Anno | null = null;
+  let dragIdx = -1;
   let dragHandle = 0;
   let dragLast = { x: 0, y: 0 };
   // Move/resize history is lazy: the pre-drag snapshot is stashed on
@@ -86,6 +99,7 @@
   // select-click doesn't grow the undo stack or trigger a no-op re-copy.
   let dragSnap: Anno[] | null = null;
   let dragChanged = false;
+  let dragActive = $state(false);
   let nextId = 1;
   let nextBadge = 1;
 
@@ -98,12 +112,39 @@
     !!(window as unknown as { __OTTO_WIN__?: string }).__OTTO_WIN__ &&
     (window as unknown as { __OTTO_WIN__?: string }).__OTTO_WIN__ !== 'main';
 
+  const canvasCursor = $derived(
+    tool === 'select' ? (dragActive ? 'grabbing' : 'default') : tool === 'text' ? 'text' : 'crosshair',
+  );
+
+  function findAnnoIndex(id: number | null): number {
+    if (id === null) return -1;
+    for (let i = 0; i < annos.length; i++) {
+      if (annos[i].id === id) return i;
+    }
+    return -1;
+  }
+
   async function loadImage(): Promise<void> {
     loading = true;
     missing = false;
     loadError = '';
     try {
-      const url = await snipApi.imageUrl(snipId);
+      // Load the annotation engine in parallel with the image fetch (0 ms wait).
+      const modPromise = ensureAnnoMod();
+      // Load the previously saved annotated image when present (404 = never
+      // annotated yet → fall back to the original capture) so reopening a snip
+      // preserves prior annotations instead of overwriting them on next save.
+      let url: string;
+      try {
+        url = await authedBlobUrl(`/snips/${encodeURIComponent(snipId)}/annotated`);
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          url = await snipApi.imageUrl(snipId);
+        } else {
+          throw e;
+        }
+      }
+      await modPromise;
       if (destroyed) { URL.revokeObjectURL(url); return; }
       if (imageUrl) URL.revokeObjectURL(imageUrl);
       imageUrl = url;
@@ -136,71 +177,99 @@
     return () => untrack(() => ui.popModal());
   });
 
+  let viewportBox = $state({ w: 0, h: 0 });
   onMount(() => {
     void loadImage();
+    const ro = typeof ResizeObserver !== 'undefined' && wrapEl
+      ? new ResizeObserver((entries) => {
+          const r = entries[0]?.contentRect;
+          if (!r) return;
+          const w = Math.max(1, Math.floor(r.width - 32)), h = Math.max(1, Math.floor(r.height - 32));
+          if (w !== viewportBox.w || h !== viewportBox.h) { viewportBox = { w, h }; requestRedraw(); }
+        })
+      : null;
+    if (ro && wrapEl) ro.observe(wrapEl);
     return () => {
       destroyed = true;
+      ro?.disconnect();
       if (frameQueued) cancelAnimationFrame(frameQueued);
       if (baseLayer) { baseLayer.width = baseLayer.height = 0; baseLayer = null; }
+      if (dragBase) { dragBase.width = dragBase.height = 0; dragBase = null; }
       if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
       if (imageUrl) URL.revokeObjectURL(imageUrl);
     };
   });
 
-  // Committed layer (image + `annos`) cached off-screen while a shape/pen
-  // stroke is being drawn, so each frame blits it and draws only the stroke
-  // (a pen path used to re-render the full-resolution image + every
-  // annotation + the whole growing path on every pointer move).
+  const displayMetrics = $derived.by(() => {
+    if (!img || !annoMod) return { scale: 1, cw: 1, ch: 1, cssW: 0, cssH: 0 };
+    const vw = viewportBox.w || (wrapEl ? Math.max(1, wrapEl.clientWidth - 32) : img.width);
+    const vh = viewportBox.h || (wrapEl ? Math.max(1, wrapEl.clientHeight - 32) : img.height);
+    return annoMod.displayMetricsFor(img.width, img.height, vw, vh, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+  });
+
   let baseLayer: HTMLCanvasElement | null = null;
   let baseFor: Anno[] | null = null;
-  function committedLayer(image: HTMLImageElement): HTMLCanvasElement | null {
-    if (baseLayer && baseFor === annos && baseLayer.width === image.width && baseLayer.height === image.height) return baseLayer;
-    baseLayer ??= document.createElement('canvas');
-    baseLayer.width = image.width;
-    baseLayer.height = image.height;
-    const bctx = baseLayer.getContext('2d');
-    if (!bctx) return null;
-    render(bctx, image, annos);
-    baseFor = annos;
-    return baseLayer;
-  }
-
-  // Move/resize: every OTHER annotation is fixed for the whole drag, so the
-  // image + those are rendered once and each frame blits them and draws only
-  // the dragged one (it was a full-resolution re-render per pointer move).
-  // The dragged shape sits on top while dragging; the full render on release
-  // restores its z-order.
   let dragBase: HTMLCanvasElement | null = null;
-  function dragLayer(image: HTMLImageElement): HTMLCanvasElement | null {
-    if (dragBase) return dragBase;
-    const c = document.createElement('canvas');
-    c.width = image.width;
-    c.height = image.height;
+  let penDrawnPts = 0;
+  let penDrawnId = -1;
+
+  function renderCache(
+    existing: HTMLCanvasElement | null,
+    reuse: boolean,
+    image: HTMLImageElement,
+    list: Anno[],
+    cw: number,
+    ch: number,
+    scale: number,
+  ): HTMLCanvasElement | null {
+    const mod = annoMod;
+    if (!mod) return null;
+    if (existing && reuse && existing.width === cw && existing.height === ch) return existing;
+    const c = existing ?? document.createElement('canvas');
+    c.width = cw;
+    c.height = ch;
     const bctx = c.getContext('2d');
     if (!bctx) return null;
-    render(bctx, image, annos.filter((a) => a.id !== selected));
-    dragBase = c;
+    mod.render(bctx, image, list, scale);
     return c;
   }
 
   function redraw(): void {
-    if (!canvasEl || !img) return;
-    if (canvasEl.width !== img.width) canvasEl.width = img.width;
-    if (canvasEl.height !== img.height) canvasEl.height = img.height;
+    const mod = annoMod;
+    if (!canvasEl || !img || !mod) return;
+    const { scale, cw, ch } = displayMetrics;
+    const resized = canvasEl.width !== cw || canvasEl.height !== ch;
+    if (resized) { canvasEl.width = cw; canvasEl.height = ch; penDrawnPts = 0; penDrawnId = -1; }
     const ctx = canvasEl.getContext('2d');
     if (!ctx) return;
-    const sel = annos.find((a) => a.id === selected);
-    const moving = (dragMode === 'move' || dragMode === 'resize') && sel;
-    const base = drafting ? committedLayer(img) : moving ? dragLayer(img) : null;
-    if (drafting && base) renderOver(ctx, base, img, [drafting]);
-    else if (moving && base) renderOver(ctx, base, img, [moving]);
-    else {
-      render(ctx, img, drafting ? [...annos, drafting] : annos);
-      // Nothing is being drawn: free the off-screen copy (a 5K snip is ~60 MB).
+    const selIdx = findAnnoIndex(selected);
+    const sel = selIdx >= 0 ? annos[selIdx] : undefined;
+    const moving = (dragMode === 'move' || dragMode === 'resize') ? (dragAnno ?? sel) : undefined;
+    if (!resized && drafting?.tool === 'pen' && penDrawnId === drafting.id && penDrawnPts >= 1) {
+      const len = drafting.points?.length ?? 0;
+      if (len > penDrawnPts) { mod.drawPenSegment(ctx, drafting, penDrawnPts, scale); penDrawnPts = len; }
+      return;
+    }
+    const base = drafting
+      ? (baseLayer = renderCache(baseLayer, baseFor === annos, img, annos, cw, ch, scale), baseFor = annos, baseLayer)
+      : moving
+        ? (dragBase = renderCache(dragBase, true, img, annos.filter((a) => a.id !== selected), cw, ch, scale))
+        : null;
+    if (drafting && base) {
+      mod.renderOver(ctx, base, img, [drafting], scale);
+      penDrawnId = drafting.tool === 'pen' ? drafting.id : -1;
+      penDrawnPts = drafting.tool === 'pen' ? (drafting.points?.length ?? 0) : 0;
+    } else if (moving && base) {
+      penDrawnId = -1; penDrawnPts = 0;
+      mod.renderOver(ctx, base, img, [moving], scale);
+    } else {
+      penDrawnId = -1; penDrawnPts = 0;
+      mod.render(ctx, img, drafting ? [...annos, drafting] : annos, scale);
       if (baseLayer) { baseLayer.width = baseLayer.height = 0; baseLayer = null; baseFor = null; }
     }
     if (!moving && dragBase) { dragBase.width = dragBase.height = 0; dragBase = null; }
-    if (sel) drawSelection(ctx, sel);
+    const selDraw = moving ?? sel;
+    if (selDraw) mod.drawSelection(ctx, selDraw, scale);
   }
 
   // At most one repaint per frame, however many pointer events / state
@@ -239,8 +308,12 @@
 
   function beginDrag(mode: 'move' | 'resize'): void {
     dragMode = mode;
+    dragIdx = findAnnoIndex(selected);
+    const src = dragIdx >= 0 ? annos[dragIdx] : null;
+    dragAnno = src ? { ...src, points: src.points?.slice() } : null;
     dragSnap = cloneAnnos();
     dragChanged = false;
+    dragActive = mode === 'move';
   }
 
   /** First real mutation of a move/resize commits the stashed snapshot. */
@@ -278,10 +351,19 @@
           : await snipApi.saveAnnotatedPng(snipId, await flatten(img!, snapshot));
         if (hash !== null) savedHash = hash;
         copyState = resp.copied ? 'copied' : 'failed';
+        if (!resp.copied) {
+          toasts.error('Couldn’t copy to the clipboard', 'Your edits are saved in Otto. Try Copy (⌘C) again.');
+        }
         return true;
       } catch (e) {
         copyState = 'failed';
-        toasts.error('Couldn’t copy the snip', `${loadErrorText(e)} Try Copy (⌘C) again — the snip stays saved in Otto.`);
+        // UX #137: distinguish save/encode failure from clipboard-only failure
+        // so we never claim edits are saved when the upload never landed.
+        if (hash !== null) {
+          toasts.error('Couldn’t save annotations', `${loadErrorText(e)} Your latest edits aren’t saved yet — try Copy (⌘C) again.`);
+        } else {
+          toasts.error('Couldn’t copy the snip', `${loadErrorText(e)} Try Copy (⌘C) again — the saved snip stays in Otto.`);
+        }
         return hash === null;
       }
     })();
@@ -365,13 +447,14 @@
   function toImage(e: PointerEvent | MouseEvent): { x: number; y: number } {
     const r = canvasEl!.getBoundingClientRect();
     return {
-      x: ((e.clientX - r.left) / r.width) * canvasEl!.width,
-      y: ((e.clientY - r.top) / r.height) * canvasEl!.height,
+      x: ((e.clientX - r.left) / r.width) * img!.width,
+      y: ((e.clientY - r.top) / r.height) * img!.height,
     };
   }
 
   function onPointerDown(e: PointerEvent): void {
-    if (!img || textDraft) return;
+    const mod = annoMod;
+    if (!img || !mod || textDraft) return;
     // Prevent the mousedown default action (focus change / text selection):
     // it would blur — and thereby cancel — a text draft opened by this very
     // click, since the default action runs AFTER the handler.
@@ -383,14 +466,14 @@
     if (tool === 'select') {
       const sel = annos.find((a) => a.id === selected);
       if (sel) {
-        const h = hitHandle(sel, p.x, p.y);
+        const h = mod.hitHandle(sel, p.x, p.y);
         if (h !== null) {
           beginDrag('resize');
           dragHandle = h;
           return;
         }
       }
-      const hit = hitTest(annos, p.x, p.y);
+      const hit = mod.hitTest(annos, p.x, p.y);
       selected = hit?.id ?? null;
       if (hit) beginDrag('move');
       return;
@@ -403,74 +486,64 @@
 
     if (tool === 'badge') {
       snapshot();
-      const a: Anno = {
-        id: nextId++,
-        tool: 'badge',
-        x1: p.x,
-        y1: p.y,
-        x2: p.x,
-        y2: p.y,
-        color,
-        stroke: STROKES[strokeIx],
-        font: FONTS[fontIx],
-        n: nextBadge++,
-      };
-      commit([...annos, a]);
+      commit([...annos, { id: nextId++, tool: 'badge', x1: p.x, y1: p.y, x2: p.x, y2: p.y, color, stroke: STROKES[strokeIx], font: FONTS[fontIx], n: nextBadge++ }]);
       return;
     }
 
     dragMode = 'draw';
     drafting = {
-      id: nextId++,
-      tool: tool as Anno['tool'],
-      x1: p.x,
-      y1: p.y,
-      x2: p.x,
-      y2: p.y,
-      color,
-      stroke: STROKES[strokeIx],
-      font: FONTS[fontIx],
+      id: nextId++, tool: tool as Anno['tool'], x1: p.x, y1: p.y, x2: p.x, y2: p.y, color, stroke: STROKES[strokeIx], font: FONTS[fontIx],
       ...(tool === 'pen' || tool === 'highlight' ? { points: [p] } : {}),
     };
   }
 
+  function resetDragState(): void {
+    dragMode = null; dragAnno = null; dragIdx = -1; dragSnap = null;
+    dragChanged = false; dragActive = false; penDrawnId = -1; penDrawnPts = 0;
+  }
+
   function onPointerMove(e: PointerEvent): void {
-    if (!img) return;
+    const mod = annoMod;
+    if (!img || !mod) return;
     const p = toImage(e);
     if (dragMode === 'draw' && drafting) {
-      drafting.x2 = p.x;
-      drafting.y2 = p.y;
-      drafting.points?.push(p);
-      requestRedraw();
-    } else if (dragMode === 'move' && selected !== null) {
-      const dx = p.x - dragLast.x;
-      const dy = p.y - dragLast.y;
+      drafting.x2 = p.x; drafting.y2 = p.y; drafting.points?.push(p); requestRedraw();
+    } else if (dragMode === 'move' && dragAnno) {
+      const dx = p.x - dragLast.x, dy = p.y - dragLast.y;
       dragLast = p;
-      if (dx !== 0 || dy !== 0) markDragChanged();
-      annos = annos.map((a) => (a.id === selected ? moveAnno(a, dx, dy) : a));
-    } else if (dragMode === 'resize' && selected !== null) {
-      markDragChanged();
-      annos = annos.map((a) => (a.id === selected ? resizeAnno(a, dragHandle, p.x, p.y) : a));
+      if (dx !== 0 || dy !== 0) { markDragChanged(); dragAnno = mod.moveAnno(dragAnno, dx, dy); requestRedraw(); }
+    } else if (dragMode === 'resize' && dragAnno) {
+      markDragChanged(); dragAnno = mod.resizeAnno(dragAnno, dragHandle, p.x, p.y); requestRedraw();
     }
   }
 
-  function onPointerUp(): void {
-    if (dragMode === 'draw' && drafting) {
-      const b = bounds(drafting);
-      const tiny = b.w < 3 && b.h < 3 && !drafting.points;
-      if (!tiny) {
-        snapshot();
-        commit([...annos, drafting]);
-      }
-      drafting = null;
+  function onPointerUp(e: PointerEvent): void {
+    try { canvasEl?.releasePointerCapture(e.pointerId); } catch { /* not captured */ }
+    const mode = dragMode, finished = dragAnno, idx = dragIdx, changed = dragChanged;
+    resetDragState();
+    if (mode === 'draw' && drafting) {
+      const d = drafting; drafting = null;
+      const b = annoMod ? annoMod.bounds(d) : { x: 0, y: 0, w: 0, h: 0 };
+      if (!(b.w < 3 && b.h < 3 && !d.points)) { snapshot(); commit([...annos, d]); }
       requestRedraw();
-    } else if (dragMode === 'move' || dragMode === 'resize') {
-      if (dragChanged) scheduleCopy();
-      // Full render restores the dragged shape's z-order + frees dragBase.
+    } else if (mode === 'move' || mode === 'resize') {
+      if (changed && finished && idx >= 0 && idx < annos.length) {
+        const next = annos.slice(); next[idx] = finished; commit(next);
+      }
       requestRedraw();
     }
-    dragMode = null;
-    dragSnap = null;
+  }
+
+  function onPointerCancel(): void {
+    if (dragMode === null && !drafting) return;
+    const wasChanged = dragChanged, prevSnap = dragSnap;
+    drafting = null;
+    resetDragState();
+    if (wasChanged && prevSnap) {
+      if (undoStack.at(-1) === prevSnap) undoStack = undoStack.slice(0, -1);
+      annos = prevSnap;
+    }
+    requestRedraw();
   }
 
   // ── Text tool ──────────────────────────────────────────────────────────────
@@ -484,15 +557,17 @@
 
   function fitTextInImage(a: Anno): Anno {
     const ctx = canvasEl?.getContext('2d');
-    if (!img || !ctx) return a;
+    const mod = annoMod;
+    if (!img || !ctx || !mod) return a;
     ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.font = `600 ${a.font}px ui-sans-serif, system-ui, sans-serif`;
     const lines = (a.text ?? '').split('\n');
     const width = Math.max(...lines.map(line => ctx.measureText(line).width));
     ctx.restore();
     const x = Math.max(4, Math.min(a.x1, img.width - width - 4));
     const y = Math.max(4, Math.min(a.y1, img.height - a.font * 1.25 * lines.length - 4));
-    return moveAnno(a, x - a.x1, y - a.y1);
+    return mod.moveAnno(a, x - a.x1, y - a.y1);
   }
 
   function commitText(): void {
@@ -530,9 +605,10 @@
   }
 
   function onDblClick(e: MouseEvent): void {
-    if (!img) return;
+    const mod = annoMod;
+    if (!img || !mod) return;
     const p = toImage(e);
-    const hit = hitTest(annos, p.x, p.y);
+    const hit = mod.hitTest(annos, p.x, p.y);
     if (hit?.tool === 'text') {
       selected = hit.id;
       openTextDraft(hit.x1, hit.y1, hit.text ?? '', hit.id);
@@ -545,8 +621,8 @@
     const r = canvasEl.getBoundingClientRect();
     const wrap = wrapEl?.getBoundingClientRect();
     if (!wrap) return '';
-    const sx = r.width / canvasEl.width;
-    const sy = r.height / canvasEl.height;
+    const sx = r.width / img.width;
+    const sy = r.height / img.height;
     // Keep the input reachable at image edges. Committing measures the text
     // separately and fits the annotation itself within the image.
     const width = Math.min(260, wrap.width - 16);
@@ -620,7 +696,7 @@
     } else if (mod && e.key.toLowerCase() === 'c' && selected === null) {
       e.preventDefault();
       void copyNow(true);
-    } else if ((e.key === 'Delete' || e.key === 'Backspace') && selected !== null) {
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && selected !== null && isCanvasKeyboardContext(e.target)) {
       e.preventDefault();
       snapshot();
       commit(annos.filter((a) => a.id !== selected));
@@ -635,13 +711,17 @@
         e.preventDefault();
         pickTool(t.id);
       }
-    } else if (e.key.startsWith('Arrow') && selected !== null) {
+    } else if (e.key.startsWith('Arrow') && selected !== null && isCanvasKeyboardContext(e.target)) {
+      // UX #136: only nudge the selected annotation when focus is on the canvas
+      // or document body, never while navigating toolbar buttons or inputs.
+      const mod = annoMod;
+      if (!mod) return;
       e.preventDefault();
       const d = e.shiftKey ? 10 : 1;
       const dx = e.key === 'ArrowLeft' ? -d : e.key === 'ArrowRight' ? d : 0;
       const dy = e.key === 'ArrowUp' ? -d : e.key === 'ArrowDown' ? d : 0;
       snapshot();
-      commit(annos.map((a) => (a.id === selected ? moveAnno(a, dx, dy) : a)));
+      commit(annos.map((a) => (a.id === selected ? mod.moveAnno(a, dx, dy) : a)));
     }
   }
 
@@ -651,9 +731,43 @@
     return !!el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
   }
 
+  /** True when keyboard focus belongs to the canvas (not toolbar/controls). */
+  function isCanvasKeyboardContext(t: EventTarget | null): boolean {
+    const el = t as HTMLElement | null;
+    if (!el || el === canvasEl || el === document.body || el === document.documentElement) return true;
+    if (isTypingTarget(el)) return false;
+    return !el.closest('header, [role="toolbar"], button, a, input, textarea, select');
+  }
+
   function pickTool(id: Tool): void {
     tool = id;
     if (id !== 'select') selected = null;
+  }
+
+  function pickColor(c: string): void {
+    color = c;
+    const idx = findAnnoIndex(selected);
+    if (idx < 0 || annos[idx].color === c) return;
+    snapshot();
+    const next = annos.slice();
+    next[idx] = { ...next[idx], color: c };
+    commit(next);
+  }
+
+  function pickSize(i: number): void {
+    strokeIx = i;
+    fontIx = i;
+    const idx = findAnnoIndex(selected);
+    if (idx < 0) return;
+    const cur = annos[idx];
+    const nextStroke = STROKES[i];
+    const nextFont = FONTS[i];
+    if (cur.stroke === nextStroke && cur.font === nextFont) return;
+    snapshot();
+    const next = annos.slice();
+    const updated: Anno = { ...cur, stroke: nextStroke, font: nextFont };
+    next[idx] = updated.tool === 'text' ? fitTextInImage(updated) : updated;
+    commit(next);
   }
 
   // ── Chrome actions ─────────────────────────────────────────────────────────
@@ -755,7 +869,7 @@
           title={COLOR_NAMES[i] ?? c}
           aria-label={`Color: ${COLOR_NAMES[i] ?? c}`}
           aria-pressed={color === c}
-          onclick={() => (color = c)}
+          onclick={() => pickColor(c)}
         ></button>
       {/each}
     </div>
@@ -768,11 +882,7 @@
           title={`${SIZE_NAMES[i]} stroke and text`}
           aria-label={`${SIZE_NAMES[i]} stroke and text`}
           aria-pressed={strokeIx === i}
-          onclick={() => {
-            strokeIx = i;
-            fontIx = i;
-          }}>{s}</button
-        >
+          onclick={() => pickSize(i)}>{s}</button>
       {/each}
     </div>
     <div class="group history">
@@ -815,6 +925,9 @@
     {:else}
       <canvas
         class="snip-canvas"
+        style:cursor={canvasCursor}
+        style:width={displayMetrics.cssW ? `${displayMetrics.cssW}px` : undefined}
+        style:height={displayMetrics.cssH ? `${displayMetrics.cssH}px` : undefined}
         bind:this={canvasEl}
         tabindex="0"
         aria-roledescription="annotation canvas"
@@ -823,6 +936,8 @@
         onpointerdown={onPointerDown}
         onpointermove={onPointerMove}
         onpointerup={onPointerUp}
+        onpointercancel={onPointerCancel}
+        onlostpointercapture={onPointerCancel}
         ondblclick={onDblClick}
       ></canvas>
       <p id="snip-keyboard-help" class="snip-keyboard-help">Choose a tool, then press Enter on the image to add it. Use [ and ] to select annotations, arrow keys to move, and Delete to remove. Enter edits selected text.</p>
@@ -844,176 +959,33 @@
 </div>
 
 <style>
-  .snip-keyboard-help {
-    position: absolute;
-    inset-inline: 12px;
-    inset-block-end: 8px;
-    margin: 0;
-    padding: 6px 10px;
-    border-radius: var(--radius-s);
-    background: var(--surface);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    pointer-events: none;
-    display: none;
-  }
+  .snip-keyboard-help { position: absolute; inset-inline: 12px; inset-block-end: 8px; margin: 0; padding: 6px 10px; border-radius: var(--radius-s); background: var(--surface); color: var(--text-dim); font-size: var(--fs-xs); pointer-events: none; display: none; }
   .snip-canvas:focus-visible ~ .snip-keyboard-help { display: block; }
-  .snip-editor {
-    position: fixed;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    background: var(--bg);
-    color: var(--text);
-    /* Above BottomNav (--z-mobile-nav) and the shell chrome. */
-    z-index: var(--z-modal);
-  }
-  .snip-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface);
-    flex-wrap: wrap;
-  }
-  /* Leave room for the macOS traffic lights in a dedicated Tauri window
-     (overlay titlebar, hidden title — see tauri.conf.json). */
-  .snip-bar.tauri-pad {
-    padding-inline-start: 84px;
-  }
-  .group {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-  }
-  .group + .group {
-    border-inline-start: 1px solid var(--border);
-    padding-inline-start: 8px;
-  }
-  .spacer {
-    flex: 1;
-  }
-  .tb {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    border: 1px solid transparent;
-    background: none;
-    color: var(--text-dim);
-    border-radius: var(--radius-s);
-    padding: 4px 6px;
-    font-size: var(--fs-s);
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .tb:hover {
-    color: var(--text);
-    background: color-mix(in srgb, var(--text) 8%, transparent);
-  }
-  .tb.active {
-    color: var(--text);
-    border-color: var(--accent);
-    background: var(--accent-soft);
-  }
-  /* The icon set has no redo glyph: redo is undo, mirrored. (Not an RTL
-     override: in RTL the Icon flips undo and this mirrors it back, so redo
-     still points opposite to undo.) */
-  .mirror {
-    display: inline-flex;
-    transform: scaleX(-1);
-  }
-  .tb.snip-del:hover {
-    color: var(--danger);
-    background: var(--danger-soft);
-  }
-  .tb:disabled {
-    opacity: var(--disabled-opacity);
-    cursor: default;
-  }
-  .swatch {
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    border: 2px solid transparent;
-    cursor: pointer;
-    padding: 0;
-    /* A token ring, so Black reads on the dark bar and White on the light one. */
-    box-shadow: inset 0 0 0 1px var(--border-strong);
-  }
-  .swatch.active {
-    border-color: var(--text);
-  }
-  .tb.size {
-    width: 26px;
-    justify-content: center;
-  }
-  .snip-copied {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    white-space: nowrap;
-  }
-  .snip-copied.ok {
-    color: var(--accent-text);
-  }
-  .snip-copied.bad {
-    color: var(--danger);
-  }
-  .snip-body {
-    position: relative;
-    flex: 1;
-    overflow: auto;
-    display: grid;
-    place-items: center;
-    padding: 16px;
-  }
-  .snip-canvas {
-    max-width: 100%;
-    max-height: 100%;
-    box-shadow: var(--glass-shadow);
-    border-radius: var(--radius-s);
-    touch-action: none;
-    cursor: crosshair;
-  }
-  .snip-textentry {
-    position: absolute;
-    min-width: 0;
-    box-sizing: border-box;
-    min-height: 1.4em;
-    background: color-mix(in srgb, var(--bg) 70%, transparent);
-    border: 1px dashed var(--accent);
-    border-radius: var(--radius-s);
-    padding: 2px 4px;
-    font-weight: 600;
-    line-height: 1.25;
-    resize: both;
-    outline: none;
-  }
-  .snip-textentry:focus {
-    border-style: solid;
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
-  }
-  .snip-empty {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    align-items: center;
-    text-align: center;
-    max-width: 360px;
-    color: var(--text-dim);
-    font-size: var(--fs-m);
-  }
-  .snip-empty p {
-    margin: 0;
-  }
-  .snip-missing-title {
-    color: var(--text);
-    font-weight: 600;
-  }
+  .snip-editor { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); color: var(--text); z-index: var(--z-modal); }
+  .snip-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); flex-wrap: wrap; }
+  .snip-bar.tauri-pad { padding-inline-start: 84px; }
+  .group { display: flex; align-items: center; gap: 2px; }
+  .group + .group { border-inline-start: 1px solid var(--border); padding-inline-start: 8px; }
+  .spacer { flex: 1; }
+  .tb { display: inline-flex; align-items: center; gap: 4px; border: 1px solid transparent; background: none; color: var(--text-dim); border-radius: var(--radius-s); padding: 4px 6px; font-size: var(--fs-s); cursor: pointer; white-space: nowrap; }
+  .tb:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+  .tb.active { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+  .mirror { display: inline-flex; transform: scaleX(-1); }
+  .tb.snip-del:hover { color: var(--danger); background: var(--danger-soft); }
+  .tb:disabled { opacity: var(--disabled-opacity); cursor: default; }
+  .swatch { width: 18px; height: 18px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; box-shadow: inset 0 0 0 1px var(--border-strong); }
+  .swatch.active { border-color: var(--text); }
+  .tb.size { width: 26px; justify-content: center; }
+  .snip-copied { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; }
+  .snip-copied.ok { color: var(--accent-text); }
+  .snip-copied.bad { color: var(--danger); }
+  .snip-body { position: relative; flex: 1; overflow: auto; display: grid; place-items: center; padding: 16px; }
+  .snip-canvas { max-width: 100%; max-height: 100%; box-shadow: var(--glass-shadow); border-radius: var(--radius-s); touch-action: none; }
+  .snip-textentry { position: absolute; min-width: 0; box-sizing: border-box; min-height: 1.4em; background: color-mix(in srgb, var(--bg) 70%, transparent); border: 1px dashed var(--accent); border-radius: var(--radius-s); padding: 2px 4px; font-weight: 600; line-height: 1.25; resize: both; outline: none; }
+  .snip-textentry:focus { border-style: solid; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
+  .snip-empty { display: flex; flex-direction: column; gap: 8px; align-items: center; text-align: center; max-width: 360px; color: var(--text-dim); font-size: var(--fs-m); }
+  .snip-empty p { margin: 0; }
+  .snip-missing-title { color: var(--text); font-weight: 600; }
   @media (max-width: 640px) {
     .tools { display: grid; grid-template-columns: repeat(5, minmax(36px, 1fr)); width: 100%; }
     .tools .tb { justify-content: center; }
@@ -1022,11 +994,5 @@
     .snip-bar { gap: 6px; padding: 8px; }
     .colors { flex-wrap: wrap; }
   }
-  /* Narrow windows: tools go icon-only (the tooltip keeps name + key) so
-     the bar stays one row as long as possible. */
-  @media (max-width: 1024px) {
-    .tb .lbl {
-      display: none;
-    }
-  }
+  @media (max-width: 1024px) { .tb .lbl { display: none; } }
 </style>

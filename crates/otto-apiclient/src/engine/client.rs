@@ -51,24 +51,80 @@ pub(crate) fn sweep_idle_jars(map: &mut JarMap, now: Instant) {
     });
 }
 
+/// Most shared HTTP clients kept by [`http_client`].
+pub(crate) const HTTP_CLIENTS_MAX: usize = 32;
+/// Minimum interval between lazy TTL sweeps of the client caches.
+const CLIENT_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+struct ClientCache {
+    map: HashMap<String, (reqwest::Client, Instant)>,
+    last_sweep: Instant,
+}
+
+impl ClientCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            last_sweep: Instant::now(),
+        }
+    }
+
+    fn maybe_sweep(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_sweep) >= CLIENT_SWEEP_INTERVAL {
+            self.map
+                .retain(|_, (_, used)| now.saturating_duration_since(*used) < TUNNEL_IDLE_TTL);
+            self.last_sweep = now;
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<reqwest::Client> {
+        let now = Instant::now();
+        self.maybe_sweep(now);
+        let (client, used) = self.map.get_mut(key)?;
+        if now.saturating_duration_since(*used) >= TUNNEL_IDLE_TTL {
+            self.map.remove(key);
+            return None;
+        }
+        *used = now;
+        Some(client.clone())
+    }
+
+    fn insert(&mut self, key: String, client: reqwest::Client, max: usize) {
+        let now = Instant::now();
+        if self.map.len() >= max && !self.map.contains_key(&key) {
+            self.map
+                .retain(|_, (_, used)| now.saturating_duration_since(*used) < TUNNEL_IDLE_TTL);
+            self.last_sweep = now;
+            if self.map.len() >= max {
+                if let Some(oldest) = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, (_, used))| *used)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.map.remove(&oldest);
+                }
+            }
+        }
+        self.map.insert(key, (client, now));
+    }
+}
+
 /// Shared outbound HTTP client per (workspace, allow_local). Follows
 /// redirects, generous body timeout enforced per-request via `.timeout()`.
 /// `allow_local` (the workspace's explicit opt-in) swaps the strict SSRF guard
 /// for the allow-local one (`otto_netguard::allow_local_client_builder`) — the
 /// caller's pre-flight check switches under the same flag.
-/// Idle entries are dropped after [`TUNNEL_IDLE_TTL`] (S6-310), which also
-/// releases their hold on the scope's cookie jar.
+/// Bounded by [`HTTP_CLIENTS_MAX`] and lazily swept past [`TUNNEL_IDLE_TTL`]
+/// (S6-310), which also releases their hold on the scope's cookie jar.
 pub(crate) fn http_client(wid: &Id, allow_local: bool) -> Result<reqwest::Client, String> {
-    static CLIENTS: OnceLock<StdMutex<HashMap<String, (reqwest::Client, Instant)>>> =
-        OnceLock::new();
-    let clients = CLIENTS.get_or_init(|| StdMutex::new(HashMap::new()));
+    static CLIENTS: OnceLock<StdMutex<ClientCache>> = OnceLock::new();
+    let clients = CLIENTS.get_or_init(|| StdMutex::new(ClientCache::new()));
     let key = format!("{wid}|{allow_local}");
     {
-        let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (_, used)| used.elapsed() < TUNNEL_IDLE_TTL);
-        if let Some((client, used)) = map.get_mut(&key) {
-            *used = Instant::now();
-            return Ok(client.clone());
+        let mut cache = clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = cache.get(&key) {
+            return Ok(client);
         }
     }
     let builder = if allow_local {
@@ -85,10 +141,12 @@ pub(crate) fn http_client(wid: &Id, allow_local: bool) -> Result<reqwest::Client
     let client = builder
         .user_agent("Otto-ApiClient/1.0")
         .cookie_provider(cookie_jar(wid))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_max_idle_per_host(8)
         .build()
         .map_err(|e| format!("couldn't build guarded HTTP client ({e})"))?;
-    let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
-    map.insert(key, (client.clone(), Instant::now()));
+    let mut cache = clients.lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(key, client.clone(), HTTP_CLIENTS_MAX);
     Ok(client)
 }
 
@@ -143,19 +201,16 @@ pub(crate) fn build_settings_client_for(
     // no-verify or no-redirect send — and every step of such an automation —
     // built a fresh client and paid a new SOCKS + TCP + TLS dial. Errors are
     // never cached; a key is only ever a working client.
-    static CLIENTS: OnceLock<StdMutex<HashMap<String, (reqwest::Client, Instant)>>> =
-        OnceLock::new();
+    static CLIENTS: OnceLock<StdMutex<ClientCache>> = OnceLock::new();
     let key = format!(
         "{wid}|{allow_local}|{no_redirect}|{no_verify}|{credentialed}|{}",
         proxy.unwrap_or("")
     );
-    let clients = CLIENTS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let clients = CLIENTS.get_or_init(|| StdMutex::new(ClientCache::new()));
     {
-        let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (_, used)| used.elapsed() < TUNNEL_IDLE_TTL);
-        if let Some((client, used)) = map.get_mut(&key) {
-            *used = Instant::now();
-            return Ok(Some(client.clone()));
+        let mut cache = clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = cache.get(&key) {
+            return Ok(Some(client));
         }
     }
     let client = build_settings_client_uncached(
@@ -166,17 +221,8 @@ pub(crate) fn build_settings_client_for(
         allow_local,
         credentialed,
     )?;
-    let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= SETTINGS_CLIENTS_MAX {
-        if let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, (_, used))| *used)
-            .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
-        }
-    }
-    map.insert(key, (client.clone(), Instant::now()));
+    let mut cache = clients.lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(key, client.clone(), SETTINGS_CLIENTS_MAX);
     Ok(Some(client))
 }
 
@@ -205,7 +251,9 @@ pub(crate) fn build_settings_client_uncached(
     };
     let mut builder = base
         .user_agent("Otto-ApiClient/1.0")
-        .cookie_provider(cookie_jar(wid));
+        .cookie_provider(cookie_jar(wid))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_max_idle_per_host(8);
     builder = if no_redirect {
         builder.redirect(reqwest::redirect::Policy::none())
     } else if credentialed {

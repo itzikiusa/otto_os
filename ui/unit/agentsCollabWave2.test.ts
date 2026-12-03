@@ -45,7 +45,7 @@ test('InfoPanel.onDefaultAgentChange rolls back <select> value on save failure',
 test('BrowserPanel.sendToAgent guards against concurrent double-click sends', async () => {
   const post = deferred<void>();
   let postCalls = 0;
-  const state = componentFunctions(new URL('../src/modules/panels/BrowserPanel.svelte', import.meta.url), ['sendToAgent'], {
+  const state = componentFunctions(new URL('../src/modules/panels/BrowserPanelTakeover.svelte', import.meta.url), ['sendToAgent'], {
     sending: false,
     ws: { activeSessionId: 's1', activeSession: { kind: 'agent' } },
     annotations: [{ desc: 'button', comment: 'align left', url: 'http://localhost:5173' }],

@@ -52,35 +52,25 @@
 
   const isOpen = $derived(open === undefined ? ide.environmentsOpen : open);
 
-  let activeTab = $state<EnvTab>('env');
-  let inheritShellEnv = $state(true);
-  let javaHome = $state('');
-  let kotlinHome = $state('');
-  let goRoot = $state('');
-  let goBuildTagsText = $state('');
-  let rustToolchain = $state('');
-  let zigHome = $state('');
-  let cppToolchain = $state('');
-  let dotnetRoot = $state('');
-  let nodeHome = $state('');
-  let pythonInterpreter = $state('');
-  let dotenvPath = $state('');
-  let extraPath = $state('');
-  let envRows = $state<EditableEnvRow[]>([]);
-  // OTTO_IDE_TRUST_PROJECT_EXECUTION as a switch, not a row (on = "1", off = removed).
-  let trustProject = $state(false);
+  let activeTab = $state<EnvTab>('env'), inheritShellEnv = $state(true);
+  let javaHome = $state(''), kotlinHome = $state(''), goRoot = $state(''), goBuildTagsText = $state('');
+  let rustToolchain = $state(''), zigHome = $state(''), cppToolchain = $state(''), dotnetRoot = $state('');
+  let nodeHome = $state(''), pythonInterpreter = $state(''), dotenvPath = $state(''), extraPath = $state('');
+  let envRows = $state<EditableEnvRow[]>([]), trustProject = $state(false); // OTTO_IDE_TRUST_PROJECT_EXECUTION switch
   let bridgeDraft = $state<IdeNetworkBridgeDraft>(emptyNetworkBridgeDraft(null));
-  let envValidationError = $state('');
-  let savingEnv = $state(false);
-  let creatingVenv = $state(false);
+  let envValidationError = $state(''), savingEnv = $state(false), creatingVenv = $state(false);
+  let isNewDraft = $state(false), cfgDraft = $state<ConfigDraft>(emptyConfigDraft());
+  type CfgExtras = { toolchain_id?: string | null; compound_configs?: string[]; test_path?: string[]; coverage?: boolean };
+  let preservedCfgExtras = $state<CfgExtras>({});
+  let cfgValidationError = $state(''), savingCfg = $state(false), hydratedSnapshot = '';
+  let baselineEnvSnap = $state(''), baselineCfgSnap = $state('');
 
-  let isNewDraft = $state(false);
-  let cfgDraft = $state<ConfigDraft>(emptyConfigDraft());
-  let cfgValidationError = $state('');
-  let savingCfg = $state(false);
-  let hydratedSnapshot = '';
-  let baselineEnvSnap = $state('');
-  let baselineCfgSnap = $state('');
+  const extractCfgExtras = (cfg: IdeRunConfig): CfgExtras => ({
+    ...(cfg.toolchain_id !== undefined ? { toolchain_id: cfg.toolchain_id } : {}),
+    ...(cfg.compound_configs !== undefined ? { compound_configs: [...cfg.compound_configs] } : {}),
+    ...(cfg.test_path !== undefined ? { test_path: [...cfg.test_path] } : {}),
+    ...(cfg.coverage !== undefined ? { coverage: cfg.coverage } : {}),
+  });
 
   function computeEnvSnap(): string {
     return JSON.stringify({
@@ -137,10 +127,10 @@
     });
   }
 
-  const currentEnvSnap = $derived(computeEnvSnap());
-  const currentCfgSnap = $derived(computeCfgSnap());
-  const envDirty = $derived(Boolean(baselineEnvSnap) && currentEnvSnap !== baselineEnvSnap);
-  const cfgDirty = $derived(Boolean(baselineCfgSnap) && currentCfgSnap !== baselineCfgSnap);
+  // Gate dirty snapshots so closed modals and inactive tabs do not run JSON.stringify
+  // on every keystroke or background store update.
+  const envDirty = $derived(isOpen && Boolean(baselineEnvSnap) && computeEnvSnap() !== baselineEnvSnap);
+  const cfgDirty = $derived(isOpen && Boolean(baselineCfgSnap) && computeCfgSnap() !== baselineCfgSnap);
 
   function configToDraft(cfg: IdeRunConfig): ConfigDraft {
     return {
@@ -242,16 +232,23 @@
         has_secret: Boolean(v.has_secret),
         replaceSecret: false,
       }));
-      const selected = ide.runConfigs.find((c) => c.id === ide.selectedConfigId) ?? ide.runConfigs[0] ?? null;
-      if (selected) {
-        isNewDraft = Boolean(selected.auto_detected);
-        cfgDraft = configToDraft(selected);
-      } else {
-        isNewDraft = true;
-        cfgDraft = emptyConfigDraft();
+      // Preserve unsaved run-configuration edits when saving the environment reloads
+      // `ide.projectEnv` (`#47`); only re-hydrate `cfgDraft` on initial open or clean state.
+      const hasUnsavedCfgEdits = Boolean(baselineCfgSnap) && computeCfgSnap(cfgDraft, isNewDraft) !== baselineCfgSnap;
+      if (!hasUnsavedCfgEdits && !savingCfg) {
+        const selected = ide.runConfigs.find((c) => c.id === ide.selectedConfigId) ?? ide.runConfigs[0] ?? null;
+        if (selected) {
+          isNewDraft = Boolean(selected.auto_detected);
+          cfgDraft = configToDraft(selected);
+          preservedCfgExtras = extractCfgExtras(selected);
+        } else {
+          isNewDraft = true;
+          cfgDraft = emptyConfigDraft();
+          preservedCfgExtras = {};
+        }
+        baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
       }
       baselineEnvSnap = computeEnvSnap();
-      baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
     });
   });
 
@@ -265,13 +262,27 @@
     },
   ]);
 
-  function sdkOptionsFor(eco: string): { label: string; value: string }[] {
-    const found = ide.toolchains.find((t) => t.ecosystem === eco);
-    return (found?.installed ?? []).map((sdk) => ({
-      label: `${sdk.version} (${sdk.source})`,
-      value: eco === 'rust' ? sdk.version : sdk.path,
-    }));
+  const EMPTY_SDK_OPTS: readonly { label: string; value: string }[] = [];
+  const sdkOptionsByEco = $derived.by(() => {
+    const map = new Map<string, { label: string; value: string }[]>();
+    for (let i = 0; i < ide.toolchains.length; i++) {
+      const tc = ide.toolchains[i];
+      map.set(
+        tc.ecosystem,
+        tc.installed.map((sdk) => ({
+          label: `${sdk.version} (${sdk.source})`,
+          value: tc.ecosystem === 'rust' ? sdk.version : sdk.path,
+        })),
+      );
+    }
+    return map;
+  });
+
+  function sdkOptionsFor(eco: string): readonly { label: string; value: string }[] {
+    return sdkOptionsByEco.get(eco) ?? EMPTY_SDK_OPTS;
   }
+
+  const hasPlainEnvRows = $derived(envRows.some((r) => r.key.trim() && !r.secret));
 
   function venvInterpreterValue(v: IdePythonVenv): string { return v.interpreter_path || v.path; }
 
@@ -451,6 +462,7 @@
     ide.selectedConfigId = cfg.id;
     isNewDraft = Boolean(cfg.auto_detected);
     cfgDraft = configToDraft(cfg);
+    preservedCfgExtras = extractCfgExtras(cfg);
     baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
   }
 
@@ -459,6 +471,7 @@
     cfgValidationError = '';
     isNewDraft = true;
     cfgDraft = emptyConfigDraft();
+    preservedCfgExtras = {};
     baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
   }
 
@@ -470,51 +483,43 @@
 
   async function saveCurrentConfig(afterAction: 'none' | 'run' | 'debug' = 'none'): Promise<boolean> {
     cfgValidationError = '';
-    const name = cfgDraft.name.trim();
+    const draftSnap: ConfigDraft = { ...cfgDraft, maven_profiles: [...cfgDraft.maven_profiles], spring_profiles: [...cfgDraft.spring_profiles], overrides: cfgDraft.overrides.map((o) => ({ ...o })) };
+    const isNewSnap = isNewDraft;
+    const existingCfg = !isNewSnap && !draftSnap.autoDetected && draftSnap.id ? (ide.runConfigs.find((c) => c.id === draftSnap.id) ?? null) : null;
+    const extrasSnap: CfgExtras = {
+      ...(existingCfg ? extractCfgExtras(existingCfg) : {}), ...preservedCfgExtras,
+      ...(preservedCfgExtras.compound_configs ? { compound_configs: [...preservedCfgExtras.compound_configs] } : existingCfg?.compound_configs ? { compound_configs: [...existingCfg.compound_configs] } : {}),
+      ...(preservedCfgExtras.test_path ? { test_path: [...preservedCfgExtras.test_path] } : existingCfg?.test_path ? { test_path: [...existingCfg.test_path] } : {}),
+    };
+    const name = draftSnap.name.trim();
     if (!name) { cfgValidationError = 'Enter a configuration name before saving.'; return false; }
     const overrides: Record<string, string> = {};
-    for (let i = 0; i < cfgDraft.overrides.length; i++) {
-      const row = cfgDraft.overrides[i];
-      const k = row.key.trim();
+    for (let i = 0; i < draftSnap.overrides.length; i++) {
+      const row = draftSnap.overrides[i], k = row.key.trim();
       if (!k && !row.value.trim()) continue;
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) { cfgValidationError = `Invalid override variable "${k || '(empty)'}".`; return false; }
       overrides[k] = row.value;
     }
-
     const hadEnvChanges = envDirty;
-    if (hadEnvChanges) {
-      const envOk = await handleSaveEnvironment();
-      if (!envOk) {
-        if (envValidationError) activeTab = 'env';
-        return false;
-      }
-    }
+    if (hadEnvChanges && !(await handleSaveEnvironment())) { if (envValidationError) activeTab = 'env'; return false; }
 
     savingCfg = true;
     try {
       const saved = await ide.saveRunConfig({
-        id: isNewDraft || cfgDraft.autoDetected ? undefined : cfgDraft.id || undefined,
-        name,
-        runner: cfgDraft.runner,
-        target_path: cfgDraft.target_path.trim() || null,
-        command: cfgDraft.command.trim() || null,
-        test_filter: cfgDraft.test_filter.trim() || null,
-        build_flags: splitArgs(cfgDraft.buildFlagsText),
-        args: splitArgs(cfgDraft.argsText),
-        cwd: cfgDraft.cwd.trim() || null,
-        env_file: cfgDraft.env_file.trim() || null,
-        sdk_path: cfgDraft.sdk_path.trim() || null,
-        inherit_shell_env: cfgDraft.inherit_shell_env,
-        before_launch: cfgDraft.before_launch.trim() || null,
-        maven_profiles: cfgDraft.maven_profiles,
-        spring_profiles: cfgDraft.spring_profiles,
-        skip_tests: cfgDraft.skip_tests,
-        offline: cfgDraft.offline,
-        env_overrides: overrides,
+        id: isNewSnap || draftSnap.autoDetected ? undefined : draftSnap.id || undefined,
+        name, runner: draftSnap.runner, target_path: draftSnap.target_path.trim() || null,
+        command: draftSnap.command.trim() || null, test_filter: draftSnap.test_filter.trim() || null,
+        build_flags: splitArgs(draftSnap.buildFlagsText), args: splitArgs(draftSnap.argsText),
+        cwd: draftSnap.cwd.trim() || null, env_file: draftSnap.env_file.trim() || null,
+        sdk_path: draftSnap.sdk_path.trim() || null, inherit_shell_env: draftSnap.inherit_shell_env,
+        before_launch: draftSnap.before_launch.trim() || null, maven_profiles: draftSnap.maven_profiles,
+        spring_profiles: draftSnap.spring_profiles, skip_tests: draftSnap.skip_tests, offline: draftSnap.offline,
+        env_overrides: overrides, ...extrasSnap,
       });
       if (!saved) return false;
       isNewDraft = false;
       cfgDraft = configToDraft(saved);
+      preservedCfgExtras = extractCfgExtras(saved);
       baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
       toasts.success('Saved run configuration', saved.name);
       if (afterAction === 'run') {
@@ -672,7 +677,7 @@
                     <p class="env-sec-sub">Secret values live in macOS Keychain and are injected into runs and debuggers without echoing plaintext.</p>
                   </div>
                   <div class="env-vars-btns">
-                    {#if envRows.some((r) => r.key.trim() && !r.secret)}
+                    {#if hasPlainEnvRows}
                       <button type="button" class="btn small ghost" onclick={copyEnvRowsAsDotenv} title="Copy plain environment variables as .env"><Icon name="copy" size={12} />Copy as .env</button>
                     {/if}
                     <button type="button" class="btn small" onclick={() => addEnvRow(false)}><Icon name="plus" size={12} />Add variable</button>

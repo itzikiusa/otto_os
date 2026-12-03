@@ -273,11 +273,16 @@ impl Names {
     }
 }
 
-type NamesCache = Mutex<HashMap<String, (Instant, Arc<Vec<DirUser>>)>>;
+type NamesCacheEntry = (Instant, Arc<Vec<DirUser>>, Arc<Names>);
+type NamesCache = Mutex<HashMap<String, NamesCacheEntry>>;
 
 fn names_cache() -> &'static NamesCache {
     static C: std::sync::OnceLock<NamesCache> = std::sync::OnceLock::new();
     C.get_or_init(Default::default)
+}
+
+fn names_cache_key(base: &str, token: &str) -> String {
+    format!("{base}\n{}", otto_core::text::content_sha256(token))
 }
 
 impl SlackApi {
@@ -376,18 +381,16 @@ impl SlackApi {
         })
     }
 
-    /// The workspace's members (cached 5 minutes per token); empty when the
-    /// token lacks `users:read` — names then stay ids.
-    pub async fn users(&self) -> Arc<Vec<DirUser>> {
-        let key = format!("{}\n{}", self.base, self.token);
+    async fn users_and_names(&self) -> (Arc<Vec<DirUser>>, Arc<Names>) {
+        let key = names_cache_key(&self.base, &self.token);
         let hit = names_cache()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&key)
-            .filter(|(at, _)| at.elapsed() < NAMES_TTL)
-            .map(|(_, u)| u.clone());
-        if let Some(u) = hit {
-            return u;
+            .filter(|(at, _, _)| at.elapsed() < NAMES_TTL)
+            .map(|(_, u, n)| (u.clone(), n.clone()));
+        if let Some(pair) = hit {
+            return pair;
         }
         let mut out = Vec::new();
         let mut cursor = String::new();
@@ -397,7 +400,8 @@ impl SlackApi {
                 p.push(("cursor", cursor.clone()));
             }
             let Ok(v) = self.call("users.list", &p).await else {
-                return Arc::new(out);
+                let names = Arc::new(Names::from_users(&out));
+                return (Arc::new(out), names);
             };
             out.extend(crate::slack_directory::parse_users(&v));
             cursor = next_cursor(&v).unwrap_or_default();
@@ -405,15 +409,22 @@ impl SlackApi {
                 break;
             }
         }
+        let names = Arc::new(Names::from_users(&out));
         let users = Arc::new(out);
         let mut c = names_cache().lock().unwrap_or_else(|p| p.into_inner());
-        c.retain(|_, (at, _)| at.elapsed() < NAMES_TTL);
-        c.insert(key, (Instant::now(), users.clone()));
-        users
+        c.retain(|_, (at, _, _)| at.elapsed() < NAMES_TTL);
+        c.insert(key, (Instant::now(), users.clone(), names.clone()));
+        (users, names)
     }
 
-    pub async fn names(&self) -> Names {
-        Names::from_users(&self.users().await)
+    /// The workspace's members (cached 5 minutes per token); empty when the
+    /// token lacks `users:read` — names then stay ids.
+    pub async fn users(&self) -> Arc<Vec<DirUser>> {
+        self.users_and_names().await.0
+    }
+
+    pub async fn names(&self) -> Arc<Names> {
+        self.users_and_names().await.1
     }
 
     /// Conversations: as the bot `conversations.list` (what the bot can
@@ -438,21 +449,42 @@ impl SlackApi {
         let types = types
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(default_types);
-        let names = self.names().await;
+        // Only DM (`im`) conversations need user-id → display-name resolution.
+        let needs_names = types.split(',').any(|t| matches!(t.trim(), "im" | "mpim"));
         let needle = q.map(|q| q.trim().trim_start_matches(['#', '@']).to_lowercase());
         let mut out = Vec::new();
         let mut cursor = String::new();
         let mut truncated = true;
+        let first_params = vec![
+            ("types", types.to_string()),
+            ("exclude_archived", "true".to_string()),
+            ("limit", "200".to_string()),
+        ];
+        let (first_page, names) = if needs_names {
+            let (page_res, names) = tokio::join!(self.call(method, &first_params), self.names());
+            (page_res?, names)
+        } else {
+            (
+                self.call(method, &first_params).await?,
+                Arc::new(Names::default()),
+            )
+        };
+        let mut current = Some(first_page);
         for _ in 0..MAX_PAGES {
-            let mut p = vec![
-                ("types", types.to_string()),
-                ("exclude_archived", "true".to_string()),
-                ("limit", "200".to_string()),
-            ];
-            if !cursor.is_empty() {
-                p.push(("cursor", cursor.clone()));
-            }
-            let v = self.call(method, &p).await?;
+            let v = match current.take() {
+                Some(v) => v,
+                None => {
+                    let mut p = vec![
+                        ("types", types.to_string()),
+                        ("exclude_archived", "true".to_string()),
+                        ("limit", "200".to_string()),
+                    ];
+                    if !cursor.is_empty() {
+                        p.push(("cursor", cursor.clone()));
+                    }
+                    self.call(method, &p).await?
+                }
+            };
             for c in v["channels"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 if let Some(conv) = parse_conversation(c, &names) {
                     let keep = needle.as_deref().is_none_or(|n| {
@@ -505,8 +537,8 @@ impl SlackApi {
             }
             None => "conversations.history",
         };
-        let v = self.call(method, &p).await?;
-        let names = self.names().await;
+        let (v_res, names) = tokio::join!(self.call(method, &p), self.names());
+        let v = v_res?;
         let mut messages: Vec<Msg> = v["messages"]
             .as_array()
             .map(Vec::as_slice)
@@ -541,8 +573,8 @@ impl SlackApi {
             ("sort_dir", "desc".to_string()),
             ("highlight", "false".to_string()),
         ];
-        let v = self.call("search.messages", &p).await?;
-        let names = self.names().await;
+        let (v_res, names) = tokio::join!(self.call("search.messages", &p), self.names());
+        let v = v_res?;
         let m = &v["messages"];
         Ok(SearchResult {
             query: query.to_string(),

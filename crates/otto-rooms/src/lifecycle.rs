@@ -64,12 +64,30 @@ pub async fn open(
 /// The owner's live rooms, each as the host sees it.
 pub async fn list(ctx: &dyn RoomsCtx, owner: &str) -> Result<Vec<RoomSnapshot>> {
     let mut result = vec![];
-    for shared in ctx.rooms().all().await {
+    for shared in ctx.rooms().for_owner(owner).await {
+        let (session_id, room_id) = {
+            let room = shared.lock().await;
+            if room.owner != owner || room.live().is_err() {
+                continue;
+            }
+            (room.session.clone(), room.id.clone())
+        };
+        let auth = ctx.authority(&session_id).await;
         let mut room = shared.lock().await;
-        if room.owner == owner && room.live().is_ok() {
-            authority::sync_authority(ctx, &mut room).await?;
-            result.push(room.snapshot(&room.host)?);
+        if room.owner != owner || room.live().is_err() {
+            continue;
         }
+        let Some(auth) = auth else {
+            return Err(Error::Unauthorized);
+        };
+        if auth.room_id != room_id {
+            return Err(Error::Unauthorized);
+        }
+        if auth.epoch >= room.grant_epoch {
+            room.driver = auth.driver.unwrap_or_else(|| room.host.clone());
+            room.grant_epoch = auth.epoch;
+        }
+        result.push(room.snapshot(&room.host)?);
     }
     Ok(result)
 }
@@ -254,5 +272,124 @@ mod tests {
         assert_eq!(ended.len(), 1, "failed open must call end_authority");
         assert_eq!(ended[0].0, "sess-1");
         let _ = handle.kill();
+    }
+
+    #[derive(Clone)]
+    struct RaceListCtx {
+        rooms: Arc<RoomRegistry>,
+        secrets: Arc<dyn SecretStore>,
+        ending_session: String,
+        ending_room_id: String,
+        live_session: String,
+        live_room_id: String,
+    }
+
+    impl RoomsCtx for RaceListCtx {
+        fn clone_arc(&self) -> Arc<dyn RoomsCtx> {
+            Arc::new(self.clone())
+        }
+        fn rooms(&self) -> &RoomRegistry {
+            &self.rooms
+        }
+        fn data_dir(&self) -> &Path {
+            Path::new("/tmp")
+        }
+        fn base_url(&self) -> &str {
+            "http://127.0.0.1:7700"
+        }
+        fn secrets(&self) -> &Arc<dyn SecretStore> {
+            &self.secrets
+        }
+        fn setting<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<serde_json::Value>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn put_setting<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a serde_json::Value,
+        ) -> BoxFut<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn audit(&self, _: RoomAudit) -> BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+        fn live_handle(&self, _: &str) -> Option<Arc<otto_pty::PtyHandle>> {
+            None
+        }
+        fn begin_authority<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFut<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn authority<'a>(&'a self, session: &'a str) -> BoxFut<'a, Option<Authority>> {
+            let session = session.to_string();
+            let this = self.clone();
+            Box::pin(async move {
+                if session == this.ending_session {
+                    // Simulate the room ending right between the initial liveness
+                    // check and authority lookup.
+                    if let Ok(shared) = this.rooms.get(&this.ending_room_id).await {
+                        let mut room = shared.lock().await;
+                        room.end("Host ended during list");
+                    }
+                    return None;
+                }
+                if session == this.live_session {
+                    return Some(Authority {
+                        room_id: this.live_room_id.clone(),
+                        driver: None,
+                        epoch: 1,
+                    });
+                }
+                None
+            })
+        }
+        fn set_driver<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> BoxFut<'a, Result<u64>> {
+            Box::pin(async { Ok(1) })
+        }
+        fn fence_connection<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFut<'a, Result<u64>> {
+            Box::pin(async { Ok(1) })
+        }
+        fn end_authority<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn list_skips_room_that_ends_before_authority_lookup() {
+        let rooms = Arc::new(RoomRegistry::default());
+        let ending = rooms
+            .create("sess-ending", "alice", "Alice", "Ending", "claude")
+            .await
+            .unwrap();
+        let live = rooms
+            .create("sess-live", "alice", "Alice", "Live", "claude")
+            .await
+            .unwrap();
+        let ctx = RaceListCtx {
+            rooms,
+            secrets: Arc::new(NoopSecrets),
+            ending_session: "sess-ending".into(),
+            ending_room_id: ending.room_id.clone(),
+            live_session: "sess-live".into(),
+            live_room_id: live.room_id.clone(),
+        };
+        let listed = list(&ctx, "alice").await.expect("list must not fail");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].room_id, live.room_id);
     }
 }

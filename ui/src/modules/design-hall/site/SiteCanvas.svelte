@@ -17,11 +17,12 @@
   import { scrollBehavior } from '../../../lib/motion';
   import { tick, untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
-  import { flag, renderSection, str, type EmbedInfo } from './engine/render';
+  import { renderSection, type EmbedInfo } from './engine/render';
   import { themeStyle, type Theme } from './engine/theme';
   import { sectionLabel } from './engine/catalog';
   import type { SiteDoc, SitePage } from './engine/types';
   import { MULTILINE_KEYS as MULTILINE, readAuthoredText as readText } from './inlineEdit';
+  import { Live3dManager } from './live3dManager';
 
   interface Props {
     doc: SiteDoc;
@@ -291,121 +292,44 @@
   }
 
   let raf = 0;
+  let hoverRaf = 0;
+  function updateHoverBox(): void {
+    hoverBox =
+      hover && (hover.section !== selectedSection || hover.block)
+        ? boxOf(hover.block && hover.section === selectedSection ? blockEl(hover.block) : sectionEl(hover.section))
+        : null;
+  }
+  function measureHover(): void {
+    cancelAnimationFrame(hoverRaf);
+    hoverRaf = requestAnimationFrame(updateHoverBox);
+  }
   function measure(): void {
     cancelAnimationFrame(raf);
     raf = requestAnimationFrame(() => {
       selBox = boxOf(sectionEl(selectedSection));
       blockBox = selectedBlock ? boxOf(blockEl(selectedBlock)) : null;
-      hoverBox = hover && (hover.section !== selectedSection || hover.block) ? boxOf(hover.block && hover.section === selectedSection ? blockEl(hover.block) : sectionEl(hover.section)) : null;
+      updateHoverBox();
       syncLive();
     });
   }
 
   // ── Live 3D ────────────────────────────────────────────────────────────────
-  // Each 3D embed with a source gets the 3D Studio's embed runtime, mounted in
-  // a layer INSIDE the scaled frame but OUTSIDE the {@html} sections — so a
-  // re-render of the section (every edit) never tears the WebGL scene down —
-  // and positioned over the embed's stage. It is transparent (the stand-in
-  // orb stays behind the model) and click-through (selection still works).
-  // The stand-in card / poster hide once the first frame is up; on failure the
-  // stand-in simply stays.
-  interface Live {
-    key: string;
-    src: string;
-    host: HTMLDivElement;
-    ready: boolean;
-    handle: { destroy(): void } | null;
-  }
-  /** Publish which sources have a scene up (only when that changes — it re-renders). */
-  function refreshLiveSrcs(): void {
-    const next = new Set([...lives.values()].filter((l) => l.ready).map((l) => l.src));
-    if (next.size === liveSrcs.size && [...next].every((s) => liveSrcs.has(s))) return;
-    liveSrcs = next;
-  }
-  const lives = new Map<string, Live>();
   let frameEl = $state<HTMLDivElement | null>(null);
   let liveLayer = $state<HTMLDivElement | null>(null);
-
-  function destroyAllLives(): void {
-    if (!lives.size) return;
-    for (const l of lives.values()) { l.handle?.destroy(); l.host.remove(); }
-    lives.clear();
-    refreshLiveSrcs();
-  }
+  const live3dMgr = new Live3dManager(
+    (next) => (liveSrcs = next),
+    () => measure(),
+  );
   function syncLive(): void {
-    if (!live3d) { destroyAllLives(); return; }
-    if (!siteEl || !frameEl || !liveLayer) return;
-    const frame = frameEl.getBoundingClientRect();
-    const seen = new Set<string>();
-    for (const fig of Array.from(siteEl.querySelectorAll<HTMLElement>('figure.os-embed-3d[data-os-block]'))) {
-      const id = fig.dataset.osBlock ?? '';
-      const b = page.sections.flatMap((s) => s.blocks ?? []).find((x) => x.id === id);
-      const src = b ? str(b.props, 'src').trim() : '';
-      const stage = fig.querySelector<HTMLElement>('.os-embed-3d__stage');
-      if (!b || !src.startsWith('otto://design/') || !stage) continue;
-      seen.add(id);
-      const key = `${src}|${flag(b.props, 'auto_rotate', true)}`;
-      let l = lives.get(id);
-      if (l && l.key !== key) {
-        l.handle?.destroy();
-        l.host.remove();
-        lives.delete(id);
-        l = undefined;
-      }
-      if (!l) {
-        const host = document.createElement('div');
-        host.className = 'live3d';
-        liveLayer.appendChild(host);
-        const entry: Live = { key, src, host, ready: false, handle: null };
-        lives.set(id, entry);
-        const label = str(b.props, 'alt') || '3D model';
-        void import('../studio3d/embed')
-          .then((m) => m.mountScene3dEmbed(host, { src, autoRotate: flag(b.props, 'auto_rotate', true), drag: false, tiltOnHover: false, background: 'transparent', label }))
-          .then(async (h) => {
-            if (lives.get(id) !== entry) return h.destroy();
-            entry.handle = h;
-            await h.ready;
-            if (lives.get(id) !== entry) return;
-            entry.ready = true;
-            refreshLiveSrcs();
-            measure();
-          })
-          .catch(() => {
-            // The stand-in stays; don't retry this key.
-            host.remove();
-            entry.handle = { destroy() {} };
-          });
-        l = entry;
-      }
-      const r = stage.getBoundingClientRect();
-      l.host.style.left = `${(r.left - frame.left) / z}px`;
-      l.host.style.top = `${(r.top - frame.top) / z}px`;
-      l.host.style.width = `${r.width / z}px`;
-      l.host.style.height = `${r.height / z}px`;
-      l.host.style.display = r.width > 0 ? '' : 'none';
-    }
-    for (const [id, l] of lives) {
-      if (seen.has(id)) continue;
-      l.handle?.destroy();
-      l.host.remove();
-      lives.delete(id);
-    }
-    refreshLiveSrcs();
+    live3dMgr.sync({ live3d, page, siteEl, frameEl, liveLayer, scale: z });
   }
-  $effect(() => () => {
-    for (const l of lives.values()) {
-      l.handle?.destroy();
-      l.host.remove();
-    }
-    lives.clear();
-  });
+  $effect(() => () => live3dMgr.dispose());
   $effect(() => {
-    // Re-measure on anything that moves the page (or toggles live 3D).
+    // Re-measure layout + 3D embeds on anything that moves the page (NOT hover).
     void html;
     void live3d;
     void selectedSection;
     void selectedBlock;
-    void hover;
     void z;
     void device;
     void viewW;
@@ -413,7 +337,16 @@
     void frameH;
     void tick().then(measure);
   });
-  $effect(() => () => cancelAnimationFrame(raf));
+  $effect(() => {
+    // Hover only updates the lightweight overlay box — never re-syncs 3D embeds.
+    void hover;
+    measureHover();
+  });
+  $effect(() => () => {
+    cancelAnimationFrame(raf);
+    cancelAnimationFrame(hoverRaf);
+    cancelAnimationFrame(dragRaf);
+  });
 
   // Selecting from Layers scrolls the section into view.
   let lastScrolled: string | null = null;
@@ -432,6 +365,8 @@
   });
 
   // ── Drops from the block library ───────────────────────────────────────────
+  let dragRaf = 0;
+  let pendingDragY = 0;
   function dropIndex(clientY: number): { index: number; y: number } {
     const secs = siteEl ? Array.from(siteEl.querySelectorAll<HTMLElement>('[data-os-section]')) : [];
     const h = hostEl?.getBoundingClientRect();
@@ -446,9 +381,22 @@
     if (readonly || !e.dataTransfer?.types.includes(BLOCK_MIME)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
-    dropY = dropIndex(e.clientY).y;
+    pendingDragY = e.clientY;
+    if (!dragRaf) {
+      dragRaf = requestAnimationFrame(() => {
+        dragRaf = 0;
+        dropY = dropIndex(pendingDragY).y;
+      });
+    }
+  }
+  function onDragLeave(): void {
+    cancelAnimationFrame(dragRaf);
+    dragRaf = 0;
+    dropY = null;
   }
   function onDrop(e: DragEvent): void {
+    cancelAnimationFrame(dragRaf);
+    dragRaf = 0;
     const data = e.dataTransfer?.getData(BLOCK_MIME);
     dropY = null;
     if (readonly || !data) return;
@@ -483,7 +431,7 @@
     bind:this={scrollerEl}
     onscroll={measure}
     ondragover={onDragOver}
-    ondragleave={() => (dropY = null)}
+    ondragleave={onDragLeave}
     ondrop={onDrop}
     role="presentation"
   >

@@ -6,7 +6,8 @@
   // archive), describe the task, choose the implementation CLI + iterations,
   // add validation dimensions (each fanned across one or more agent CLIs), and
   // pick the improver agent. Prefilled from the saved defaults (/settings/skill-eval).
-  import { auth } from '../../lib/stores/auth.svelte';
+  import { guardUnsaved } from '../../lib/leaveGuard';
+  import { announceShown } from '../../lib/announce.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { skillsEvalApi } from '../../lib/api/skillsEval';
@@ -26,8 +27,10 @@
     /** Pre-select this skill ("Evaluate <skill>" from the Skills tab). `source`
      *  is "library" | "bundled" | a provider name. */
     initialSkill?: { name: string; source: string } | null;
+    /** Report unsaved draft state up to SkillsEvalPage so switching runs/views can guard it. */
+    ondirty?: (dirty: boolean) => void;
   }
-  let { starting, onstart, initialSkill = null }: Props = $props();
+  let { starting, onstart, initialSkill = null, ondirty }: Props = $props();
 
   // The matching source row: the same copy when listed (a provider copy, or
   // the library), else any copy with that name. Bundled skills aren't eval
@@ -85,13 +88,39 @@
   // A failed defaults/sources load is shown inline with Retry: the form would
   // otherwise look ready with no skills and no validations.
   let loadError = $state<string | null>(null);
+  // Hand-off target from Skills Lab that wasn't present in `sources` (e.g. an
+  // uninstalled bundled skill): show it explicitly instead of silently picking
+  // an unrelated skill.
+  let missingInitial = $state<{ name: string; source: string } | null>(null);
   // The improver model saved in Settings → Skills evaluator (sent with the run
   // so the setting isn't silently dropped).
   let improverModel = $state('');
 
+  const dirty = $derived(
+    task.trim().length > 0 ||
+      customPath.trim().length > 0 ||
+      testCmd.trim().length > 0 ||
+      lintCmd.trim().length > 0 ||
+      baseRef.trim().length > 0,
+  );
+  $effect(() => {
+    ondirty?.(dirty);
+  });
+  $effect(() => () => ondirty?.(false));
+  $effect(() => guardUnsaved(() => dirty, { what: 'your evaluation draft' }));
+
   $effect(() => {
     const targetWs = ws.currentId ?? '';
     if (!loaded || loadedWs !== targetWs) {
+      if (loaded && loadedWs !== targetWs) {
+        // Workspace switch: never leak the previous workspace's draft into a new repo.
+        task = '';
+        customPath = '';
+        testCmd = '';
+        lintCmd = '';
+        baseRef = '';
+        missingInitial = null;
+      }
       loadedWs = targetWs;
       void load(targetWs);
     }
@@ -116,9 +145,20 @@
       improverProvider = cfg.improver?.provider || implCli;
       improverModel = cfg.improver?.model ?? '';
       const want = initialSkill ? matchSource(sources, initialSkill) : -1;
-      if (want >= 0) sourceSel = want;
-      else if (sources.length > 0) sourceSel = 0;
-      else sourceSel = -1;
+      if (initialSkill) {
+        if (want >= 0) {
+          sourceSel = want;
+          missingInitial = null;
+        } else {
+          // Do not silently pick an unrelated skill when the user asked to
+          // evaluate a specific skill that isn't an available eval source.
+          missingInitial = initialSkill;
+          sourceSel = 'custom';
+        }
+      } else {
+        missingInitial = null;
+        sourceSel = sources.length > 0 ? 0 : 'custom';
+      }
     } catch (e) {
       if (disposed || seq !== loadSeq) return;
       loadError = loadErrorText(e);
@@ -246,12 +286,21 @@
       {#if !loaded && !loadError}
         <Skeleton rows={1} height={27} label="skills" />
       {:else}
-        <select id="se-source" class="input" bind:value={sourceSel} disabled={!loaded}>
+        <select id="se-source" class="input" bind:value={sourceSel} onchange={() => (missingInitial = null)} disabled={!loaded}>
           {#each sources as s, i (s.kind + s.name + (s.provider ?? ''))}
             <option value={i}>{sourceLabel(s)}</option>
           {/each}
           <option value="custom">Custom path or archive (.zip / .gz / .tgz)…</option>
         </select>
+      {/if}
+
+      {#if missingInitial}
+        <p class="source-missing" data-testid="eval-source-missing" use:announceShown={`${missingInitial.name} (${missingInitial.source}) isn’t available as an evaluation source.`}>
+          <Icon name="warning" size={12} />
+          <span>
+            <strong class="mono">{missingInitial.name}</strong> ({missingInitial.source}) isn’t available as an evaluation source{missingInitial.source === 'bundled' ? ' until installed to your library' : ' in this workspace'}. Pick another skill above or point to its path below.
+          </span>
+        </p>
       {/if}
 
       {#if sourceSel === 'custom'}
@@ -579,6 +628,24 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
     line-height: 1.45;
+  }
+  .source-missing {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: var(--radius-s);
+    border: 1px solid var(--border);
+    background: var(--warning-soft);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    line-height: 1.45;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .source-missing > :global(svg) {
+    flex: none;
+    margin-top: 2px;
+    color: var(--warning);
   }
   textarea.input {
     resize: vertical;

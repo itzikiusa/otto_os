@@ -19,12 +19,14 @@ pub(super) struct Seg {
     pub src_col: u32,
 }
 
-/// A parsed map of one script: its sources as local paths, and the segments in
-/// generated order.
+/// A parsed map of one script: its sources as local paths, segments in generated
+/// order (`segs`), and a reverse index (`rev`) sorted by `(src, src_line, gen_line, gen_col)`
+/// for `O(log N)` breakpoint resolution.
 #[derive(Debug, Default)]
 pub(crate) struct ScriptMap {
     pub sources: Vec<String>,
     segs: Vec<Seg>,
+    rev: Vec<u32>,
 }
 
 impl ScriptMap {
@@ -32,17 +34,15 @@ impl ScriptMap {
     /// as `(gen_line, gen_col, src_line)`.
     pub fn generated_for(&self, source: &str, line: u32) -> Option<(u32, u32, u32)> {
         let src = self.sources.iter().position(|s| s == source)? as u32;
-        let target = self
-            .segs
-            .iter()
-            .filter(|s| s.src == src && s.src_line >= line)
-            .map(|s| s.src_line)
-            .min()?;
-        self.segs
-            .iter()
-            .filter(|s| s.src == src && s.src_line == target)
-            .min_by_key(|s| (s.gen_line, s.gen_col))
-            .map(|s| (s.gen_line, s.gen_col, target))
+        let idx = self.rev.partition_point(|&i| {
+            let s = &self.segs[i as usize];
+            (s.src, s.src_line) < (src, line)
+        });
+        let s = self.segs.get(*self.rev.get(idx)? as usize)?;
+        if s.src != src {
+            return None;
+        }
+        Some((s.gen_line, s.gen_col, s.src_line))
     }
 
     /// The original `(source path, line, column)` (0-based) of a generated position: the
@@ -75,8 +75,13 @@ pub(super) fn parse(json: &[u8], base_dir: &Path) -> Option<ScriptMap> {
         .map(|s| resolve_source(s.as_str().unwrap_or(""), root, base_dir))
         .collect();
     let mut segs = decode_mappings(v.get("mappings")?.as_str()?)?;
-    segs.sort_by_key(|s| (s.gen_line, s.gen_col));
-    Some(ScriptMap { sources, segs })
+    segs.sort_unstable_by_key(|s| (s.gen_line, s.gen_col));
+    let mut rev: Vec<u32> = (0..segs.len() as u32).collect();
+    rev.sort_unstable_by_key(|&i| {
+        let s = &segs[i as usize];
+        (s.src, s.src_line, s.gen_line, s.gen_col)
+    });
+    Some(ScriptMap { sources, segs, rev })
 }
 
 /// The JSON a `sourceMappingURL` names: an inline `data:` URL, or a file next to the
@@ -169,21 +174,24 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decode the Base64 VLQ `mappings` string.
+/// Decode the Base64 VLQ `mappings` string with zero per-segment heap allocations.
 fn decode_mappings(mappings: &str) -> Option<Vec<Seg>> {
-    let mut segs = Vec::new();
+    let mut segs = Vec::with_capacity(mappings.len() / 5);
     let (mut src, mut src_line, mut src_col, mut name) = (0i64, 0i64, 0i64, 0i64);
     for (gen_line, line) in mappings.split(';').enumerate() {
         let mut gen_col = 0i64;
         for seg in line.split(',').filter(|s| !s.is_empty()) {
-            let f = decode_vlq(seg)?;
-            gen_col += *f.first()?;
-            if f.len() >= 4 {
+            let (f, len) = decode_vlq_stack(seg)?;
+            if len == 0 {
+                return None;
+            }
+            gen_col += f[0];
+            if len >= 4 {
                 src += f[1];
                 src_line += f[2];
                 src_col += f[3];
-                if let Some(n) = f.get(4) {
-                    name += n;
+                if len >= 5 {
+                    name += f[4];
                 }
                 if gen_col >= 0 && src >= 0 && src_line >= 0 && src_col >= 0 {
                     segs.push(Seg {
@@ -201,8 +209,10 @@ fn decode_mappings(mappings: &str) -> Option<Vec<Seg>> {
     Some(segs)
 }
 
-fn decode_vlq(seg: &str) -> Option<Vec<i64>> {
-    let mut out = Vec::with_capacity(5);
+#[inline]
+fn decode_vlq_stack(seg: &str) -> Option<([i64; 5], usize)> {
+    let mut out = [0i64; 5];
+    let mut len = 0usize;
     let (mut value, mut shift) = (0i64, 0u32);
     for c in seg.bytes() {
         let digit = i64::from(b64(c)?);
@@ -213,15 +223,25 @@ fn decode_vlq(seg: &str) -> Option<Vec<i64>> {
                 return None;
             }
         } else {
-            out.push(if value & 1 == 1 {
+            let decoded = if value & 1 == 1 {
                 -(value >> 1)
             } else {
                 value >> 1
-            });
+            };
+            if len < 5 {
+                out[len] = decoded;
+                len += 1;
+            }
             (value, shift) = (0, 0);
         }
     }
-    Some(out)
+    Some((out, len))
+}
+
+#[cfg(test)]
+fn decode_vlq(seg: &str) -> Option<Vec<i64>> {
+    let (arr, len) = decode_vlq_stack(seg)?;
+    Some(arr[..len].to_vec())
 }
 
 #[cfg(test)]

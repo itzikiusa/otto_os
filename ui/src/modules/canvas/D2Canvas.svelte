@@ -117,7 +117,13 @@
   }
   function toggleSketch(): void {
     sketch = !sketch;
-    void saveD2(canvas.source ?? '');
+    if (codeTimer) {
+      clearTimeout(codeTimer);
+      codeTimer = null;
+    }
+    const src = pendingCode ?? canvas.source ?? '';
+    pendingCode = null;
+    void saveD2(src);
   }
 
   /** Render the current source to SVG (D2 WASM) and auto-fit. */
@@ -141,7 +147,11 @@
     }
     notD2 = false;
     const dark = ui.resolvedScheme === 'dark';
-    if (text === lastRendered && sketch === lastRenderedSketch && dark === lastRenderedDark) return; // nothing changed
+    if (text === lastRendered && sketch === lastRenderedSketch && dark === lastRenderedDark) {
+      // Undo back to the last valid diagram hits cache: clear any prior syntax error.
+      renderError = '';
+      return;
+    }
     const out = await renderD2(`cv-${sceneId ?? 'x'}-${token}`, text, { sketch, dark, isStale: () => token !== renderToken });
     if (token !== renderToken) return; // superseded
     if (out.error || !out.svg) {
@@ -169,14 +179,20 @@
   /** Exports always use the LIGHT theme: a downloaded diagram lands in docs
    *  and slides (the PNG gets a white backing), whatever the app scheme. */
   async function exportSvg(): Promise<SVGSVGElement | null> {
-    const src = (canvas.source ?? '').trim();
+    const src = (pendingCode ?? canvas.source ?? '').trim();
     if (!src) return null;
-    const out = await renderD2(`cv-export-${sceneId ?? 'x'}-${++exportSeq}`, src, { sketch, dark: false });
-    if (!out.svg) {
-      toasts.error('Couldn’t export the diagram', out.error || 'Diagram error');
-      return null;
+    let markup: string | undefined;
+    if (!lastRenderedDark && svgHtml && src === lastRendered && sketch === lastRenderedSketch) {
+      markup = svgHtml;
+    } else {
+      const out = await renderD2(`cv-export-${sceneId ?? 'x'}-${++exportSeq}`, src, { sketch, dark: false });
+      if (!out.svg) {
+        toasts.error('Couldn’t export the diagram', out.error || 'Diagram error');
+        return null;
+      }
+      markup = out.svg;
     }
-    const parsed = new DOMParser().parseFromString(out.svg, 'image/svg+xml');
+    const parsed = new DOMParser().parseFromString(markup, 'image/svg+xml');
     return parsed.querySelector('svg');
   }
   async function downloadSvg(): Promise<void> {
@@ -196,7 +212,7 @@
     svgToPngDownload(svg, `${fileBase()}.png`);
   }
   async function copySource(): Promise<void> {
-    const ok = await copyText(canvas.source ?? '');
+    const ok = await copyText(pendingCode ?? canvas.source ?? '');
     if (ok) toasts.success('Copied', 'D2 source copied to clipboard.');
     else toasts.error('Couldn’t copy', 'Select the text and copy it manually.');
   }

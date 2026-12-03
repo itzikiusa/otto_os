@@ -5,7 +5,7 @@
   // 13 sub-views into 4 workflow GROUPS (Story · Discover · Deliver · Log) —
   // group tabs inline-start, the active group's sub-views as pills inline-end —
   // with the selected sub-view's content below.
-  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import { toastError } from '../../lib/toastError';
   import { tabKeys } from '../../lib/tabKeys';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -21,10 +21,24 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { product, buildTree, type TreeNode } from '../../lib/stores/product.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { canonicalProductTab } from './chatActions';
   import { nextStoryAfterDelete } from './storySelection';
   import { productRouteFor, shouldResetProductTab, syncProductWorkspace } from './productPageState';
+  import {
+    TABS_HIDDEN_FOR_DOC as tabsHiddenForDoc,
+    buildMoveToEpicMenuItems,
+    buildStoryMenuItems,
+    buildStoryTagsMap,
+    collectAllTags,
+    computeRecentStories,
+    computeStageCounts,
+    filterStories,
+    flattenTreeOrder,
+    sourceIcon,
+    visibleGroupsFor,
+    type ProductGroup as Group,
+  } from './productPageHelpers';
   import ProductModeTabs, { type ProductMode } from '../../lib/components/ProductModeTabs.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -138,55 +152,22 @@
   /** Right-click / ⋯ on a story row: Move to epic… · Set folder… · Mark as epic ·
    *  Detach from epic · Delete. */
   function storyMenu(e: MouseEvent | KeyboardEvent, s: ProductStory, node?: TreeNode): void {
-    const isEpicRow = !!node?.isEpic;
-    const items: MenuItem[] = [];
-    // Nested menus: ContextMenu runs `action()` THEN closes, so a menu opened
-    // synchronously from an action would be closed on the same tick — defer it.
-    if (isEpicRow) {
-      items.push({ label: 'Add child…', icon: 'plus', action: () => setTimeout(() => addChildMenu(e as MouseEvent, s), 0) });
-      items.push({ separator: true });
-    }
-    if (!isEpicRow || node?.childCount === 0) {
-      items.push({ label: 'Move to epic…', icon: 'folder', action: () => setTimeout(() => moveToEpicMenu(e, s), 0) });
-    }
-    if (s.parent_id) {
-      items.push({ label: 'Set folder…', icon: 'edit', action: () => void setFolder(s) });
-      items.push({ label: 'Detach from epic', icon: 'x', action: () => void detach(s) });
-    }
-    if (!s.parent_id) {
-      items.push(
-        s.tree_kind === 'epic'
-          ? { label: 'Unmark as epic', icon: 'folder', disabled: (node?.childCount ?? 0) > 0, action: () => void mark(s, 'story') }
-          : { label: 'Mark as epic', icon: 'folder', action: () => void mark(s, 'epic') },
-      );
-    } else {
-      items.push(
-        s.tree_kind === 'doc'
-          ? { label: 'Make a full story', icon: 'file', action: () => void mark(s, 'story') }
-          : { label: 'Make a doc', icon: 'note', action: () => void mark(s, 'doc') },
-      );
-    }
-    items.push({ separator: true });
-    items.push({ label: 'Delete…', icon: 'trash', danger: true, action: () => void deleteStory(s) });
-    ctxMenu.show(e, items);
+    // Nested menus: ContextMenu runs `action()` THEN closes, so defer sub-menus.
+    ctxMenu.show(e, buildStoryMenuItems({
+      story: s, node,
+      onAddChild: () => setTimeout(() => addChildMenu(e as MouseEvent, s), 0),
+      onMoveToEpic: () => setTimeout(() => moveToEpicMenu(e, s), 0),
+      onSetFolder: () => void setFolder(s),
+      onDetach: () => void detach(s),
+      onMark: (kind) => void mark(s, kind),
+      onDelete: () => void deleteStory(s),
+    }));
   }
-  /** Picker: every top-level row can become the parent (epics first). The menu is
-   *  filterable + capped, so a long story list stays scrollable/reachable. */
+  /** Picker: every top-level row can become the parent (epics first). */
   function moveToEpicMenu(e: MouseEvent | KeyboardEvent, s: ProductStory): void {
-    const tops = product.tree.filter((n) => n.story.id !== s.id);
-    const epics = tops.filter((n) => n.isEpic);
-    const others = tops.filter((n) => !n.isEpic && !n.story.parent_id);
-    const item = (n: TreeNode): MenuItem => ({
-      label: `${n.story.title}${n.isEpic ? ` (epic · ${n.childCount})` : ''}`,
-      icon: n.isEpic ? 'folder' : 'file',
-      action: () => void moveTo(s, n.story),
+    ctxMenu.show(e, buildMoveToEpicMenuItems(product.tree, s, (epic) => void moveTo(s, epic)), {
+      filter: true, filterPlaceholder: 'Find an epic…', maxVisible: 12,
     });
-    const items: MenuItem[] = [...epics.map(item)];
-    if (epics.length && others.length) items.push({ separator: true, pinned: true });
-    items.push(...others.map(item));
-    if (!items.length) items.push({ label: 'No other top-level story to move under', disabled: true });
-    // Re-anchor at the same spot (the first menu closed on click).
-    ctxMenu.show(e, items, { filter: true, filterPlaceholder: 'Find an epic…', maxVisible: 12 });
   }
   async function moveTo(s: ProductStory, epic: ProductStory): Promise<void> {
     try {
@@ -230,7 +211,6 @@
     const k = `${epicId}/${folder}`;
     collapsedFolders = { ...collapsedFolders, [k]: !collapsedFolders[k] };
   }
-  const tabsHiddenForDoc = new Set(['analysis', 'plan', 'testcases', 'inject']);
   const canProduct = $derived(auth.can('product', 'view'));
   const canDesign = $derived(auth.can('design', 'view'));
 
@@ -269,30 +249,13 @@
   // Learnings is one full-width view (its own filter control): ListDetail's
   // empty rule gives it the page, so the Stories list keeps its phone state.
 
-  // Tag filter state
+  // Story search + tag filter state
+  let storyQuery = $state('');
   let activeTagFilter = $state<string | null>(null);
 
-  /** Parse csv tags → deduplicated, trimmed, non-empty array.
-   *  Null-safe: a missing/garbage `tags` value must never throw, or it would
-   *  break the `allTags`/`filteredStories` deriveds and freeze the whole page. */
-  function parseTags(csv: string | null | undefined): string[] {
-    if (!csv) return [];
-    return [...new Set(csv.split(',').map((t) => t.trim()).filter(Boolean))];
-  }
-
-  /** All distinct tags across all stories, sorted. */
-  const allTags = $derived(
-    [...new Set(product.stories.flatMap((s) => parseTags(s.tags)))].sort(),
-  );
-
-  /** Stories shown after applying the tag filter. */
-  const filteredStories = $derived(
-    activeTagFilter === null
-      ? product.stories
-      : product.stories.filter((s) => parseTags(s.tags).includes(activeTagFilter!)),
-  );
-  /** The epic tree over the FILTERED list (the tag filter applies to the
-   *  flattened list; a matching child whose epic didn't match shows at top level). */
+  const storyTagsMap = $derived(buildStoryTagsMap(product.stories));
+  const allTags = $derived(collectAllTags(storyTagsMap));
+  const filteredStories = $derived(filterStories(product.stories, storyTagsMap, storyQuery, activeTagFilter));
   const tree = $derived(buildTree(filteredStories));
 
   /** Stories view with nothing at all to list: the empty list pane is hidden
@@ -399,62 +362,7 @@
   );
 
   // ── Workflow groups ───────────────────────────────────────────────────────
-  // The 13 per-story sub-views are bucketed into 4 workflow groups. The top bar
-  // shows the 4 group labels; below it a secondary sub-nav lists the active
-  // group's sub-views (only when the group has more than one). The render
-  // cascade below stays keyed on the flat `product.tab` (the sub id), so every
-  // existing tab component renders unchanged — only the navigation is regrouped.
-  type Sub = { id: string; label: string };
-  // `icon` is purely cosmetic (the merged header band renders it beside the
-  // group label) — `id`/`label`/`subs` stay byte-for-byte what they were: the
-  // sub `id`s ARE the `product.tab` values that E2E + deep links depend on.
-  type Group = { id: string; label: string; icon: IconName; subs: Sub[] };
-  const GROUPS: Group[] = [
-    {
-      id: 'story',
-      label: 'Story',
-      icon: 'file',
-      subs: [
-        { id: 'overview', label: 'Overview' },
-        { id: 'rewrite', label: 'Rewrite' },
-        { id: 'mockups', label: 'Design' },
-      ],
-    },
-    {
-      id: 'discover',
-      label: 'Discover',
-      icon: 'search',
-      subs: [
-        { id: 'chat', label: 'Chat' },
-        { id: 'analysis', label: 'Analysis' },
-        { id: 'questions', label: 'Questions' },
-        { id: 'notes', label: 'Notes' },
-      ],
-    },
-    {
-      id: 'deliver',
-      label: 'Deliver',
-      icon: 'send',
-      subs: [
-        { id: 'plan', label: 'Plan' },
-        { id: 'testcases', label: 'Test cases' },
-        { id: 'inject', label: 'Inject' },
-      ],
-    },
-    {
-      id: 'log',
-      label: 'Log',
-      icon: 'clock',
-      subs: [{ id: 'history', label: 'History' }],
-    },
-  ];
-
-  /** A `tree_kind:'doc'` child is a lightweight note: it hides the analysis /
-   *  plan / delivery tabs (design §2.1); `story` children get the full strip. */
-  const visibleGroups = $derived.by(() => {
-    if (selectedStory?.tree_kind !== 'doc') return GROUPS;
-    return GROUPS.map((g) => ({ ...g, subs: g.subs.filter((s) => !tabsHiddenForDoc.has(s.id)) })).filter((g) => g.subs.length > 0);
-  });
+  const visibleGroups = $derived(visibleGroupsFor(selectedStory?.tree_kind));
   // A doc landing on a hidden tab (deep link / kind change) falls back to overview.
   $effect(() => {
     // Merged tabs (discovery, refine → chat): old deep links land on the merged one.
@@ -494,14 +402,6 @@
   // dialog restore an unaccepted destination.
   const onTabKey = tabKeys({ activate: 'click' });
 
-  function sourceIcon(kind: string): IconName {
-    switch (kind) {
-      case 'jira': return 'ticket';
-      case 'confluence': return 'globe';
-      default: return 'file';
-    }
-  }
-
   async function selectStory(s: ProductStory): Promise<void> {
     const prevSelectedId = product.selectedId;
     await openStory(s.id);
@@ -513,14 +413,7 @@
 
   /** The list in the order the tree shows it (epics followed by their
    *  children), so "the next story" after a delete is the row below it. */
-  function visibleOrder(): ProductStory[] {
-    const out: ProductStory[] = [];
-    for (const n of tree) {
-      out.push(n.story);
-      for (const f of n.folders) out.push(...f.children);
-    }
-    return out;
-  }
+  const visibleOrder = () => flattenTreeOrder(tree);
 
   async function deleteStory(s: ProductStory): Promise<void> {
     // Name what else goes (patterns.md §7): the story's Otto-side work is
@@ -551,16 +444,8 @@
     }
   }
 
-  /** Collection summary (shown only when no story is open): counts per stage
-   *  and the most recently touched stories, each one click away. */
-  const stageCounts = $derived.by(() => {
-    const m = new Map<string, number>();
-    for (const s of product.stories) if (s.tree_kind !== 'doc') m.set(s.stage, (m.get(s.stage) ?? 0) + 1);
-    return [...m.entries()].sort((a, b) => b[1] - a[1]);
-  });
-  const recentStories = $derived(
-    [...product.stories].sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? '')).slice(0, 8),
-  );
+  const stageCounts = $derived(computeStageCounts(product.stories));
+  const recentStories = $derived(computeRecentStories(product.stories));
 
   /** Header title: the open story (Stories view), else the module. The parent
    *  epic is the one crumb, so a child reads `Epic / Child`. */
@@ -579,6 +464,7 @@
 </script>
 
 {#snippet storyRow(s: ProductStory, node?: TreeNode, depth: number = 0)}
+  {@const tags = storyTagsMap.get(s.id) ?? []}
   <!-- One tree row: an epic (▾/▸ + 🗂 + count), a top-level story (unchanged
        look) or an indented child (depth 1 = unfiled, 2 = inside a folder). -->
   <div use:rowMenu
@@ -623,9 +509,9 @@
             <span class="story-key mono">{s.source_key}</span>
           {/if}
         </span>
-        {#if parseTags(s.tags).length > 0}
+        {#if tags.length > 0}
           <span class="story-tags">
-            {#each parseTags(s.tags) as tag (tag)}
+            {#each tags as tag (tag)}
               <span class="story-tag-chip">{tag}</span>
             {/each}
           </span>
@@ -733,22 +619,48 @@
       testid="product-stories"
     >
       {#snippet filterRow()}
-        {#if allTags.length > 0}
-          <div class="tag-filter-row" role="group" aria-label="Filter by tag">
-            <button
-              class="tag-filter-btn"
-              class:active={activeTagFilter === null}
-              aria-pressed={activeTagFilter === null}
-              onclick={() => (activeTagFilter = null)}
-            >All</button>
-            {#each allTags as tag (tag)}
-              <button
-                class="tag-filter-btn"
-                class:active={activeTagFilter === tag}
-                aria-pressed={activeTagFilter === tag}
-                onclick={() => (activeTagFilter = activeTagFilter === tag ? null : tag)}
-              >{tag}</button>
-            {/each}
+        {#if product.stories.length > 0}
+          <div class="story-filter-wrap">
+            <label class="story-search">
+              <Icon name="search" size={12} />
+              <input
+                dir="auto"
+                type="search"
+                bind:value={storyQuery}
+                placeholder="Filter stories…"
+                aria-label="Filter stories"
+                data-testid="product-story-search"
+              />
+              {#if storyQuery}
+                <button
+                  type="button"
+                  class="story-search-clear"
+                  onclick={() => (storyQuery = '')}
+                  aria-label="Clear story filter"
+                  title="Clear filter"
+                >
+                  <Icon name="x" size={12} />
+                </button>
+              {/if}
+            </label>
+            {#if allTags.length > 0}
+              <div class="tag-filter-row" role="group" aria-label="Filter by tag">
+                <button
+                  class="tag-filter-btn"
+                  class:active={activeTagFilter === null}
+                  aria-pressed={activeTagFilter === null}
+                  onclick={() => (activeTagFilter = null)}
+                >All</button>
+                {#each allTags as tag (tag)}
+                  <button
+                    class="tag-filter-btn"
+                    class:active={activeTagFilter === tag}
+                    aria-pressed={activeTagFilter === tag}
+                    onclick={() => (activeTagFilter = activeTagFilter === tag ? null : tag)}
+                  >{tag}</button>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/if}
       {/snippet}
@@ -760,10 +672,12 @@
         {#if filteredStories.length === 0}
           <EmptyState
             icon="filter"
-            title={`No stories tagged “${activeTagFilter}”`}
+            title={storyQuery.trim()
+              ? `No stories match “${storyQuery.trim()}”`
+              : `No stories tagged “${activeTagFilter}”`}
             actionLabel="Clear filter"
             actionKind="secondary"
-            onaction={() => (activeTagFilter = null)}
+            onaction={() => { activeTagFilter = null; storyQuery = ''; }}
           />
         {:else}
           {#each tree as node (node.story.id)}
@@ -1267,6 +1181,54 @@
   .pp-key {
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  .story-filter-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .story-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text-dim);
+  }
+  .story-search:focus-within {
+    border-color: var(--accent-text);
+    box-shadow: 0 0 0 2px var(--accent-soft-strong);
+  }
+  .story-search input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
+    outline: none;
+  }
+  .story-search-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .story-search-clear:hover {
+    background: var(--hover);
+    color: var(--text);
   }
 
   /* Phone (ListDetail pushes the story): bigger text and touch sizes. */

@@ -944,23 +944,20 @@ impl BrokersService {
             return Err(Error::Conflict(msg));
         }
 
-        // Build (topic, partition) → target offset map.
+        // Build (topic, partition) → target offset map in ONE batched watermark
+        // pass (+ one batched `offsets_for_times` RPC for Timestamp mode)
+        // instead of N serial per-partition broker round-trips.
         let positions: std::collections::HashMap<(String, i32), i64> = {
             let client = client.clone();
             let offsets = detail.offsets.clone();
             let filter = topic_filter.clone();
             tokio::task::spawn_blocking(move || {
-                let mut map = std::collections::HashMap::new();
-                for o in &offsets {
-                    if let Some(f) = &filter {
-                        if &o.topic != f {
-                            continue;
-                        }
-                    }
-                    let resolved = client.resolve_offset(&o.topic, o.partition, &mode, ts_ms)?;
-                    map.insert((o.topic.clone(), o.partition), resolved);
-                }
-                Ok::<_, Error>(map)
+                let targets: Vec<(&str, i32)> = offsets
+                    .iter()
+                    .filter(|o| filter.as_deref().is_none_or(|f| o.topic == f))
+                    .map(|o| (o.topic.as_str(), o.partition))
+                    .collect();
+                client.resolve_offsets_batch(&targets, &mode, ts_ms)
             })
             .await
             .map_err(join)??

@@ -69,9 +69,7 @@ class TriageStore {
     try {
       const canMcp = auth.can('mcp', 'view');
       const [appr, sessions] = await Promise.all([
-        canMcp
-          ? api.get<McpApproval[]>('/mcp/approvals?status=pending', t.signal)
-          : Promise.resolve([] as McpApproval[]),
+        canMcp ? (mcpCpApi.cpPendingApprovals?.({ signal: t.signal, force: true }) ?? api.get<McpApproval[]>('/mcp/approvals?status=pending', t.signal)) : Promise.resolve([] as McpApproval[]),
         api.get<Session[]>('/sessions?archived=false&foreground=true', t.signal).catch(() => [] as Session[]),
       ]);
       if (!t.current) return true;
@@ -103,7 +101,7 @@ class TriageStore {
       return true;
     }
     try {
-      const appr = await api.get<McpApproval[]>('/mcp/approvals?status=pending', signal);
+      const appr = await (mcpCpApi.cpPendingApprovals?.({ signal, force: opts.force }) ?? api.get<McpApproval[]>('/mcp/approvals?status=pending', signal));
       this.lastApprovalSyncAt = Date.now();
       if (!this.open) this.approvals = appr ?? [];
       return true;
@@ -122,10 +120,12 @@ class TriageStore {
         .then(({ appLive }) => {
           this.liveConnected = () => appLive.connected();
           appLive.on(['mcp_approval_changed'], () => {
+            mcpCpApi.invalidatePendingApprovals?.();
             if (this.open) void this.refresh();
             else void this.refreshApprovals(undefined, { force: true });
           });
           appLive.onResync(() => {
+            mcpCpApi.invalidatePendingApprovals?.();
             if (this.open) void this.refresh();
             else void this.refreshApprovals(undefined, { force: true });
           });

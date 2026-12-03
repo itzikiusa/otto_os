@@ -76,6 +76,35 @@ export function fromCluster(cl: BrokerCluster): ListItem {
   };
 }
 
+export interface SectionIndex {
+  paths: Map<Id, string>;
+  parents: Map<Id, Id | null>;
+  known: Set<Id>;
+}
+
+/** Precompute section paths and parent pointers in O(S) once outside per-item loops. */
+export function buildSectionIndex(sections: readonly ConnectionSection[]): SectionIndex {
+  const byId = new Map<Id, ConnectionSection>();
+  const parents = new Map<Id, Id | null>();
+  const known = new Set<Id>();
+  for (const s of sections) {
+    byId.set(s.id, s);
+    parents.set(s.id, s.parent_id ?? null);
+    known.add(s.id);
+  }
+  const paths = new Map<Id, string>();
+  for (const s of sections) {
+    const parts: string[] = [];
+    let cur: ConnectionSection | undefined = s;
+    for (let guard = 0; cur && guard < 20; guard++) {
+      parts.unshift(cur.name);
+      cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
+    }
+    paths.set(s.id, parts.join(' / '));
+  }
+  return { paths, parents, known };
+}
+
 /** "PLATFORM / STG" — the folder path of a section id ('' when none/unknown). */
 export function sectionPath(sections: readonly ConnectionSection[], id: Id | null): string {
   if (!id) return '';
@@ -253,10 +282,16 @@ function scoreTokenInField(text: string, tok: string): { score: number; pos: num
 /** Score how closely `item` matches `f`. Returns `null` when excluded by kind,
  *  section, or query; `0` when the query is empty; and a positive relevance
  *  score (higher = closer) when `f.q` is non-empty. */
-export function scoreMatch(item: ListItem, f: ListFilter, sections: readonly ConnectionSection[]): number | null {
+export function scoreMatch(
+  item: ListItem,
+  f: ListFilter,
+  sections: readonly ConnectionSection[],
+  sectionIndex?: SectionIndex,
+): number | null {
   if (f.kind !== 'all' && item.kind !== f.kind) return null;
+  const idx = sectionIndex ?? (f.section !== null || f.q.trim().length > 0 ? buildSectionIndex(sections) : null);
   if (f.section !== null) {
-    if (f.section === '' ? !!item.sectionId && sections.some((s) => s.id === item.sectionId) : !inSection(item.sectionId, f.section, sections)) return null;
+    if (f.section === '' ? !!item.sectionId && idx!.known.has(item.sectionId) : !inSectionIndex(item.sectionId, f.section, idx!.parents)) return null;
   }
   const raw = f.q.trim().toLowerCase();
   if (!raw) return 0;
@@ -266,7 +301,7 @@ export function scoreMatch(item: ListItem, f: ListFilter, sections: readonly Con
 
   const fields: { key: 'name' | 'section' | 'host' | 'env' | 'kind'; text: string; weight: number }[] = [
     { key: 'name', text: item.name, weight: 1.0 },
-    { key: 'section', text: sectionPath(sections, item.sectionId), weight: 0.78 },
+    { key: 'section', text: item.sectionId ? (idx!.paths.get(item.sectionId) ?? '') : '', weight: 0.78 },
     { key: 'host', text: item.host, weight: 0.72 },
     { key: 'env', text: envAliases(item.environment), weight: 0.65 },
     { key: 'kind', text: `${item.kind} ${KIND_LABEL[item.kind]}`, weight: 0.6 },
@@ -326,9 +361,10 @@ export function rankItems(
   sections: readonly ConnectionSection[],
   isConnected?: (item: ListItem) => boolean,
 ): ListItem[] {
+  const idx = buildSectionIndex(sections);
   const scored: { item: ListItem; score: number }[] = [];
   for (const item of items) {
-    const score = scoreMatch(item, f, sections);
+    const score = scoreMatch(item, f, sections, idx);
     if (score !== null) scored.push({ item, score });
   }
   scored.sort((a, b) => {
@@ -343,11 +379,10 @@ export function rankItems(
 }
 
 /** Whether `id` is `target` or nested under it. */
-function inSection(id: Id | null, target: Id, sections: readonly ConnectionSection[]): boolean {
-  const parent = new Map(sections.map((s) => [s.id, s.parent_id]));
+function inSectionIndex(id: Id | null, target: Id, parents: Map<Id, Id | null>): boolean {
   for (let cur = id, guard = 0; cur && guard < 20; guard++) {
     if (cur === target) return true;
-    cur = parent.get(cur) ?? null;
+    cur = parents.get(cur) ?? null;
   }
   return false;
 }
@@ -401,18 +436,31 @@ export function groupItems(
     return list.sort((a, b) => (isConnected(a) ? 0 : 1) - (isConnected(b) ? 0 : 1) || byName(a, b));
   };
   const groups: ListGroup[] = [];
-  const known = new Set(sections.map((s) => s.id));
-  const loose = sortItems(items.filter((i) => !i.sectionId || !known.has(i.sectionId)));
   if (sections.length === 0) {
-    groups.push({ key: 'all', label: null, items: loose, section: null });
+    groups.push({ key: 'all', label: null, items: sortItems([...items]), section: null });
     return groups;
   }
-  for (const s of orderedSections(sections)) {
-    const inIt = sortItems(items.filter((i) => i.sectionId === s.id));
-    if (inIt.length === 0 && narrowed) continue;
-    groups.push({ key: s.id, label: sectionPath(sections, s.id), items: inIt, section: s });
+  const idx = buildSectionIndex(sections);
+  const bySection = new Map<Id, ListItem[]>();
+  const looseList: ListItem[] = [];
+  for (const item of items) {
+    if (!item.sectionId || !idx.known.has(item.sectionId)) {
+      looseList.push(item);
+    } else {
+      let bucket = bySection.get(item.sectionId);
+      if (!bucket) {
+        bucket = [];
+        bySection.set(item.sectionId, bucket);
+      }
+      bucket.push(item);
+    }
   }
-  if (loose.length > 0) groups.push({ key: 'ungrouped', label: 'Ungrouped', items: loose, section: null });
+  for (const s of orderedSections(sections)) {
+    const inIt = sortItems(bySection.get(s.id) ?? []);
+    if (inIt.length === 0 && narrowed) continue;
+    groups.push({ key: s.id, label: idx.paths.get(s.id) ?? s.name, items: inIt, section: s });
+  }
+  if (looseList.length > 0) groups.push({ key: 'ungrouped', label: 'Ungrouped', items: sortItems(looseList), section: null });
   if (!isConnected) return groups;
   const active: ListGroup[] = [];
   const rest: ListGroup[] = [];

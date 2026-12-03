@@ -16,9 +16,20 @@ pub const PENDING_TTL: Duration = Duration::from_secs(120);
 pub const GRACE: Duration = Duration::from_secs(30);
 pub type SharedRoom = Arc<Mutex<Room>>;
 #[derive(Default)]
+struct RoomIndex {
+    by_id: HashMap<String, SharedRoom>,
+    /// `session_id -> room_id` index so `create()` checks for an existing
+    /// session room in O(1) without locking every active room.
+    by_session: HashMap<String, String>,
+    /// `owner -> room_ids` index so `for_owner()` returns only the owner's
+    /// rooms without locking unrelated rooms.
+    by_owner: HashMap<String, Vec<String>>,
+}
+
+#[derive(Default)]
 pub struct RoomRegistry {
     pub(crate) recaps: tokio::sync::OnceCell<Arc<crate::recap::archive::Store>>,
-    rooms: Mutex<HashMap<String, SharedRoom>>,
+    rooms: Mutex<RoomIndex>,
 }
 #[derive(Clone)]
 pub enum Notice {
@@ -138,6 +149,9 @@ pub struct Room {
     pub presentations: Vec<RoomPresentation>,
     pub grants: Vec<RoomAnnotationGrant>,
     pub marks: Vec<RoomAnnotation>,
+    /// Monotonic expiry cache keyed by `mark.id` so 1 Hz sweep and snapshots
+    /// avoid re-parsing RFC3339 strings on every mark.
+    pub(crate) mark_expiries: HashMap<String, Instant>,
     pub annotations_enabled: bool,
     pub audio_epoch: u64,
     pub audio_enforced_epoch: u64,
@@ -173,17 +187,35 @@ impl RoomRegistry {
         provider: &str,
     ) -> Result<RoomCredential> {
         let display_name = name(display_name)?;
-        let mut rooms = self.rooms.lock().await;
+        let mut index = self.rooms.lock().await;
         // Ended entries remain reachable by existing sockets but no longer own
         // registry capacity. The maintenance worker ends TTL-expired entries.
-        rooms.retain(|_, room| room.try_lock().map(|r| !r.ended).unwrap_or(true));
-        if rooms.len() >= 32 {
+        let mut ended_ids = Vec::new();
+        for (rid, room) in &index.by_id {
+            if room.try_lock().is_ok_and(|r| r.ended) {
+                ended_ids.push(rid.clone());
+            }
+        }
+        for rid in ended_ids {
+            index.by_id.remove(&rid);
+            index.by_session.retain(|_, v| v != &rid);
+            index.by_owner.retain(|_, ids| {
+                ids.retain(|x| x != &rid);
+                !ids.is_empty()
+            });
+        }
+        if index.by_id.len() >= 32 {
             return Err(Error::Conflict("Maximum active rooms reached".into()));
         }
-        for room in rooms.values() {
-            if room.lock().await.session == session {
+        if let Some(existing_id) = index.by_session.get(session).cloned() {
+            let still_active = index
+                .by_id
+                .get(&existing_id)
+                .is_some_and(|r| r.try_lock().map(|g| !g.ended).unwrap_or(true));
+            if still_active {
                 return Err(Error::Conflict("Session already has a room".into()));
             }
+            index.by_session.remove(session);
         }
         let id = uuid::Uuid::new_v4().to_string();
         let (token, hash) = Capability::issue();
@@ -209,6 +241,7 @@ impl RoomRegistry {
             presentations: vec![],
             grants: vec![],
             marks: vec![],
+            mark_expiries: HashMap::new(),
             annotations_enabled: true,
             audio_epoch: 0,
             audio_enforced_epoch: 0,
@@ -216,7 +249,13 @@ impl RoomRegistry {
             signal: broadcast::channel(128).0,
             ended: false,
         };
-        rooms.insert(id.clone(), Arc::new(Mutex::new(room)));
+        index.by_session.insert(session.into(), id.clone());
+        index
+            .by_owner
+            .entry(owner.into())
+            .or_default()
+            .push(id.clone());
+        index.by_id.insert(id.clone(), Arc::new(Mutex::new(room)));
         Ok(RoomCredential {
             room_id: id,
             member_id,
@@ -227,12 +266,22 @@ impl RoomRegistry {
         self.rooms
             .lock()
             .await
+            .by_id
             .get(id)
             .cloned()
             .ok_or(Error::Unauthorized)
     }
     pub async fn all(&self) -> Vec<SharedRoom> {
-        self.rooms.lock().await.values().cloned().collect()
+        self.rooms.lock().await.by_id.values().cloned().collect()
+    }
+    pub async fn for_owner(&self, owner: &str) -> Vec<SharedRoom> {
+        let index = self.rooms.lock().await;
+        let Some(ids) = index.by_owner.get(owner) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| index.by_id.get(id).cloned())
+            .collect()
     }
     /// Rooms live in memory: a daemon restart ends every one (the restart dialog).
     pub async fn restart_impact(&self) -> Vec<otto_core::restart::ImpactItem> {
@@ -248,7 +297,13 @@ impl RoomRegistry {
         )]
     }
     pub async fn forget(&self, id: &str) {
-        self.rooms.lock().await.remove(id);
+        let mut index = self.rooms.lock().await;
+        index.by_id.remove(id);
+        index.by_session.retain(|_, v| v != id);
+        index.by_owner.retain(|_, ids| {
+            ids.retain(|x| x != id);
+            !ids.is_empty()
+        });
     }
     pub async fn invite(&self, id: &str, owner: &str, role: RoomRole) -> Result<String> {
         let room = self.get(id).await?;
@@ -316,12 +371,7 @@ impl RoomRegistry {
             token,
         })
     }
-    pub async fn authenticate(&self, id: &str, token: &str) -> Result<String> {
-        if !well_formed(token) {
-            return Err(Error::Unauthorized);
-        }
-        let room = self.get(id).await?;
-        let room = room.lock().await;
+    fn authenticate_in(room: &Room, token: &str) -> Result<String> {
         room.live()?;
         // `Digest::matches` is the shared constant-time compare.
         room.members
@@ -330,12 +380,23 @@ impl RoomRegistry {
             .map(|m| m.view.id.clone())
             .ok_or(Error::Unauthorized)
     }
-    /// An admitted member's shared session id (any role) — the room-capability
-    /// HTTP reads (`/room-transcript/…`).
-    pub async fn member_session(&self, id: &str, token: &str) -> Result<String> {
-        let member = self.authenticate(id, token).await?;
+    pub async fn authenticate(&self, id: &str, token: &str) -> Result<String> {
+        if !well_formed(token) {
+            return Err(Error::Unauthorized);
+        }
         let room = self.get(id).await?;
         let room = room.lock().await;
+        Self::authenticate_in(&room, token)
+    }
+    /// An admitted member's shared session id (any role) — the room-capability
+    /// HTTP reads (`/room-transcript/…`). Single registry lookup + single room lock.
+    pub async fn member_session(&self, id: &str, token: &str) -> Result<String> {
+        if !well_formed(token) {
+            return Err(Error::Unauthorized);
+        }
+        let room = self.get(id).await?;
+        let room = room.lock().await;
+        let member = Self::authenticate_in(&room, token)?;
         room.admitted(&member)?;
         Ok(room.session.clone())
     }
@@ -346,9 +407,12 @@ impl RoomRegistry {
         id: &str,
         token: &str,
     ) -> Result<(String, DateTime<Utc>)> {
-        let member = self.authenticate(id, token).await?;
+        if !well_formed(token) {
+            return Err(Error::Unauthorized);
+        }
         let room = self.get(id).await?;
         let room = room.lock().await;
+        let member = Self::authenticate_in(&room, token)?;
         room.admitted(&member)?;
         let age = chrono::Duration::from_std(room.created.elapsed()).unwrap_or_default();
         Ok((room.session.clone(), Utc::now() - age))
@@ -362,9 +426,12 @@ impl RoomRegistry {
         token: &str,
         epoch: u64,
     ) -> Result<(String, String, String)> {
-        let member = self.authenticate(id, token).await?;
+        if !well_formed(token) {
+            return Err(Error::Unauthorized);
+        }
         let room = self.get(id).await?;
         let room = room.lock().await;
+        let member = Self::authenticate_in(&room, token)?;
         room.admitted(&member)?;
         if room.driver != member || room.grant_epoch != epoch {
             return Err(Error::Forbidden("You don't control the terminal".into()));
@@ -490,12 +557,19 @@ impl Room {
             presentations: admitted.then(|| self.presentations.clone()),
             annotation_grants: admitted.then(|| self.grants.clone()),
             annotations: admitted.then(|| {
+                let mono_now = Instant::now();
+                let utc_now = Utc::now();
                 self.marks
                     .iter()
                     .filter(|m| {
-                        DateTime::parse_from_rfc3339(&m.expires_at)
-                            .map(|d| d > Utc::now())
-                            .unwrap_or(false)
+                        self.mark_expiries
+                            .get(&m.id)
+                            .map(|exp| *exp > mono_now)
+                            .unwrap_or_else(|| {
+                                DateTime::parse_from_rfc3339(&m.expires_at)
+                                    .map(|d| d.with_timezone(&Utc) > utc_now)
+                                    .unwrap_or(false)
+                            })
                     })
                     .cloned()
                     .collect()
@@ -601,6 +675,7 @@ impl Room {
         self.presentations.clear();
         self.grants.clear();
         self.marks.clear();
+        self.mark_expiries.clear();
         self.messages.clear();
         self.event(
             None,

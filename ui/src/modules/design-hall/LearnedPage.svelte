@@ -53,6 +53,16 @@
     signalKindLabel,
   } from './assist/model';
   import { approveRule, rejectRule, rollbackRule } from './assist/ruleActions';
+  import {
+    LEARNED_PAGES as PAGES,
+    LEARNED_TABS as TABS,
+    SIGNAL_KINDS as KINDS,
+    filterMemories,
+    resolveLearnedSelection,
+    signalActorLabel,
+    signalWhenLabel,
+    type SignalKindFilter,
+  } from './learnedHelpers';
   import EvidencePane from './assist/EvidencePane.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
 
@@ -61,11 +71,6 @@
   }
   let { tab }: Props = $props();
 
-  const TABS: { id: LearnedTab; label: string }[] = [
-    { id: 'pending', label: 'Proposed' },
-    { id: 'rules', label: 'Active' },
-  ];
-  const PAGES: Partial<Record<LearnedTab, string>> = { memory: 'Design memory', signals: 'Signals', settings: 'Learning settings' }; // the ⋯ pages
   const sub = $derived(PAGES[tab] ?? null);
 
   const wsId = $derived(ws.currentId);
@@ -95,26 +100,10 @@
   }
 
   // ── Signals (the log + evidence lookup) ──────────────────────────────────
-  const KINDS = [
-    'variant_accepted',
-    'variant_rejected',
-    'variant_chosen',
-    'agent_draft',
-    'edit_after_draft',
-    'a11y_fix',
-    'critique_finding',
-    'brand_correction',
-    'review_comment',
-    'rule_feedback',
-    'status_change',
-    'shipped',
-    'restored',
-    'reference_added',
-    'forked',
-  ] as const;
-  let kind = $state<'' | (typeof KINDS)[number]>('');
+  let kind = $state<SignalKindFilter>('');
   let signals = $state<DesignSignal[]>([]);
-  let sigLoading = $state(true);
+  let signalsLoaded = $state(false);
+  let sigLoading = $state(false);
   let sigError = $state<string | null>(null);
   let sigSeq = 0;
   async function loadSignals(): Promise<void> {
@@ -126,6 +115,7 @@
       const s = await listSignals({ workspace_id: w, limit: 500 });
       if (my !== sigSeq) return;
       signals = s;
+      signalsLoaded = true;
       sigError = null;
     } catch (e) {
       if (my === sigSeq) sigError = loadErrorText(e);
@@ -161,24 +151,30 @@
           : loadErrorText(e);
     }
   }
-  const shownMemories = $derived.by(() => {
-    const q = memQ.trim().toLowerCase();
-    const list = memories ?? [];
-    return q ? list.filter((m) => `${m.title} ${m.body} ${m.kind} ${m.tags.join(' ')}`.toLowerCase().includes(q)) : list;
-  });
+  const shownMemories = $derived(filterMemories(memories, memQ));
 
   $effect(() => {
     void wsId;
     void designBus.resyncTick;
     untrack(() => {
       void load();
-      void loadSignals();
+      signals = [];
+      signalsLoaded = false;
+      sigError = null;
       memories = null;
       if (!library.loaded) void library.load();
     });
   });
   $effect(() => {
     if (tab === 'memory' && memories === null) untrack(() => void loadMemory());
+  });
+  // Lazy-load the 500-row signal log only when viewing the Signals tab or an
+  // Evidence pane — avoids fetching it on every default Proposed/Active visit.
+  $effect(() => {
+    const needSignals = tab === 'signals' || !!selection;
+    if (needSignals && !signalsLoaded && !sigLoading && !sigError && wsId) {
+      untrack(() => void loadSignals());
+    }
   });
   let seen = designBus.seq;
   $effect(() => {
@@ -188,7 +184,8 @@
       seen = now;
       const mine = evs.filter((e) => e.type === 'design_learning_update' && e.workspace_id === wsId);
       if (!mine.length) return;
-      void loadSignals();
+      if (tab === 'signals' || !!selection) void loadSignals();
+      else signalsLoaded = false;
       void load();
     });
   });
@@ -198,25 +195,7 @@
   function select(key: string | null): void {
     router.go(key ? `design/learned/${tab}/${encodeURIComponent(key)}` : `design/learned/${tab}`);
   }
-  const selection = $derived.by<{ title: string; rationale: string; evidence: string[] } | null>(() => {
-    if (!learned || !selectedKey) return null;
-    if (tab === 'pending') {
-      const e = learned.pending.find((x) => x.edit_id === selectedKey);
-      if (e) return { title: editHeadline(e), rationale: e.rationale, evidence: e.evidence };
-      const c = learned.candidates.find((x) => x.key === selectedKey);
-      if (c) return { title: c.rule, rationale: c.rationale, evidence: c.signal_ids };
-    }
-    if (tab === 'rules') {
-      const r = learned.active.find((x) => x.key === selectedKey);
-      if (r) {
-        const e = learned.history.find((h) => h.edit_id === r.edit_id);
-        return { title: r.rule, rationale: e?.rationale ?? '', evidence: r.evidence.length ? r.evidence : (e?.evidence ?? []) };
-      }
-      const h = learned.history.find((x) => x.edit_id === selectedKey);
-      if (h) return { title: editHeadline(h), rationale: h.rationale, evidence: h.evidence };
-    }
-    return null;
-  });
+  const selection = $derived(resolveLearnedSelection(learned, tab, selectedKey));
 
   // ── Actions ───────────────────────────────────────────────────────────────
   let busy = $state<string | null>(null);
@@ -308,16 +287,8 @@
   };
 
   const titleOf = (id: string) => library.hitOf(id)?.artifact.title ?? 'A design';
-  function byLabel(s: DesignSignal): string {
-    if (s.actor_kind === 'agent') return 'Otto';
-    if (s.actor_kind === 'system') return 'System';
-    return s.actor_id && s.actor_id === auth.me?.id ? 'You' : 'Teammate';
-  }
-  function whenLabel(iso: string): string {
-    const d = new Date(iso);
-    if (d.toDateString() === new Date().toDateString()) return `Today ${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
-    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  }
+  const byLabel = (s: DesignSignal) => signalActorLabel(s, auth.me?.id);
+  const whenLabel = signalWhenLabel;
   const sumOf = (s: DesignSignal) => assistSignalSummary(s.kind, s.payload) ?? signalSummary(s);
   const forming = $derived((learned?.candidates ?? []).filter((c) => !c.ready));
   const withEvidence = $derived((tab === 'pending' || tab === 'rules') && !!selection);

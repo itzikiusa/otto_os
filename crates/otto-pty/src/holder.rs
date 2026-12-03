@@ -986,25 +986,31 @@ impl Shared {
         self.wake.notify_one();
     }
 
+    fn is_connected(&self) -> bool {
+        lock(&self.active).is_some()
+    }
+
     /// The lifecycle rules from the module docs. True = exit now.
     fn should_exit(&self) -> bool {
-        let connected = lock(&self.active).is_some();
-        let reachable = self.socket.exists();
+        let connected = self.is_connected();
         if self.exit_code().is_some() {
             let exited_at = *lock(&self.exited_at).get_or_insert_with(Instant::now);
-            if self.released.load(Ordering::SeqCst) || !reachable {
+            if self.released.load(Ordering::SeqCst) || !self.socket.exists() {
                 return true;
             }
             return !connected && exited_at.elapsed() >= self.exit_linger;
         }
-        if !reachable && !connected {
+        if connected {
+            return false;
+        }
+        if !self.socket.exists() {
             // Unreachable for good: end the child once; exit once it is gone.
             if !self.released.swap(true, Ordering::SeqCst) {
                 let _ = self.handle.kill();
             }
             return false;
         }
-        if !connected && lock(&self.last_client).elapsed() >= self.orphan_ttl {
+        if lock(&self.last_client).elapsed() >= self.orphan_ttl {
             // No daemon for a whole TTL: end the child once; exit once it is gone.
             if !self.released.swap(true, Ordering::SeqCst) {
                 let _ = self.handle.kill();
@@ -1023,6 +1029,14 @@ async fn serve(listener: std::os::unix::net::UnixListener, sh: Arc<Shared>) {
     let mut exit_rx = sh.handle.on_exit();
     let mut exit_seen = false;
     loop {
+        // While a client is connected, exit and disconnect wake us directly;
+        // polling every 5 s (instead of 500 ms) avoids redundant wakeups and
+        // stat() calls across dozens of live holder processes.
+        let poll_interval = if sh.is_connected() {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(500)
+        };
         tokio::select! {
             accepted = listener.accept() => {
                 if let Ok((stream, _)) = accepted {
@@ -1033,7 +1047,7 @@ async fn serve(listener: std::os::unix::net::UnixListener, sh: Arc<Shared>) {
             // Once: the sender is dropped right after publishing the code, and
             // a closed watch would resolve `changed()` in a busy loop.
             _ = wait_exit(&mut exit_rx), if !exit_seen => exit_seen = true,
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            _ = tokio::time::sleep(poll_interval) => {}
         }
         if sh.should_exit() {
             return;

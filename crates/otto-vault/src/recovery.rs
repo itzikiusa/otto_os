@@ -134,9 +134,51 @@ pub(crate) static REVISIONS_COALESCED: std::sync::atomic::AtomicUsize =
 /// Vault root → (revision id → note path). See the module docs.
 type PathIndex = Arc<HashMap<String, String>>;
 
-fn path_index_cache() -> &'static Mutex<HashMap<String, PathIndex>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, PathIndex>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Max vaults retained in the in-process revision path index LRU cache.
+const PATH_INDEX_VAULTS_CAP: usize = 32;
+
+struct PathIndexLru {
+    entries: HashMap<String, (u64, PathIndex)>,
+    tick: u64,
+}
+
+impl PathIndexLru {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, root: &str) -> Option<PathIndex> {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        self.entries.get_mut(root).map(|(last, idx)| {
+            *last = t;
+            idx.clone()
+        })
+    }
+
+    fn insert(&mut self, root: String, idx: PathIndex) {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if !self.entries.contains_key(&root) && self.entries.len() >= PATH_INDEX_VAULTS_CAP {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (last, _))| *last)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.entries.insert(root, (t, idx));
+    }
+}
+
+fn path_index_cache() -> &'static Mutex<PathIndexLru> {
+    static CACHE: OnceLock<Mutex<PathIndexLru>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PathIndexLru::new()))
 }
 
 /// `meta.json` reads made to (re)build the path index — a regression counter.
@@ -376,10 +418,7 @@ impl VaultEngine {
     /// in-process copy, else the on-disk index, then reads `meta.json` only for
     /// revisions neither knows.
     fn revision_paths(root: &str, names: &[String]) -> Result<PathIndex> {
-        let cached = path_index_cache()
-            .lock()
-            .ok()
-            .and_then(|m| m.get(root).cloned());
+        let cached = path_index_cache().lock().ok().and_then(|mut m| m.get(root));
         if let Some(map) = &cached {
             if names.iter().all(|n| map.contains_key(n)) {
                 return Ok(map.clone()); // warm: an Arc bump, no copy

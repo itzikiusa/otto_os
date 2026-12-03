@@ -132,7 +132,7 @@ fn build_hunk_patch_dir(
         .iter()
         .enumerate()
         .map(|(n, &s)| (s, starts.get(n + 1).copied().unwrap_or(all.len())))
-        .filter(|&(s, _)| diff_git_targets(&String::from_utf8_lossy(all[s]), path))
+        .filter(|&(s, _)| diff_git_targets(all[s], path))
         .collect();
     if blocks.is_empty() {
         return Err(Error::NotFound(format!("no diff for {path}")));
@@ -402,27 +402,57 @@ fn push_marker(out: &mut Vec<u8>, marker: Option<&[u8]>) {
     }
 }
 
+fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 /// True when a `diff --git a/<old> b/<new>` line names `path` on its `b/` side.
 /// Diffs here are rendered with `core.quotePath=false`, so names are raw UTF-8;
 /// a quoted name is also compared verbatim so a caller echoing what it was
-/// shown still matches.
-fn diff_git_targets(line: &str, path: &str) -> bool {
-    let Some(rest) = line
-        .trim_end_matches('\n')
-        .trim_end_matches('\r')
-        .strip_prefix("diff --git ")
-    else {
+/// shown still matches. Operates directly on `&[u8]` to avoid per-block UTF-8
+/// lossy decoding and `format!` allocations.
+fn diff_git_targets(line: &[u8], path: &str) -> bool {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = if line.last() == Some(&b'\r') {
+        &line[..line.len() - 1]
+    } else {
+        line
+    };
+    let Some(rest) = line.strip_prefix(b"diff --git ") else {
         return false;
     };
+    let trimmed = trim_ascii_bytes(rest);
+    let path_b = path.as_bytes();
     // An exact ` b/<path>` SUFFIX first: `rfind(" b/")` alone cuts at the LAST
     // occurrence, so a name that itself contains " b/" (`a/x b/y b/x b/y`)
     // yields `y` and the block is never found (a 404 "no diff for …").
-    if rest.trim_end().ends_with(&format!(" b/{path}")) {
+    if trimmed.ends_with(path_b) && trimmed[..trimmed.len() - path_b.len()].ends_with(b" b/") {
         return true;
     }
     // `rfind`, not `find`: a path may itself contain " b/".
-    if let Some(idx) = rest.rfind(" b/") {
-        if rest[idx + 3..].trim() == path {
+    if let Some(idx) = rfind_bytes(rest, b" b/") {
+        if trim_ascii_bytes(&rest[idx + 3..]) == path_b {
             return true;
         }
     }
@@ -431,12 +461,14 @@ fn diff_git_targets(line: &str, path: &str) -> bool {
     // name (status/summary are `-z`, and the parser unquotes headers), so
     // compare the UNQUOTED form; the escaped text is still accepted verbatim
     // for a caller echoing what it was shown.
-    if let Some(idx) = rest.rfind(" \"b/") {
-        let quoted = rest[idx + 1..].trim();
-        if crate::parse::unquote_c(quoted).strip_prefix("b/") == Some(path) {
+    if let Some(idx) = rfind_bytes(rest, b" \"b/") {
+        let quoted_b = trim_ascii_bytes(&rest[idx + 1..]);
+        let quoted = String::from_utf8_lossy(quoted_b);
+        if crate::parse::unquote_c(&quoted).strip_prefix("b/") == Some(path) {
             return true;
         }
-        if rest[idx + 4..].trim().trim_end_matches('"') == path {
+        let raw_b = trim_ascii_bytes(&rest[idx + 4..]);
+        if raw_b.strip_suffix(b"\"").unwrap_or(raw_b) == path_b {
             return true;
         }
     }

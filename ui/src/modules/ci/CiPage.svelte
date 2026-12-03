@@ -6,12 +6,10 @@
   // Add / Edit dialog (bundle budget page:ci).
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { isProdEnv } from '../../lib/confirmProd';
   import { loadErrorText } from '../../lib/loadError';
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
   import { toastError } from '../../lib/toastError';
@@ -20,19 +18,31 @@
 
   const consoles = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.console)]));
   const dialogs = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.dialog)]));
+  // Empty state and transient fallback badge stay off the initial `page:ci` bundle (A05).
+  const EmptyState = lazyComponent(() => import('../../lib/components/EmptyState.svelte'));
+  const EnvBadge = lazyComponent(() => import('../../lib/components/EnvBadge.svelte'));
 
   // Raw: replaced whole on every load, and a proxy would break the provider identity.
   let entries = $state.raw<CiEntry[]>([]);
   let loading = $state(true);
   let error = $state('');
   // 0.7.1-rc.1 remembered the Jenkins page's controller under its own key.
-  let selectedId = $state(recallSelection('ci.connection') ?? recallSelection('jenkins.controller'));
+  const initialSelectedId = recallSelection('ci.connection') ?? recallSelection('jenkins.controller');
+  let selectedId = $state(initialSelectedId);
   let dialog = $state<{ provider: CiProvider; adding: boolean } | null>(null);
   const canAdmin = $derived(auth.can('ci', 'admin'));
   const sel = $derived(pickEntry(entries, selectedId));
   const Console = $derived(sel ? consoles.get(sel.provider.id) : undefined);
   const Dialog = $derived(dialog ? dialogs.get(dialog.provider.id) : undefined);
   const mine = (p: CiProvider) => entries.filter((e) => e.provider.id === p.id).map((e) => e.connection);
+
+  // Prefetch the remembered provider console chunk in parallel with controller
+  // resolution so first paint does not serialize list -> chunk -> console (A05).
+  const rememberedProvider =
+    recallSelection('ci.provider') ?? (initialSelectedId && ciProviders.length === 1 ? ciProviders[0].id : null);
+  if (rememberedProvider) {
+    consoles.get(rememberedProvider)?.prefetch();
+  }
 
   // Only the first load shows the page loader: a save in a connections
   // dialog re-reads the list under the open console, which keeps its build.
@@ -41,6 +51,8 @@
     try {
       const lists = await Promise.all(ciProviders.map((p) => p.list()));
       entries = ciProviders.flatMap((provider, i) => lists[i].map((connection) => ({ provider, connection })));
+      const picked = pickEntry(entries, selectedId);
+      if (picked) rememberSelection('ci.provider', picked.provider.id);
       error = '';
     } catch (e) {
       if (entries.length) toastError('Couldn’t reload the CI connections', e);
@@ -54,6 +66,8 @@
   function select(id: string): void {
     selectedId = id;
     rememberSelection('ci.connection', id);
+    const hit = entries.find((e) => e.connection.id === id);
+    if (hit) rememberSelection('ci.provider', hit.provider.id);
   }
 
   // One provider today: Add connection opens its form (with the Provider field).
@@ -62,7 +76,7 @@
 
   function pick(e: MouseEvent): void {
     const items: MenuItem[] = entries.map(({ provider, connection: c }) => ({
-      label: isProdEnv(c.environment) ? `${c.name} · prod` : c.name,
+      label: c.environment === 'prod' ? `${c.name} · prod` : c.name,
       checked: c.id === sel?.connection.id,
       hint: provider.label,
       action: () => select(c.id),
@@ -96,18 +110,26 @@
       {/snippet}
     </Console.component>
   {:else}
-    <PageHeader title="CI" icon="pipeline" more={entries.length > 0 ? more : undefined} />
+    <PageHeader title="CI" icon="pipeline" more={entries.length > 0 ? more : undefined}>
+      {#snippet badge()}
+        {#if sel && EnvBadge.component}<EnvBadge.component env={sel.connection.environment} />{/if}
+      {/snippet}
+    </PageHeader>
     {#if loading || error}
       <LoadState variant="page" what="CI connections" {loading} {error} onretry={() => void load()} />
     {:else if !sel}
-      <EmptyState
-        variant="page"
-        icon="pipeline"
-        title="No CI connection yet"
-        body={canAdmin ? 'Connect a CI server to see its jobs, builds and logs here. Otto supports Jenkins today.' : 'Ask an admin to connect a CI server.'}
-        actionLabel={canAdmin ? 'Add connection' : undefined}
-        onaction={canAdmin ? add : undefined}
-      />
+      {#if EmptyState.component}
+        <EmptyState.component
+          variant="page"
+          icon="pipeline"
+          title="No CI connection yet"
+          body={canAdmin ? 'Connect a CI server to see its jobs, builds and logs here. Otto supports Jenkins today.' : 'Ask an admin to connect a CI server.'}
+          actionLabel={canAdmin ? 'Add connection' : undefined}
+          onaction={canAdmin ? add : undefined}
+        />
+      {:else}
+        <LoadState variant="page" what="CI" loading={!EmptyState.error} error={EmptyState.error ?? ''} onretry={EmptyState.retry} />
+      {/if}
     {:else}
       <LoadState variant="page" what="the {sel.provider.label} console" loading={!Console?.error} error={Console?.error ?? ''} onretry={Console?.retry} />
     {/if}

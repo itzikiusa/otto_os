@@ -286,16 +286,17 @@ impl Grid {
         //    continues into the next; only the FINAL row of a line sheds its
         //    trailing default-blank padding (wrapped rows are full by
         //    definition, and their blanks are real content positions).
-        let all: Vec<crate::row::Row> = scrollback
+        let total_rows = scrollback.rows.len() + self.rows.len();
+        let mut lines: Vec<Vec<crate::Cell>> = Vec::with_capacity(total_rows);
+        let mut acc: Vec<crate::Cell> = Vec::new();
+        let mut cursor: (usize, usize) = (0, 0);
+        for (i, row) in scrollback
             .rows
             .drain(..)
             .map(unshare_row)
             .chain(self.rows.drain(..))
-            .collect();
-        let mut lines: Vec<Vec<crate::Cell>> = vec![];
-        let mut acc: Vec<crate::Cell> = vec![];
-        let mut cursor: (usize, usize) = (0, 0);
-        for (i, row) in all.into_iter().enumerate() {
+            .enumerate()
+        {
             let wrapped = row.wrapped();
             let take = if wrapped {
                 row.into_cells()
@@ -308,23 +309,27 @@ impl Grid {
             if i == cur_abs {
                 cursor = (lines.len(), acc.len() + cur_col);
             }
-            acc.extend(take);
-            if !wrapped {
-                lines.push(core::mem::take(&mut acc));
+            if !wrapped && acc.is_empty() {
+                lines.push(take);
+            } else {
+                acc.extend(take);
+                if !wrapped {
+                    lines.push(core::mem::take(&mut acc));
+                }
             }
         }
         if !acc.is_empty() {
             lines.push(acc);
         }
         if lines.is_empty() {
-            lines.push(vec![]);
+            lines.push(Vec::new());
         }
 
         // 2. Re-split each logical line at the new width. Wide-char pairs are
         //    atomic: a pair that would straddle the boundary moves whole to
         //    the next row (terminals leave a spacer). Every produced row but
         //    the last carries the wrap flag.
-        let mut seq: Vec<crate::row::Row> = vec![];
+        let mut seq: Vec<crate::row::Row> = Vec::with_capacity(lines.len());
         let mut cur_new: Option<(usize, u16)> = None;
         for (li, cells) in lines.into_iter().enumerate() {
             let is_cursor_line = li == cursor.0;
@@ -350,6 +355,12 @@ impl Grid {
                         seq.len(),
                         u16::try_from(col).unwrap_or(u16::MAX),
                     ));
+                }
+                if start == 0 && last {
+                    // Single-row non-wrapped line: move `cells` directly with
+                    // zero allocation or copy.
+                    seq.push(crate::row::Row::from_cells(cells, false));
+                    break;
                 }
                 let mut row_cells = cells[start..end].to_vec();
                 if !last && row_cells.len() < new_cols {
@@ -563,6 +574,9 @@ impl Grid {
     /// Ensures every visible row of scrollback is at least the width of the
     /// screen.
     fn grow_visible_scrollback(scrollback: &mut ScrollbackState, size: Size) {
+        if scrollback.offset == 0 {
+            return;
+        }
         let scrollback_len = scrollback.rows.len();
         scrollback
             .rows
@@ -820,9 +834,9 @@ impl Grid {
                                 cell.attrs(),
                             );
                         }
-                        contents.push_str(
-                            &"\n".repeat(usize::from(self.pos.row - i)),
-                        );
+                        for _ in 0..(self.pos.row - i) {
+                            contents.push('\n');
+                        }
                         found = true;
                         break;
                     }
@@ -1043,8 +1057,8 @@ impl Grid {
                     .offset
                     .saturating_add(count)
                     .min(scrollback.rows.len());
+                Self::grow_visible_scrollback(scrollback, self.size);
             }
-            Self::grow_visible_scrollback(scrollback, self.size);
         } else {
             for row in &mut between[..num_removed] {
                 if scrollback_enabled {

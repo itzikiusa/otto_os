@@ -65,16 +65,12 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
         _ignore: bool,
         c: char,
     ) {
+        let i1 = intermediates.first().copied();
+        let i2 = intermediates.get(1).copied();
         let unhandled = |screen: &mut Self| {
-            screen.callbacks.unhandled_csi(
-                &mut screen.screen,
-                intermediates.first().copied(),
-                intermediates.get(1).copied(),
-                &params.iter().collect::<Vec<_>>(),
-                c,
-            );
+            emit_unhandled_csi(screen, i1, i2, params, c);
         };
-        match intermediates.first() {
+        match i1 {
             None => match c {
                 '@' => self.ich(canonicalize_params_1(params, 1)),
                 'A' => self.cuu(canonicalize_params_1(params, 1)),
@@ -127,23 +123,11 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                             .unwrap_or_else(|| screen_cols.get());
                         self.callbacks.resize(&mut self.screen, (rows, cols));
                     } else {
-                        self.callbacks.unhandled_csi(
-                            &mut self.screen,
-                            None,
-                            None,
-                            &params.iter().collect::<Vec<_>>(),
-                            c,
-                        );
+                        emit_unhandled_csi(self, None, None, params, c);
                     }
                 }
                 _ => {
-                    self.callbacks.unhandled_csi(
-                        &mut self.screen,
-                        None,
-                        None,
-                        &params.iter().collect::<Vec<_>>(),
-                        c,
-                    );
+                    emit_unhandled_csi(self, None, None, params, c);
                 }
             },
             Some(b' ') => match c {
@@ -154,42 +138,22 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                     );
                 }
                 _ => {
-                    self.callbacks.unhandled_csi(
-                        &mut self.screen,
-                        None,
-                        None,
-                        &params.iter().collect::<Vec<_>>(),
-                        c,
-                    );
+                    emit_unhandled_csi(self, None, None, params, c);
                 }
             },
-            Some(b'?') => {
-                match c {
-                    'J' => self
-                        .decsed(canonicalize_params_1(params, 0), unhandled),
-                    'K' => self
-                        .decsel(canonicalize_params_1(params, 0), unhandled),
-                    'h' => self.decset(params, unhandled),
-                    'l' => self.decrst(params, unhandled),
-                    _ => {
-                        self.callbacks.unhandled_csi(
-                            &mut self.screen,
-                            Some(b'?'),
-                            intermediates.get(1).copied(),
-                            &params.iter().collect::<Vec<_>>(),
-                            c,
-                        );
-                    }
+            Some(b'?') => match c {
+                'J' => self
+                    .decsed(canonicalize_params_1(params, 0), unhandled),
+                'K' => self
+                    .decsel(canonicalize_params_1(params, 0), unhandled),
+                'h' => self.decset(params, unhandled),
+                'l' => self.decrst(params, unhandled),
+                _ => {
+                    emit_unhandled_csi(self, Some(b'?'), i2, params, c);
                 }
-            }
+            },
             Some(i) => {
-                self.callbacks.unhandled_csi(
-                    &mut self.screen,
-                    Some(*i),
-                    intermediates.get(1).copied(),
-                    &params.iter().collect::<Vec<_>>(),
-                    c,
-                );
+                emit_unhandled_csi(self, Some(i), i2, params, c);
             }
         }
     }
@@ -235,6 +199,40 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
             }
         }
     }
+}
+
+fn emit_unhandled_csi<CB: crate::Callbacks>(
+    screen: &mut crate::screen::WrappedScreen<CB>,
+    i1: Option<u8>,
+    i2: Option<u8>,
+    params: &vte::Params,
+    c: char,
+) {
+    // Collect into a stack buffer for the common case (vte caps params at 32)
+    // so unhandled CSI sequences never heap-allocate a Vec per frame.
+    let mut stack: [&[u16]; 32] = [&[]; 32];
+    let mut n = 0usize;
+    let mut overflow: Option<Vec<&[u16]>> = None;
+    for p in params.iter() {
+        if let Some(ref mut v) = overflow {
+            v.push(p);
+        } else if n < stack.len() {
+            stack[n] = p;
+            n += 1;
+        } else {
+            let mut v = Vec::with_capacity(params.len());
+            v.extend_from_slice(&stack);
+            v.push(p);
+            overflow = Some(v);
+        }
+    }
+    let slice: &[&[u16]] = match &overflow {
+        Some(v) => v.as_slice(),
+        None => &stack[..n],
+    };
+    screen
+        .callbacks
+        .unhandled_csi(&mut screen.screen, i1, i2, slice, c);
 }
 
 fn has_no_params(params: &vte::Params) -> bool {

@@ -11,7 +11,7 @@
   // repository, where its proposed Jenkinsfile is a diff to Apply — then
   // "Try on controller (Replay)…". The agent gets text, never a Jenkins
   // credential, and its own session credential cannot build or replay.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import DetailPane from '../../../lib/components/side/DetailPane.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -21,9 +21,9 @@
   import { loadRuntimeThreadView, openInThreads, type RuntimeEmbedDraft, type RuntimeEmbedStatus } from '../../../lib/runtimeThreadPort';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { git } from '../../../lib/stores/git.svelte';
+  import { api, isAbortError } from '../../../lib/api/client';
   import { gitApi } from '../../../lib/api/git';
-  import { jenkinsApi } from '../../../lib/api/jenkins';
-  import type { JenkinsController, Repo, RuntimeAccessMode } from '../../../lib/api/types';
+  import type { JenkinsController, JenkinsDiagnoseContext, Repo, RuntimeAccessMode } from '../../../lib/api/types';
   import { openIdeThread } from '../../../lib/ideOpenThread';
   import { plural } from '../../../lib/plural';
   import { diagnosePrompt, jobLabel, normalizeRemote, type DiagnoseFile } from '../../../lib/jenkins/replayModel';
@@ -48,25 +48,47 @@
   let sawWork = false;
   const workspaceId = $derived(ws.currentId ?? '');
 
+  let loadAbort: AbortController | null = null;
+  let loadSeq = 0;
+  let reposLoadedOnce = false;
+  onDestroy(() => {
+    loadAbort?.abort();
+    loadSeq++;
+  });
+
   async function load(): Promise<void> {
+    loadAbort?.abort();
+    const ac = new AbortController();
+    loadAbort = ac;
+    const seq = ++loadSeq;
     error = '';
     prompt = null;
     try {
       if (!ws.currentId) throw new Error('Pick a workspace first — the diagnosis thread belongs to one.');
-      const ctx = await jenkinsApi.diagnose(controller.id, job, number);
+      const url = `/jenkins/controllers/${encodeURIComponent(controller.id)}/diagnose?job=${encodeURIComponent(job)}&number=${encodeURIComponent(String(number))}`;
+      const ctx = await api.get<JenkinsDiagnoseContext>(url, ac.signal);
+      if (ac.signal.aborted || seq !== loadSeq) return;
       redacted = ctx.redacted;
       // The Jenkinsfile at the build's commit, from a registered clone of the job's remote.
-      await git.loadAllRepos().catch(() => {});
+      if (!reposLoadedOnce && git.allRepos.length === 0) {
+        reposLoadedOnce = true;
+        await git.loadAllRepos().catch(() => {});
+        if (ac.signal.aborted || seq !== loadSeq) return;
+      }
       const keys = new Set(ctx.remotes.map(normalizeRemote));
       repo = git.allRepos.find((r) => r.remote_url && keys.has(normalizeRemote(r.remote_url))) ?? null;
       file = null;
       if (repo && ctx.revision) {
         const f = await gitApi.fileAtRev(repo.id, 'Jenkinsfile', ctx.revision).catch(() => null);
+        if (ac.signal.aborted || seq !== loadSeq) return;
         if (f?.exists && !f.binary && f.content) file = { path: 'Jenkinsfile', text: f.content };
       }
       prompt = diagnosePrompt(ctx, controller.name, file);
     } catch (e) {
+      if (ac.signal.aborted || seq !== loadSeq || isAbortError(e)) return;
       error = loadErrorText(e);
+    } finally {
+      if (loadAbort === ac) loadAbort = null;
     }
   }
   // A new build (or workspace) reloads; a controller switch does not: the console

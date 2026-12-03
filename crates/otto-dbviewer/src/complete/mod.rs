@@ -99,14 +99,18 @@ pub fn finalize(resp: &mut crate::types::CompletionResponse, prefix: &str) {
                 .get(..word.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(&word))
     };
-    resp.items.sort_by(|a, b| {
+    let cmp = |a: &crate::types::CompletionItem, b: &crate::types::CompletionItem| {
         b.score
             .unwrap_or(0)
             .cmp(&a.score.unwrap_or(0))
             .then_with(|| starts(&b.label).cmp(&starts(&a.label)))
             .then_with(|| a.label.len().cmp(&b.label.len()))
-    });
+    };
+    // O(N) partition for top-K + O(K log K) sort on the kept slice instead of
+    // O(N log N) full sort on 250k+ items.
+    resp.items.select_nth_unstable_by(MAX_COMPLETION_ITEMS, cmp);
     resp.items.truncate(MAX_COMPLETION_ITEMS);
+    resp.items.sort_unstable_by(cmp);
     resp.truncated = true;
 }
 
@@ -200,6 +204,15 @@ impl SchemaSnapshot {
         self.objects
             .iter()
             .find(|o| o.name.eq_ignore_ascii_case(name))
+    }
+
+    /// O(1) lowercase name → object lookup map for multi-table JOIN resolution.
+    pub fn object_map(&self) -> HashMap<String, &ObjectSnap> {
+        let mut map = HashMap::with_capacity(self.objects.len());
+        for obj in &self.objects {
+            map.entry(obj.name.to_ascii_lowercase()).or_insert(obj);
+        }
+        map
     }
 }
 
@@ -361,9 +374,10 @@ impl CompletionCache {
     /// [`COMPLETION_TTL`] — the access-enforced path keeps them short so a
     /// narrowed grant stops completing hidden names quickly.
     pub fn with_ttl(ttl: Duration) -> Self {
+        const DEFAULT_COMPLETION_CAPACITY: usize = 64;
         Self {
             ttl,
-            capacity: None,
+            capacity: Some(DEFAULT_COMPLETION_CAPACITY),
             snapshots: Mutex::default(),
             fields: Mutex::default(),
             building: Mutex::default(),
@@ -471,10 +485,10 @@ impl CompletionCache {
         } else {
             COMPLETION_NEGATIVE_TTL
         };
-        self.first_db
-            .lock()
-            .unwrap()
-            .insert(cache_key.to_string(), Cached::new(Arc::new(db), ttl));
+        let key = cache_key.to_string();
+        let mut first_db = self.first_db.lock().unwrap();
+        prune_for_insert(&mut first_db, &key, self.capacity);
+        first_db.insert(key, Cached::new(Arc::new(db), ttl));
     }
 
     /// A collection's cached field paths (Mongo), or `None`.
@@ -607,18 +621,19 @@ fn prune_for_insert<K: Eq + std::hash::Hash + Clone, V>(
     capacity: Option<usize>,
 ) {
     let Some(capacity) = capacity else { return };
+    if entries.contains_key(key) || entries.len() < capacity {
+        return;
+    }
     entries.retain(|_, value| value.fresh());
-    if !entries.contains_key(key) {
-        while entries.len() >= capacity {
-            let oldest = entries
-                .iter()
-                .min_by_key(|(_, value)| value.built_at)
-                .map(|(key, _)| key.clone());
-            if let Some(oldest) = oldest {
-                entries.remove(&oldest);
-            } else {
-                break;
-            }
+    while entries.len() >= capacity {
+        let oldest = entries
+            .iter()
+            .min_by_key(|(_, value)| value.built_at)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            entries.remove(&oldest);
+        } else {
+            break;
         }
     }
 }

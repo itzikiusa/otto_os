@@ -262,6 +262,19 @@ fn apply_result(state: &mut UpdateState, prefs: &mut Prefs, r: Option<LastResult
     true
 }
 
+/// Apply a startup-recovered install outcome. Returns `(should_publish, prefs_changed)`:
+/// always publishes whenever a result was recovered (even if skip prefs didn't change)
+/// so windows that read initial state before recovery still receive `last_result`.
+fn apply_recovered_result(
+    state: &mut UpdateState,
+    prefs: &mut Prefs,
+    r: Option<LastResult>,
+) -> (bool, bool) {
+    let recovered = r.is_some();
+    let prefs_changed = apply_result(state, prefs, r);
+    (recovered || prefs_changed, prefs_changed)
+}
+
 /// Semver comparison: true iff `candidate` is strictly newer than `baseline`.
 fn is_newer_version(candidate: &str, baseline: &str) -> bool {
     let parse = |s: &str| semver::Version::parse(s.trim().trim_start_matches('v')).ok();
@@ -786,8 +799,28 @@ impl Drop for CheckWaitGuard {
     }
 }
 
-/// Call once in `setup`: finish an interrupted install, apply its outcome
-/// (a failed version is skipped), sweep stale staging, start the timers.
+static RECOVERY_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RECOVERY_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RECOVERY_NOTIFY: OnceLock<Notify> = OnceLock::new();
+
+async fn await_startup_recovery() {
+    if !RECOVERY_STARTED.load(std::sync::atomic::Ordering::Acquire)
+        || RECOVERY_DONE.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let notify = RECOVERY_NOTIFY.get_or_init(Notify::new);
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !RECOVERY_DONE.load(std::sync::atomic::Ordering::Acquire) {
+        notified.await;
+    }
+}
+
+/// Call once in `setup`: initialize update state synchronously on the main
+/// thread, then perform stale staging cleanup and interrupted-install recovery
+/// on a background worker while gating update checks behind recovery.
 pub fn init(app: &AppHandle) {
     let data = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
@@ -798,25 +831,9 @@ pub fn init(app: &AppHandle) {
     };
     let current = app.package_info().version.to_string();
     let updates = paths.updates();
-    // An interrupted supersede unpack leaves only `staging.new`; never touched
-    // by the finisher, so always sweep it at launch.
-    let _ = std::fs::remove_dir_all(updates.join(stage::STAGING_NEW));
-    let in_flight = finish::recover(&updates, &paths.slot(), &paths.previous(), &current);
-    if !in_flight {
-        // The slot holds the OLD app while a finisher verifies this one.
-        let _ = std::fs::remove_dir_all(updates.join("staging"));
-        finish::prune_logs(&updates);
-    }
-    let mut prefs = load_prefs(&paths.prefs());
-    let mut state = UpdateState::default();
-    // While a finisher is in flight its result is not written yet: the
-    // poller below applies it when the run ends.
-    let landed = (!in_flight)
-        .then(|| finish::read_result(&updates))
-        .flatten();
-    if apply_result(&mut state, &mut prefs, landed) {
-        save_prefs(&paths.prefs(), &prefs);
-    }
+    let slot = paths.slot();
+    let previous = paths.previous();
+    let prefs = load_prefs(&paths.prefs());
     let channel = channel();
     let blocked = match running_bundle() {
         Some(b) => install_blocker(&b, &paths.app, &paths.data),
@@ -830,7 +847,7 @@ pub fn init(app: &AppHandle) {
         auto_install: prefs.auto_install,
         prereleases: prefs.prereleases,
         last_check: prefs.last_check,
-        ..state
+        ..UpdateState::default()
     };
     let _ = INNER.set(Mutex::new(Inner {
         state,
@@ -842,11 +859,47 @@ pub fn init(app: &AppHandle) {
         paths,
         signers: signers(RELEASE_IDENTITY),
     }));
-    if channel != Channel::Release {
-        return;
-    }
+    RECOVERY_STARTED.store(true, std::sync::atomic::Ordering::Release);
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        let updates_bg = updates.clone();
+        let current_bg = current.clone();
+        let (in_flight, landed) = tauri::async_runtime::spawn_blocking(move || {
+            // An interrupted supersede unpack leaves only `staging.new`; never
+            // touched by the finisher, so always sweep it off the main thread.
+            let _ = std::fs::remove_dir_all(updates_bg.join(stage::STAGING_NEW));
+            let in_flight = finish::recover(&updates_bg, &slot, &previous, &current_bg);
+            if !in_flight {
+                // The slot holds the OLD app while a finisher verifies this one.
+                let _ = std::fs::remove_dir_all(updates_bg.join("staging"));
+                finish::prune_logs(&updates_bg);
+            }
+            let landed = (!in_flight)
+                .then(|| finish::read_result(&updates_bg))
+                .flatten();
+            (in_flight, landed)
+        })
+        .await
+        .unwrap_or((false, None));
+
+        let should_publish = with(|i| {
+            let (should_publish, prefs_changed) =
+                apply_recovered_result(&mut i.state, &mut i.prefs, landed);
+            if prefs_changed {
+                save_prefs(&i.paths.prefs(), &i.prefs);
+            }
+            should_publish
+        })
+        .unwrap_or(false);
+        RECOVERY_DONE.store(true, std::sync::atomic::Ordering::Release);
+        RECOVERY_NOTIFY.get_or_init(Notify::new).notify_waiters();
+        if should_publish {
+            publish(&handle);
+        }
+
+        if channel != Channel::Release {
+            return;
+        }
         // This app was opened by a finisher that is still verifying it:
         // pick its result up when it lands.
         if in_flight {
@@ -900,6 +953,7 @@ enum CheckStart {
 /// bundle. An automatic check hides a skipped version and, with "Install
 /// updates automatically", goes on to download and stage (or supersede).
 async fn check(app: &AppHandle, mode: CheckMode) {
+    await_startup_recovery().await;
     let start = with(|i| {
         if i.state.channel != Channel::Release {
             return CheckStart::Skip;
@@ -1853,6 +1907,44 @@ mod tests {
         assert!(
             !apply_result(&mut st, &mut prefs, Some(r(false, true))),
             "already skipped: nothing to save"
+        );
+    }
+
+    #[test]
+    fn recovery_broadcasts_whenever_a_result_landed_even_when_prefs_unchanged() {
+        let r = |ok, skip| LastResult {
+            ok,
+            skip,
+            from: "1.0.0".into(),
+            to: "1.0.1".into(),
+            reason: String::new(),
+            log: String::new(),
+        };
+        let mut st = UpdateState::default();
+        let mut prefs = Prefs::default();
+        assert_eq!(
+            apply_recovered_result(&mut st, &mut prefs, None),
+            (false, false)
+        );
+        // Successful install: prefs unchanged, MUST still publish!
+        assert_eq!(
+            apply_recovered_result(&mut st, &mut prefs, Some(r(true, false))),
+            (true, false)
+        );
+        // Rollback without skip: prefs unchanged, MUST still publish!
+        assert_eq!(
+            apply_recovered_result(&mut st, &mut prefs, Some(r(false, false))),
+            (true, false)
+        );
+        // Rollback with new skip: both publish AND save prefs.
+        assert_eq!(
+            apply_recovered_result(&mut st, &mut prefs, Some(r(false, true))),
+            (true, true)
+        );
+        // Rollback with already-skipped version: prefs unchanged, MUST still publish!
+        assert_eq!(
+            apply_recovered_result(&mut st, &mut prefs, Some(r(false, true))),
+            (true, false)
         );
     }
 

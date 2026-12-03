@@ -7,9 +7,17 @@
 //! metadata `169.254.169.254` and Otto's own listener port). Credentials over
 //! non-loopback plain HTTP are always refused (`require_tls_or_loopback`).
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use otto_core::{Error, Result};
+
+/// Bounded cache of SSRF-guarded HTTP clients keyed by `(allow_local_network, timeout_ms)`.
+/// Reusing `reqwest::Client` avoids rebuilding TLS root stores and dropping
+/// keep-alive connection pools on every 3D / TTS provider request.
+const CLIENT_CACHE_MAX: usize = 16;
+static HTTP_CLIENT_CACHE: OnceLock<Mutex<HashMap<(bool, u128), reqwest::Client>>> = OnceLock::new();
 
 /// Validate a configured provider endpoint URL before saving or calling it.
 pub fn validate_endpoint_url(
@@ -44,19 +52,34 @@ pub fn validate_endpoint_url(
     Ok(parsed)
 }
 
-/// Build an SSRF-guarded `reqwest::Client` respecting `allow_local_network`.
+/// Return a cached SSRF-guarded `reqwest::Client` respecting `allow_local_network`
+/// and `timeout`.
 pub fn build_http_client(allow_local_network: bool, timeout: Duration) -> Result<reqwest::Client> {
+    let key = (allow_local_network, timeout.as_millis());
+    let cache = HTTP_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(c) = guard.get(&key) {
+            return Ok(c.clone());
+        }
+    }
     let builder = if allow_local_network {
         otto_netguard::allow_local_client_builder()
     } else {
         otto_netguard::guarded_client_builder()
     };
-    builder
+    let client = builder
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(15))
         .user_agent("Otto-Media/1.0")
         .build()
-        .map_err(|e| Error::Internal(format!("build guarded HTTP client: {e}")))
+        .map_err(|e| Error::Internal(format!("build guarded HTTP client: {e}")))?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= CLIENT_CACHE_MAX && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
 }
 
 /// Read an HTTP response body up to `max_bytes`, aborting early if exceeded.
@@ -68,7 +91,11 @@ pub async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Re
             )));
         }
     }
-    let mut out = Vec::new();
+    let prealloc = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(4 * 1024 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(prealloc);
     let mut resp = resp;
     while let Some(chunk) = resp
         .chunk()

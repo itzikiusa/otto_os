@@ -99,7 +99,7 @@
     return { done, inProgress, total };
   });
 
-  const renderedRaw = $derived(body ? renderMarkdown(body) : '');
+  const renderedRaw = $derived(showRaw && body ? renderMarkdown(body) : '');
 
   // ── Polling for a freshly generated plan ─────────────────────────────────────
   // Shared poll helper (lib/poll.ts): paused while hidden, never stacked,

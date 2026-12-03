@@ -3,7 +3,8 @@
   // Streams frames over `WS /ws/simulators/{id}/stream` (binary envelope via
   // `decodeSimFrame`), routes capability-gated tap/swipe/text/key/rotate/
   // appearance/open-URL actions, and offers a collapsible live log tail.
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import { announceShown } from '../../../lib/announce.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { downloadBlobUrl } from '../../../lib/downloadBlob';
@@ -62,8 +63,20 @@
   let busy = $state(false);
   let showTextBar = $state(false);
   let textInput = $state('');
+  let textInputEl = $state<HTMLInputElement | null>(null);
   let showLogs = $state(false);
   let logs = $state<SimLogEntry[]>([]);
+  let logStatus = $state<'idle' | 'connecting' | 'live' | 'disconnected' | 'error'>('idle');
+  let logError = $state('');
+  let logRetrySeq = $state(0);
+
+  const streamLive = $derived(streamState === 'live');
+  const streamStale = $derived(imageSize.width > 0 && streamState !== 'live');
+
+  $effect(() => {
+    if (!showTextBar) return;
+    void tick().then(() => textInputEl?.focus({ preventScroll: true }));
+  });
 
   let streamHandle: SimFrameStreamHandle | null = null;
   let logSock: WebSocket | null = null;
@@ -146,13 +159,15 @@
         },
         onFrame: (blob, header) => {
           if (mine !== gen) return;
+          streamError = '';
+          if (streamState !== 'live') streamState = 'live';
           pendingFrame = { blob, seq: header.seq, gen: mine };
           if (!decoding) void pump();
         },
         onError: (msg) => {
           if (mine !== gen) return;
           streamError = msg;
-          if (streamState !== 'live') streamState = 'error';
+          streamState = 'error';
         },
         onClosed: (reason) => {
           if (mine !== gen) return;
@@ -189,21 +204,36 @@
         disconnectStream();
       }
     });
-    return () => disconnectStream();
+    return () => {
+      disconnectStream();
+      bitmap?.close();
+      bitmap = null;
+    };
   });
 
   // Observe the canvas itself (not the padded outer stage) so `box` and pointer
-  // mapping share the exact drawn rectangle without inset drift.
+  // mapping share the exact drawn rectangle without inset drift; coalesce
+  // redraws to at most once per animation frame.
   $effect(() => {
     const c = canvasEl;
     if (!c) return;
-    const ro = new ResizeObserver(() => {
-      const r = c.getBoundingClientRect();
-      box = { width: r.width, height: r.height };
-      draw();
-    });
+    let rafId = 0;
+    const sync = (): void => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        const r = c.getBoundingClientRect();
+        box = { width: r.width, height: r.height };
+        draw();
+      });
+    };
+    const ro = new ResizeObserver(sync);
     ro.observe(c);
-    return () => ro.disconnect();
+    sync();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   });
 
   function flushPendingLogs(): void {
@@ -227,20 +257,33 @@
   }
 
   // Optional live logs WebSocket. Keyed strictly on primitive id/capability
-  // flags so rotate/appearance/state updates don't reconnect and duplicate backlog.
+  // flags + explicit retry counter so rotate/appearance/state updates don't
+  // reconnect and duplicate backlog (Codex UX #122).
   $effect(() => {
     const id = activeDeviceId;
     const want = showLogs && booted && canStreamLogs;
+    const _retry = logRetrySeq;
+    void _retry;
     if (!want) {
       cancelPendingLogs();
       logSock?.close(1000);
       logSock = null;
+      logStatus = 'idle';
+      logError = '';
       return;
     }
+    logStatus = 'connecting';
+    logError = '';
+    let closedByCleanup = false;
     const ws = simulatorsApi.openLogsSocket(id);
     logSock = ws;
+    ws.onopen = () => {
+      if (logSock !== ws) return;
+      logStatus = 'live';
+      logError = '';
+    };
     ws.onmessage = (ev) => {
-      if (typeof ev.data !== 'string') return;
+      if (typeof ev.data !== 'string' || logSock !== ws) return;
       try {
         const msg = JSON.parse(ev.data) as SimLogServerMsg;
         if (msg.type === 'log') {
@@ -248,22 +291,48 @@
           if (logFlushRaf === null) {
             logFlushRaf = requestAnimationFrame(flushPendingLogs);
           }
+        } else if (msg.type === 'error') {
+          logError = msg.message || 'Log stream error';
+          logStatus = 'error';
+        } else if (msg.type === 'status') {
+          if (msg.state === 'ended' || msg.state === 'closed' || msg.state === 'disconnected') {
+            logError = msg.detail || 'Log stream closed';
+            logStatus = 'disconnected';
+          } else if (msg.state === 'streaming' || msg.state === 'live') {
+            logStatus = 'live';
+            logError = '';
+          }
         }
       } catch {
         /* ignore */
       }
     };
+    ws.onerror = () => {
+      if (closedByCleanup || logSock !== ws) return;
+      if (!logError) logError = 'Couldn’t connect to device logs.';
+      logStatus = 'error';
+    };
+    ws.onclose = () => {
+      if (closedByCleanup || logSock !== ws) return;
+      logSock = null;
+      if (logStatus !== 'error') {
+        logStatus = 'disconnected';
+      }
+    };
     return () => {
+      closedByCleanup = true;
       cancelPendingLogs();
       ws.close(1000);
       if (logSock === ws) logSock = null;
     };
   });
 
-  // Pointer → tap / swipe on canvas; focus canvas so direct keyboard typing works immediately.
+  // Pointer → tap / swipe on canvas; focus canvas so direct keyboard typing
+  // works immediately. Paused while disconnected so stale frames never accept
+  // blind taps (Codex UX #121).
   function onPointerDown(e: PointerEvent): void {
     canvasEl?.focus({ preventScroll: true });
-    if (!booted || !canDrive || (!caps.tap && !caps.swipe) || !canvasEl || imageSize.width <= 0) return;
+    if (!booted || !canDrive || !streamLive || (!caps.tap && !caps.swipe) || !canvasEl || imageSize.width <= 0) return;
     const r = canvasEl.getBoundingClientRect();
     const norm = clientToSimNormalized(
       { x: e.clientX, y: e.clientY },
@@ -279,6 +348,7 @@
     if (!pointerStart || !canvasEl || imageSize.width <= 0) return;
     const start = pointerStart;
     pointerStart = null;
+    if (!streamLive) return;
     const r = canvasEl.getBoundingClientRect();
     const endNorm = clientToSimNormalized(
       { x: e.clientX, y: e.clientY },
@@ -288,28 +358,19 @@
     if (!endNorm) return;
     if (caps.swipe && isSwipeGesture({ x: start.clientX, y: start.clientY }, { x: e.clientX, y: e.clientY })) {
       const dur = Math.max(80, Math.min(1500, Math.round(performance.now() - start.t)));
-      if (streamState === 'live') {
-        sendStream({ type: 'swipe', x1: start.norm.x, y1: start.norm.y, x2: endNorm.x, y2: endNorm.y, duration_ms: dur, normalized: true });
-      } else {
-        void simulatorsApi.input(dev.id, { type: 'swipe', x1: start.norm.x, y1: start.norm.y, x2: endNorm.x, y2: endNorm.y, duration_ms: dur, normalized: true }).catch((err) => toastError('Couldn’t swipe', err));
-      }
+      sendStream({ type: 'swipe', x1: start.norm.x, y1: start.norm.y, x2: endNorm.x, y2: endNorm.y, duration_ms: dur, normalized: true });
     } else if (caps.tap) {
-      if (streamState === 'live') {
-        sendStream({ type: 'tap', x: endNorm.x, y: endNorm.y, normalized: true });
-      } else {
-        void simulatorsApi.input(dev.id, { type: 'tap', x: endNorm.x, y: endNorm.y, normalized: true }).catch((err) => toastError('Couldn’t tap', err));
-      }
+      sendStream({ type: 'tap', x: endNorm.x, y: endNorm.y, normalized: true });
     }
   }
 
   function onStageKeyDown(e: KeyboardEvent): void {
-    if (!booted || !canDrive) return;
+    if (!booted || !canDrive || !streamLive) return;
     const req = mapStageKeyToInput(dev, e);
     if (!req) return;
     e.preventDefault();
     e.stopPropagation();
-    if (streamState === 'live') sendStream(req);
-    else void simulatorsApi.input(dev.id, req).catch((err) => toastError('Couldn’t send input', err));
+    sendStream(req);
   }
 
   async function doBoot(): Promise<void> {
@@ -453,8 +514,10 @@
   }
 
   async function doSendText(): Promise<void> {
-    const t = textInput.trim();
-    if (!t) return;
+    // Codex UX #123: preserve exact whitespace (leading/trailing/space-only)
+    // so typing spaces or indented strings into simulator inputs works faithfully.
+    if (textInput.length === 0) return;
+    const t = textInput;
     try {
       if (streamState === 'live') sendStream({ type: 'text', text: t });
       else await simulatorsApi.input(dev.id, { type: 'text', text: t });
@@ -532,18 +595,37 @@
         class="simv-input"
         type="text"
         dir="auto"
+        bind:this={textInputEl}
         bind:value={textInput}
         placeholder="Type text to send to {dev.name}…"
         aria-label="Text to send to simulator"
-        onkeydown={(e) => { if (e.key === 'Enter') void doSendText(); }}
+        onkeydown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            void doSendText();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            showTextBar = false;
+            canvasEl?.focus({ preventScroll: true });
+          }
+        }}
       />
-      <button class="btn small primary" onclick={() => void doSendText()} disabled={!textInput.trim()}>Send</button>
+      <button class="btn small primary" onclick={() => void doSendText()} disabled={textInput.length === 0}>Send</button>
+      <button
+        class="icon-btn simv-icon"
+        onclick={() => { showTextBar = false; canvasEl?.focus({ preventScroll: true }); }}
+        aria-label="Close text input"
+        title="Close text input (Esc)"
+      >
+        <Icon name="x" size={12} />
+      </button>
     </div>
   {/if}
 
   <div
     class="simv-stage"
-    class:interactive={booted && canDrive && (caps.tap || caps.swipe)}
+    class:interactive={booted && canDrive && streamLive && (caps.tap || caps.swipe)}
+    class:stale={streamStale}
   >
     {#if !booted}
       <div class="simv-center">
@@ -577,6 +659,22 @@
             </button>
           {/if}
         </div>
+      {:else if streamStale}
+        <!-- Codex UX #121: retain last frame under a stale overlay + Reconnect button, pausing touch input. -->
+        <div
+          class="simv-stale-banner"
+          use:announceShown={streamState === 'connecting' ? 'Reconnecting to simulator stream…' : (streamError || 'Stream disconnected. Input paused.')}
+        >
+          <Icon name="warning" size={13} />
+          <span class="simv-stale-text">
+            {streamState === 'connecting' ? 'Reconnecting to simulator stream…' : (streamError || 'Stream disconnected. Input paused.')}
+          </span>
+          {#if streamState !== 'connecting'}
+            <button class="btn small primary" onclick={() => connectStream(dev.id)}>
+              <Icon name="refresh" size={12} /> Reconnect
+            </button>
+          {/if}
+        </div>
       {/if}
       {#if !caps.tap && dev.platform === 'ios'}
         <div class="simv-hint">View-only mirror (interact in Simulator.app, or install idb for direct taps)</div>
@@ -585,164 +683,42 @@
   </div>
 
   {#if showLogs && booted}
-    <SimulatorLogsDrawer deviceName={dev.name} {logs} onclear={() => (logs = [])} />
+    <SimulatorLogsDrawer
+      deviceName={dev.name}
+      {logs}
+      status={logStatus}
+      error={logError}
+      onretry={() => (logRetrySeq += 1)}
+      onclear={() => (logs = [])}
+    />
   {/if}
 </section>
 
 <style>
-  .simv {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    background: var(--surface-2);
-    color: var(--text);
-  }
-  .simv.split {
-    border-inline-start: 1px solid var(--border);
-    max-width: 48%;
-  }
-  .simv-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface);
-    overflow-x: auto;
-    flex: none;
-    min-width: 0;
-  }
-  .simv-id {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    flex-shrink: 1;
-  }
-  .simv-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--text-dim);
-    flex-shrink: 0;
-  }
-  .simv-dot.on {
-    background: var(--success);
-  }
-  .simv-name {
-    font-size: var(--fs-s);
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .simv-sub {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    white-space: nowrap;
-  }
-  .simv-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-  .simv-icon {
-    width: 26px;
-    height: 26px;
-  }
-  .simv-textbar {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface);
-  }
-  .simv-input {
-    flex: 1;
-    min-width: 0;
-    height: 28px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-s);
-  }
-  .simv-input:focus-visible {
-    outline: 2px solid var(--accent-text);
-    outline-offset: 1px;
-  }
-  .simv-stage {
-    position: relative;
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-    padding: 12px;
-    touch-action: none;
-    user-select: none;
-  }
-  .simv-stage.interactive {
-    cursor: pointer;
-  }
-  .simv-stage canvas:focus-visible {
-    outline: 2px solid var(--accent-text);
-    outline-offset: 2px;
-  }
-  .simv-stage canvas {
-    position: absolute;
-    inset: 10px;
-    width: calc(100% - 20px);
-    height: calc(100% - 20px);
-    display: block;
-  }
-  .simv-center {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    padding: 16px;
-    text-align: center;
-    color: var(--text-dim);
-  }
-  .simv-msg {
-    margin: 0;
-    font-size: var(--fs-s);
-    max-width: 36ch;
-  }
-  .simv-hint {
-    position: absolute;
-    inset-inline: 12px;
-    bottom: 8px;
-    margin-inline: auto;
-    width: fit-content;
-    max-width: calc(100% - 24px);
-    padding: 2px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    text-align: center;
-    pointer-events: none;
-  }
-  @media (max-width: 640px) {
-    .simv.split {
-      max-width: none;
-      border-inline-start: none;
-      border-top: 1px solid var(--border);
-    }
-    .simv-sub {
-      display: none;
-    }
-  }
+  .simv { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface-2); color: var(--text); }
+  .simv.split { border-inline-start: 1px solid var(--border); max-width: 48%; }
+  .simv-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--surface); overflow-x: auto; flex: none; min-width: 0; }
+  .simv-id { display: flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 1; }
+  .simv-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); flex-shrink: 0; }
+  .simv-dot.on { background: var(--success); }
+  .simv-name { font-size: var(--fs-s); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .simv-sub { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
+  .simv-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .simv-icon { width: 26px; height: 26px; }
+  .simv-textbar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--surface); }
+  .simv-input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-s); }
+  .simv-input:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
+  .simv-stage { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; padding: 12px; touch-action: none; user-select: none; }
+  .simv-stage.interactive { cursor: pointer; }
+  .simv-stage canvas:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+  .simv-stage canvas { position: absolute; inset: 10px; width: calc(100% - 20px); height: calc(100% - 20px); display: block; transition: opacity var(--dur-fast) ease-out, filter var(--dur-fast) ease-out; }
+  .simv-stage.stale canvas { opacity: 0.5; filter: grayscale(0.5); pointer-events: none; }
+  .simv-stale-banner { position: absolute; inset-inline: 12px; inset-block-start: 12px; display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent); border-radius: var(--radius-m); background: var(--surface); color: var(--text); font-size: var(--fs-xs); box-shadow: var(--shadow-card); }
+  .simv-stale-banner > :global(svg) { color: var(--warning); flex: none; }
+  .simv-stale-text { flex: 1; min-width: 0; }
+  .simv-center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; text-align: center; color: var(--text-dim); }
+  .simv-msg { margin: 0; font-size: var(--fs-s); max-width: 36ch; }
+  .simv-hint { position: absolute; inset-inline: 12px; bottom: 8px; margin-inline: auto; width: fit-content; max-width: calc(100% - 24px); padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text-dim); font-size: var(--fs-xs); text-align: center; pointer-events: none; }
+  @media (prefers-reduced-motion: reduce) { .simv-stage canvas { transition: none; } }
+  @media (max-width: 640px) { .simv.split { max-width: none; border-inline-start: none; border-top: 1px solid var(--border); } .simv-sub { display: none; } }
 </style>

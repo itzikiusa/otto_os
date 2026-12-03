@@ -98,6 +98,12 @@
   }
 
   const parseCache = new Map<number, CachedLineParse>();
+  let scrollRaf = 0;
+  let autoScrollRaf = 0;
+  $effect(() => () => {
+    if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
+    if (autoScrollRaf) { cancelAnimationFrame(autoScrollRaf); autoScrollRaf = 0; }
+  });
 
   function getCachedLine(seq: number, rawText: string, wantJson: boolean): CachedLineParse {
     let entry = parseCache.get(seq);
@@ -161,20 +167,54 @@
     cached: CachedLineParse;
   }
 
-  const activeSlice = $derived.by((): { line: ConsoleLineInput; seq: number }[] => {
-    const out: { line: ConsoleLineInput; seq: number }[] = [];
-    for (let i = 0; i < lines.length; i++) {
+  // Start index of the first non-cleared line (avoids allocating a full O(N) wrapper
+  // array on every streamed log line).
+  const activeStartIdx = $derived.by((): number => {
+    if (clearedSeq === 0) return 0;
+    const n = lines.length;
+    for (let i = 0; i < n; i++) {
       const seq = seqOf(lines[i], i);
-      if ((lines[i].endSeq ?? seq) > clearedSeq) out.push({ line: lines[i], seq });
+      if ((lines[i].endSeq ?? seq) > clearedSeq) return i;
     }
-    return out;
+    return n;
   });
 
-  const filteredRows = $derived.by((): PreparedRow[] => {
+  const activeCount = $derived(Math.max(0, lines.length - activeStartIdx));
+
+  function buildPreparedRow(src: ConsoleLineInput, seq: number, pretty: boolean): PreparedRow {
+    const cached = getCachedLine(seq, src.text, pretty);
+    const json = pretty ? cached.json : null;
+    return {
+      key: src.key ?? String(seq),
+      seq,
+      clean: cached.clean,
+      isError: Boolean(src.isError) || (json ? json.tone === 'error' : cached.plainError),
+      json,
+      cached,
+    };
+  }
+
+  // Fast path: when unfiltered and capped, only parse the visible tail (LOG_CAP lines)
+  // instead of re-building PreparedRow objects for all hidden lines on every chunk.
+  const viewRows = $derived.by((): { rows: PreparedRow[]; totalFiltered: number; hiddenCount: number } => {
     const q = debouncedFilter;
     const pretty = ideDockPrefs.consolePrettyJson;
+    const start = activeStartIdx;
+    const totalActive = lines.length - start;
+    if (!q && !showAll && totalActive > LOG_CAP) {
+      const tailStart = lines.length - LOG_CAP;
+      const rows = new Array<PreparedRow>(LOG_CAP);
+      for (let i = 0; i < LOG_CAP; i++) {
+        const idx = tailStart + i;
+        const src = lines[idx];
+        rows[i] = buildPreparedRow(src, seqOf(src, idx), pretty);
+      }
+      return { rows, totalFiltered: totalActive, hiddenCount: totalActive - LOG_CAP };
+    }
     const out: PreparedRow[] = [];
-    for (const { line: src, seq } of activeSlice) {
+    for (let idx = start; idx < lines.length; idx++) {
+      const src = lines[idx];
+      const seq = seqOf(src, idx);
       const cached = getCachedLine(seq, src.text, pretty);
       if (q && !cached.cleanLower.includes(q)) continue;
       const json = pretty ? cached.json : null;
@@ -187,7 +227,12 @@
         cached,
       });
     }
-    return out;
+    const hidden = !showAll && out.length > LOG_CAP ? out.length - LOG_CAP : 0;
+    return {
+      rows: hidden > 0 ? out.slice(-LOG_CAP) : out,
+      totalFiltered: out.length,
+      hiddenCount: hidden,
+    };
   });
 
   const filteredRepl = $derived.by((): readonly IdeReplEntry[] => {
@@ -198,9 +243,10 @@
     );
   });
 
-  const hiddenCount = $derived(!showAll && filteredRows.length > LOG_CAP ? filteredRows.length - LOG_CAP : 0);
-  const visibleRows = $derived(hiddenCount > 0 ? filteredRows.slice(-LOG_CAP) : filteredRows);
-  const hasAnyContent = $derived(activeSlice.length > 0 || replEntries.length > 0);
+  const hiddenCount = $derived(viewRows.hiddenCount);
+  const filteredTotalCount = $derived(viewRows.totalFiltered);
+  const visibleRows = $derived(viewRows.rows);
+  const hasAnyContent = $derived(activeCount > 0 || replEntries.length > 0);
   // Evaluations hidden with the capped lines stay hidden with them.
   const visibleRepl = $derived(
     hiddenCount > 0 && visibleRows.length > 0
@@ -210,19 +256,26 @@
   const items = $derived(interleaveRepl(visibleRows, visibleRepl));
 
   $effect(() => {
-    void activeSlice.length;
+    void activeCount;
+    void lastSeq;
     void replEntries.length;
     const el = scrollEl;
     if (!el || !stickBottom) return;
-    queueMicrotask(() => {
-      el.scrollTop = el.scrollHeight;
+    if (autoScrollRaf) return;
+    autoScrollRaf = requestAnimationFrame(() => {
+      autoScrollRaf = 0;
+      if (scrollEl && stickBottom) scrollEl.scrollTop = scrollEl.scrollHeight;
     });
   });
 
   function onScroll(): void {
-    const el = scrollEl;
-    if (!el) return;
-    stickBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      const el = scrollEl;
+      if (!el) return;
+      stickBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
+    });
   }
 
   function jumpToBottom(): void {
@@ -251,7 +304,25 @@
   }
 
   function copyAll(): void {
-    const text = interleaveRepl(filteredRows, filteredRepl)
+    const q = debouncedFilter;
+    const pretty = ideDockPrefs.consolePrettyJson;
+    const allFiltered: PreparedRow[] = [];
+    for (let idx = activeStartIdx; idx < lines.length; idx++) {
+      const src = lines[idx];
+      const seq = seqOf(src, idx);
+      const cached = getCachedLine(seq, src.text, pretty);
+      if (q && !cached.cleanLower.includes(q)) continue;
+      const json = pretty ? cached.json : null;
+      allFiltered.push({
+        key: src.key ?? String(seq),
+        seq,
+        clean: cached.clean,
+        isError: Boolean(src.isError) || (json ? json.tone === 'error' : cached.plainError),
+        json,
+        cached,
+      });
+    }
+    const text = interleaveRepl(allFiltered, filteredRepl)
       .map((it) => (it.kind === 'line' ? it.line.clean.trimEnd() : `> ${it.entry.expression}\n${it.entry.result}`))
       .filter(Boolean)
       .join('\n');
@@ -332,7 +403,7 @@
     </div>
 
     <span class="grow"></span>
-    {#if filterQuery.trim()}<span class="con-count dim">{filteredRows.length}/{activeSlice.length}</span>{/if}
+    {#if filterQuery.trim()}<span class="con-count dim">{filteredTotalCount}/{activeCount}</span>{/if}
 
     <button type="button" class="icon-btn" aria-label="Copy console output" title="Copy console output" disabled={!hasAnyContent} onclick={copyAll}>
       <Icon name="copy" size={12} />
@@ -346,7 +417,7 @@
     <div class="con-scroll" class:is-wrap={ideDockPrefs.consoleWrapLines} dir="ltr" bind:this={scrollEl} onscroll={onScroll}>
       {#if !hasAnyContent}
         <p class="con-empty dim">{emptyText}</p>
-      {:else if filteredRows.length === 0 && filteredRepl.length === 0}
+      {:else if filteredTotalCount === 0 && filteredRepl.length === 0}
         <div class="con-empty-filter">
           <span class="dim">No console lines match “{filterQuery.trim()}”.</span>
           <button type="button" class="btn small ghost" onclick={() => (filterQuery = '')}>Clear filter</button>
@@ -355,7 +426,7 @@
         {#if hiddenCount > 0}
           <div class="con-cap-bar">
             <button type="button" class="btn small ghost" onclick={() => (showAll = true)}>
-              Show all {filteredRows.length} lines ({hiddenCount} earlier hidden)
+              Show all {filteredTotalCount} lines ({hiddenCount} earlier hidden)
             </button>
           </div>
         {/if}

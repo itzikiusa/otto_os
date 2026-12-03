@@ -59,25 +59,34 @@ function fileTarget(
   return { path, line: loc.line, endLine: loc.endLine, col: loc.col, endCol: loc.endCol };
 }
 
+const FIRST_ROOTED_BOUNDARY_RE = /[\n\r\t<>"'`(){}\[\]|│;]|&&|\|\||->|=>|\b\w+'[a-z]+/i;
+const FIRST_ROOTED_CONJ_RE = /\s+(?:(?:and|or|then|but)\s+|(?=~?\/|\.{1,2}\/))/;
+const FIRST_ROOTED_END_RE = new RegExp(
+  `\\.[a-z][a-z\\d]{0,11}${LOC_SUFFIX_SRC}?(?=$|[\\s,;!?):]|\\.(?=\\s|$))`,
+  'i',
+);
+const HOST_PORT_PROSE_RE = /\.(?:com|org|net|io)(?::|$)/i;
+const DELIM_RE = /\]\(([^)\n]+)\)|(["'`])([^\n]*?)\2/g;
+const URL_RE = /\bhttps?:\/\/[^\s<>"'`()\[\]\x00]+/gi;
+const ROOTED_START_RE = /(?<![\p{L}\p{N}_@.+/:~-])(?:~\/|\.{1,2}\/|\/)/gu;
+const HARD_WRAP_START_RE = /(?<![\p{L}\p{N}_@.+/:~-])(?:~\/|\.{1,2}\/|\/|[\p{L}\p{N}_@.+-]+\/)/gu;
+
 // Printed rooted paths can contain directory spaces. Stop at the first file
 // boundary, shell operators, apostrophes, or closing brackets rather than
 // greedily consuming following prose or another reference.
 function firstRootedFile(raw: string): string | null {
   const bounded = raw
     .slice(0, 2048)
-    .split(/[\n\r\t<>"'`(){}\[\]|│;]|&&|\|\||->|=>|\b\w+'[a-z]+/i, 1)[0]
-    .split(/\s+(?:(?:and|or|then|but)\s+|(?=~?\/|\.{1,2}\/))/, 1)[0];
-  const end = new RegExp(
-    `\\.[a-z][a-z\\d]{0,11}${LOC_SUFFIX_SRC}?(?=$|[\\s,;!?):]|\\.(?=\\s|$))`,
-    'i',
-  ).exec(bounded);
+    .split(FIRST_ROOTED_BOUNDARY_RE, 1)[0]
+    .split(FIRST_ROOTED_CONJ_RE, 1)[0];
+  const end = FIRST_ROOTED_END_RE.exec(bounded);
   if (!end) return null;
   const candidate = bounded.slice(0, end.index + end[0].length);
   const target = fileTarget(candidate);
   if (!target?.path) return null;
   // A host:port after an incomplete path is prose, not a spaced filename.
   const name = target.path.split('/').at(-1) ?? '';
-  if (/\s/.test(name) && /\.(?:com|org|net|io)(?::|$)/i.test(candidate)) return null;
+  if (/\s/.test(name) && HOST_PORT_PROSE_RE.test(candidate)) return null;
   return candidate;
 }
 
@@ -129,16 +138,16 @@ export function scanTerminalLinks(text: string, allowFiles = true): TerminalLink
 
   // Delimited destinations are parsed first, retaining spaces rather than
   // trying to guess where a path ends in ordinary prose.
-  for (const match of text.matchAll(/\]\(([^)\n]+)\)|(["'`])([^\n]*?)\2/g)) {
+  for (const match of text.matchAll(DELIM_RE)) {
     const raw = match[1] ?? match[3];
     const start = match.index + (match[1] !== undefined ? 2 : 1);
     add(raw, start);
   }
-  for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'`()\[\]\x00]+/gi)) {
+  for (const match of text.matchAll(URL_RE)) {
     add(match[0].replace(/[.,;:!?]+$/, ''), match.index);
   }
   if (allowFiles) {
-    for (const match of text.matchAll(/(?<![\p{L}\p{N}_@.+/:~-])(?:~\/|\.{1,2}\/|\/)/gu)) {
+    for (const match of text.matchAll(ROOTED_START_RE)) {
       const raw = firstRootedFile(text.slice(match.index));
       if (raw) add(raw, match.index);
     }
@@ -205,18 +214,52 @@ interface MappedRow {
   text: string;
   starts: Point[];
   ends: Point[];
-  styles: (string | null)[];
+  /** Packed numeric style tag: `0` = default unstyled, >0 = 23-bit SMI bitmask for
+   *  palette/attr cells, <0 = interned ID for 24-bit truecolor RGB combinations. */
+  styles: number[];
 }
 
-function cellStyle(cell: Cell | undefined): string | null {
-  if (!cell) return null;
+const RGB_STYLE_LIMIT = 4096;
+const rgbStyleIds = new Map<string, number>();
+let nextRgbStyleId = -1;
+
+function cellStyle(cell: Cell | undefined): number {
+  if (!cell) return 0;
   const fgMode = cell.getFgColorMode?.() ?? 0;
   const bgMode = cell.getBgColorMode?.() ?? 0;
-  const bold = cell.isBold?.() ?? 0;
-  const italic = cell.isItalic?.() ?? 0;
-  const underline = cell.isUnderline?.() ?? 0;
-  if (!fgMode && !bgMode && !bold && !italic && !underline) return null;
-  return `${fgMode}:${cell.getFgColor?.() ?? 0}:${bgMode}:${cell.getBgColor?.() ?? 0}:${bold}:${italic}:${underline}`;
+  const bold = cell.isBold?.() ? 1 : 0;
+  const italic = cell.isItalic?.() ? 1 : 0;
+  const underline = cell.isUnderline?.() ? 1 : 0;
+  if (!fgMode && !bgMode && !bold && !italic && !underline) return 0;
+  const fgColor = cell.getFgColor?.() ?? 0;
+  const bgColor = cell.getBgColor?.() ?? 0;
+  // Normalize xterm color-mode flags (0x01000000..0x03000000) or small mock values (1..3).
+  const fgM = fgMode === 0 ? 0 : fgMode >= 0x1000000 ? (fgMode >>> 24) & 3 : fgMode;
+  const bgM = bgMode === 0 ? 0 : bgMode >= 0x1000000 ? (bgMode >>> 24) & 3 : bgMode;
+  const fgSmall = fgM >= 0 && fgM <= 3 && fgColor >= 0 && fgColor <= 0xff;
+  const bgSmall = bgM >= 0 && bgM <= 3 && bgColor >= 0 && bgColor <= 0xff;
+  if (fgSmall && bgSmall) {
+    return (
+      fgM |
+      (fgColor << 2) |
+      (bgM << 10) |
+      (bgColor << 12) |
+      (bold << 20) |
+      (italic << 21) |
+      (underline << 22)
+    );
+  }
+  const key = `${fgMode}:${fgColor}:${bgMode}:${bgColor}:${bold}:${italic}:${underline}`;
+  let id = rgbStyleIds.get(key);
+  if (id === undefined) {
+    if (rgbStyleIds.size >= RGB_STYLE_LIMIT) {
+      rgbStyleIds.clear();
+      nextRgbStyleId = -1;
+    }
+    id = nextRgbStyleId--;
+    rgbStyleIds.set(key, id);
+  }
+  return id;
 }
 
 function mappedRow(buffer: Buffer, y: number, keepPadding = false): MappedRow {
@@ -244,7 +287,7 @@ function mappedRow(buffer: Buffer, y: number, keepPadding = false): MappedRow {
 /** Replace any `/` that sits on a cell-style boundary (e.g. styled inline code
  *  `Icon.svelte` + unstyled `/` + styled `VirtualList`) with `\x00` so the
  *  scanner splits tokens cleanly while preserving 1:1 character offsets. */
-function applyStyleBoundaries(text: string, styles: (string | null)[]): string {
+function applyStyleBoundaries(text: string, styles: number[]): string {
   let out = '';
   let changed = false;
   for (let i = 0; i < text.length; i++) {
@@ -312,16 +355,17 @@ function hardWrappedLinks(buffer: Buffer, row: number): TerminalBufferLink[] {
   for (const y of candidates) {
     const first = mappedLogicalRow(buffer, y);
     if (!first) continue;
-    for (const match of first.text.matchAll(
-      /(?<![\p{L}\p{N}_@.+/:~-])(?:~\/|\.{1,2}\/|\/|[\p{L}\p{N}_@.+-]+\/)/gu,
-    )) {
+    for (const match of first.text.matchAll(HARD_WRAP_START_RE)) {
       const prefix = first.text.slice(match.index).trimEnd();
       if (!prefix || prefix.length > 2048 || fileTarget(prefix) || /[<>|?*:"'`(){}\[\]]/.test(prefix)) continue;
       const before = first.text.slice(0, match.index).trimEnd().at(-1);
       const closing = before === '(' ? ')' : before === '"' || before === "'" || before === '`' ? before : null;
       const style = first.styles[match.index];
-      const uniform = (part: MappedRow, s: number, e: number) =>
-        !!style && part.styles.slice(s, e).every((value) => value === style);
+      const uniform = (part: MappedRow, s: number, e: number) => {
+        if (!style) return false;
+        for (let k = s; k < e; k++) if (part.styles[k] !== style) return false;
+        return true;
+      };
       const atEdge = (part: MappedRow, end: number) => {
         const point = part.ends[end - 1];
         return !!point && point.x >= (buffer.getLine(point.y - 1)?.length ?? 0) - 8;
@@ -395,21 +439,66 @@ function hardWrappedLinks(buffer: Buffer, row: number): TerminalBufferLink[] {
 }
 
 // Per-buffer row parse cache keyed by logical text + style signature so mouse
-// hovers over the same terminal row avoid re-running all link regexes.
+// hovers over the same terminal row avoid re-running all link regexes AND hard-wrap scans.
 const ROW_CACHE_MAX = 128;
 const rowParseCache = new WeakMap<Buffer, Map<string, { sig: string; links: TerminalBufferLink[] }>>();
+const hardWrapCache = new WeakMap<Buffer, Map<number, { sig: string; links: TerminalBufferLink[] }>>();
 
-function styleSignature(styles: (string | null)[]): string {
+function styleSignature(styles: number[]): string {
   let sig = '';
-  let prev: string | null | undefined;
+  let prev = -999999999;
   for (let i = 0; i < styles.length; i++) {
     const s = styles[i];
     if (s !== prev) {
-      sig += `${i}:${s ?? ''};`;
+      sig += `${i}:${s};`;
       prev = s;
     }
   }
   return sig;
+}
+
+/** Build a fast raw-text signature of the surrounding physical lines [row-4..row+3]
+ *  that `hardWrappedLinks` can inspect, so repeated hovers hit cache cleanly. */
+function hardWrapWindowSig(buffer: Buffer, row: number): string {
+  const lo = Math.max(0, row - 5);
+  const hi = Math.min(buffer.length - 1, row + 3);
+  let sig = '';
+  for (let y = lo; y <= hi; y++) {
+    const line = buffer.getLine(y);
+    if (!line) {
+      sig += '\x1e';
+      continue;
+    }
+    sig += line.isWrapped ? 'W:' : 'N:';
+    let last = line.length;
+    while (last > 0 && !line.getCell(last - 1)?.getChars()) last--;
+    for (let x = 0; x < last; x++) {
+      const c = line.getCell(x);
+      if (c && c.getWidth() !== 0) sig += c.getChars() || ' ';
+    }
+    // Include boundary style of first/last non-empty cells to detect style edits.
+    if (last > 0) sig += `\x1f${cellStyle(line.getCell(0))},${cellStyle(line.getCell(last - 1))}`;
+    sig += '\x1e';
+  }
+  return sig;
+}
+
+function cachedHardWrappedLinks(buffer: Buffer, row: number): TerminalBufferLink[] {
+  let cache = hardWrapCache.get(buffer);
+  const sig = hardWrapWindowSig(buffer, row);
+  const hit = cache?.get(row);
+  if (hit && hit.sig === sig) return hit.links;
+  const links = hardWrappedLinks(buffer, row);
+  if (!cache) {
+    cache = new Map();
+    hardWrapCache.set(buffer, cache);
+  }
+  cache.set(row, { sig, links });
+  if (cache.size > ROW_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return links;
 }
 
 /** xterm rows are 1-based; link end cells are inclusive. Match a logical line
@@ -421,7 +510,7 @@ export function terminalLinksForRow(buffer: Buffer, row: number, allowFiles: boo
   const mapped = mappedLogicalRow(buffer, first);
   if (!mapped) return [];
   const { text, starts, ends, styles } = mapped;
-  const hard = allowFiles ? hardWrappedLinks(buffer, row) : [];
+  const hard = allowFiles ? cachedHardWrappedLinks(buffer, row) : [];
 
   let bufCache = rowParseCache.get(buffer);
   const cacheKey = `${row}:${allowFiles ? 1 : 0}`;

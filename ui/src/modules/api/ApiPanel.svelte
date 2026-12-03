@@ -6,10 +6,25 @@
   import RequestBuilder from './RequestBuilder.svelte';
   import ResponseViewer from './ResponseViewer.svelte';
   import EnvSelector from './EnvSelector.svelte';
+  import MethodTag from './MethodTag.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { router } from '../../lib/router.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+
+  const activeDraft = $derived(apiClient.draft);
+  const activeLabel = $derived(apiClient.tabLabel(activeDraft));
+  const activeMethod = $derived(
+    activeDraft.kind === 'http' || activeDraft.kind === 'sse'
+      ? activeDraft.method
+      : activeDraft.kind === 'grpc'
+        ? 'gRPC'
+        : 'WS',
+  );
+  function openFullApiClient(): void {
+    router.go(activeDraft.requestId ? `api/${activeDraft.requestId}` : 'api');
+  }
 
   // Load on first mount / workspace change — keyed on the workspace only
   // (loadAll's synchronous prologue reads the tabs, which must not re-trigger).
@@ -49,8 +64,18 @@
   {/if}
   <div class="picker-row">
     <button type="button" class="input picker" aria-label="Load request" aria-haspopup="menu" title="Load a saved or recent request" onclick={openPicker}>
-      <span class="picker-label">Load…</span>
+      <MethodTag method={activeMethod} />
+      <span class="picker-label" title={activeLabel}>{activeLabel}</span>
       <Icon name="chevronDown" size={12} />
+    </button>
+    <button
+      type="button"
+      class="btn small ghost icon-only"
+      onclick={openFullApiClient}
+      aria-label="Open in API Client"
+      title="Open in full API Client"
+    >
+      <Icon name="external" size={13} />
     </button>
   </div>
 
@@ -86,9 +111,13 @@
   }
   .picker-row {
     flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
   .picker {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -98,7 +127,10 @@
   .picker-label {
     flex: 1;
     min-width: 0;
-    color: var(--text-dim);
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .picker:focus-visible {
     outline: none;

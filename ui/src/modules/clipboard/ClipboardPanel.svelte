@@ -5,9 +5,11 @@
   // into the app that was in front, ⌘K for Actions, Esc (or a click away)
   // closes. Everything comes from the desktop shell (lib/clipboardHistory) — this page
   // never signs in to the daemon, so nothing here reaches it.
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import ContextMenu from '../../lib/components/ContextMenu.svelte';
   import ConfirmDialog from '../../lib/components/ConfirmDialog.svelte';
@@ -27,56 +29,138 @@
   let loadError = $state('');
   let query = $state('');
   let kind = $state<ClipKind | ''>('');
-  let entries = $state<ClipEntry[]>([]);
-  let sel = $state(0);
+  let entries = $state.raw<ClipEntry[]>([]);
+  /** Track the selected entry by stable ID so background copies prepending to
+   *  the list never silently shift selection onto another entry. */
+  let selectedId = $state<string | null>(null);
   /** Inline line in the bottom bar: the paste fallback, or a failed action. */
   let note = $state<'accessibility' | string>('');
   let previewText = $state('');
+  let previewError = $state('');
+  let previewLoading = $state(false);
+  let previewSeq = 0;
   /** Blob URLs: `t:<id>` thumbnails, `f:<id>` full images, `i:<bundle>` app icons. */
-  let urls = $state<Record<string, string>>({});
+  const urls = new SvelteMap<string, string>();
   const requested = new Set<string>();
   let filterEl: HTMLInputElement | undefined = $state();
   let actionsBtn: HTMLButtonElement | undefined = $state();
 
+  /** Monotonic query generation vs. settled generation so Enter / double-click
+   *  never paste a stale row from before the current search settled. */
+  let queryGen = $state(0);
+  let settledGen = $state(0);
+  const resultsSettled = $derived(settledGen === queryGen);
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
   const groups = $derived(groupByDay(entries, Date.now()));
   const flat = $derived(groups.flatMap((g) => g.items));
-  const current = $derived(flat[sel] ?? null);
+  const selIdx = $derived.by(() => {
+    if (flat.length === 0) return -1;
+    if (selectedId) {
+      const i = flat.findIndex((e) => e.id === selectedId);
+      if (i >= 0) return i;
+    }
+    return 0;
+  });
+  const current = $derived(selIdx >= 0 ? flat[selIdx] : null);
 
-  let seq = 0;
-  async function refresh(): Promise<void> {
-    const mine = ++seq;
-    try {
-      const s = await clip.status();
-      const list = s.enabled ? await clip.list(query, kind || null) : [];
-      if (mine !== seq) return;
-      status = s;
-      entries = list;
-      loadError = '';
-      sel = moveSelection(sel, 0, Math.min(list.length, RENDER_CAP));
-    } catch (e) {
-      if (mine === seq) loadError = loadErrorText(e);
+  function pruneStaleBlobs(list: ClipEntry[]): void {
+    const keep = new Set<string>();
+    for (const e of list) {
+      if (e.kind === 'image') {
+        keep.add(`t:${e.id}`);
+        keep.add(`f:${e.id}`);
+      }
+      if (e.source?.bundle_id) keep.add(`i:${e.source.bundle_id}`);
+    }
+    for (const [k, u] of [...urls.entries()]) {
+      if (!keep.has(k)) {
+        URL.revokeObjectURL(u);
+        urls.delete(k);
+        requested.delete(k);
+      }
     }
   }
 
-  // Re-list as the filter or the type changes (the shell searches full text).
-  $effect(() => {
-    void query;
-    void kind;
-    sel = 0;
-    void refresh();
-  });
+  let seq = 0;
+  async function refresh(opts: { gen?: number; resetSelection?: boolean } = {}): Promise<void> {
+    const mine = ++seq;
+    const q = query;
+    const k = kind;
+    const targetGen = opts.gen ?? queryGen;
+    try {
+      const s = await clip.status();
+      const list = s.enabled ? await clip.list(q, k || null) : [];
+      if (mine !== seq) return;
+      status = s;
+      entries = list;
+      pruneStaleBlobs(list);
+      loadError = '';
+      settledGen = targetGen;
+      if (opts.resetSelection || !selectedId || !list.some((e) => e.id === selectedId)) {
+        selectedId = list[0]?.id ?? null;
+      }
+    } catch (e) {
+      if (mine === seq) {
+        loadError = loadErrorText(e);
+        settledGen = targetGen;
+      }
+    }
+  }
 
-  function blob(key: string, load: () => Promise<ArrayBuffer>): void {
-    if (requested.has(key)) return;
+  // Re-list as the filter or type changes: debounce typed queries (120 ms)
+  // while keeping type-dropdown switches immediate, and bump queryGen untracked
+  // so Enter never pastes a stale pre-filter entry and the effect never loops.
+  let initializedFilter = false;
+  let lastQuery = '';
+  function syncFilter(q: string, _k: ClipKind | ''): (() => void) | void {
+    void _k;
+    const gen = untrack(() => ++queryGen);
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    const queryChanged = q !== lastQuery;
+    lastQuery = q;
+    if (!initializedFilter) {
+      initializedFilter = true;
+      untrack(() => void refresh({ gen, resetSelection: true }));
+      return;
+    }
+    if (queryChanged && q.length > 0) {
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        void refresh({ gen, resetSelection: true });
+      }, 120);
+      return () => {
+        if (searchTimer) {
+          clearTimeout(searchTimer);
+          searchTimer = null;
+        }
+      };
+    }
+    untrack(() => void refresh({ gen, resetSelection: true }));
+  }
+
+  $effect(() => syncFilter(query, kind));
+
+  function blob(key: string, load: () => Promise<ArrayBuffer>, onError?: (err: unknown) => void): void {
+    if (urls.has(key) || requested.has(key)) return;
     requested.add(key);
     void load()
-      .then((buf) => (urls = { ...urls, [key]: URL.createObjectURL(new Blob([buf], { type: 'image/png' })) }))
-      .catch(() => {});
+      .then((buf) => {
+        const u = URL.createObjectURL(new Blob([buf], { type: 'image/png' }));
+        urls.set(key, u);
+      })
+      .catch((err) => {
+        requested.delete(key);
+        onError?.(err);
+      });
   }
 
   function forgetBlobs(): void {
-    for (const u of Object.values(urls)) URL.revokeObjectURL(u);
-    urls = {};
+    for (const u of urls.values()) URL.revokeObjectURL(u);
+    urls.clear();
     requested.clear();
   }
 
@@ -88,15 +172,69 @@
     }
   });
 
+  function loadPreview(e: ClipEntry): void {
+    const my = ++previewSeq;
+    previewError = '';
+    if (e.kind === 'image') {
+      const key = `f:${e.id}`;
+      if (urls.has(key)) {
+        previewLoading = false;
+        return;
+      }
+      previewLoading = true;
+      requested.delete(key);
+      requested.add(key);
+      void clip
+        .image(e.id, false)
+        .then((buf) => {
+          const u = URL.createObjectURL(new Blob([buf], { type: 'image/png' }));
+          urls.set(key, u);
+          if (my === previewSeq) {
+            previewLoading = false;
+            previewError = '';
+          }
+        })
+        .catch((err) => {
+          requested.delete(key);
+          if (my === previewSeq) {
+            previewLoading = false;
+            previewError = loadErrorText(err);
+          }
+        });
+      return;
+    }
+    previewText = e.text;
+    previewLoading = true;
+    void clip
+      .text(e.id)
+      .then((t) => {
+        if (my === previewSeq && current?.id === e.id) {
+          previewText = t;
+          previewError = '';
+          previewLoading = false;
+        }
+      })
+      .catch((err) => {
+        if (my === previewSeq && current?.id === e.id) {
+          previewError = loadErrorText(err);
+          previewLoading = false;
+        }
+      });
+  }
+
   $effect(() => {
     const e = current;
-    if (!e) return;
-    if (e.kind === 'image') return blob(`f:${e.id}`, () => clip.image(e.id, false));
-    previewText = e.text;
-    void clip.text(e.id).then((t) => { if (current?.id === e.id) previewText = t; }).catch(() => {});
+    if (!e) {
+      previewError = '';
+      previewLoading = false;
+      previewText = '';
+      return;
+    }
+    loadPreview(e);
   });
 
   async function act(how: 'paste' | 'copy'): Promise<void> {
+    if (!resultsSettled) return;
     const e = current;
     if (!e) return;
     note = '';
@@ -135,8 +273,8 @@
     const items: MenuItem[] = [
       ...(e
         ? [
-            { label: pasteLabel(status?.target ?? null), icon: 'send', hint: '↵', action: () => void act('paste') },
-            { label: 'Copy to Clipboard', icon: 'copy', action: () => void act('copy') },
+            { label: pasteLabel(status?.target ?? null), icon: 'send', hint: '↵', disabled: !resultsSettled, action: () => void act('paste') },
+            { label: 'Copy to Clipboard', icon: 'copy', disabled: !resultsSettled, action: () => void act('copy') },
             { label: e.pinned ? 'Unpin' : 'Pin', icon: 'pin', action: () => void run(() => clip.pin(e.id, !e.pinned)) },
             { label: 'Delete Entry', icon: 'trash', action: () => void run(() => clip.remove(e.id)) },
             { separator: true },
@@ -162,20 +300,28 @@
       openActions();
     } else if (inList && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
       e.preventDefault();
-      sel = moveSelection(sel, e.key === 'ArrowDown' ? 1 : -1, flat.length);
-      void tick().then(() => document.getElementById(`clip-${current?.id}`)?.scrollIntoView({ block: 'nearest' }));
+      if (flat.length === 0) return;
+      const nextIdx = moveSelection(Math.max(0, selIdx), e.key === 'ArrowDown' ? 1 : -1, flat.length);
+      selectedId = flat[nextIdx]?.id ?? null;
+      void tick().then(() => document.getElementById(`clip-${selectedId}`)?.scrollIntoView({ block: 'nearest' }));
     } else if (inList && e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
-      void act('paste');
+      if (resultsSettled) void act('paste');
     }
   }
 
   async function shown(): Promise<void> {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
     query = '';
+    lastQuery = '';
     kind = '';
     note = '';
-    sel = 0;
-    await refresh();
+    selectedId = null;
+    const gen = ++queryGen;
+    await refresh({ gen, resetSelection: true });
     filterEl?.focus();
   }
 
@@ -195,6 +341,10 @@
     filterEl?.focus();
     return () => {
       disposed = true;
+      if (searchTimer) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
       offs.forEach((off) => off());
       forgetBlobs();
     };
@@ -271,20 +421,21 @@
             <div class="side-section" role="group" aria-label={g.label}>
               <div class="side-section-head" aria-hidden="true"><span class="ssh-title">{g.label}</span></div>
               {#each g.items as e (e.id)}
-                {@const i = flat.indexOf(e)}
-                <div class="side-row" class:selected={i === sel}>
+                {@const isSel = current?.id === e.id}
+                {@const thumbUrl = e.kind === 'image' ? urls.get(`t:${e.id}`) : undefined}
+                <div class="side-row" class:selected={isSel}>
                   <button
                     id="clip-{e.id}"
                     class="side-row-main clip-entry"
-                    class:sel={i === sel}
+                    class:sel={isSel}
                     role="option"
-                    aria-selected={i === sel}
+                    aria-selected={isSel}
                     tabindex="-1"
-                    onclick={() => (sel = i)}
-                    ondblclick={() => void act('paste')}
+                    onclick={() => (selectedId = e.id)}
+                    ondblclick={() => { if (resultsSettled) void act('paste'); }}
                   >
-                    {#if e.kind === 'image' && urls[`t:${e.id}`]}
-                      <img class="thumb" src={urls[`t:${e.id}`]} alt="" />
+                    {#if thumbUrl}
+                      <img class="thumb" src={thumbUrl} alt="" />
                     {:else}
                       <span class="kind-icon"><Icon name={KIND_ICON[e.kind]} size={13} /></span>
                     {/if}
@@ -302,10 +453,16 @@
 
         <section class="preview" aria-label="Preview">
           {#if current}
+            {@const fullImgUrl = current.kind === 'image' ? urls.get(`f:${current.id}`) : undefined}
+            {@const appIconUrl = current.source?.bundle_id ? urls.get(`i:${current.source.bundle_id}`) : undefined}
             <div class="content">
-              {#if current.kind === 'image'}
-                {#if urls[`f:${current.id}`]}
-                  <img src={urls[`f:${current.id}`]} alt="Copied image, {current.width} by {current.height} pixels" />
+              {#if previewError}
+                <LoadState what="the preview" variant="compact" error={previewError} empty onretry={() => current && loadPreview(current)} />
+              {:else if current.kind === 'image'}
+                {#if fullImgUrl}
+                  <img src={fullImgUrl} alt="Copied image, {current.width} by {current.height} pixels" />
+                {:else if previewLoading}
+                  <Skeleton rows={4} height={24} label="image preview" />
                 {/if}
               {:else}
                 <pre dir="auto">{previewText}</pre>
@@ -315,8 +472,8 @@
             <dl class="info">
               <dt>Source</dt>
               <dd>
-                {#if current.source?.bundle_id && urls[`i:${current.source.bundle_id}`]}
-                  <img class="app-icon" src={urls[`i:${current.source.bundle_id}`]} alt="" />
+                {#if appIconUrl}
+                  <img class="app-icon" src={appIconUrl} alt="" />
                 {/if}
                 {current.source?.name ?? 'Unknown'}
               </dd>
@@ -342,7 +499,7 @@
       <span class="brand"><Icon name="copy" size={13} /> Clipboard History</span>
     {/if}
     <span class="spacer"></span>
-    <button class="btn small primary" disabled={!current} onclick={() => void act('paste')}>
+    <button class="btn small primary" disabled={!current || !resultsSettled} onclick={() => void act('paste')}>
       {pasteLabel(status?.target ?? null)} <kbd>↵</kbd>
     </button>
     <button class="btn small ghost" bind:this={actionsBtn} aria-haspopup="menu" disabled={!status?.enabled} onclick={openActions}>

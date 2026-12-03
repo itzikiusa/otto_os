@@ -335,10 +335,20 @@
 
   // ── Recent runs (the job outlives the sheet) ──────────────────────────────
   let recent = $state<DbMultiRunBrief[]>([]);
-  void api
-    .get<DbMultiRunBrief[]>('/db/multi-runs')
-    .then((r) => (recent = r))
-    .catch(() => (recent = []));
+  let recentError = $state<string | null>(null);
+  let recentLoading = $state(false);
+  async function loadRecent(): Promise<void> {
+    recentLoading = true;
+    recentError = null;
+    try {
+      recent = await api.get<DbMultiRunBrief[]>('/db/multi-runs');
+    } catch (e) {
+      recentError = loadErrorText(e);
+    } finally {
+      recentLoading = false;
+    }
+  }
+  void loadRecent();
 
   async function reopen(id: string): Promise<void> {
     try {
@@ -396,20 +406,32 @@
       <div class="mr-error"><Icon name="warning" size={13} /><span>{planError}</span></div>
     {/if}
     {#if stage === 'setup'}
-      {#if recent.length > 0}
+      {#if recent.length > 0 || recentError}
         <section class="mr-sec" aria-label="Recent multi-runs">
           <h3 class="mr-h">Recent</h3>
-          <ul class="mr-recent">
-            {#each recent.slice(0, 4) as r (r.id)}
-              <li>
-                <button class="mr-link" onclick={() => reopen(r.id)} title="Open this multi-run’s results">
-                  <StatusBadge status={runStatus(r.status)} variant="text" />
-                  <span class="mono mr-clip">{r.statement_preview}</span>
-                  <span class="mr-dim">{summaryText(r.summary)}</span>
-                </button>
-              </li>
-            {/each}
-          </ul>
+          {#if recentError}
+            <LoadState
+              variant="compact"
+              what="recent multi-runs"
+              error={recentError}
+              loading={recentLoading}
+              empty={recent.length === 0}
+              onretry={() => void loadRecent()}
+            />
+          {/if}
+          {#if recent.length > 0}
+            <ul class="mr-recent">
+              {#each recent.slice(0, 4) as r (r.id)}
+                <li>
+                  <button class="mr-link" onclick={() => reopen(r.id)} title="Open this multi-run’s results">
+                    <StatusBadge status={runStatus(r.status)} variant="text" />
+                    <span class="mono mr-clip">{r.statement_preview}</span>
+                    <span class="mr-dim">{summaryText(r.summary)}</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
         </section>
       {/if}
 
@@ -1006,86 +1028,20 @@
   .mr-clname {
     inline-size: 150px;
   }
-  .mr-guarded {
-    padding: 6px 8px;
-    border: 1px solid var(--danger);
-    border-radius: var(--radius-s);
-  }
-  .mr-typed {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    font-size: var(--fs-s);
-  }
-  .mr-status {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-inline-size: 0;
-  }
-  .mr-bar {
-    display: flex;
-    block-size: 6px;
-    border-radius: var(--radius-s);
-    background: var(--surface-3);
-    overflow: hidden;
-  }
-  .mr-bar .ok {
-    background: var(--success);
-  }
-  .mr-bar .bad {
-    background: var(--danger);
-  }
-  .mr-results {
-    max-block-size: 52vh;
-    overflow-y: auto;
-  }
-  .mr-res.open {
-    background: var(--surface-2);
-    border-radius: var(--radius-s);
-  }
-  .mr-meta {
-    white-space: nowrap;
-  }
-  .mr-detail {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 4px 8px 10px;
-  }
-  .mr-detail-actions {
-    display: flex;
-    gap: 6px;
-  }
-  .mr-table-wrap {
-    max-block-size: 260px;
-    overflow: auto;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-  }
-  .mr-table {
-    border-collapse: collapse;
-    font-size: var(--fs-xs);
-  }
-  .mr-table th,
-  .mr-table td {
-    padding: 2px 8px;
-    border-block-end: 1px solid var(--separator);
-    text-align: start;
-    white-space: nowrap;
-    max-inline-size: 320px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .mr-table th {
-    position: sticky;
-    inset-block-start: 0;
-    background: var(--surface);
-    font-weight: 600;
-  }
-  @media (max-width: 640px) {
-    .mr-pname {
-      flex-basis: 100%;
-    }
-  }
+  .mr-guarded { padding: 6px 8px; border: 1px solid var(--danger); border-radius: var(--radius-s); }
+  .mr-typed { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-s); }
+  .mr-status { display: flex; align-items: center; gap: 10px; min-inline-size: 0; }
+  .mr-bar { display: flex; block-size: 6px; border-radius: var(--radius-s); background: var(--surface-3); overflow: hidden; }
+  .mr-bar .ok { background: var(--success); }
+  .mr-bar .bad { background: var(--danger); }
+  .mr-results { max-block-size: 52vh; overflow-y: auto; }
+  .mr-res.open { background: var(--surface-2); border-radius: var(--radius-s); }
+  .mr-meta { white-space: nowrap; }
+  .mr-detail { display: flex; flex-direction: column; gap: 6px; padding: 4px 8px 10px; }
+  .mr-detail-actions { display: flex; gap: 6px; }
+  .mr-table-wrap { max-block-size: 260px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-s); }
+  .mr-table { border-collapse: collapse; font-size: var(--fs-xs); }
+  .mr-table th, .mr-table td { padding: 2px 8px; border-block-end: 1px solid var(--separator); text-align: start; white-space: nowrap; max-inline-size: 320px; overflow: hidden; text-overflow: ellipsis; }
+  .mr-table th { position: sticky; inset-block-start: 0; background: var(--surface); font-weight: 600; }
+  @media (max-width: 640px) { .mr-pname { flex-basis: 100%; } }
 </style>

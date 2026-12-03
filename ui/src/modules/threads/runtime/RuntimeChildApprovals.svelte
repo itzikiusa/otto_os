@@ -14,7 +14,6 @@
   import ProviderIcon, { hasProviderIcon } from '../../../lib/components/ProviderIcon.svelte';
   import type { ApprovalDecision } from '../../../lib/api/types';
   import { toastError } from '../../../lib/toastError';
-  import { childrenOf } from './childThreads';
   import { mcpAsks } from './mcpAsks.svelte';
   import RuntimeApprovalRow from './RuntimeApprovalRow.svelte';
   import { runtimeThreads } from './runtimeThreads.svelte';
@@ -27,7 +26,8 @@
   // Only this family's waiting subagents, as a key: any other row's update
   // leaves it equal, so nothing below re-runs (performance).
   const waitingIds = $derived(
-    childrenOf(Object.values(runtimeThreads.byId), sessionId)
+    runtimeThreads
+      .childrenOf(sessionId)
       // A held MCP call does not move the subagent to awaiting_permission.
       .filter((k) => k.status === 'awaiting_permission' || mcpAsks.waiting(k.id))
       .map((k) => k.id)

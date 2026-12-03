@@ -22,19 +22,26 @@
     return 0;
   };
 
+  // Bottleneck depends ONLY on completed steps' recorded durations — decoupled from `now`.
   const bottleneckId = $derived.by(() => {
-    const timed = flatSteps.filter((s) => s.node.status === 'success' || s.node.status === 'error');
-    if (timed.length < 2) return null;
+    let completed = 0;
     let best: StepItem | null = null;
     let bestMs = 0;
-    for (const s of timed) {
-      const ms = stepMs(s);
+    for (const s of flatSteps) {
+      if (s.node.status !== 'success' && s.node.status !== 'error') continue;
+      completed++;
+      const ms =
+        s.node.duration_ms != null
+          ? s.node.duration_ms
+          : s.start != null && s.end != null
+            ? Math.max(0, s.end - s.start)
+            : 0;
       if (ms > bestMs) {
         bestMs = ms;
         best = s;
       }
     }
-    return best && bestMs > 0 ? best.id : null;
+    return completed >= 2 && best && bestMs > 0 ? best.id : null;
   });
 
   const totalSpan = $derived(Math.max(1, clock.end - clock.start));

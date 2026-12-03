@@ -147,7 +147,7 @@
     }
   }
 
-  // --- reset results when project/space selector changes ---
+  // --- re-run search when project/space selector changes (preserving typed query) ---
   $effect(() => {
     const proj = selectedProjectKey;
     const space = selectedSpaceKey;
@@ -157,15 +157,19 @@
     confluenceResults = [];
     jiraOffset = 0;
     jiraHasMore = false;
-    query = '';
-    // Reload with the new project/space filter.
+    const preserved = untrack(() => query.trim());
+    const currentMode = untrack(() => mode);
+    // Reload with the new project/space filter while preserving the user's query.
     if (accountId && sourceKind === 'jira') {
-      // untrack: search() reads the Match mode — switching it must not re-run
-      // this reset (it wiped the typed query and fired an empty search).
-      untrack(() => void search('', 0, false, proj || undefined));
-    } else if (accountId && sourceKind === 'confluence' && space) {
-      // Confluence: wait for user to type (spaces are wide).
+      if (currentMode !== 'raw') {
+        untrack(() => void search(preserved, 0, false, proj || undefined));
+      }
+    } else if (accountId && sourceKind === 'confluence') {
+      if (preserved && currentMode !== 'raw') {
+        untrack(() => void search(preserved, 0, false));
+      }
     }
+    void space;
   });
 
   // --- search ---

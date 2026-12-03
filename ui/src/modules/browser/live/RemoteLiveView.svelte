@@ -209,12 +209,14 @@
         if (msg) onServer(msg);
       } else if (ev.data instanceof ArrayBuffer) {
         const f = parseBinaryFrame(ev.data);
-        if (f) enqueueFrame(new Blob([new Uint8Array(f.bytes)], { type: f.header.mime || 'image/jpeg' }), f.header);
+        // Zero-copy Blob over the slice view (backing store is always ArrayBuffer).
+        if (f) enqueueFrame(new Blob([f.bytes as Uint8Array<ArrayBuffer>], { type: f.header.mime || 'image/jpeg' }), f.header);
       }
     };
     s.onclose = (ev) => {
       if (mine !== gen) return;
       sock = null;
+      pageDialog = null;
       releaseKeys();
       dispatch({ type: 'close', code: ev.code, reason: ev.reason });
     };
@@ -223,6 +225,7 @@
   function disconnect(): void {
     gen++;
     pendingFrame = null;
+    pageDialog = null;
     moves.cancel();
     wheels.cancel();
     const s = sock;
@@ -284,14 +287,19 @@
     void connect(tab);
   }
 
-  // A 1 s clock for the fps / latency readout (publishes the frame meter).
+  // 1 s fps/latency readout clock; pauses while tab/window is hidden.
   $effect(() => {
     if (connStatus !== 'live') return;
-    const tick = setInterval(() => {
-      now = Date.now();
-      if (meter !== meterLive) meter = meterLive;
-    }, 1000);
-    return () => clearInterval(tick);
+    let tick: ReturnType<typeof setInterval> | null = null;
+    const publish = (): void => { now = Date.now(); if (meter !== meterLive) meter = meterLive; };
+    const sync = (): void => {
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      if (hidden && tick) { clearInterval(tick); tick = null; }
+      else if (!hidden && !tick) { publish(); tick = setInterval(publish, 1000); }
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => { document.removeEventListener('visibilitychange', sync); if (tick) clearInterval(tick); };
   });
 
   function onServer(msg: ServerMsg): void {
@@ -318,7 +326,7 @@
         cursor = safeCursor(msg.cursor);
         break;
       case 'dialog':
-        pageDialog = msg;
+        pageDialog = (msg.dialog_type as string) === 'closed' ? null : msg;
         break;
       case 'blocked':
         banner = { tone: 'warn', text: blockedCopy(msg.host) };
@@ -505,25 +513,30 @@
     send({ type: 'resize', ...vp });
   }
 
+  // Cached bounding rect of `surfaceEl` (rAF-coalesced on resize/scroll) so pointermove never forces layout.
+  let surfaceRect: { left: number; top: number; width: number; height: number } | null = null;
   $effect(() => {
     const el = surfaceEl;
-    if (!el) return;
+    if (!el) { surfaceRect = null; return; }
+    const measureRect = (): void => { const r = el.getBoundingClientRect(); surfaceRect = { left: r.left, top: r.top, width: r.width, height: r.height }; };
+    let rectRaf = 0;
+    const scheduleMeasure = (): void => { if (!rectRaf) rectRaf = requestAnimationFrame(() => { rectRaf = 0; measureRect(); }); };
     const ro = new ResizeObserver(() => {
-      const r = el.getBoundingClientRect();
-      box = { width: r.width, height: r.height };
+      measureRect();
+      if (surfaceRect) box = { width: surfaceRect.width, height: surfaceRect.height };
       draw();
       if (resizeTimer) clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => sendResize(), RESIZE_DEBOUNCE_MS);
     });
-    ro.observe(el);
-    const stopDpr = watchDevicePixelRatio(() => {
-      draw();
-      sendResize();
-    });
+    ro.observe(el); measureRect();
+    window.addEventListener('resize', scheduleMeasure);
+    window.addEventListener('scroll', scheduleMeasure, { capture: true, passive: true });
+    const stopDpr = watchDevicePixelRatio(() => { measureRect(); draw(); sendResize(); });
     return () => {
-      ro.disconnect();
-      stopDpr();
-      if (resizeTimer) clearTimeout(resizeTimer);
+      if (rectRaf) cancelAnimationFrame(rectRaf);
+      ro.disconnect(); window.removeEventListener('resize', scheduleMeasure);
+      window.removeEventListener('scroll', scheduleMeasure, true);
+      stopDpr(); if (resizeTimer) clearTimeout(resizeTimer); surfaceRect = null;
     };
   });
 
@@ -548,8 +561,11 @@
 
   function toPage(clientX: number, clientY: number): { x: number; y: number } | null {
     if (!surfaceEl || !header || !hasFrame) return null;
-    const r = surfaceEl.getBoundingClientRect();
-    return clientToPage({ x: clientX, y: clientY }, { left: r.left, top: r.top, width: r.width, height: r.height }, imageSize, header);
+    if (!surfaceRect) {
+      const r = surfaceEl.getBoundingClientRect();
+      surfaceRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+    }
+    return clientToPage({ x: clientX, y: clientY }, surfaceRect, imageSize, header);
   }
 
   function mods(e: MouseEvent | WheelEvent): number {
@@ -916,7 +932,7 @@
   </div>
 
   {#if inspectPicking}
-    <div class="hint">Inspect mode · click any element in the page</div>
+    <div class="hint">Inspect mode · click any element · <kbd>Esc</kbd> cancels</div>
   {:else if kbdFocused}
     <div class="hint">Typing goes to the page · <kbd>Esc</kbd> releases · <kbd>⇧Esc</kbd> sends Esc</div>
   {/if}
@@ -1090,65 +1106,14 @@
   .drive-bar ~ .hint {
     top: 46px;
   }
-  .live-status .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--status-working);
-  }
-  .live-status.warn .dot {
-    background: var(--status-warn);
-  }
-  .dim {
-    color: var(--text-dim);
-  }
-  .meter {
-    font-variant-numeric: tabular-nums;
-  }
-  .hint {
-    position: absolute;
-    inset-inline: 0;
-    top: 10px;
-    width: fit-content;
-    max-width: calc(100% - 120px);
-    margin-inline: auto;
-    padding: 2px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    pointer-events: none;
-  }
-  kbd {
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    color: var(--text);
-  }
-  .kbd-btn {
-    position: absolute;
-    inset-inline-end: 10px;
-    top: 10px;
-    width: 36px;
-    height: 36px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-  }
-  .center {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    color: var(--text-dim);
-    font-size: var(--fs-m);
-    pointer-events: none;
-  }
+  .live-status .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--status-working); }
+  .live-status.warn .dot { background: var(--status-warn); }
+  .dim { color: var(--text-dim); }
+  .meter { font-variant-numeric: tabular-nums; }
+  .hint { position: absolute; inset-inline: 0; top: 10px; width: fit-content; max-width: calc(100% - 120px); margin-inline: auto; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text-dim); font-size: var(--fs-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+  kbd { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text); }
+  .kbd-btn { position: absolute; inset-inline-end: 10px; top: 10px; width: 36px; height: 36px; background: var(--surface); border: 1px solid var(--border); }
+  .center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--text-dim); font-size: var(--fs-m); pointer-events: none; }
   .center.ended {
     pointer-events: auto;
     background: color-mix(in srgb, var(--bg) 88%, transparent);

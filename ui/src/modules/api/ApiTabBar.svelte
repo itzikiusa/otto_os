@@ -3,6 +3,7 @@
   // send status, and live stream indicator dot), special views (Environments /
   // Automation), right-click context menu, middle-click close, new-tab button,
   // and the horizontal/vertical split layout toggle.
+  import { tick } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import MethodTag from './MethodTag.svelte';
   import { apiClient, type ApiDraft } from '../../lib/stores/apiClient.svelte';
@@ -11,6 +12,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { viewport } from '../../lib/stores/viewport.svelte';
+  import { scrollBehavior } from '../../lib/motion';
 
   interface Props {
     viewKind: 'request' | 'environments' | 'automation';
@@ -57,12 +59,29 @@
       { label: 'Copy as cURL', icon: 'terminal', action: () => void copyTabCurl(t) },
     ]);
   }
+
+  let tablistEl: HTMLDivElement | null = $state(null);
+  // Keep the active tab scrolled into view when opening or cycling tabs.
+  $effect(() => {
+    void apiClient.activeTab;
+    void apiClient.tabs.length;
+    void viewKind;
+    void tick().then(() => {
+      tablistEl?.querySelector<HTMLElement>('.req-tab.active')?.scrollIntoView({
+        behavior: scrollBehavior(),
+        inline: 'nearest',
+        block: 'nearest',
+      });
+    });
+  });
 </script>
 
 <div class="req-tabs">
-  <div class="req-tablist scroll-thin">
+  <div class="req-tablist scroll-thin" bind:this={tablistEl}>
     {#each apiClient.tabs as t, i (t.tabId ?? i)}
       {@const active = viewKind === 'request' && apiClient.activeTab === i}
+      {@const label = apiClient.tabLabel(t)}
+      {@const dirty = apiClient.isDirty(t)}
       {@const st = apiClient.tabStatus(t.tabId)}
       {@const streamSt = apiStream.statusFor(t.tabId)}
       {@const streamLive = streamSt === 'open' || streamSt === 'connecting'}
@@ -76,19 +95,19 @@
       >
         <button
           class="req-tab-main"
-          aria-label={`${apiClient.tabLabel(t)}${apiClient.isDirty(t) ? ', unsaved changes' : ''}${streamLive ? ', live stream active' : ''}${st === 'ok' ? ', last send succeeded' : st === 'fail' ? ', last send failed' : st === 'sending' ? ', sending' : ''}`}
+          aria-label={`${label}${dirty ? ', unsaved changes' : ''}${streamLive ? ', live stream active' : ''}${st === 'ok' ? ', last send succeeded' : st === 'fail' ? ', last send failed' : st === 'sending' ? ', sending' : ''}`}
           aria-current={active ? 'true' : undefined}
           onclick={() => onswitch(i)}
-          title={apiClient.isDirty(t) ? `${apiClient.tabLabel(t)} (unsaved changes)` : apiClient.tabLabel(t)}
+          title={dirty ? `${label} (unsaved changes)` : label}
         >
           <MethodTag method={t.kind === 'http' || t.kind === 'sse' ? t.method : t.kind === 'grpc' ? 'gRPC' : 'WS'} />
-          <span class="req-tab-label">{apiClient.tabLabel(t)}</span>
+          <span class="req-tab-label">{label}</span>
           {#if streamLive}<span class="req-tab-stream" class:connecting={streamSt === 'connecting'} title={streamSt === 'open' ? 'Live stream connected' : 'Stream connecting…'} aria-hidden="true"></span>{/if}
-          {#if apiClient.isDirty(t)}<span class="req-tab-dirty" aria-hidden="true">Edited</span>{/if}
+          {#if dirty}<span class="req-tab-dirty" aria-hidden="true">Edited</span>{/if}
           {#if st === 'sending'}<span class="spinner" style="--spinner-size: 9px" aria-hidden="true" title="Sending…"></span>
           {:else if st}<span class="req-tab-status {st}" aria-label={st === 'ok' ? 'Last send succeeded' : 'Last send failed'} title={st === 'ok' ? 'Last send succeeded' : 'Last send failed'}><Icon name={st === 'ok' ? 'check' : 'x'} size={12} /></span>{/if}
         </button>
-        <button class="req-tab-close icon-btn" title={`Close tab ${apiClient.tabLabel(t)}`} aria-label={`Close tab ${apiClient.tabLabel(t)}`} onclick={() => onclose(i)}><Icon name="x" size={12} /></button>
+        <button class="req-tab-close icon-btn" title={`Close tab ${label}`} aria-label={`Close tab ${label}`} onclick={() => onclose(i)}><Icon name="x" size={12} /></button>
       </div>
     {/each}
     {#if viewKind !== 'request'}

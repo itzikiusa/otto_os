@@ -52,6 +52,25 @@ export function savedSteps(steps: EditableStep[]): ApiAutomationStep[] {
   }));
 }
 
+/** Find extraction rows where only one of `path` or `var` is filled (UX #84:
+ *  block Save/Run instead of silently dropping half-typed rows). */
+export function findPartialExtractions(
+  steps: EditableStep[],
+): { stepIndex: number; extractIndex: number; missing: 'path' | 'var' }[] {
+  const issues: { stepIndex: number; extractIndex: number; missing: 'path' | 'var' }[] = [];
+  for (let si = 0; si < steps.length; si++) {
+    const ex = steps[si].extract;
+    for (let ei = 0; ei < ex.length; ei++) {
+      const hasPath = ex[ei].path.trim() !== '';
+      const hasVar = ex[ei].var.trim() !== '';
+      if (hasPath !== hasVar) {
+        issues.push({ stepIndex: si, extractIndex: ei, missing: hasPath ? 'var' : 'path' });
+      }
+    }
+  }
+  return issues;
+}
+
 /** The arrow to focus after moving a step from `from` by `dir` in a list of
  *  `len`: the same arrow on the moved step, unless the move put it at the edge
  *  where that arrow is disabled — then its other arrow. */

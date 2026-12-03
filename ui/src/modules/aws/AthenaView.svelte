@@ -14,6 +14,7 @@
   import type { Completion, CompletionContext, CompletionResult } from '@codemirror/autocomplete';
   import { aws } from '../../lib/stores/aws.svelte';
   import { awsApi, isLoginRequired } from '../../lib/api/aws';
+  import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
@@ -83,6 +84,8 @@
   let scanned = $state(0);
   let execMs = $state(0);
   let result = $state<QueryResult | null>(null);
+  let resultNextToken = $state<string | null>(null);
+  let loadingMoreRows = $state(false);
   let resultError = $state<string | null>(null);
   let ranSql = $state('');
   let submitting = $state(false);
@@ -95,6 +98,7 @@
   let historyLoading = $state(false);
   let historyError = $state('');
   let historyRegion = '';
+  let historyWorkgroup = '';
   let historyGeneration = 0;
   let catalogGeneration = 0;
 
@@ -137,10 +141,9 @@
   $effect(() => {
     void rq;
     untrack(() => {
-      catalogGeneration++; historyGeneration++;
-      tablesLoading = {}; tablesError = {};
-      history = []; historyError = ''; historyLoading = false;
-      if (tab === 'history') void loadHistory();
+      catalogGeneration++;
+      tablesLoading = {};
+      tablesError = {};
       if (!catalog) void loadCatalog();
       else {
         if (!workgroup && catalog.workgroups.length) workgroup = catalog.workgroups[0].name;
@@ -149,9 +152,38 @@
     });
   });
 
-  // Persist the editor + selectors.
+  // UX #83: key Athena History to BOTH (region, workgroup) so switching
+  // workgroup within the same region clears stale rows and reloads.
   $effect(() => {
-    writeKey(SQL_KEY, sql);
+    const r = rq;
+    const wg = workgroup;
+    untrack(() => {
+      if (historyRegion === r && historyWorkgroup === wg) return;
+      historyGeneration++;
+      history = [];
+      historyError = '';
+      historyLoading = false;
+      historyRegion = r;
+      historyWorkgroup = wg;
+      if (tab === 'history') void loadHistory();
+    });
+  });
+
+  // Persist the editor (debounced so typing never hits synchronous localStorage) + selectors.
+  let sqlSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => {
+    const val = sql;
+    if (sqlSaveTimer) clearTimeout(sqlSaveTimer);
+    sqlSaveTimer = setTimeout(() => {
+      sqlSaveTimer = null;
+      writeKey(SQL_KEY, val);
+    }, 400);
+    return () => {
+      if (sqlSaveTimer) {
+        clearTimeout(sqlSaveTimer);
+        sqlSaveTimer = null;
+      }
+    };
   });
   $effect(() => {
     if (workgroup) writeKey(WG_KEY, workgroup);
@@ -182,6 +214,25 @@
     'date_trunc', 'date_add', 'from_unixtime', 'to_unixtime', 'json_extract_scalar', 'approx_distinct',
     'regexp_like', 'split_part', 'lower', 'upper', 'coalesce', 'try_cast', 'element_at', 'cardinality',
   ];
+  const KEYWORD_COMPLETIONS: Completion[] = KEYWORDS.map((k) => ({ label: k, type: 'keyword', boost: -1 }));
+  // Memoize unqualified completions so CodeMirror doesn't walk the entire
+  // catalog on every keystroke.
+  const unqualifiedCompletions = $derived.by<Completion[]>(() => {
+    const options: Completion[] = [];
+    const cat = catalog;
+    if (cat) {
+      for (const d of cat.databases) options.push({ label: d, type: 'namespace', detail: 'database' });
+      for (const t of cat.tables[database] ?? []) {
+        options.push({ label: t.name, type: 'class', detail: `table · ${database}`, boost: 1 });
+        for (const c of t.columns) options.push({ label: c.name, type: 'property', detail: `${t.name}.${c.type}` });
+      }
+      for (const [db, ts] of Object.entries(cat.tables)) {
+        if (db === database) continue;
+        for (const t of ts) options.push({ label: t.name, type: 'class', detail: `table · ${db}`, apply: `${db}.${t.name}` });
+      }
+    }
+    return options.concat(KEYWORD_COMPLETIONS);
+  });
   const TOKEN_RE = /[\w.]*$/;
   function completionSource(ctx: CompletionContext): CompletionResult | null {
     const before = ctx.matchBefore(TOKEN_RE);
@@ -190,33 +241,23 @@
     const dot = word.lastIndexOf('.');
     const qualifier = dot >= 0 ? word.slice(0, dot) : '';
     const from = before ? before.from + (dot >= 0 ? dot + 1 : 0) : ctx.pos;
+    if (!qualifier) {
+      return unqualifiedCompletions.length ? { from, options: unqualifiedCompletions, validFor: /^[\w]*$/ } : null;
+    }
     const options: Completion[] = [];
     const cat = catalog;
     if (cat) {
-      if (qualifier) {
-        // `db.` → tables of that db; `table.` / `db.table.` → columns.
-        const q = qualifier.split('.');
-        const dbName = q.length === 2 ? q[0] : cat.databases.includes(q[0]) ? q[0] : database;
-        const tableName = q.length === 2 ? q[1] : cat.databases.includes(q[0]) ? null : q[0];
-        if (tableName) {
-          const t = (cat.tables[dbName] ?? []).find((x) => x.name === tableName);
-          for (const c of t?.columns ?? []) options.push({ label: c.name, type: 'property', detail: c.type, boost: 2 });
-        } else {
-          for (const t of cat.tables[dbName] ?? []) options.push({ label: t.name, type: 'class', detail: t.type ?? 'table', boost: 2 });
-        }
+      // `db.` → tables of that db; `table.` / `db.table.` → columns.
+      const q = qualifier.split('.');
+      const dbName = q.length === 2 ? q[0] : cat.databases.includes(q[0]) ? q[0] : database;
+      const tableName = q.length === 2 ? q[1] : cat.databases.includes(q[0]) ? null : q[0];
+      if (tableName) {
+        const t = (cat.tables[dbName] ?? []).find((x) => x.name === tableName);
+        for (const c of t?.columns ?? []) options.push({ label: c.name, type: 'property', detail: c.type, boost: 2 });
       } else {
-        for (const d of cat.databases) options.push({ label: d, type: 'namespace', detail: 'database' });
-        for (const t of cat.tables[database] ?? []) {
-          options.push({ label: t.name, type: 'class', detail: `table · ${database}`, boost: 1 });
-          for (const c of t.columns) options.push({ label: c.name, type: 'property', detail: `${t.name}.${c.type}` });
-        }
-        for (const [db, ts] of Object.entries(cat.tables)) {
-          if (db === database) continue;
-          for (const t of ts) options.push({ label: t.name, type: 'class', detail: `table · ${db}`, apply: `${db}.${t.name}` });
-        }
+        for (const t of cat.tables[dbName] ?? []) options.push({ label: t.name, type: 'class', detail: t.type ?? 'table', boost: 2 });
       }
     }
-    if (!qualifier) for (const k of KEYWORDS) options.push({ label: k, type: 'keyword', boost: -1 });
     return options.length ? { from, options, validFor: /^[\w]*$/ } : null;
   }
 
@@ -252,6 +293,8 @@
     submitting = true;
     resultError = null;
     result = null;
+    resultNextToken = null;
+    loadingMoreRows = false;
     scanned = 0;
     execMs = 0;
     ranSql = text;
@@ -266,7 +309,12 @@
         workgroup: workgroup || undefined,
         ...(write ? { confirm: true } : {}),
       }, started || undefined);
-      if (seq !== executionGeneration) return;
+      if (seq !== executionGeneration) {
+        // UX #82: never orphan a billable query if cancelled, unmounted, or
+        // superseded while starting.
+        void awsApi.athenaCancel(account.id, r.query_execution_id, started || undefined).catch(() => {});
+        return;
+      }
       qRegion = started;
       qid = r.query_execution_id;
       qstate = 'QUEUED';
@@ -321,8 +369,10 @@
       }
       if (s.state === 'SUCCEEDED') {
         result = s.result ?? { columns: [], rows: [], stats: { duration_ms: execMs, row_count: 0 }, truncated: false };
+        if (typeof resultNextToken !== 'undefined') resultNextToken = s.next_token ?? null;
       } else {
         resultError = `${s.state}${s.reason ? `: ${s.reason}` : ''}`;
+        if (typeof resultNextToken !== 'undefined') resultNextToken = null;
       }
       void loadHistory();
     } catch (e) {
@@ -333,6 +383,34 @@
     }
   }
 
+  async function loadNextPage(): Promise<void> {
+    if (!qid || !resultNextToken || loadingMoreRows) return;
+    const id = qid;
+    const seq = executionGeneration;
+    const requestedRegion = qRegion;
+    const token = resultNextToken;
+    loadingMoreRows = true;
+    try {
+      const s = await awsApi.athenaStatus(account.id, id, token, undefined, requestedRegion || undefined);
+      if (qid !== id || seq !== executionGeneration) return;
+      if (s.result && result) {
+        const mergedRows = result.rows.concat(s.result.rows);
+        result = {
+          ...result,
+          rows: mergedRows,
+          truncated: Boolean(s.next_token),
+          stats: { ...result.stats, row_count: mergedRows.length },
+        };
+      }
+      resultNextToken = s.next_token ?? null;
+    } catch (e) {
+      if (qid !== id || seq !== executionGeneration) return;
+      toastError('Couldn’t load the next page', e);
+    } finally {
+      if (qid === id && seq === executionGeneration) loadingMoreRows = false;
+    }
+  }
+
   function checkAgain(): void {
     pollFails = 0;
     statusUnknown = '';
@@ -340,7 +418,15 @@
   }
 
   async function cancel(): Promise<void> {
-    if (!qid) return;
+    if (!qid) {
+      if (submitting) {
+        executionGeneration++;
+        submitting = false;
+        qstate = 'CANCELLED';
+        toasts.info('Cancel requested');
+      }
+      return;
+    }
     try {
       await awsApi.athenaCancel(account.id, qid, qRegion || undefined);
       toasts.info('Cancel requested');
@@ -359,6 +445,7 @@
       if (seq !== historyGeneration || requestedRegion !== rq || requestedWorkgroup !== workgroup) return;
       history = rows;
       historyRegion = requestedRegion;
+      historyWorkgroup = requestedWorkgroup;
       historyError = '';
     } catch (e) {
       if (seq !== historyGeneration || requestedRegion !== rq || requestedWorkgroup !== workgroup) return;
@@ -369,8 +456,26 @@
   }
 
   /** Open a past execution: put its SQL in the editor and fetch its result. */
-  function openExecution(x: AthenaExecution): void {
-    if (historyRegion !== rq || !history.includes(x)) return;
+  async function openExecution(x: AthenaExecution): Promise<void> {
+    if (historyRegion !== rq || historyWorkgroup !== workgroup || !history.includes(x)) return;
+    // UX #82: never silently replace a starting or running billable query
+    // without cancelling it first.
+    if (running && x.id !== qid) {
+      const ok = await confirmer.ask(
+        'A query is currently running in Athena and may continue incurring scan charges. Cancel it before opening this execution?',
+        { title: 'Cancel running query?', confirmLabel: 'Cancel & open', danger: true },
+      );
+      if (!ok) return;
+      if (historyRegion !== rq || historyWorkgroup !== workgroup || !history.includes(x)) return;
+      if (qid && (qstate === 'QUEUED' || qstate === 'RUNNING')) {
+        try {
+          await awsApi.athenaCancel(account.id, qid, qRegion || undefined);
+        } catch (e) {
+          toastError('Couldn’t cancel the running query', e);
+          return;
+        }
+      }
+    }
     executionGeneration++;
     qRegion = historyRegion;
     submitting = false;
@@ -380,6 +485,8 @@
     qstate = x.state;
     ranSql = x.query;
     result = null;
+    if (typeof resultNextToken !== 'undefined') resultNextToken = null;
+    if (typeof loadingMoreRows !== 'undefined') loadingMoreRows = false;
     resultError = null;
     scanned = x.data_scanned_bytes ?? 0;
     execMs = x.execution_ms ?? 0;
@@ -414,6 +521,11 @@
   }
 
   onDestroy(() => {
+    if (sqlSaveTimer) {
+      clearTimeout(sqlSaveTimer);
+      sqlSaveTimer = null;
+      writeKey(SQL_KEY, sql);
+    }
     // Leaving the view cancels a still-running query: nothing would poll it,
     // and Athena bills for every byte it keeps scanning.
     if (qid && (qstate === 'QUEUED' || qstate === 'RUNNING')) {
@@ -522,8 +634,8 @@
         </select>
       </label>
       <span class="spacer"></span>
-      {#if running && qid}
-        {#if statusUnknown}
+      {#if running}
+        {#if statusUnknown && qid}
           <span class="dim" title={statusUnknown}>Status unknown{pollFails < MAX_POLL_FAILS ? ' · retrying' : ''}</span>
           {#if pollFails >= MAX_POLL_FAILS}
             <button class="btn small" onclick={checkAgain}>Check again</button>
@@ -568,6 +680,11 @@
         <span class="dim">≈ <strong>{athenaCostUsd(scanned)}</strong> <span title="$5 per TB scanned, 10 MB minimum">@ $5/TB</span></span>
         {#if execMs}<span class="dim">{fmtMs(execMs)}</span>{/if}
         {#if qid}<button class="link mono" onclick={() => qid && void copy(qid, 'execution id')} title="Copy execution id">{qid.slice(0, 8)}…</button>{/if}
+        {#if resultNextToken && tab === 'results'}
+          <button type="button" class="btn small" disabled={loadingMoreRows} onclick={() => void loadNextPage()}>
+            {loadingMoreRows ? 'Loading next page…' : 'Load next page'}
+          </button>
+        {/if}
       {:else}
         <span class="dim">{canRun ? 'Write a query and press ⌘↵.' : 'You can browse the catalog and history; running queries needs Edit on Athena.'}</span>
       {/if}
@@ -603,9 +720,9 @@
           <thead><tr><th>State</th><th>Query</th><th class="hide-sm">Submitted</th><th class="num hide-sm">Scanned</th><th class="num hide-sm">Time</th></tr></thead>
           <tbody>
             {#each history as x (x.id)}
-              <tr use:rowMenu class="trow" tabindex="0" onclick={() => openExecution(x)} onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openExecution(x); } }} oncontextmenu={(e) => ctxMenu.show(e, [
+              <tr use:rowMenu class="trow" tabindex="0" onclick={() => void openExecution(x)} onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); void openExecution(x); } }} oncontextmenu={(e) => ctxMenu.show(e, [
                 { label: 'Load into editor', icon: 'edit', action: () => { sql = x.query; } },
-                { label: 'Open result', icon: 'play', action: () => openExecution(x) },
+                { label: 'Open result', icon: 'play', action: () => void openExecution(x) },
                 { label: 'Copy SQL', icon: 'copy', action: () => void copy(x.query, 'SQL') },
                 { label: 'Copy execution id', icon: 'copy', action: () => void copy(x.id, 'id') },
               ])}>
@@ -624,181 +741,34 @@
 </ListDetail>
 
 <style>
-  .cur {
-    font-weight: 600;
-  }
-  .col {
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-    padding-block: 1px;
-    padding-inline: 52px 8px;
-    font-size: var(--fs-s);
-    overflow: hidden;
-  }
-  .col span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .sub {
-    padding-block: 2px;
-    padding-inline: 32px 8px;
-    font-size: var(--fs-s);
-  }
-  .dim {
-    color: var(--text-dim);
-  }
-  .pad {
-    padding: 10px;
-  }
-  .main {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    position: relative;
-  }
-  .bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-    flex-wrap: wrap;
-    background: var(--surface);
-  }
-  .sel {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-s);
-  }
-  .lbl {
-    color: var(--text-dim);
-  }
-  .sel select {
-    height: 26px;
-    max-width: 200px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--bg);
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-s);
-  }
-  .spacer {
-    flex: 1;
-  }
-  .editor {
-    height: 34%;
-    min-height: 120px;
-    max-height: 50vh;
-    border-bottom: 1px solid var(--border);
-    overflow: hidden;
-  }
-  .status {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 0 10px;
-    min-height: 32px;
-    border-bottom: 1px solid var(--border);
-    font-size: var(--fs-s);
-    flex-wrap: wrap;
-    background: var(--surface);
-  }
-  .st {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-dim);
-    letter-spacing: .06em;
-  }
-  .st.succeeded {
-    color: var(--success);
-    background: color-mix(in srgb, var(--status-working) 16%, transparent);
-  }
-  .st.running,
-  .st.queued {
-    color: var(--warning);
-    background: color-mix(in srgb, var(--status-warn) 16%, transparent);
-  }
-  .st.failed,
-  .st.cancelled {
-    color: var(--danger);
-    background: color-mix(in srgb, var(--status-exited) 16%, transparent);
-  }
-  .out-tabs :global(.otabs) {
-    border-block-end: 0;
-    padding-inline: 0;
-  }
-  .results {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-    display: flex;
-    flex-direction: column;
-  }
-  .hist {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--fs-m);
-  }
-  .hist th {
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    background: var(--surface);
-    text-align: start;
-    font-weight: 600;
-    font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-  }
-  .hist td {
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 480px;
-  }
-  .hist .num {
-    text-align: end;
-  }
-  .trow {
-    cursor: pointer;
-  }
-  .trow:hover {
-    background: var(--hover);
-  }
-  .trow:focus-visible {
-    background: var(--surface-2);
-    outline: none;
-    box-shadow: inset 0 0 0 2px var(--accent-text);
-  }
-  .q {
-    font-size: var(--fs-s);
-  }
-  .link {
-    border: 0;
-    background: transparent;
-    color: var(--accent-text);
-    cursor: pointer;
-    padding: 0;
-    font: inherit;
-    font-size: var(--fs-s);
-  }
-  @media (max-width: 640px) {
-    .hide-sm {
-      display: none;
-    }
-  }
+  .cur { font-weight: 600; }
+  .col { display: flex; justify-content: space-between; gap: 8px; padding-block: 1px; padding-inline: 52px 8px; font-size: var(--fs-s); overflow: hidden; }
+  .col span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sub { padding-block: 2px; padding-inline: 32px 8px; font-size: var(--fs-s); }
+  .dim { color: var(--text-dim); }
+  .pad { padding: 10px; }
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+  .bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); flex-wrap: wrap; background: var(--surface); }
+  .sel { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-s); }
+  .lbl { color: var(--text-dim); }
+  .sel select { height: 26px; max-width: 200px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-s); }
+  .spacer { flex: 1; }
+  .editor { height: 34%; min-height: 120px; max-height: 50vh; border-bottom: 1px solid var(--border); overflow: hidden; }
+  .status { display: flex; align-items: center; gap: 12px; padding: 0 10px; min-height: 32px; border-bottom: 1px solid var(--border); font-size: var(--fs-s); flex-wrap: wrap; background: var(--surface); }
+  .st { font-size: var(--fs-xs); font-weight: 600; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-dim); letter-spacing: .06em; }
+  .st.succeeded { color: var(--success); background: color-mix(in srgb, var(--status-working) 16%, transparent); }
+  .st.running, .st.queued { color: var(--warning); background: color-mix(in srgb, var(--status-warn) 16%, transparent); }
+  .st.failed, .st.cancelled { color: var(--danger); background: color-mix(in srgb, var(--status-exited) 16%, transparent); }
+  .out-tabs :global(.otabs) { border-block-end: 0; padding-inline: 0; }
+  .results { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
+  .hist { width: 100%; border-collapse: collapse; font-size: var(--fs-m); }
+  .hist th { position: sticky; top: 0; z-index: 1; background: var(--surface); text-align: start; font-weight: 600; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); padding: 6px 10px; border-bottom: 1px solid var(--border); }
+  .hist td { padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 480px; }
+  .hist .num { text-align: end; }
+  .trow { cursor: pointer; }
+  .trow:hover { background: var(--hover); }
+  .trow:focus-visible { background: var(--surface-2); outline: none; box-shadow: inset 0 0 0 2px var(--accent-text); }
+  .q { font-size: var(--fs-s); }
+  .link { border: 0; background: transparent; color: var(--accent-text); cursor: pointer; padding: 0; font: inherit; font-size: var(--fs-s); }
+  @media (max-width: 640px) { .hide-sm { display: none; } }
 </style>

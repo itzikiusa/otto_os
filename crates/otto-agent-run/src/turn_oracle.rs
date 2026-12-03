@@ -175,17 +175,55 @@ pub fn subagents(project_dir: &Path, psid: &str, scan: &ClaudeScan) -> Vec<Subag
 
 /// Per-sidecar `(len, mtime) → description` memo for [`subagents_cached`]: a
 /// step with hundreds of sub-agents re-opened and re-parsed every sidecar on
-/// every probe; now only new/changed ones are read (the rest is one `stat`).
+/// every probe; now only new/changed ones are read (and when the directory's
+/// mtime is unchanged and settled, `read_dir` is skipped altogether).
 #[derive(Debug, Default, Clone)]
 pub struct SubagentMetaCache {
     /// id → (len, mtime, description).
     files: std::collections::HashMap<String, (u64, Option<SystemTime>, Option<String>)>,
+    /// Last directory scanned and its mtime, for `read_dir` short-circuiting.
+    dir_path: Option<std::path::PathBuf>,
+    dir_mtime: Option<SystemTime>,
 }
 
 impl SubagentMetaCache {
     /// id → (description, meta mtime) for every valid sidecar in `dir`.
     #[allow(clippy::disallowed_methods)] // sync helper: blocking by contract — the turn-oracle probe calls it
     fn read(&mut self, dir: &Path) -> BTreeMap<String, (Option<String>, Option<SystemTime>)> {
+        let dir_mtime = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+        // Short-circuit `read_dir` when the directory's mtime matches our last
+        // scan and is settled (>= 2 s old, avoiding coarse-mtime filesystem
+        // races during rapid bursts). Known sidecars are still stat'd directly
+        // so in-place rewrites are picked up without scanning `.jsonl` files.
+        let dir_settled = dir_mtime
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age >= Duration::from_secs(2));
+        if dir_settled && self.dir_mtime == dir_mtime && self.dir_path.as_deref() == Some(dir) {
+            let mut meta = BTreeMap::new();
+            for (id, (prev_len, prev_mtime, prev_desc)) in &mut self.files {
+                let p = dir.join(format!("agent-{id}.meta.json"));
+                let Ok(md) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                let len = md.len();
+                let mtime = md.modified().ok();
+                if *prev_len != len || *prev_mtime != mtime || mtime.is_none() {
+                    let desc = std::fs::read_to_string(&p)
+                        .ok()
+                        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+                        .and_then(|v| {
+                            v.get("description")
+                                .and_then(|d| d.as_str())
+                                .map(|d| truncate_chars(d, 80))
+                        });
+                    *prev_len = len;
+                    *prev_mtime = mtime;
+                    *prev_desc = desc;
+                }
+                meta.insert(id.clone(), (prev_desc.clone(), *prev_mtime));
+            }
+            return meta;
+        }
         let mut meta = BTreeMap::new();
         let mut seen = std::collections::HashMap::with_capacity(self.files.len());
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -219,6 +257,8 @@ impl SubagentMetaCache {
             }
         }
         self.files = seen;
+        self.dir_path = Some(dir.to_path_buf());
+        self.dir_mtime = dir_mtime;
         meta
     }
 }
@@ -230,6 +270,9 @@ pub fn subagents_cached(
     scan: &ClaudeScan,
     cache: &mut SubagentMetaCache,
 ) -> Vec<SubagentInfo> {
+    if scan.pending.is_empty() && scan.notified.is_empty() {
+        return Vec::new();
+    }
     let dir = project_dir.join(psid).join("subagents");
     // id → (description, meta mtime)
     let meta = cache.read(&dir);

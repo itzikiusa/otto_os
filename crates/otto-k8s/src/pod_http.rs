@@ -22,10 +22,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use futures_util::StreamExt;
 use otto_core::domain::Environment;
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -116,7 +118,7 @@ pub struct Validated {
     pub method: hyper::Method,
     pub path: String,
     pub headers: Vec<(String, String)>,
-    pub body: Option<Vec<u8>>,
+    pub body: Option<Bytes>,
     pub timeout: Duration,
     pub concurrency: usize,
 }
@@ -281,7 +283,7 @@ pub fn validate(req: &PodHttpReq) -> Result<Validated> {
         Some(b) if method == hyper::Method::GET && !b.is_empty() => {
             return Err(Error::Invalid("a GET request has no body".into()))
         }
-        Some(b) if !b.is_empty() => Some(b.clone().into_bytes()),
+        Some(b) if !b.is_empty() => Some(Bytes::copy_from_slice(b.as_bytes())),
         _ => None,
     };
     Ok(Validated {
@@ -429,7 +431,8 @@ pub fn body_sha256(body: Option<&[u8]>) -> Option<String> {
 }
 
 /// The pods behind a target: the named pod, or the workload's running pods
-/// (label selector from `spec.selector.matchLabels`), name-sorted, capped.
+/// (label selector from `spec.selector.matchLabels` + `matchExpressions`),
+/// name-sorted, capped.
 pub async fn resolve_pods(k: &Kubectl, ns: &str, target: &Target) -> Result<Vec<String>> {
     let (kind, name) = match target {
         Target::Pod(p) => return Ok(vec![p.clone()]),
@@ -439,12 +442,13 @@ pub async fn resolve_pods(k: &Kubectl, ns: &str, target: &Target) -> Result<Vec<
     let item = k
         .json(["get", object.as_str(), "-n", ns, "-o", "json"])
         .await?;
-    let sel = crate::resources::label_selector(&item)
+    let selector = crate::resources::WorkloadSelector::from_item(&item)
         .ok_or_else(|| Error::Invalid(format!("{} {name} has no label selector", kind.as_str())))?;
+    let sel = selector.to_selector_string();
     let pods = k
         .json(["get", "pods", "-n", ns, "-l", sel.as_str(), "-o", "json"])
         .await?;
-    let mut names = running_pod_names(&pods);
+    let mut names = running_pod_names_matching(&pods, Some(&selector));
     names.sort();
     if names.is_empty() {
         return Err(Error::NotFound(format!(
@@ -464,12 +468,22 @@ pub async fn resolve_pods(k: &Kubectl, ns: &str, target: &Target) -> Result<Vec<
 
 /// Names of `Running`, not-terminating pods in a `get pods -o json` list.
 pub fn running_pod_names(list: &Value) -> Vec<String> {
+    running_pod_names_matching(list, None)
+}
+
+/// Names of `Running`, not-terminating pods in a `get pods -o json` list,
+/// optionally verified against `selector` (`matchLabels` + `matchExpressions`).
+pub fn running_pod_names_matching(
+    list: &Value,
+    selector: Option<&crate::resources::WorkloadSelector>,
+) -> Vec<String> {
     list.get("items")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter(|p| p.pointer("/status/phase").and_then(Value::as_str) == Some("Running"))
         .filter(|p| p.pointer("/metadata/deletionTimestamp").is_none())
+        .filter(|p| selector.is_none_or(|sel| sel.matches_pod(p)))
         .filter_map(|p| p.pointer("/metadata/name").and_then(Value::as_str))
         .map(str::to_string)
         .collect()
@@ -477,19 +491,31 @@ pub fn running_pod_names(list: &Value) -> Vec<String> {
 
 type Pool = tokio::sync::Mutex<HashMap<String, (Arc<KubeProxy>, Instant)>>;
 static GATEWAYS: LazyLock<Pool> = LazyLock::new(Default::default);
+/// Per-cluster single-flight for starting a pooled mutating `kubectl proxy`.
+static GATEWAY_START: KeyedLocks<String> = KeyedLocks::new();
 
 /// The cluster's pooled mutating-capable `kubectl proxy` (started on demand,
 /// restarted when the credentials changed). `None` ⇒ use port-forward.
 ///
-/// The pool lock is NOT held while a proxy starts (up to 10 s): a slow start
-/// for one cluster no longer serializes pod-HTTP calls on every other
-/// cluster. Two concurrent first calls for the same cluster may both start
-/// one; the loser's is dropped (and its child killed) on insert.
+/// The pool lock is NOT held while a proxy starts (up to 10 s), and
+/// `GATEWAY_START` serialises concurrent first calls for the SAME cluster so
+/// only one `kubectl proxy` is spawned per cluster while other clusters run
+/// concurrently.
 async fn gateway(cluster_id: &str, k: &Kubectl) -> Option<Arc<KubeProxy>> {
     ensure_reaper();
     {
         let mut pool = GATEWAYS.lock().await;
         pool.retain(|_, (_, used)| used.elapsed() < GATEWAY_IDLE);
+        if let Some((gw, used)) = pool.get_mut(cluster_id) {
+            if gw.usable_for(k) {
+                *used = Instant::now();
+                return Some(gw.clone());
+            }
+        }
+    }
+    let _flight = GATEWAY_START.lock(cluster_id).await;
+    {
+        let mut pool = GATEWAYS.lock().await;
         if let Some((gw, used)) = pool.get_mut(cluster_id) {
             if gw.usable_for(k) {
                 *used = Instant::now();
@@ -502,12 +528,6 @@ async fn gateway(cluster_id: &str, k: &Kubectl) -> Option<Arc<KubeProxy>> {
         Ok(gw) => {
             let gw = Arc::new(gw);
             let mut pool = GATEWAYS.lock().await;
-            if let Some((other, used)) = pool.get_mut(cluster_id) {
-                if other.usable_for(k) {
-                    *used = Instant::now();
-                    return Some(other.clone());
-                }
-            }
             pool.insert(cluster_id.to_string(), (gw.clone(), Instant::now()));
             Some(gw)
         }
@@ -1021,6 +1041,46 @@ mod tests {
             with_request_credential(person, async { refuse_agent_confirm(Some("api")) })
                 .await
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn running_pod_names_matching_enforces_match_expressions() {
+        let workload = serde_json::json!({
+            "spec": {
+                "selector": {
+                    "matchLabels": {"app": "billing"},
+                    "matchExpressions": [
+                        {"key": "track", "operator": "In", "values": ["stable"]},
+                        {"key": "quarantined", "operator": "DoesNotExist"}
+                    ]
+                }
+            }
+        });
+        let selector = crate::resources::WorkloadSelector::from_item(&workload).unwrap();
+        let pods = serde_json::json!({
+            "items": [
+                {
+                    "metadata": {"name": "billing-ok", "labels": {"app": "billing", "track": "stable"}},
+                    "status": {"phase": "Running"}
+                },
+                {
+                    "metadata": {"name": "billing-canary", "labels": {"app": "billing", "track": "canary"}},
+                    "status": {"phase": "Running"}
+                },
+                {
+                    "metadata": {"name": "billing-quarantined", "labels": {"app": "billing", "track": "stable", "quarantined": "yes"}},
+                    "status": {"phase": "Running"}
+                },
+                {
+                    "metadata": {"name": "billing-pending", "labels": {"app": "billing", "track": "stable"}},
+                    "status": {"phase": "Pending"}
+                }
+            ]
+        });
+        assert_eq!(
+            running_pod_names_matching(&pods, Some(&selector)),
+            vec!["billing-ok".to_string()]
         );
     }
 }

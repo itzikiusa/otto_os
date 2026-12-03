@@ -32,3 +32,33 @@ test('creating a mark then switching tabs does not append to the new page', asyn
   assert.equal(browser.annotations.length, 1);
   assert.equal(browser.annotations[0].id, 'B-mark');
 });
+
+test('navigating from A to B clears stale A marks when B listAnnotations fails, but preserves A marks when reloading A', async () => {
+  let failAnnotations = false;
+  const browser = fixture({
+    getPage: async (_ws: string, url: string) => ({ url, title: url, markdown: '', fetched_at: '' }),
+    listAnnotations: async (_ws: string, url: string) => {
+      if (failAnnotations) throw new Error('marks backend unavailable');
+      return [{ id: `mark-${url}`, url }];
+    },
+  });
+
+  // Load page A successfully with its mark.
+  await browser.loadPage('https://a.test');
+  assert.equal(browser.annotations.length, 1);
+  assert.equal(browser.annotations[0].id, 'mark-https://a.test');
+  assert.equal(browser.annotationsError, '');
+
+  // Reloading the SAME page A when listAnnotations fails retains A's cached marks and surfaces the error.
+  failAnnotations = true;
+  await browser.loadPage('https://a.test', { fresh: true });
+  assert.equal(browser.annotations.length, 1);
+  assert.equal(browser.annotations[0].id, 'mark-https://a.test');
+  assert.ok(browser.annotationsError.length > 0);
+
+  // Navigating to a DIFFERENT page B when listAnnotations fails must clear A's stale marks and surface the error.
+  await browser.loadPage('https://b.test');
+  assert.equal(browser.page?.url, 'https://b.test');
+  assert.equal(browser.annotations.length, 0);
+  assert.ok(browser.annotationsError.length > 0);
+});

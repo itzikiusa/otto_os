@@ -64,10 +64,13 @@
     const id = agentId;
     void reloadKey;
     untrack(() => {
-      // Another agent's memories never show under this one's name.
+      // Another agent's memories (and any in-progress edit draft) never carry over.
       if (dataFor !== id) {
         data = null;
         error = null;
+        editingLine = null;
+        draft = '';
+        busy = false;
       }
       void load();
     });
@@ -76,24 +79,33 @@
   const sources = $derived(
     [...new Set((data?.items ?? []).map((i) => i.source))] as PersonalAgentMemorySource[],
   );
+  $effect(() => {
+    if (filter !== 'all' && !sources.includes(filter)) filter = 'all';
+  });
   const shown = $derived((data?.items ?? []).filter((i) => filter === 'all' || i.source === filter));
 
   async function submit(item: PersonalAgentMemoryItem, text: string | null): Promise<void> {
-    if (!data) return;
+    if (!data || dataFor !== agentId) return;
+    const id = agentId;
     busy = true;
     try {
-      data = await personalAgentsApi.editMemory(agentId, {
+      const next = await personalAgentsApi.editMemory(id, {
         version: data.version,
         line: item.line,
         raw: item.raw,
         text,
       });
+      if (id !== agentId) return;
+      data = next;
+      dataFor = id;
       editingLine = null;
+      draft = '';
     } catch (e) {
+      if (id !== agentId) return;
       toasts.error(text === null ? 'Couldn’t forget that memory' : 'Couldn’t save that memory', loadErrorText(e));
       void load();
     } finally {
-      busy = false;
+      if (id === agentId) busy = false;
     }
   }
 

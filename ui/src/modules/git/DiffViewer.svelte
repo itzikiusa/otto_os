@@ -72,7 +72,7 @@
     type ComposerAt,
     type Row,
   } from '../../lib/diff/diff-model';
-  import { findScroller, resum, rowAt } from '../../lib/diff/diff-virtual';
+  import { findScroller } from '../../lib/diff/diff-virtual';
   import { carryViewState, carryViewed, unchangedPaths } from '../../lib/diff/diff-viewstate';
   import { registerFindProvider } from '../../lib/findProviders';
   import { DeferredHighlighter } from '../../lib/diff/diff-highlight.svelte';
@@ -350,7 +350,7 @@
       patchVs({ overrides: next });
       return;
     }
-    const topRow = rows[rowAt(layout.offsets, layout.n, view.top)];
+    const topRow = rows[layout.rowAt(view.top)];
     const at = Math.max(0, topRow ? files.indexOf(topRow.file) : 0);
     // On-screen first, then below, then above (nearest first).
     const order = [...files.slice(at), ...files.slice(0, at).reverse()];
@@ -379,80 +379,63 @@
     return m;
   });
 
-  // ── Row model (memoized per file) ────────────────────────────────────────
-  // A toggle / composer / comment / lazy load rebuilds ONE file's rows; the
-  // rest are reused by reference. Split pairing is per hunk (WeakMap), built
-  // only when a hunk is first flattened in split mode.
-  let rowCache = new Map<string, { deps: unknown[]; rows: Row[] }>();
+  // ── Row model (memoized per file + cached height blocks) ──────────────────
+  type FileBlock = { deps: unknown[]; rows: Row[]; mob: boolean; heights: Float64Array };
+  let rowCache = new Map<string, FileBlock>();
   let rowCacheFor: DiffResp | null = null;
   const sameDeps = (a: unknown[], b: unknown[]) => a.every((x, i) => x === b[i]);
-  const rows: Row[] = $derived.by(() => {
-    if (rowCacheFor !== diff) {
-      rowCache = new Map();
-      rowCacheFor = diff;
-    }
-    const st = vs;
-    const split = effMode === 'split';
-    const canLoad = !!loadFile;
-    const out: Row[] = [];
-    const next = new Map<string, { deps: unknown[]; rows: Row[] }>();
-    const files = filteredFiles;
+  const estBlock = (fr: Row[], mob: boolean): Float64Array => { const h = new Float64Array(fr.length); for (let j = 0; j < fr.length; j++) h[j] = estimateRow(fr[j], mob); return h; };
+  const rowModel = $derived.by(() => {
+    if (rowCacheFor !== diff) { rowCache = new Map(); rowCacheFor = diff; }
+    const st = vs, split = effMode === 'split', canLoad = !!loadFile, mob = isMobile;
+    const out: Row[] = [], blocks: FileBlock[] = [], next = new Map<string, FileBlock>(), files = filteredFiles;
     for (let fi = 0; fi < files.length; fi++) {
-      const file = files[fi];
-      const eff = st.loaded.get(file.path) ?? file;
-      const collapsed = st.overrides[file.path] ?? defaultCollapsed(file);
-      const fc = prMode ? commentIdx.get(file.path) : undefined;
-      const composer = st.composer && st.composer.path === file.path ? st.composer : null;
-      const uncapped = st.uncapped.get(file.path);
-      const loadError = st.errors.get(file.path);
-      const forceFull = st.full.has(file.path);
+      const file = files[fi], eff = st.loaded.get(file.path) ?? file, collapsed = st.overrides[file.path] ?? defaultCollapsed(file);
+      const fc = prMode ? commentIdx.get(file.path) : undefined, composer = st.composer && st.composer.path === file.path ? st.composer : null;
+      const uncapped = st.uncapped.get(file.path), loadError = st.errors.get(file.path), forceFull = st.full.has(file.path);
       const deps = [eff, collapsed, fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad];
       const hit = rowCache.get(file.path);
-      const fr =
-        hit && sameDeps(hit.deps, deps)
-          ? hit.rows
-          : buildFileRows({ file, eff, collapsed, first: fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad });
-      next.set(file.path, { deps, rows: fr });
-      for (let j = 0; j < fr.length; j++) out.push(fr[j]);
+      const block: FileBlock = hit && sameDeps(hit.deps, deps)
+        ? (hit.mob === mob ? hit : { deps, rows: hit.rows, mob, heights: estBlock(hit.rows, mob) })
+        : (() => { const fr = buildFileRows({ file, eff, collapsed, first: fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad }); return { deps, rows: fr, mob, heights: estBlock(fr, mob) }; })();
+      next.set(file.path, block);
+      blocks.push(block);
+      for (let j = 0; j < block.rows.length; j++) out.push(block.rows[j]);
     }
     rowCache = next;
-    return out;
+    return { rows: out, blocks };
   });
+  const rows: Row[] = $derived(rowModel.rows);
 
-  // ── Variable-height window ───────────────────────────────────────────────
-  /** Measured row heights by row key (survive row-model rebuilds). */
+  // ── Variable-height window (G12: Fenwick prefix-sum index) ───────────────
+  // Point height updates cost O(log N) instead of O(N) offset rewrites.
   let measured = new Map<string, number>();
   let measuredFor: DiffResp | null = null;
   let measuredMobile = false;
-  /** Bumped whenever a measurement patches `layout` in place. */
   let measureVersion = $state(0);
   const layout = $derived.by(() => {
-    const rs = rows;
-    const mob = isMobile;
-    if (measuredFor !== diff || measuredMobile !== mob) {
-      measured = new Map();
-      measuredFor = diff;
-      measuredMobile = mob;
-    }
-    const n = rs.length;
-    const heights = new Float64Array(n);
-    const offsets = new Float64Array(n + 1);
-    for (let i = 0; i < n; i++) heights[i] = measured.get(rs[i].key) ?? estimateRow(rs[i], mob);
-    resum(heights, offsets, 0);
-    return { heights, offsets, n };
+    const { rows: rs, blocks } = rowModel, mob = isMobile;
+    if (measuredFor !== diff || measuredMobile !== mob) { measured = new Map(); measuredFor = diff; measuredMobile = mob; }
+    const n = rs.length, heights = new Float64Array(n), tree = new Float64Array(n + 1);
+    let pos = 0, total = 0, maxBit = 1;
+    for (let b = 0; b < blocks.length; b++) { heights.set(blocks[b].heights, pos); pos += blocks[b].heights.length; }
+    if (measured.size > 0) for (let i = 0; i < n; i++) { const m = measured.get(rs[i].key); if (m !== undefined) heights[i] = m; }
+    for (let i = 1; i <= n; i++) { const h = heights[i - 1]; total += h; tree[i] += h; const p = i + (i & -i); if (p <= n) tree[p] += tree[i]; }
+    while ((maxBit << 1) <= n) maxBit <<= 1;
+    const offsetAt = (i: number): number => { if (i <= 0) return 0; if (i >= n) return total; let s = 0; for (let k = i; k > 0; k -= k & -k) s += tree[k]; return s; };
+    const rowAtY = (y: number): number => { if (n <= 0 || y <= 0) return 0; let idx = 0, acc = 0; for (let bit = maxBit; bit > 0; bit >>= 1) { const nx = idx + bit; if (nx < n && acc + tree[nx] <= y) { idx = nx; acc += tree[nx]; } } return idx; };
+    const addHeight = (i: number, delta: number): void => { heights[i] += delta; total += delta; for (let k = i + 1; k <= n; k += k & -k) tree[k] += delta; };
+    return { heights, n, get total() { return total; }, offsetAt, rowAt: rowAtY, addHeight };
   });
 
   /** Visible band of the diff body, in body coordinates. */
   let view = $state({ top: 0, h: 1200 });
-  /** Rendered beyond the visible band on each side (px). */
   const OVERSCAN_PX = 800;
-  // A string so an unchanged window doesn't invalidate the slice below.
   const winRange = $derived.by(() => {
     void measureVersion;
-    const { offsets, n } = layout;
-    if (n === 0) return '0:0';
-    const start = rowAt(offsets, n, view.top - OVERSCAN_PX);
-    const end = Math.min(n, rowAt(offsets, n, view.top + view.h + OVERSCAN_PX) + 1);
+    if (layout.n === 0) return '0:0';
+    const start = layout.rowAt(view.top - OVERSCAN_PX);
+    const end = Math.min(layout.n, layout.rowAt(view.top + view.h + OVERSCAN_PX) + 1);
     return `${start}:${end}`;
   });
   function parseRange(r: string): [number, number] {
@@ -462,8 +445,7 @@
   const pads = $derived.by(() => {
     void measureVersion;
     const [s, e] = parseRange(winRange);
-    const { offsets, n } = layout;
-    return { top: offsets[s] ?? 0, bottom: (offsets[n] ?? 0) - (offsets[e] ?? 0) };
+    return { top: layout.offsetAt(s), bottom: Math.max(0, layout.total - layout.offsetAt(e)) };
   });
 
   /** Window rows grouped for the DOM: consecutive in-hunk rows share one
@@ -511,8 +493,7 @@
   });
   const overlays = $derived.by(() => {
     void measureVersion;
-    const { offsets } = layout;
-    return overlayIdx.map((i) => ({ r: rows[i], i, top: offsets[i] }));
+    return overlayIdx.map((i) => ({ r: rows[i], i, top: layout.offsetAt(i) }));
   });
   /** In-flow placeholder height for an overlay row. */
   function spacerH(i: number): number {
@@ -557,14 +538,10 @@
   // (Measured-height changes are compensated separately, in `onMeasure`.)
   let scrollAnchor: { key: string; i: number; delta: number } | null = null;
   function captureAnchor(top: number): void {
-    const { offsets, n } = layout;
-    if (n === 0) {
-      scrollAnchor = null;
-      return;
-    }
-    const i = rowAt(offsets, n, top);
+    if (layout.n === 0) { scrollAnchor = null; return; }
+    const i = layout.rowAt(top);
     const r = rows[i];
-    scrollAnchor = r ? { key: r.key, i, delta: top - offsets[i] } : null;
+    scrollAnchor = r ? { key: r.key, i, delta: top - layout.offsetAt(i) } : null;
   }
   $effect(() => {
     const l = layout;
@@ -574,12 +551,8 @@
       const rs = rows;
       let idx = rs[a.i]?.key === a.key ? a.i : -1;
       if (idx < 0) for (let j = 0; j < rs.length; j++) if (rs[j].key === a.key) { idx = j; break; }
-      if (idx < 0) {
-        // The anchor row itself went away (its file collapsed / filtered).
-        captureAnchor(view.top);
-        return;
-      }
-      const d = l.offsets[idx] + a.delta - view.top;
+      if (idx < 0) { captureAnchor(view.top); return; }
+      const d = l.offsetAt(idx) + a.delta - view.top;
       scrollAnchor = { key: a.key, i: idx, delta: a.delta };
       if (Math.abs(d) < 1) return;
       const sc = activeScroller();
@@ -635,10 +608,10 @@
     typeof ResizeObserver === 'undefined' ? null : new ResizeObserver((entries) => onMeasure(entries));
   $effect(() => () => rowRO?.disconnect());
   function onMeasure(entries: ResizeObserverEntry[]): void {
-    const { heights, offsets, n } = layout;
+    const l = layout;
     const rs = rows;
-    const anchor = rowAt(offsets, n, view.top);
-    let minI = Infinity;
+    const anchor = l.rowAt(view.top);
+    let changed = false;
     let aboveDelta = 0;
     for (const e of entries) {
       const m = rowMeta.get(e.target);
@@ -646,13 +619,13 @@
       const h = e.borderBoxSize?.[0]?.blockSize ?? (e.target as HTMLElement).offsetHeight;
       if (!h) continue; // hidden host (e.g. an inactive tab) — keep the old value
       measured.set(m.key, h);
-      if (m.i >= n || rs[m.i]?.key !== m.key || heights[m.i] === h) continue;
-      if (m.i < anchor) aboveDelta += h - heights[m.i];
-      heights[m.i] = h;
-      if (m.i < minI) minI = m.i;
+      if (m.i >= l.n || rs[m.i]?.key !== m.key || l.heights[m.i] === h) continue;
+      const delta = h - l.heights[m.i];
+      if (m.i < anchor) aboveDelta += delta;
+      l.addHeight(m.i, delta);
+      changed = true;
     }
-    if (minI === Infinity) return;
-    resum(heights, offsets, minI);
+    if (!changed) return;
     // Rows above the visible band changed height: shift the scroll by the same
     // amount so what the user is looking at doesn't jump.
     if (Math.abs(aboveDelta) >= 1) {
@@ -717,8 +690,7 @@
       // Visible band (and below) first, the overscan above last: with only
       // MAX_LOADS in flight, the file the user is looking at — e.g. the target
       // of a nav jump — must not wait behind the ones above it.
-      const { offsets, n } = layout;
-      const vis = Math.min(Math.max(s, rowAt(offsets, n, view.top)), e);
+      const vis = Math.min(Math.max(s, layout.rowAt(view.top)), e);
       for (let i = vis; i < e && i < rs.length; i++) {
         const r = rs[i];
         if (r.kind === 'pending') startLoad(r.file, lf);
@@ -969,7 +941,7 @@
       reveal: async (i) => {
         const b = bodyEl;
         if (!b || i >= layout.n) return;
-        const y = layout.offsets[i] + layout.heights[i] / 2;
+        const y = layout.offsetAt(i) + layout.heights[i] / 2;
         const sc = activeScroller();
         const br = b.getBoundingClientRect();
         if (sc) sc.scrollTop += br.top - sc.getBoundingClientRect().top + y - sc.clientHeight / 2;
@@ -984,6 +956,20 @@
     }),
   );
 
+  /** A file the user asked to jump to while a search filter hid it (Codex #38). */
+  let hiddenJumpPath = $state<string | null>(null);
+  $effect(() => {
+    if (!search) hiddenJumpPath = null;
+  });
+
+  async function clearSearchAndReveal(path: string): Promise<void> {
+    rawSearch = '';
+    search = '';
+    hiddenJumpPath = null;
+    await tick();
+    await scrollToFile(path);
+  }
+
   /** Jump to a file: expand it, then an index jump (instant — a smooth scroll
    *  across 100k rows would mount every row on the way), then snap to the
    *  real header once it is mounted and measured. */
@@ -992,9 +978,14 @@
     if (f && isCollapsed(f)) patchVs({ overrides: { ...vs.overrides, [path]: false } });
     await tick();
     const idx = rows.findIndex((r) => r.kind === 'file' && r.file.path === path);
+    if (idx < 0) {
+      if (f && search) hiddenJumpPath = path;
+      return;
+    }
+    hiddenJumpPath = null;
     const b = bodyEl;
-    if (idx < 0 || !b) return;
-    const y = layout.offsets[idx];
+    if (!b) return;
+    const y = layout.offsetAt(idx);
     const sc = activeScroller();
     const br = b.getBoundingClientRect();
     if (sc) sc.scrollTop += br.top - sc.getBoundingClientRect().top + y;
@@ -1019,14 +1010,17 @@
   }
 
   function setAllViewed(mark: boolean): void {
-    const next = mark ? new Set(visibleFiles.map((f) => f.path)) : new Set<string>();
+    // UX #49: merge visibleFiles into the existing viewed set so hidden files
+    // (e.g., already-viewed tests when Hide tests is on) are never lost.
+    const next = new Set(viewed);
+    for (const f of visibleFiles) { if (mark) next.add(f.path); else next.delete(f.path); }
     viewedRaw = { for: diff, key: stateKey, v: next };
     if (prMode) patchVs({ overrides: { ...vs.overrides, ...Object.fromEntries(visibleFiles.map((f) => [f.path, mark])) } });
     if (prMode && viewedStorageKey) saveViewed(viewedStorageKey, diff.files, next, diff.whitespace_ignored === true ? undefined : vs.loaded);
   }
 
   /** The file at the top of the view (null = none). */
-  const currentPath = $derived(rows[rowAt(layout.offsets, layout.n, view.top + 1)]?.file.path ?? null);
+  const currentPath = $derived(rows[layout.rowAt(view.top + 1)]?.file.path ?? null);
   // The PR workspace's Files panel and the phone's file stepper mirror these files, marks and jumps (prFilesBridge).
   publishPrFiles(() => (prMode && viewedStorageKey ? { key: prFeedKey(viewedStorageKey), files: visibleFiles, viewed, commentCounts, current: currentPath, jump: scrollToFile, toggleViewed, setAllViewed } : null));
 
@@ -1060,8 +1054,9 @@
     if (idx < 0 || idx >= layout.n || !b) return;
     const sc = activeScroller();
     const br = b.getBoundingClientRect();
-    if (sc) sc.scrollTop += br.top - sc.getBoundingClientRect().top + layout.offsets[idx] - 24;
-    else window.scrollBy(0, br.top + layout.offsets[idx] - 24);
+    const y = layout.offsetAt(idx);
+    if (sc) sc.scrollTop += br.top - sc.getBoundingClientRect().top + y - 24;
+    else window.scrollBy(0, br.top + y - 24);
     readView();
     await tick();
   }
@@ -1076,7 +1071,7 @@
     const d = fileNavDelta(e);
     if (d !== 0) { e.preventDefault(); navToFile(d); return; }
     if (e.metaKey || e.ctrlKey || e.altKey) return;
-    const cur = () => rowAt(layout.offsets, layout.n, view.top + 16);
+    const cur = () => layout.rowAt(view.top + 16);
     dispatchDiffKeydown(e, {
       prMode, isMobile, canIgnoreWs, currentPath,
       navFile: navToFile,
@@ -1393,7 +1388,7 @@
       </span>
       <span class="grow"></span>
       <div class="toolbar-search-wrap">
-          <input dir="auto" class="toolbar-search input" type="text" placeholder="Search files & diff…" bind:value={rawSearch} aria-label="Search files and diff content"
+          <input dir="auto" class="toolbar-search input" class:has-match-count={!!search} type="text" placeholder="Search files & diff…" bind:value={rawSearch} aria-label="Search files and diff content"
             onkeydown={(e) => { if (e.key === 'Escape' && rawSearch) { e.preventDefault(); rawSearch = ''; search = ''; } }} />
           {#if search}<span class="toolbar-match-count">{matchCount} match{matchCount === 1 ? '' : 'es'}</span>{/if}
           {#if rawSearch}<button type="button" class="toolbar-search-clear" aria-label="Clear search" title="Clear search" onclick={() => { rawSearch = ''; search = ''; }}><Icon name="x" size={12} /></button>{/if}
@@ -1411,8 +1406,28 @@
 
     {/if}
 
+    {#if hiddenJumpPath && search}
+      <div class="diff-hidden-jump" role="note">
+        <span><code class="mono">{hiddenJumpPath}</code> is hidden by the active search “{search}”.</span>
+        <button type="button" class="btn small ghost" onclick={() => void clearSearchAndReveal(hiddenJumpPath!)}>
+          Clear search and reveal file
+        </button>
+      </div>
+    {/if}
+
     {#if filteredFiles.length === 0}
-      <div class="dim diff-empty">{search ? 'No files match your search.' : hiddenTests > 0 ? 'Only test files changed — they’re hidden.' : 'No changes.'}</div>
+      <div class="dim diff-empty">
+        {#if search}
+          <span>No files match your search.</span>
+          <button type="button" class="btn small ghost" onclick={() => { rawSearch = ''; search = ''; hiddenJumpPath = null; }}>
+            Clear search
+          </button>
+        {:else if hiddenTests > 0}
+          Only test files changed — they’re hidden.
+        {:else}
+          No changes.
+        {/if}
+      </div>
     {:else}
       <div class="diff-body" bind:this={bodyEl} style="padding-block: {pads.top}px {pads.bottom}px" {@attach (el) => { el.addEventListener('click', onBodyTap); return () => el.removeEventListener('click', onBodyTap); }}>
         {#each segs as seg (seg.key)}
@@ -1440,6 +1455,8 @@
   .diff-root { display: flex; flex-direction: column; min-height: 0; }
   .toolbar-search-wrap { position: relative; display: flex; align-items: center; }
   .toolbar-search { font-size: var(--fs-xs); height: 26px; padding-block: 0; padding-inline: 8px 28px; width: 180px; }
+  .toolbar-search.has-match-count { padding-inline-end: 96px; }
+  .diff-hidden-jump { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); font-size: var(--fs-xs); color: var(--text-dim); }
   .toolbar-match-count { position: absolute; inset-inline-end: 24px; font-size: var(--fs-xs); color: var(--text-dim); pointer-events: none; white-space: nowrap; }
   .toolbar-search-clear { position: absolute; inset-inline-end: 4px; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; padding: 0; }
   .toolbar-search-clear:hover { background: var(--hover); color: var(--text); }
@@ -1750,73 +1767,21 @@
     }
   }
 
-  .line-cut-btn {
-    display: inline;
-    margin-inline-start: 6px;
-    padding: 0 6px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--accent-text);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-    white-space: nowrap;
-  }
+  .line-cut-btn { display: inline; margin-inline-start: 6px; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-s); background: transparent; color: var(--accent-text); font: inherit; font-size: var(--fs-xs); cursor: pointer; white-space: nowrap; }
   .line-cut-btn:hover { background: var(--accent-soft); }
   .line-cut-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
-
-  /* Hunk line cap: "Show N more lines" affordance */
-  .hunk-cap-cell {
-    text-align: center;
-    padding: 4px 8px;
-    border-top: 1px dashed var(--border);
-  }
-  .hunk-cap-btn {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .hunk-cap-btn:hover {
-    color: var(--text);
-  }
-
-  /* ── Line rows: a fixed-column grid (gutter+gutter+sign+code). Code wraps
-     (pre-wrap, like the old table), so rows vary in height — the window
-     measures every mounted row instead of assuming a fixed height. */
-  .vrow {
-    display: grid;
-    /* gut-old | gut-new | sign | code — mirrors the four table columns */
-    grid-template-columns: 42px 42px 16px 1fr;
-    align-items: start;
-  }
-  .dline {
-    contain: layout style;
-  }
-  .vrow .gut {
-    display: block;
-    width: auto;
-    min-width: 0;
-    align-self: stretch;
-  }
-  .vrow.dline.add {
-    background: color-mix(in srgb, var(--success) 11%, transparent);
-  }
-  .vrow.dline.del {
-    background: color-mix(in srgb, var(--danger) 10%, transparent);
-  }
-  /* Split side-by-side rows: gutter | code | gutter | code */
-  .split-vrow {
-    grid-template-columns: 42px 1fr 42px 1fr;
-  }
-  .split-vrow .code.half.add {
-    background: color-mix(in srgb, var(--success) 11%, transparent);
-  }
-  .split-vrow .code.half.del {
-    background: color-mix(in srgb, var(--danger) 10%, transparent);
-  }
-  .split-vrow .code.half.void {
-    background: color-mix(in srgb, var(--text-dim) 6%, transparent);
-  }
+  .hunk-cap-cell { text-align: center; padding: 4px 8px; border-top: 1px dashed var(--border); }
+  .hunk-cap-btn { font-size: var(--fs-xs); color: var(--text-dim); }
+  .hunk-cap-btn:hover { color: var(--text); }
+  .vrow { display: grid; grid-template-columns: 42px 42px 16px 1fr; align-items: start; }
+  .dline { contain: layout style; }
+  .vrow .gut { display: block; width: auto; min-width: 0; align-self: stretch; }
+  .vrow.dline.add { background: color-mix(in srgb, var(--success) 11%, transparent); }
+  .vrow.dline.del { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+  .split-vrow { grid-template-columns: 42px 1fr 42px 1fr; }
+  .split-vrow .code.half.add { background: color-mix(in srgb, var(--success) 11%, transparent); }
+  .split-vrow .code.half.del { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+  .split-vrow .code.half.void { background: color-mix(in srgb, var(--text-dim) 6%, transparent); }
   /* Word marks (diff-words.ts): a stronger tint of the row's colour; syntax colours stay. */
   .dline.add :global(.dw), .code.half.add :global(.dw) { background: color-mix(in srgb, var(--success) 32%, transparent); border-radius: 2px; }
   .dline.del :global(.dw), .code.half.del :global(.dw) { background: color-mix(in srgb, var(--danger) 30%, transparent); border-radius: 2px; }

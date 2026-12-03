@@ -10,6 +10,7 @@
   // format + directory are remembered in localStorage. Mounted by ResultsGrid
   // while its "Export all rows…" dialog is open; `onclose` dismisses it.
   import Icon from '../../lib/components/Icon.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { database } from '../../lib/stores/database.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -208,35 +209,52 @@
     if (limitError) return;
     const rawLimit = String(exportLimit ?? '').trim();
     const maxRows = rawLimit ? Number(rawLimit) : undefined;
+    const exportNode = (node === undefined ? database.activeDb : node) ?? undefined;
     exportingPath = true;
     exportProgress = { bytes: 0 };
     exportAbort = new AbortController();
-    let done: ExportToPathResp | null = null;
-    let failed: string | null = null;
-    try {
-      // The endpoint streams NDJSON progress lines ({bytes:N}) and a final line
-      // ({done,local_path,rows,bytes,duration_ms} or {error}); read them live so
-      // the bar moves and a long export never idles out the browser fetch.
+    const runAttempt = async (overwrite: boolean): Promise<{ done: ExportToPathResp | null; failed: string | null }> => {
+      let attemptDone: ExportToPathResp | null = null;
+      let attemptFailed: string | null = null;
+      exportProgress = { bytes: 0 };
       await postNdjsonStream(
         `/connections/${connectionId}/db/export-to-path`,
         {
           statement,
-          node: (node === undefined ? database.activeDb : node) ?? undefined,
+          node: exportNode,
           format: exportFormat,
           local_path: localPath,
           max_rows: maxRows,
+          overwrite,
         },
         (msg) => {
           const m = msg as Record<string, unknown>;
-          if (typeof m.error === 'string') failed = m.error;
-          else if (m.done) done = m as unknown as ExportToPathResp;
+          if (typeof m.error === 'string') attemptFailed = m.error;
+          else if (m.done) attemptDone = m as unknown as ExportToPathResp;
           else if (typeof m.bytes === 'number') exportProgress = { bytes: m.bytes };
         },
-        exportAbort.signal,
+        exportAbort!.signal,
       );
-      if (failed) throw new Error(failed);
-      if (done) {
-        const r: ExportToPathResp = done;
+      return { done: attemptDone, failed: attemptFailed };
+    };
+    try {
+      // First pass checks whether `localPath` already exists without truncating it (#63).
+      let attempt = await runAttempt(false);
+      if (attempt.failed?.startsWith('file_exists:')) {
+        if (exportAbort?.signal.aborted) return;
+        const ok = await confirmer.ask(
+          `“${name}” already exists at ${localPath}. Exporting replaces it once the query completes.`,
+          { title: 'Replace the existing file?', confirmLabel: 'Replace', danger: true },
+        );
+        if (!ok || exportAbort?.signal.aborted) {
+          toasts.info('Export canceled');
+          return;
+        }
+        attempt = await runAttempt(true);
+      }
+      if (attempt.failed) throw new Error(attempt.failed);
+      if (attempt.done) {
+        const r: ExportToPathResp = attempt.done;
         lsSet(LS_FORMAT, exportFormat);
         lsSet(LS_DIR, dir);
         ondone?.(r);
@@ -247,10 +265,8 @@
         );
       }
     } catch (e) {
-      // A user-initiated cancel isn't a failure — the partial file stays where
-      // the export was writing it.
       if (e instanceof DOMException && e.name === 'AbortError') {
-        toasts.info('Export canceled', 'The partially written file was left in place.');
+        toasts.info('Export canceled');
       } else {
         toastError('Couldn’t export', e);
       }

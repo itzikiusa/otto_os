@@ -169,15 +169,41 @@ fn read_sync(root: &Path) -> Result<AgentDocument> {
     })
 }
 
+/// Async variant of [`memory_path`] so async callers never block Tokio worker
+/// threads on `symlink_metadata`.
+async fn memory_path_async(root: &Path) -> Result<PathBuf> {
+    for path in [root.join("memory"), root.join("memory/notes.md")] {
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Error::Forbidden(
+                    "agent memory cannot follow a symlink".into(),
+                ))
+            }
+            Ok(meta) if path.ends_with("notes.md") && meta.nlink() > 1 => {
+                return Err(Error::Forbidden(
+                    "agent memory cannot be a hard link".into(),
+                ))
+            }
+            Ok(meta) if path.ends_with("notes.md") && !meta.is_file() => {
+                return Err(Error::Invalid("agent memory must be a regular file".into()))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+    Ok(root.join("memory/notes.md"))
+}
+
 /// Seed only a missing file. `create_new` prevents a concurrent editor's first
 /// save from being replaced by the initial notes template.
 pub async fn seed_memory(root: &Path, seed: &str) -> Result<()> {
-    let path = memory_path(root)?;
+    let path = memory_path_async(root).await?;
     let parent = path
         .parent()
         .ok_or_else(|| Error::Internal("agent memory path has no parent".into()))?;
     tokio::fs::create_dir_all(parent).await.map_err(io_error)?;
-    memory_path(root)?;
+    memory_path_async(root).await?;
     match tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -201,18 +227,29 @@ pub async fn read_memory(root: &Path) -> Result<AgentDocument> {
         .map_err(io_error)?
 }
 
+fn save_lock_shard(root: &Path) -> &'static std::sync::Mutex<()> {
+    use std::hash::{Hash, Hasher};
+    const SHARDS: usize = 32;
+    static SAVE_LOCKS: [std::sync::Mutex<()>; SHARDS] =
+        [const { std::sync::Mutex::new(()) }; SHARDS];
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.as_os_str().hash(&mut hasher);
+    &SAVE_LOCKS[(hasher.finish() as usize) % SHARDS]
+}
+
 pub async fn save_memory(root: &Path, version: &str, content: &str) -> Result<AgentDocument> {
     if content.len() > MAX_DOCUMENT_BYTES {
         return Err(Error::Invalid("agent memory exceeds 1 MiB".into()));
     }
-    // Serialize UI saves (including agents sharing the same custom cwd). The
-    // hash is checked again immediately before rename for external agent edits.
-    static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Serialize UI saves per sharded root (including agents sharing the same
+    // custom cwd) without stalling unrelated agents. The hash is checked again
+    // immediately before rename for external agent edits.
     let (root, version, content) = (root.to_owned(), version.to_owned(), content.to_owned());
     tokio::task::spawn_blocking(move || {
         // Keep the lock inside the blocking operation: cancellation of the HTTP
         // future must not unlock an in-flight filesystem replacement.
-        let _guard = SAVE_LOCK.lock().map_err(io_error)?;
+        let _guard = save_lock_shard(&root).lock().map_err(io_error)?;
         let current = read_sync(&root)?;
         if current.version != version {
             return Err(Error::Conflict(
@@ -240,7 +277,14 @@ pub async fn save_memory(root: &Path, version: &str, content: &str) -> Result<Ag
                 io_error(e)
             }
         })?;
-        read_sync(&root)
+        // Construct directly from the written bytes instead of re-reading from disk.
+        let version = memory_version(&path, Some(content.as_bytes()));
+        Ok(AgentDocument {
+            content,
+            version,
+            exists: true,
+            path: Some(path.to_string_lossy().into_owned()),
+        })
     })
     .await
     .map_err(io_error)?

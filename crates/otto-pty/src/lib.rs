@@ -360,6 +360,8 @@ pub(crate) struct Mirror {
     tx: broadcast::Sender<Bytes>,
     epoch: Instant,
     last_output_ms: Arc<AtomicU64>,
+    /// True once any non-empty output chunk has been observed (lock-free fast path).
+    has_output: Arc<AtomicBool>,
     /// [`PtyHandle::last_resize_at`] as ms since `epoch` plus one (0 = never).
     last_resize_ms: Arc<AtomicU64>,
     /// Keystroke → first-output clock shared with the writer thread.
@@ -388,6 +390,7 @@ impl Mirror {
             tx,
             epoch: Instant::now(),
             last_output_ms: Arc::new(AtomicU64::new(0)),
+            has_output: Arc::new(AtomicBool::new(false)),
             last_resize_ms: Arc::new(AtomicU64::new(0)),
             echo: Arc::new(echo::EchoClock::new()),
         }
@@ -414,6 +417,9 @@ impl Mirror {
     /// [`Self::feed`] for a chunk already owned as `Bytes` (the PTY reader's
     /// split-off block, a holder OUTPUT frame): published without a copy.
     pub(crate) fn feed_bytes(&self, data: Bytes) {
+        if !data.is_empty() {
+            self.has_output.store(true, Ordering::Relaxed);
+        }
         self.last_output_ms
             .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
         self.echo.output();
@@ -443,16 +449,25 @@ impl Mirror {
     /// resync (review S1-18).
     pub(crate) fn reset_to(&self, cols: u16, rows: u16, snapshot: Bytes, initial: bool) {
         let (cols, rows) = clamp_live_grid(cols, rows);
-        let mut parser = lock_unpoisoned(&self.parser);
+        // Parse snapshot and format any repaint off the parser mutex so
+        // concurrent readers / snapshotters are not stalled for multi-MB walks.
         let mut fresh = vt100::Parser::new(nz(rows), nz(cols), EMULATOR_SCROLLBACK_LINES);
         fresh.process(&snapshot);
-        *parser = fresh;
-        if initial {
-            lock_unpoisoned(&self.ring).push_bytes(snapshot.clone());
-            let _ = self.tx.send(snapshot);
+        let broadcast_payload = if initial {
+            snapshot.clone()
         } else {
-            let repaint = PtyHandle::format_snapshot(parser.screen(), 0);
-            let _ = self.tx.send(Bytes::from(repaint));
+            Bytes::from(PtyHandle::format_snapshot(fresh.screen(), 0))
+        };
+        {
+            let mut parser = lock_unpoisoned(&self.parser);
+            *parser = fresh;
+            let _ = self.tx.send(broadcast_payload);
+        }
+        if initial && !snapshot.is_empty() {
+            self.has_output.store(true, Ordering::Relaxed);
+        }
+        if initial {
+            lock_unpoisoned(&self.ring).push_bytes(snapshot);
         }
     }
 }
@@ -1215,6 +1230,11 @@ impl PtyHandle {
             0 => None,
             ms => Some(self.mirror.epoch + Duration::from_millis(ms - 1)),
         }
+    }
+
+    /// Lock-free check for whether the child has emitted any output yet.
+    pub fn has_output(&self) -> bool {
+        self.mirror.has_output.load(Ordering::Relaxed)
     }
 
     /// Instant of the most recent output chunk (spawn time when none yet).

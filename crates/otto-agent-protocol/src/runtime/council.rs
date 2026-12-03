@@ -492,24 +492,32 @@ impl AgentRuntime {
     async fn last_exchange(&self, seat: &Id) -> Result<(String, String, Option<String>)> {
         let live = self.live(seat).await?;
         let st = live.lock();
-        let mut items: Vec<&TurnItem> = st
+        // Find the newest top-level UserMessage in O(N) without cloning or
+        // sorting the entire session history, then collect and sort only the
+        // items in that latest exchange.
+        let mut last_user: Option<(u32, &str)> = None;
+        for item in st.proj.items.values() {
+            if item.parent_item_id.is_some() {
+                continue;
+            }
+            if let TurnItemKind::UserMessage { text, .. } = &item.kind {
+                if last_user.is_none_or(|(ord, _)| item.ordinal >= ord) {
+                    last_user = Some((item.ordinal, text.as_str()));
+                }
+            }
+        }
+        let Some((user_ord, question)) = last_user else {
+            return Ok((String::new(), String::new(), None));
+        };
+        let question = question.to_string();
+        let mut exchange: Vec<&TurnItem> = st
             .proj
             .items
             .values()
-            .filter(|i| i.parent_item_id.is_none())
+            .filter(|i| i.parent_item_id.is_none() && i.ordinal >= user_ord)
             .collect();
-        items.sort_by_key(|i| i.ordinal);
-        let last = items
-            .iter()
-            .rposition(|i| matches!(i.kind, TurnItemKind::UserMessage { .. }));
-        let Some(at) = last else {
-            return Ok((String::new(), String::new(), None));
-        };
-        let question = match &items[at].kind {
-            TurnItemKind::UserMessage { text, .. } => text.clone(),
-            _ => String::new(),
-        };
-        let (text, status) = reply_of(&items[at..], &st.proj.turns);
+        exchange.sort_by_key(|i| i.ordinal);
+        let (text, status) = reply_of(&exchange, &st.proj.turns);
         Ok((question, text, status))
     }
 

@@ -100,10 +100,17 @@ pub async fn audio(
     req: RecapAudioReq,
 ) -> Result<RecapQueued> {
     let shared = room(ctx, &id, owner).await?;
-    let bytes = STANDARD
-        .decode(&req.wav_base64)
-        .map_err(|_| invalid("Invalid base64 WAV"))?;
-    wav(&bytes, req.duration_ms)?;
+    let wav_b64 = req.wav_base64;
+    let duration_ms = req.duration_ms;
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let bytes = STANDARD
+            .decode(&wav_b64)
+            .map_err(|_| invalid("Invalid base64 WAV"))?;
+        wav(&bytes, duration_ms)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("audio decode task failed: {e}")))??;
     let store = store(ctx).await?;
     let permit = store
         .queued
@@ -232,10 +239,16 @@ pub async fn screen(
     req: RecapScreenReq,
 ) -> Result<RecapQueued> {
     let shared = room(ctx, &id, owner).await?;
-    let bytes = STANDARD
-        .decode(&req.jpeg_base64)
-        .map_err(|_| invalid("Invalid base64 JPEG"))?;
-    jpeg(&bytes)?;
+    let jpeg_b64 = req.jpeg_base64;
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let bytes = STANDARD
+            .decode(&jpeg_b64)
+            .map_err(|_| invalid("Invalid base64 JPEG"))?;
+        jpeg(&bytes)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("screen decode task failed: {e}")))??;
     let storage = store(ctx).await?;
     let permit = storage
         .queued

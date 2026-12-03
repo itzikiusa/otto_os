@@ -17,6 +17,10 @@
 
   let allowlistsOpen = $state(true);
   let policiesOpen = $state(false);
+  let policiesMounted = $state(false);
+  $effect(() => {
+    if (policiesOpen) policiesMounted = true;
+  });
 </script>
 
 <DetailPane open module="mcp" pane="rules" title="Rules" onclose={onClose} testid="mcp-rules-drawer">
@@ -30,9 +34,7 @@
       <Icon name={allowlistsOpen ? 'chevronDown' : 'chevronRight'} size={13} />
       <span>Allowlists</span>
     </button>
-    {#if allowlistsOpen}
-      <div class="section-body"><AllowlistsTab {wsId} {servers} /></div>
-    {/if}
+    <div class="section-body" hidden={!allowlistsOpen}><AllowlistsTab {wsId} {servers} /></div>
   </section>
 
   <section class="rule-section">
@@ -45,8 +47,8 @@
       <Icon name={policiesOpen ? 'chevronDown' : 'chevronRight'} size={13} />
       <span>Policies</span>
     </button>
-    {#if policiesOpen}
-      <div class="section-body"><PoliciesTab {wsId} {servers} /></div>
+    {#if policiesMounted}
+      <div class="section-body" hidden={!policiesOpen}><PoliciesTab {wsId} {servers} /></div>
     {/if}
   </section>
 </DetailPane>

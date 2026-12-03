@@ -43,7 +43,7 @@ pub(crate) async fn run_pty_session(
     if let Some(p) = out_path.parent() {
         let _ = tokio::fs::create_dir_all(p).await;
     }
-    let _ = std::fs::remove_file(&out_path);
+    let _ = tokio::fs::remove_file(&out_path).await;
     let augmented = ctx.augment_report_prompt(prompt, &out_path.to_string_lossy());
 
     // Pre-trust so the session doesn't stall on the "trust this folder?" prompt.
@@ -78,7 +78,7 @@ pub(crate) async fn run_pty_session(
     // The watcher already read the report into `outcome`; the scratch file
     // would otherwise pile up one per run (for a personal agent, inside the
     // folder its next runs work in — where they could read stale reports).
-    let _ = std::fs::remove_file(&out_path);
+    let _ = tokio::fs::remove_file(&out_path).await;
 
     let session_id = captured_sid
         .lock()
@@ -130,7 +130,7 @@ async fn run_one_session(
         plan,
         cancel,
     } = one;
-    let _ = std::fs::remove_file(out_path);
+    let _ = tokio::fs::remove_file(out_path).await;
     let mut meta = crate::personal_agent_threads::run_meta(agent, run_id, plan);
     if !agent.model.trim().is_empty() {
         meta["model"] = serde_json::json!(agent.model.trim());

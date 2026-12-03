@@ -10,7 +10,7 @@
 
   import { scrollBehavior } from '../motion';
   import { announceShown } from '../announce.svelte';
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { findInPage } from '../findinpage.svelte';
   import { dialogReturnTarget } from '../dialogFocus';
   import Icon from './Icon.svelte';
@@ -126,7 +126,14 @@
     } else {
       // Hidden by any path: release the matches, not just their paint.
       dropRanges();
+      totalCount = 0;
+      currentIdx = 0;
+      searched = '';
     }
+  });
+  onDestroy(() => {
+    if (paintFrame) { cancelAnimationFrame(paintFrame); paintFrame = 0; }
+    dropRanges();
   });
   let paintFrame = 0;
   function repaint(): void {
@@ -235,6 +242,64 @@
     return hits;
   }
 
+  /** Frame budget (ms) for chunked provider + DOM scans so searching a rare or
+   *  missing term on a large page never stalls WebKit input/animation. */
+  const SEARCH_SLICE_MS = 6;
+
+  /** Chunked async walk of `root`'s text across animation frames with
+   *  generation-based cancellation. Returns `'truncated'`, `'cancelled'`, or `'done'`. */
+  async function walkTextChunked(
+    root: Element,
+    needle: string,
+    into: AbstractRange[],
+    cap: number,
+    reject: Set<Element>,
+    caseSensitive: boolean,
+    isCurrent: () => boolean,
+    onYield: () => void,
+    nowMs: () => number,
+    yieldSlice: () => Promise<void>,
+  ): Promise<'done' | 'truncated' | 'cancelled'> {
+    if (!isCurrent()) return 'cancelled';
+    const bar = barEl ?? document.querySelector('.otto-find-bar');
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          const el = node as Element;
+          const tag = el.localName;
+          if (el === bar || tag === 'script' || tag === 'style' || reject.has(el)) return NodeFilter.FILTER_REJECT;
+          if (hiddenText(el)) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_SKIP;
+        }
+        return node.parentElement ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      },
+    });
+    let sliceStart = nowMs();
+    let visited = 0;
+    let textNode: Text | null;
+    while ((textNode = walker.nextNode() as Text | null)) {
+      const content = textNode.data;
+      if (content.length >= needle.length) {
+        const hay = caseSensitive ? content : content.toLowerCase();
+        let pos = 0;
+        while ((pos = hay.indexOf(needle, pos)) !== -1) {
+          into.push(makeRange(textNode, pos, pos + needle.length));
+          if (into.length >= cap) return 'truncated';
+          pos += needle.length;
+        }
+      }
+      visited++;
+      if ((visited & 31) === 0 && nowMs() - sliceStart >= SEARCH_SLICE_MS) {
+        onYield();
+        await yieldSlice();
+        if (!isCurrent()) return 'cancelled';
+        if (!root.isConnected || !walker.currentNode.isConnected) return 'done';
+        sliceStart = nowMs();
+      }
+    }
+    return 'done';
+  }
+
   // ---- core search ----
   async function runSearch(): Promise<void> {
     navSeq++;
@@ -260,8 +325,15 @@
     const needle = caseSensitive ? query : query.toLowerCase();
     const lower = query.toLowerCase();
     searched = needle;
+    const nowMs = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const yieldSlice = (): Promise<void> =>
+      typeof requestAnimationFrame === 'function'
+        ? new Promise((r) => requestAnimationFrame(() => r()))
+        : new Promise((r) => setTimeout(r, 0));
+    const sliceBudgetMs = typeof SEARCH_SLICE_MS === 'number' ? SEARCH_SLICE_MS : 6;
 
-    // 1) Windowed views: search their whole row models.
+    // 1) Windowed views: search their whole row models (chunked across frames
+    //    for large synchronous providers so missing queries never freeze WebKit).
     const active = activeFindProviders();
     const current = () =>
       sequence === searchSequence &&
@@ -274,6 +346,7 @@
       return now.length === active.length && now.every((entry, i) => entry.provider === active[i].provider && entry.root === active[i].root);
     };
     const rows: RowMatch[] = [];
+    const found: AbstractRange[] = [];
     searching = active.some(({ provider }) => !!provider.search);
     if (searching) { rowMatches = []; ranges = []; totalCount = 0; currentIdx = -1; }
     try {
@@ -288,13 +361,46 @@
           }
         } else {
           const n = provider.count();
+          let sliceStart = nowMs();
           for (let i = 0; i < n; i++) {
+            if ((i & 63) === 63 && nowMs() - sliceStart >= sliceBudgetMs) {
+              if (!searching) searching = true;
+              await yieldSlice();
+              if (!current()) return;
+              if (!sameProviders()) { void runSearch(); return; }
+              sliceStart = nowMs();
+            }
             const hits =
               caseSensitive && !provider.lowered
                 ? countCaseSensitive(provider.text(i), needle, MAX_MATCHES - rows.length)
                 : countOccurrences(provider.text(i), lower, MAX_MATCHES - rows.length, provider.lowered);
             for (let k = 0; k < hits; k++) rows.push({ p: provider, row: i, nth: k });
             if (rows.length >= MAX_MATCHES) { truncated = true; break outer; }
+          }
+        }
+      }
+
+      // 2) The rest of the DOM, minus the provider roots (already counted),
+      //    chunked across animation frames with cancellation checks.
+      const reject = new Set(active.map((a) => a.root));
+      if (!truncated) {
+        for (const root of getContentRoots()) {
+          const status = await walkTextChunked(
+            root,
+            needle,
+            found,
+            MAX_MATCHES - rows.length,
+            reject,
+            caseSensitive,
+            current,
+            () => { if (!searching) searching = true; },
+            nowMs,
+            yieldSlice,
+          );
+          if (status === 'cancelled') return;
+          if (status === 'truncated') {
+            truncated = true;
+            break;
           }
         }
       }
@@ -308,18 +414,7 @@
       if (sequence === searchSequence) searching = false;
     }
 
-    // 2) The rest of the DOM, minus the provider roots (already counted).
-    const found: AbstractRange[] = [];
-    const reject = new Set(active.map((a) => a.root));
-    if (!truncated) {
-      for (const root of getContentRoots()) {
-        if (walkText(root, needle, found, MAX_MATCHES - rows.length, reject, true, false, caseSensitive)) {
-          truncated = true;
-          break;
-        }
-      }
-    }
-
+    if (!current()) return;
     rowMatches = rows;
     ranges = found;
     totalCount = rows.length + found.length;

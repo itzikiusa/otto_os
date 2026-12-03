@@ -204,6 +204,7 @@ interface Pending {
  */
 export class WriteQueue {
   private q: Pending[] = [];
+  private head = 0;
   /** Bytes waiting here (droppable). */
   queued = 0;
   /** Bytes handed to xterm and not yet parsed. */
@@ -265,24 +266,37 @@ export class WriteQueue {
     }
   }
 
+  private dequeueHead(): Pending {
+    const item = this.q[this.head++];
+    if (this.head >= this.q.length) {
+      this.q.length = 0;
+      this.head = 0;
+    } else if (this.head > 64 && this.head * 2 >= this.q.length) {
+      this.q = this.q.slice(this.head);
+      this.head = 0;
+    }
+    return item;
+  }
+
   /** Hand slices to xterm while there is room inside it, coalescing
    *  consecutive queued chunks of the same stream up to WRITE_SLICE into one
    *  `term.write()` call instead of scheduling dozens of separate callbacks. */
   private pump(): void {
-    while (this.q.length && this.inflight < WRITE_INFLIGHT) {
-      const head = this.q[0];
+    while (this.head < this.q.length && this.inflight < WRITE_INFLIGHT) {
+      const rem = this.q.length - this.head;
+      const head = this.q[this.head];
       const stream = head.stream;
       let slice: Uint8Array;
       let hook: (() => void) | undefined;
-      if (head.bytes.byteLength < WRITE_SLICE && this.q.length > 1 && this.q[1].stream === stream) {
+      if (head.bytes.byteLength < WRITE_SLICE && rem > 1 && this.q[this.head + 1].stream === stream) {
         let total = head.bytes.byteLength;
         let count = 1;
         while (
-          count < this.q.length &&
-          this.q[count].stream === stream &&
-          total + this.q[count].bytes.byteLength <= WRITE_SLICE
+          count < rem &&
+          this.q[this.head + count].stream === stream &&
+          total + this.q[this.head + count].bytes.byteLength <= WRITE_SLICE
         ) {
-          total += this.q[count].bytes.byteLength;
+          total += this.q[this.head + count].bytes.byteLength;
           count++;
         }
         if (count > 1) {
@@ -290,7 +304,7 @@ export class WriteQueue {
           const hooks: (() => void)[] = [];
           let off = 0;
           for (let i = 0; i < count; i++) {
-            const item = this.q.shift()!;
+            const item = this.dequeueHead();
             merged.set(item.bytes, off);
             off += item.bytes.byteLength;
             if (item.onParsed) hooks.push(item.onParsed);
@@ -303,12 +317,12 @@ export class WriteQueue {
             };
           }
         } else {
-          this.q.shift();
+          this.dequeueHead();
           slice = head.bytes;
           hook = head.onParsed;
         }
       } else if (head.bytes.byteLength <= WRITE_SLICE) {
-        this.q.shift();
+        this.dequeueHead();
         slice = head.bytes;
         hook = head.onParsed;
       } else {
@@ -357,8 +371,9 @@ export class WriteQueue {
   dropQueued(): number {
     const n = this.queued;
     if (n === 0) return 0;
-    const dropped = this.q;
+    const dropped = this.head > 0 ? this.q.slice(this.head) : this.q;
     this.q = [];
+    this.head = 0;
     this.queued = 0;
     // One `done` per stream (normally one), so a pause-mode drop still sends
     // a single resume and never an interleaved keep-alive.
@@ -512,6 +527,30 @@ export const WEBGL_HIDE_GRACE_MS = 30_000;
 
 const DANGEROUS_PASTE_RE =
   /(?:^|[\n;&|]\s*)(?:sudo\b|rm\s+[^\n]*-[a-zA-Z]*r[a-zA-Z]*f|rm\s+[^\n]*-[a-zA-Z]*f[a-zA-Z]*r|mkfs\b|dd\s+if=|chmod\s+-R\s+777|:\(\)\s*\{)|(?:curl|wget)\b[^|\n]*\|\s*(?:ba|z)?sh\b/i;
+
+/** Small bounded LRU cache for unwrapped single-row link scan results keyed by
+ *  `(allowFiles, lineText)`, so hovering across repeated or scrolled terminal
+ *  lines avoids re-running all URL and path regexes. */
+export class RowLinkCache<T> {
+  private readonly map = new Map<string, T>();
+  private readonly max: number;
+  constructor(max = 256) {
+    this.max = max;
+  }
+  get(key: string): T | undefined {
+    return this.map.get(key);
+  }
+  set(key: string, value: T): void {
+    this.map.set(key, value);
+    if (this.map.size > this.max) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) this.map.delete(oldest);
+    }
+  }
+  clear(): void {
+    this.map.clear();
+  }
+}
 
 /** Detect multi-line pastes that warrant confirmation before writing to a PTY.
  *  Single-line pastes never prompt. */

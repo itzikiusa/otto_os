@@ -71,11 +71,19 @@
   type Line = { origin: 'add' | 'del' | 'context'; old: number | null; new: number | null; html: string };
   type FileView = { path: string; add: number; del: number; hunks: { header: string; at: number | null; lines: Line[] }[] };
   let folded = $state<Record<string, boolean>>({});
+  // Cache highlighted FileViews per DiffFile so toggling one file's fold doesn't
+  // re-run hljs across all other unfolded files.
+  const fileViewCache = new WeakMap<DiffResp['files'][number], { hlReady: boolean; folded: boolean; view: FileView }>();
   const files = $derived.by(() => {
     if (!full) return [] as FileView[];
+    const ready = hlReady;
     return diff.files.map((f) => {
       const isFolded = Boolean(folded[f.path]);
-      const lang = !isFolded && hlReady ? langFromPath(f.path) : null;
+      const cached = fileViewCache.get(f);
+      if (cached && cached.folded === isFolded && (isFolded || cached.hlReady === ready)) {
+        return cached.view;
+      }
+      const lang = !isFolded && ready ? langFromPath(f.path) : null;
       let add = 0;
       let del = 0;
       const hunks = f.hunks.map((h) => {
@@ -97,7 +105,9 @@
               })),
         };
       });
-      return { path: f.path, add: f.added ?? add, del: f.deleted ?? del, hunks };
+      const view: FileView = { path: f.path, add: f.added ?? add, del: f.deleted ?? del, hunks };
+      fileViewCache.set(f, { hlReady: ready, folded: isFolded, view });
+      return view;
     });
   });
   const rel = (p: string): string => {

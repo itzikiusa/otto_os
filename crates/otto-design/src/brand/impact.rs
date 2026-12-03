@@ -147,8 +147,8 @@ pub fn css_index(models: &[&BrandModel]) -> HashMap<String, String> {
     out
 }
 
-fn ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+fn ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
 /// The tokens a consumer document names: `token:<group>.<name>[.<sub>]`
@@ -156,18 +156,20 @@ fn ident_char(c: char) -> bool {
 pub fn token_refs(text: &str, css: &HashMap<String, String>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut hits = 0usize;
+    let bytes = text.as_bytes();
     // `token:group.name`
     let mut from = 0usize;
     while let Some(i) = text[from..].find("token:") {
         let at = from + i;
         from = at + "token:".len();
-        if text[..at].chars().next_back().is_some_and(ident_char) {
+        if at > 0 && ident_byte(bytes[at - 1]) {
             continue; // `mytoken:` — not ours
         }
-        let tail: String = text[from..]
-            .chars()
-            .take_while(|c| ident_char(*c) || *c == '.')
-            .collect();
+        let mut end = from;
+        while end < bytes.len() && (ident_byte(bytes[end]) || bytes[end] == b'.') {
+            end += 1;
+        }
+        let tail = &text[from..end];
         let mut parts = tail.split('.').filter(|p| !p.is_empty());
         if let (Some(g), Some(n)) = (parts.next(), parts.next()) {
             if GROUPS.contains(&g) {
@@ -184,11 +186,15 @@ pub fn token_refs(text: &str, css: &HashMap<String, String>) -> BTreeSet<String>
     while let Some(i) = text[from..].find("--brand-") {
         let at = from + i;
         from = at + "--brand-".len();
-        if text[..at].chars().next_back().is_some_and(ident_char) {
+        if at > 0 && ident_byte(bytes[at - 1]) {
             continue;
         }
-        let ident: String = text[at..].chars().take_while(|c| ident_char(*c)).collect();
-        if let Some(key) = css.get(&ident) {
+        let mut end = from;
+        while end < bytes.len() && ident_byte(bytes[end]) {
+            end += 1;
+        }
+        let ident = &text[at..end];
+        if let Some(key) = css.get(ident) {
             out.insert(key.clone());
         }
         hits += 1;

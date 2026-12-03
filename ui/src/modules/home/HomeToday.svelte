@@ -60,8 +60,12 @@
     const parts: string[] = [];
     if (today.needs.length) parts.push(`${today.needs.length} ${today.needs.length === 1 ? 'needs' : 'need'} you`);
     if (today.running.length) parts.push(`${today.running.length} working`);
-    // Not "All quiet" before the approvals/tasks fetch has answered.
-    return parts.length ? parts.join(' · ') : today.loaded ? 'All quiet' : '';
+    // Never claim "All quiet" before every source answered cleanly.
+    if (today.failed) {
+      return parts.length ? `${parts.join(' · ')} · some sources unavailable` : 'Some sources unavailable';
+    }
+    if (parts.length) return parts.join(' · ');
+    return today.loaded && today.approvalsReady && today.designsReady && today.scheduledReady ? 'All quiet' : '';
   });
 
   interface Section {
@@ -70,14 +74,27 @@
     rows: TodayRow[];
     /** Shown even when empty (with this line); else only with rows. */
     empty?: string;
+    /** Whether the data backing this section has answered cleanly. */
+    ready: boolean;
   }
   const sections: Section[] = $derived(
     [
-      { id: 'needs', title: 'Needs you', rows: today.needs, empty: 'Nothing needs you right now.' },
-      { id: 'running', title: 'Working', rows: today.running, empty: 'Nothing is working right now.' },
-      { id: 'next', title: 'Up next', rows: today.upNext },
-      { id: 'recent', title: 'Recent', rows: today.recent },
+      {
+        id: 'needs',
+        title: 'Needs you',
+        rows: today.needs,
+        empty: today.approvalsReady ? 'Nothing needs you right now.' : 'Couldn’t check pending approvals.',
+        ready: today.loaded,
+      },
+      { id: 'running', title: 'Working', rows: today.running, empty: 'Nothing is working right now.', ready: true },
+      { id: 'next', title: 'Up next', rows: today.upNext, ready: today.scheduledReady },
+      { id: 'recent', title: 'Recent', rows: today.recent, ready: today.designsReady },
     ].filter((s) => s.empty || s.rows.length > 0),
+  );
+  const failedCopy = $derived(
+    today.failedSources.length > 0
+      ? `Couldn’t load ${today.failedSources.join(', ')}.`
+      : 'One or more sources didn’t answer.',
   );
 </script>
 
@@ -89,7 +106,7 @@
       <!-- A source failed: say so via LoadState instead of letting an empty
            section read as "nothing here". Retry re-polls every source. -->
       <div class="today-err">
-        <LoadState what="some Today items" variant="compact" error="One or more sources didn’t answer." empty={false} onretry={() => today.refresh()} />
+        <LoadState what="some Today items" variant="compact" error={failedCopy} empty={false} onretry={() => today.refresh()} />
       </div>
     {/if}
   </div>
@@ -108,7 +125,7 @@
         {#if sec.rows.length}<span class="sec-count">{sec.rows.length}</span>{/if}
       </h3>
       {#if sec.rows.length === 0}
-        {#if today.loaded}<p class="sec-empty">{sec.empty}</p>{:else}<LoadState what={sec.title.toLowerCase()} variant="compact" loading empty />{/if}
+        {#if sec.ready}<p class="sec-empty">{sec.empty}</p>{:else}<LoadState what={sec.title.toLowerCase()} variant="compact" loading empty />{/if}
       {:else}
         <div class="sec-card">
           {#each sec.rows.slice(0, expanded[sec.id] ? undefined : ROWS) as r (r.id)}

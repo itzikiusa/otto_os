@@ -1,19 +1,6 @@
-//! Phase 4 — the long-running background tasks: sweeps, retention,
-//! supervisors and schedulers.
-//!
-//! [`spawn_background`] is the ordered list; every task lives in its own
-//! small function so a subsystem moving crates only touches its one line
-//! (and its one `use` path). A few steps are awaited inline (channel
-//! supervisor start, self-improvement scheduler start, swarm and
-//! scheduled-task reaps) — they finish before the router serves, exactly as
-//! they did when this was one inline function in `ottod::run`.
-//!
-//! A supervisor's handle is returned as `impl Send + 'static` and parked in
-//! [`Background`]: the boot sequence only has to keep it alive, so it never
-//! names the handle type (one less path to fix when a subsystem moves).
-//!
-//! The timer loops run under `otto_core::supervise::spawn`: a panic is logged
-//! and the loop restarted with backoff instead of ending for the daemon's life.
+//! Phase 4 — long-running background tasks: sweeps, retention, supervisors and
+//! schedulers. Timer loops run under `otto_core::supervise::spawn`; handles
+//! stay parked in [`Background`] until shutdown.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,8 +76,13 @@ impl Drop for IdeShutdownOnDrop {
 }
 
 /// Start every background task, in boot order. `root_user_id` gates the
-/// channel supervisor (none until onboarding).
-pub async fn spawn_background(ctx: &ServerCtx, root_user_id: Option<String>) -> Background {
+/// channel supervisor; `listen_ready` defers heavy non-critical warmups until
+/// the loopback listener enters its accept loop.
+pub async fn spawn_background(
+    ctx: &ServerCtx,
+    root_user_id: Option<String>,
+    listen_ready: Arc<tokio::sync::Notify>,
+) -> Background {
     let mut bg = Background::default();
     crate::host_guard::warm_own_mdns_names();
 
@@ -120,8 +112,11 @@ pub async fn spawn_background(ctx: &ServerCtx, root_user_id: Option<String>) -> 
     // Retention.
     bg.keep(AbortOnDrop(spawn_data_retention(ctx)));
     bg.keep(AbortOnDrop(spawn_workflow_run_retention(ctx)));
-    bg.keep(AbortOnDrop(spawn_memory_fts_warmup(ctx)));
-    for h in spawn_boot_warmups(ctx) {
+    bg.keep(AbortOnDrop(spawn_memory_fts_warmup(
+        ctx,
+        Arc::clone(&listen_ready),
+    )));
+    for h in spawn_boot_warmups(ctx, Arc::clone(&listen_ready)) {
         bg.keep(AbortOnDrop(h));
     }
 
@@ -144,7 +139,7 @@ pub async fn spawn_background(ctx: &ServerCtx, root_user_id: Option<String>) -> 
 
     start_notices(ctx);
     bg.keep(start_conversation_view(ctx));
-    start_design_hall(ctx);
+    start_design_hall(ctx, Arc::clone(&listen_ready));
     bg.keep(start_insights_scheduler(ctx));
     if let Some(h) = start_cli_update_scheduler(ctx) {
         bg.keep(h);
@@ -155,7 +150,10 @@ pub async fn spawn_background(ctx: &ServerCtx, root_user_id: Option<String>) -> 
     bg.keep(start_scheduled_tasks(ctx).await);
     bg.keep(start_personal_agents(ctx));
     start_model_catalog(ctx);
-    bg.keep(AbortOnDrop(start_usage_tracking(ctx)));
+    bg.keep(AbortOnDrop(start_usage_tracking(
+        ctx,
+        Arc::clone(&listen_ready),
+    )));
     bg.keep(AbortOnDrop(spawn_mcp_health_sweep(ctx)));
     spawn_ide_shutdown_watcher(ctx, &mut bg);
     bg
@@ -165,13 +163,24 @@ fn spawn_ide_shutdown_watcher(ctx: &ServerCtx, bg: &mut Background) {
     bg.keep(IdeShutdownOnDrop(Arc::clone(&ctx.ide)));
 }
 
-/// Reconcile the memory FTS index off the request path: it used to run
-/// lazily on the first memory call after boot (an O(n) body compare under
-/// `BEGIN IMMEDIATE`), so that call — often a session's recall brief — paid
-/// for it. Single-flight with the lazy path, so a racing request just waits.
-fn spawn_memory_fts_warmup(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
+fn arm_ready(
+    listen_ready: Arc<tokio::sync::Notify>,
+) -> std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>> {
+    let mut ready = Box::pin(listen_ready.notified_owned());
+    ready.as_mut().enable();
+    ready
+}
+
+/// Reconcile the memory FTS index off the request path once `:7700` is serving.
+fn spawn_memory_fts_warmup(
+    ctx: &ServerCtx,
+    listen_ready: Arc<tokio::sync::Notify>,
+) -> tokio::task::JoinHandle<()> {
     let memory = ctx.memory.clone();
+    let ready = arm_ready(listen_ready);
     otto_core::supervise::spawn_boxed(async move {
+        ready.await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         let t = std::time::Instant::now();
         let ok = memory.warm_fts().await;
         tracing::debug!(
@@ -182,40 +191,48 @@ fn spawn_memory_fts_warmup(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Cold CLI probes (`/meta`, `/usage/limits`) off the request path right
-/// after boot so the very first mobile/desktop navigation skips the CLI forks.
-fn spawn_boot_warmups(ctx: &ServerCtx) -> Vec<tokio::task::JoinHandle<()>> {
+/// Cold CLI probes (`/meta`, `/usage/limits`) off the request path once `:7700`
+/// is accepting requests, so initial `/health` + `/meta` get full CPU priority.
+fn spawn_boot_warmups(
+    ctx: &ServerCtx,
+    listen_ready: Arc<tokio::sync::Notify>,
+) -> Vec<tokio::task::JoinHandle<()>> {
     if std::env::var("OTTO_E2E_FAST_TIMERS").is_ok() {
         return Vec::new();
     }
     let manager = Arc::clone(&ctx.manager);
-    vec![tokio::spawn(async move {
-        let providers = manager.providers().names();
-        let specs = otto_sessions::tool_probe::tool_specs(
-            providers
-                .iter()
-                .map(|name| (name.as_str(), manager.providers().program_for(name))),
-        );
-        let probe = otto_sessions::provider_models::ModelProbe::for_registry(manager.providers());
-        let home = otto_transcript::roots::home_dir();
-        let _ = tokio::join!(
-            otto_sessions::tool_probe::probe_tools_cached(specs),
-            otto_sessions::provider_models::probe_provider_models_cached(&probe),
-            otto_usage::limits::refresh_cli_limits(&home, |p| manager
-                .providers()
-                .resolved_family_program(p)),
-        );
-    })]
+    let limits_manager = Arc::clone(&manager);
+    let limits_ready = arm_ready(Arc::clone(&listen_ready));
+    let ready = arm_ready(listen_ready);
+    vec![
+        tokio::spawn(async move {
+            ready.await;
+            let providers = manager.providers().names();
+            let specs = otto_sessions::tool_probe::tool_specs(
+                providers
+                    .iter()
+                    .map(|name| (name.as_str(), manager.providers().program_for(name))),
+            );
+            let probe =
+                otto_sessions::provider_models::ModelProbe::for_registry(manager.providers());
+            let _ = tokio::join!(
+                otto_sessions::tool_probe::probe_tools_cached(specs),
+                otto_sessions::provider_models::probe_provider_models_cached(&probe),
+            );
+        }),
+        tokio::spawn(async move {
+            limits_ready.await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let home = otto_transcript::roots::home_dir();
+            let _ = otto_usage::limits::refresh_cli_limits(&home, |p| {
+                limits_manager.providers().resolved_family_program(p)
+            })
+            .await;
+        }),
+    ]
 }
 
 // -- Idle-connection reapers ----------------------------------------------
-//
-// Unlike agent sessions, nothing else closes an idle Kafka client or DB SSH
-// tunnel — POOL_TTL/lazy-eviction only fire on the *next* access, which a
-// truly idle cluster/connection never triggers. So on a mostly-idle daemon
-// the librdkafka handles + orphaned `ssh` children would linger until
-// edit/delete/restart. Sweep on a timer (every 5 min) and evict anything idle
-// past the conservative ~30 min window.
 
 fn spawn_brokers_reaper(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
     let brokers = Arc::clone(&ctx.brokers);
@@ -496,9 +513,11 @@ fn spawn_data_retention(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
             if let Err(e) = runtime_repo.expire_drafts().await {
                 tracing::warn!("runtime composer draft expiry failed: {e}");
             }
-            // SQLite housekeeping (P3): planner stats, WAL truncate, and
-            // incremental vacuum once the DB was compacted by an admin.
-            match otto_state::maintenance::hourly(&maint_pool).await {
+            // SQLite housekeeping (P3): PASSIVE checkpoint during active use,
+            // TRUNCATE only when idle (live_count == 0).
+            match otto_state::maintenance::hourly_for_idle(&maint_pool, manager.live_count() == 0)
+                .await
+            {
                 Ok(m) => {
                     if m.checkpoint_fell_back {
                         tracing::debug!("db maintenance: WAL busy, ran a PASSIVE checkpoint");
@@ -718,12 +737,16 @@ fn start_conversation_view(ctx: &ServerCtx) -> impl Send + 'static {
     AbortOnDrop(nudge)
 }
 
-/// Design Hall: FTS index + idempotent legacy import (background). Mirrors
-/// Product-arena design attachments and Canvas scenes into the design graph
-/// (graph rows only; the legacy rows/files are never touched) and re-syncs a
-/// `sync` version when a legacy source changed.
-fn start_design_hall(ctx: &ServerCtx) {
-    crate::design_hall::spawn_startup_import(ctx);
+/// Design Hall: FTS index + idempotent legacy import, deferred until `:7700`
+/// enters its accept loop.
+fn start_design_hall(ctx: &ServerCtx, listen_ready: Arc<tokio::sync::Notify>) {
+    let ctx = ctx.clone();
+    let ready = arm_ready(listen_ready);
+    otto_core::supervise::spawn_boxed(async move {
+        ready.await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        crate::design_hall::spawn_startup_import(&ctx);
+    });
 }
 
 // -- Schedulers -----------------------------------------------------------
@@ -821,7 +844,10 @@ fn start_model_catalog(ctx: &ServerCtx) {
 /// CPU/RAM; the budget sampler rides the metrics tick to check spend-vs-cap
 /// and emit BudgetExceeded events (with dedupe). All three are cheap no-ops
 /// until ClickHouse is available.
-fn start_usage_tracking(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
+fn start_usage_tracking(
+    ctx: &ServerCtx,
+    listen_ready: Arc<tokio::sync::Notify>,
+) -> tokio::task::JoinHandle<()> {
     spawn_usage_recorder(ctx.clone());
     spawn_metrics_sampler(ctx.clone());
     spawn_budget_sampler(ctx.clone());
@@ -830,10 +856,15 @@ fn start_usage_tracking(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
     // outcome once the bring-up has actually resolved.
     let usage = Arc::clone(&ctx.usage);
     usage.spawn_health_notices(ctx.pool.clone(), ctx.events.clone());
+    let ready = arm_ready(listen_ready);
     otto_core::supervise::spawn_boxed(async move {
+        ready.await;
         if usage.wait_ready(Duration::from_secs(120)).await {
             tracing::info!("usage tracking started (embedded clickhouse)");
-            usage.warm_sidebar_session_totals().await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if usage.clickhouse().is_some_and(|ch| !ch.is_parked()) {
+                usage.warm_sidebar_session_totals().await;
+            }
         } else {
             tracing::info!(
                 "usage tracking idle (embedded clickhouse not available after 120 s — \

@@ -586,22 +586,15 @@ pub async fn stop_assist(
     State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
-    let scene = ctx
+    let workspace_id = ctx
         .canvas_repo()
-        .get(&id)
+        .workspace_of(&id)
         .await
         .map_err(ApiError)?
         .ok_or_else(|| ApiError(Error::NotFound(format!("canvas scene {id}"))))?;
-    crate::assist_ctx::require_ws_role(
-        ctx.as_ref(),
-        &user,
-        &scene.workspace_id,
-        WorkspaceRole::Editor,
-    )
-    .await?;
-    Ok(Json(
-        serde_json::json!({ "stopping": request_stop(&scene.id) }),
-    ))
+    crate::assist_ctx::require_ws_role(ctx.as_ref(), &user, &workspace_id, WorkspaceRole::Editor)
+        .await?;
+    Ok(Json(serde_json::json!({ "stopping": request_stop(&id) })))
 }
 
 /// Throwaway-preview teardown (S4-11): kill the session (once `on_ready` saw

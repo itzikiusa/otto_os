@@ -1,7 +1,7 @@
 <script lang="ts">
   import SideSection from '../../lib/components/side/SideSection.svelte';
   import { listNav } from '../../lib/components/side/listNav';
-  import { announce } from '../../lib/announce.svelte';
+  import { announce, announceShown } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
   // Drawer "HTTP" tab (K-3): call an HTTP endpoint inside one pod or every pod
@@ -20,12 +20,12 @@
   import { copyText } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { ApiError } from '../../lib/api/client';
+  import { api, ApiError, isAbortError } from '../../lib/api/client';
   import { k8sApi } from '../../lib/api/k8s';
   import { k8s } from '../../lib/stores/k8s.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { router } from '../../lib/router.svelte';
-  import type { K8sPodAction, K8sPodHttpMethod, K8sPodHttpReq, K8sPodHttpResult } from '../../lib/api/types';
+  import type { K8sPodAction, K8sPodHttpMethod, K8sPodHttpReq, K8sPodHttpResp, K8sPodHttpResult } from '../../lib/api/types';
   import { confirmProd, isProdEnv } from '../../lib/confirmProd';
   import { clusterLabel } from './k8s-util';
   import { ACTUATOR_PRESETS, LOG_LEVELS, defaultPort, fillTemplate, pathProblem, podHttpToApiDraft, prettyBody, templateVars } from './podHttp';
@@ -65,6 +65,25 @@
   // Latest-wins: switching pod / workload / namespace / cluster or unmounting
   // while a pod-HTTP call is in flight must not write stale responses.
   let runSeq = 0;
+  let runAbort: AbortController | null = null;
+  function cancelRun(): void {
+    runAbort?.abort();
+    runAbort = null;
+    runSeq++;
+    running = false;
+  }
+  const resultSummary = $derived.by(() => {
+    if (!results?.length) return null;
+    let ok = 0;
+    let failed = 0;
+    let totalMs = 0;
+    for (const r of results) {
+      totalMs += r.duration_ms;
+      if (r.error || r.status === null || r.status >= 400) failed++;
+      else ok++;
+    }
+    return { total: results.length, ok, failed, avgMs: Math.round(totalMs / results.length) };
+  });
 
   // --- saved actions ---------------------------------------------------------
   let saved = $state<K8sPodAction[]>([]);
@@ -100,6 +119,8 @@
     void pod;
     void workload?.name;
     untrack(() => {
+      runAbort?.abort();
+      runAbort = null;
       runSeq++;
       running = false;
       results = null;
@@ -108,6 +129,8 @@
       void loadSaved();
     });
     return () => {
+      runAbort?.abort();
+      runAbort = null;
       savedSeq++;
       runSeq++;
     };
@@ -177,9 +200,12 @@
     }
     running = true;
     runError = '';
+    runAbort?.abort();
+    const ac = new AbortController();
+    runAbort = ac;
     try {
-      const r = await k8sApi.podHttp(cid, req);
-      if (seq !== runSeq) return;
+      const r = await api.post<K8sPodHttpResp>(`/k8s/clusters/${encodeURIComponent(cid)}/pod-http`, req, ac.signal);
+      if (seq !== runSeq || ac.signal.aborted) return;
       results = r.results;
       openRow = r.results.length === 1 ? r.results[0].pod : null;
       const failed = r.results.filter((x) => x.error || (x.status ?? 0) >= 400).length;
@@ -188,9 +214,10 @@
         else toasts.success(`${method} ${req.path}`, `${plural(r.results.length, 'pod')} answered`);
       }
     } catch (e) {
-      if (seq !== runSeq) return;
+      if (seq !== runSeq || ac.signal.aborted || isAbortError(e)) return;
       runError = e instanceof ApiError && e.status === 409 ? `The daemon wants the target name confirmed: ${e.message}` : loadErrorText(e);
     } finally {
+      if (runAbort === ac) runAbort = null;
       if (seq === runSeq) running = false;
     }
   }
@@ -350,6 +377,9 @@
       <span class="spacer"></span>
       <button class="btn small" onclick={() => void openInApiClient()} disabled={!!problem} title={problem ?? 'Promote this request to a new API Client tab (uses localhost port-forward)'}><Icon name="external" size={12} /> Open in API Client</button>
       {#if workload && canMutate}<button class="btn small" onclick={() => void saveAction()}>Save…</button>{/if}
+      {#if running}
+        <button type="button" class="btn small" onclick={cancelRun}>Cancel</button>
+      {/if}
       <button class="btn small primary" class:danger={mutating && guarded} onclick={() => void run()} disabled={!!problem || running || blockedByRole} title={blockedByRole ? 'Sending a mutating request needs Edit on this cluster' : (problem ?? 'Send (Enter in the path)')} data-testid="k8s-pod-http-run">
         <Icon name="send" size={12} /> {running ? 'Sending…' : 'Send'}
       </button>
@@ -362,6 +392,13 @@
     {:else if results && !results.length}
       <EmptyState icon="box" title="No pods matched" body="The workload has no running pods to call." />
     {:else if results}
+      {#if resultSummary}
+        <div class="ph-summary small mono" use:announceShown={`${resultSummary.ok} ok, ${resultSummary.failed} failed across ${plural(resultSummary.total, 'pod')}`}>
+          <span class="ok">{resultSummary.ok} ok</span>
+          {#if resultSummary.failed}<span class="bad">· {resultSummary.failed} failed</span>{/if}
+          <span class="dim">· avg {resultSummary.avgMs} ms ({plural(resultSummary.total, 'pod')})</span>
+        </div>
+      {/if}
       <ul class="ph-results" data-testid="k8s-pod-http-results">
         {#each results as r (r.pod)}
           <li>
@@ -484,6 +521,20 @@
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+  .ph-summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+  }
+  .ph-summary .ok {
+    color: var(--success);
+  }
+  .ph-summary .bad {
+    color: var(--danger);
   }
   .ph-results {
     list-style: none;

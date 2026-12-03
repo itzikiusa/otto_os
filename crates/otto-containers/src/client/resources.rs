@@ -24,14 +24,25 @@ use super::{DockerClient, API_PREFIX};
 impl DockerClient {
     /// List local images (`GET /containers/images`).
     pub async fn list_images(&self) -> Result<ImagesListResp> {
+        #[derive(serde::Deserialize)]
+        struct ImageIdOnly {
+            #[serde(rename = "ImageID", default)]
+            image_id: String,
+        }
+
         let images_path = format!("{API_PREFIX}/images/json");
+        let containers_path = format!("{API_PREFIX}/containers/json?all=true");
         let (raw_res, containers_res) = tokio::join!(
             self.get_json::<Vec<Value>>(&images_path, true, DEFAULT_TIMEOUT),
-            self.list_containers(true),
+            self.get_json::<Vec<ImageIdOnly>>(&containers_path, true, DEFAULT_TIMEOUT),
         );
         let raw = raw_res?;
         let used_images: BTreeSet<String> = match containers_res {
-            Ok(list) => list.containers.into_iter().map(|c| c.image_id).collect(),
+            Ok(list) => list
+                .into_iter()
+                .map(|c| c.image_id)
+                .filter(|id| !id.is_empty())
+                .collect(),
             Err(err) => {
                 tracing::warn!(
                     socket = %self.socket_path.display(),
@@ -331,13 +342,19 @@ impl DockerClient {
         let containers_deleted = string_array(&c_val, "ContainersDeleted");
         let mut space_reclaimed = u64_field(&c_val, "SpaceReclaimed");
 
-        let images = self.prune_images(!req.all_unused_images).await?;
+        let (images, networks, volumes) = tokio::try_join!(
+            self.prune_images(!req.all_unused_images),
+            self.prune_networks(),
+            async {
+                if req.include_volumes {
+                    self.prune_volumes().await.map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+        )?;
         space_reclaimed = space_reclaimed.saturating_add(images.space_reclaimed_bytes);
-
-        let networks = self.prune_networks().await?;
-
-        let volumes_deleted = if req.include_volumes {
-            let vols = self.prune_volumes().await?;
+        let volumes_deleted = if let Some(vols) = volumes {
             space_reclaimed = space_reclaimed.saturating_add(vols.space_reclaimed_bytes);
             vols.deleted
         } else {

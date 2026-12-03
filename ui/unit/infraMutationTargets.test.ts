@@ -32,6 +32,8 @@ test('partial replay is a warning with retained evidence and an explicit duplica
     cluster: { id: 'c1', name: 'Cluster', environment: 'dev', read_only: false }, guarded: false,
     running: false, blockReason: null, sourceTopic: 'source', targetTopic: 'target',
     selectorType: 'latest', count: 3, setKey: '', addHeaderKey: '', addHeaderVal: '', result: null, plural,
+    partialReplayByTarget: new Map(), lastPartialByCluster: new Map(),
+    replayWarningKey: (cid: string, src: string, tgt: string) => `${cid}\0${src.trim()}\0${tgt.trim()}`,
     confirmProd: async (details: any) => { confirmations.push(details); return true; },
     api: { post: async () => response }, toastError: assert.fail,
     toasts: { success: (...args: any[]) => successes.push(args), warn: (...args: any[]) => warnings.push(args) },

@@ -180,24 +180,27 @@ impl CommandRunner for SystemCommandRunner {
         let mut child = cmd.spawn().map_err(|e| {
             otto_core::Error::Upstream(format!("failed to spawn {}: {e}", spec.program))
         })?;
-        if let Some(input) = spec.stdin {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&input).await;
-                let _ = stdin.shutdown().await;
+        let stdin_bytes = spec.stdin;
+        let out = tokio::time::timeout(spec.timeout, async move {
+            if let Some(input) = stdin_bytes {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(&input).await;
+                    let _ = stdin.shutdown().await;
+                }
             }
-        }
-        let out = tokio::time::timeout(spec.timeout, child.wait_with_output())
-            .await
-            .map_err(|_| {
-                otto_core::Error::Upstream(format!(
-                    "{} timed out after {}s",
-                    spec.program,
-                    spec.timeout.as_secs()
-                ))
-            })?
-            .map_err(|e| {
-                otto_core::Error::Upstream(format!("{} execution failed: {e}", spec.program))
-            })?;
+            child.wait_with_output().await
+        })
+        .await
+        .map_err(|_| {
+            otto_core::Error::Upstream(format!(
+                "{} timed out after {}s",
+                spec.program,
+                spec.timeout.as_secs()
+            ))
+        })?
+        .map_err(|e| {
+            otto_core::Error::Upstream(format!("{} execution failed: {e}", spec.program))
+        })?;
         Ok(CmdOutput {
             exit_code: out.status.code().unwrap_or(-1),
             stdout: out.stdout,

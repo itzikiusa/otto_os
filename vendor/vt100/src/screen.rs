@@ -492,22 +492,23 @@ impl Screen {
     /// terminal. Returns the newest `take` visual rows (all when larger).
     #[must_use]
     pub fn scrollback_rows_formatted(&self, take: usize) -> String {
-        let rows: alloc::vec::Vec<_> =
-            self.grid().scrollback_rows().collect();
-        let skip = rows.len().saturating_sub(take);
+        let total = self.grid().scrollback_len();
+        let skip = total.saturating_sub(take);
         let mut contents =
-            String::with_capacity(take.min(rows.len()).saturating_mul(96));
+            String::with_capacity(take.min(total).saturating_mul(96));
         // Soft-wrap continuation state of the previously emitted row: the
         // flag drives the writer's natural-flow suppression and the attrs
         // carry SGR state across the join (each call otherwise assumes the
         // terminal is at default attributes).
         let mut wrapping = false;
         let mut join_attrs: Option<crate::attrs::Attrs> = None;
-        for (i, row) in rows.iter().enumerate().skip(skip) {
+        for (emitted_idx, row) in
+            self.grid().scrollback_rows().skip(skip).enumerate()
+        {
             // Emission index, not an absolute position — with per-call
             // assumed positions every emitted move is column-relative (CUF),
             // never an absolute CUP, so scrolled replay can't jump rows.
-            let idx = u16::try_from((i - skip).min(usize::from(u16::MAX)))
+            let idx = u16::try_from(emitted_idx.min(usize::from(u16::MAX)))
                 .unwrap_or(u16::MAX);
             // Zero-width rows (defensive — Otto's scrollback trim keeps one
             // cell and reflow pads, but any other source would panic
@@ -1725,6 +1726,10 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                     self.screen.enter_alternate_grid();
                 }
                 [2004] => screen.set_mode(MODE_BRACKETED_PASTE),
+                // DEC 2026 synchronized output (emitted on every Claude Code /
+                // Codex TUI frame): headless parser has no display tearing to
+                // batch, so accept as a no-op rather than firing unhandled_csi.
+                [2026] => {}
                 _ => unhandled(self),
             }
         }
@@ -1767,6 +1772,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                     self.decrc();
                 }
                 [2004] => screen.clear_mode(MODE_BRACKETED_PASTE),
+                [2026] => {}
                 _ => unhandled(self),
             }
         }

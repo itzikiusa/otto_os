@@ -313,6 +313,10 @@ where
             None
         };
     let result_valid = guard.result_ok.or(transcript_ok);
+    // Cache `(len, mtime)` of `out_path` across 1 s poll ticks so an unchanged
+    // partial or held result file is not re-read and re-parsed every second.
+    let mut out_path_stamp: Option<(u64, SystemTime)> = None;
+    let mut out_path_valid = false;
     loop {
         // One transcript read per tick feeds BOTH guards below. Unguarded, this
         // stays exactly where it was — after the out-file check.
@@ -321,32 +325,55 @@ where
         } else {
             None
         };
-        // Unguarded this stat never happens — the legacy path is untouched.
-        let out_exists = if guarded {
-            tokio::fs::read_to_string(out_path)
-                .await
-                .ok()
-                .is_some_and(|text| result_text_valid(&text, result_valid))
-        } else {
-            false
+        let mut prefetched_out: Option<String> = None;
+        let (out_exists, out_mtime) = match tokio::fs::metadata(out_path).await.ok() {
+            None => {
+                out_path_stamp = None;
+                out_path_valid = false;
+                (false, None)
+            }
+            Some(md) => {
+                let mtime = md.modified().ok();
+                let stamp = mtime.map(|m| (md.len(), m));
+                if stamp.is_some() && stamp == out_path_stamp {
+                    (out_path_valid, mtime)
+                } else {
+                    match tokio::fs::read_to_string(out_path).await.ok() {
+                        Some(text) if result_text_valid(&text, result_valid) => {
+                            out_path_stamp = stamp;
+                            out_path_valid = true;
+                            prefetched_out = Some(text);
+                            (true, mtime)
+                        }
+                        _ => {
+                            out_path_stamp = stamp;
+                            out_path_valid = false;
+                            (false, mtime)
+                        }
+                    }
+                }
+            }
         };
         let pending = scan.as_ref().map(|s| s.pending.len()).unwrap_or(0);
         let decision = match scan.as_ref() {
             Some(s) if out_exists => {
                 if !s.pending.is_empty() && held_since.is_none() {
-                    held_since = tokio::fs::metadata(out_path)
-                        .await
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .or_else(|| Some(SystemTime::now()));
+                    held_since = out_mtime.or_else(|| Some(SystemTime::now()));
                 }
                 guard_decision(true, s, held_since, SystemTime::now())
             }
             _ => GuardDecision::Adopt,
         };
 
-        if decision != GuardDecision::Hold {
-            if let Some(text) = take_result_file(out_path, result_valid).await {
+        if decision != GuardDecision::Hold && out_exists {
+            let adopted = match prefetched_out {
+                Some(text) => {
+                    let _ = tokio::fs::remove_file(out_path).await;
+                    Some(text)
+                }
+                None => take_result_file(out_path, result_valid).await,
+            };
+            if let Some(text) = adopted {
                 if decision == GuardDecision::AdoptAfterCap {
                     warn!(
                         "agent_run: adopting findings after {}m with {pending} task(s) still pending",

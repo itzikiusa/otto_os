@@ -1,33 +1,21 @@
 //! Durable, cancellable automation execution. Inputs are pinned before spawning;
 //! each completed step is saved before starting the next outbound request.
-use crate::{
-    auth::{require_ws_role, CurrentAuthContext, CurrentUser},
-    error::{ApiError, ApiResult},
-    state::ServerCtx,
-};
-use axum::{
-    extract::{Path, Query, State},
-    http::HeaderMap,
-    Json,
-};
+use crate::auth::{require_ws_role, CurrentAuthContext, CurrentUser};
+use crate::error::{ApiError, ApiResult};
+use crate::state::ServerCtx;
+use axum::extract::{Path, Query, State};
+use axum::{http::HeaderMap, Json};
 use otto_apiclient::{engine, secrets as api_secrets};
-use otto_core::{
-    api::{ApiAutomationRun, ApiRunResult, StartApiAutomationRunReq},
-    domain::WorkspaceRole,
-    new_id, Error, Id,
-};
+use otto_core::api::{ApiAutomationRun, ApiRunResult, ApiRunStepResult, StartApiAutomationRunReq};
+use otto_core::domain::{ApiRequest, WorkspaceRole};
+use otto_core::{new_id, Error, Id};
 use otto_state::{api_runs::ApiRunsRepo, ApiClientRepo, NewApiHistory};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use tokio::sync::watch;
 
-/// A run in flight: its cancel switch and a step-count progress channel. The
-/// entry is removed (dropping both senders) only after the final record is
-/// saved, so a progress receiver seeing its sender close means "finished".
 struct LiveRun {
     cancel: watch::Sender<bool>,
     progress: watch::Sender<usize>,
@@ -38,10 +26,7 @@ fn live() -> &'static Mutex<HashMap<Id, LiveRun>> {
     LIVE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Progress of a run still in flight (`None` once it finished, or for an
-/// unknown id): `changed()` fires per completed step and errors when the run
-/// ends — what the synchronous runner waits on instead of polling the DB
-/// every 100 ms (perf F2).
+/// Progress channel for an in-flight run (`None` once finished or unknown).
 pub(crate) fn subscribe(run_id: &Id) -> Option<watch::Receiver<usize>> {
     live()
         .lock()
@@ -50,13 +35,13 @@ pub(crate) fn subscribe(run_id: &Id) -> Option<watch::Receiver<usize>> {
         .map(|r| r.progress.subscribe())
 }
 
-fn publish_progress(ctx: &ServerCtx, run: &ApiAutomationRun) {
+fn publish_progress(ctx: &ServerCtx, run: &ApiAutomationRun, steps_done: usize) {
     let _ = ctx.events.send(otto_core::event::Event::ApiRunProgress {
         workspace_id: run.workspace_id.clone(),
         automation_id: run.automation_id.clone(),
         run_id: run.id.clone(),
         status: run.status.clone(),
-        steps_done: run.report.steps.len(),
+        steps_done,
     });
 }
 fn db_error(e: sqlx::Error) -> ApiError {
@@ -113,25 +98,31 @@ pub async fn start(
         &env_secrets,
     )
     .await?;
-    let mut requests = Vec::new();
-    let mut snapshot = Vec::new();
+    let mut req_cache: HashMap<String, ApiRequest> = HashMap::new();
+    let mut requests = Vec::with_capacity(steps.len());
+    let mut snapshot = Vec::with_capacity(steps.len());
     for step in &steps {
         let rid = step.get("request_id").and_then(Value::as_str).unwrap_or("");
-        let request = api.get_request(&rid.to_string()).await?;
-        if request.workspace_id != wid {
-            return Err(ApiError(Error::NotFound("request".into())));
-        }
-        secret_values.extend(
-            api_secrets::load_blob_async(&ctx.secrets, &api_secrets::request_ref(rid))
-                .await
-                .into_values(),
-        );
+        let request = match req_cache.get(rid) {
+            Some(cached) => cached.clone(),
+            None => {
+                let loaded = api.get_request(&rid.to_string()).await?;
+                if loaded.workspace_id != wid {
+                    return Err(ApiError(Error::NotFound("request".into())));
+                }
+                secret_values.extend(
+                    api_secrets::load_blob_async(&ctx.secrets, &api_secrets::request_ref(rid))
+                        .await
+                        .into_values(),
+                );
+                req_cache.insert(rid.to_string(), loaded.clone());
+                loaded
+            }
+        };
         snapshot.push(json!({"request_id":rid,"name":request.name,"method":request.method,"url":request.url,"updated_at":request.updated_at,
             "assertions":step.get("assertions"),"extract":step.get("extract")}));
         requests.push(request);
     }
-    // Dataset and runtime values may carry credentials. Conservatively redact all
-    // string values in diagnostic output, without persisting the dataset itself.
     for row in &options.dataset {
         secret_values.extend(row.values().filter_map(Value::as_str).map(str::to_string));
     }
@@ -175,6 +166,7 @@ pub async fn start(
         } else {
             options.dataset
         };
+        let (mut steps_done, mut steps_passed) = (0usize, 0usize);
         'rows: for (row_idx, row) in rows.into_iter().enumerate() {
             let mut vars = initial_vars.clone();
             vars.extend(row);
@@ -183,28 +175,27 @@ pub async fn start(
                     run.status = "cancelled".into();
                     break 'rows;
                 }
-                let result = tokio::select! {
+                let mut result = tokio::select! {
                     result = engine::run_step(&ctx, &api, &wid, step, &mut vars, Some(request.clone()), &run.created_by, binding.as_ref()) => result,
-                    _ = cancelled.changed() => {run.status = "cancelled".into(); break 'rows;}
+                    _ = cancelled.changed() => { run.status = "cancelled".into(); break 'rows; }
                 };
                 let step_id = new_id();
                 let failed = !result.ok;
-                let mut value = serde_json::to_value(result).expect("serializable step");
-                api_secrets::scrub_json(&mut value, &secret_values);
-                // Deserialize from a borrow: `value` itself becomes the history row.
-                let result = serde::Deserialize::deserialize(&value)
-                    .expect("same step shape after redaction");
-                // A correlated request history entry is retained for each completed
-                // step, including transport/script failures and dataset row index.
-                let inserted = api.insert_history(NewApiHistory {
-                    workspace_id: wid.clone(), method: request.method.clone(), url: api_secrets::scrub_str(&request.url, &secret_values),
-                    status: value.get("status").and_then(Value::as_i64), duration_ms: value.get("duration_ms").and_then(Value::as_i64),
-                    request: json!({"source":"automation_run","automation_run_id":run.id,"automation_id":run.automation_id,"request_id":request.id,"dataset_row":row_idx,"step_result_id":step_id}),
-                    response: value,
-                }).await;
-                // Live History refresh, like an interactive send. The row's
-                // `source` is the "automation_run" marker (no `{kind}` object),
-                // which the history projection files under "human".
+                result.name = api_secrets::scrub_str(&result.name, &secret_values);
+                api_secrets::scrub_json(&mut result.assertions, &secret_values);
+                if let Some(err) = result.error.as_mut() {
+                    *err = api_secrets::scrub_str(err, &secret_values);
+                }
+                let hist_resp = serde_json::to_value(&result).expect("serializable step");
+                let (inserted, appended) = tokio::join!(
+                    api.insert_history(NewApiHistory {
+                        workspace_id: wid.clone(), method: request.method.clone(), url: api_secrets::scrub_str(&request.url, &secret_values),
+                        status: result.status.map(i64::from), duration_ms: Some(result.duration_ms),
+                        request: json!({"source":"automation_run","automation_run_id":run.id,"automation_id":run.automation_id,"request_id":request.id,"dataset_row":row_idx,"step_result_id":step_id}),
+                        response: hist_resp,
+                    }),
+                    reports.append_step(&run.id, steps_done, row_idx, &step_id, &result),
+                );
                 if let Ok(entry) = inserted {
                     let _ = ctx
                         .events
@@ -216,39 +207,30 @@ pub async fn start(
                             request_id: Some(request.id.clone()),
                         });
                 }
-                // Same runtime history retention as interactive runs — applied
-                // every PRUNE_EVERY steps and once at the end instead of per
-                // step (a settings read + DELETE scan per request). Pruning is
-                // housekeeping; the per-step durability below is unchanged.
-                if (run.report.steps.len() + 1).is_multiple_of(PRUNE_EVERY) {
+                if (steps_done + 1).is_multiple_of(PRUNE_EVERY) {
                     prune_history(&ctx, &api, &wid).await;
                 }
-                // One step row + two counters per step (perf F2) — the run
-                // record used to be re-serialized whole after every step.
-                let idx = run.report.steps.len();
-                if let Err(e) = reports
-                    .append_step(&run.id, idx, row_idx, &step_id, &result)
-                    .await
-                {
+                if let Err(e) = appended {
                     run.status = "interrupted".into();
                     run.error = Some(format!("Could not persist step result: {e}"));
                     break 'rows;
                 }
-                run.report.steps.push(result);
-                run.result_rows.push(row_idx);
-                run.result_ids.push(step_id);
-                if let Some(live) = live().lock().unwrap().get(&run.id) {
-                    live.progress.send_replace(run.report.steps.len());
+                steps_done += 1;
+                if !failed {
+                    steps_passed += 1;
                 }
-                publish_progress(&ctx, &run);
+                if let Some(live) = live().lock().unwrap().get(&run.id) {
+                    live.progress.send_replace(steps_done);
+                }
+                publish_progress(&ctx, &run, steps_done);
                 if failed && options.stop_on_failure {
                     run.status = "failed".into();
                     break 'rows;
                 }
             }
         }
-        run.report.passed = run.report.steps.iter().all(|s| s.ok)
-            && run.report.steps.len() == steps.len() * run.dataset_rows;
+        run.report.passed =
+            steps_done == steps.len() * run.dataset_rows && steps_passed == steps_done;
         if run.status == "running" {
             run.status = if run.report.passed {
                 "passed"
@@ -263,14 +245,25 @@ pub async fn start(
             );
         }
         run.finished_at = Some(chrono::Utc::now().to_rfc3339());
+        // Pass lightweight pass/fail counts to save_header without retaining step payloads in memory.
+        run.report.steps = (0..steps_done)
+            .map(|i| ApiRunStepResult {
+                request_id: String::new(),
+                name: String::new(),
+                status: None,
+                duration_ms: 0,
+                ok: i < steps_passed,
+                assertions: Value::Null,
+                error: None,
+            })
+            .collect();
         if let Err(e) = reports.save_header(&run).await {
             tracing::error!(run_id=%run.id,error=%e,"could not finalize API automation run");
         }
-        if !run.report.steps.is_empty() {
+        run.report.steps.clear();
+        if steps_done > 0 {
             prune_history(&ctx, &api, &wid).await;
         }
-        // Opt-in run retention (`settings.api_client.automation_runs_keep`,
-        // default 0 = keep every run — old reports are user data).
         let keep = runs_keep(&ctx, &wid).await;
         if keep > 0
             && reports
@@ -281,19 +274,13 @@ pub async fn start(
             engine::invalidate_storage_gauge(&wid);
         }
         live().lock().unwrap().remove(&run.id);
-        publish_progress(&ctx, &run);
+        publish_progress(&ctx, &run, steps_done);
     });
     Ok(Json(initial))
 }
 
-/// Steps between history-retention passes during a run (plus one at the end).
-/// Each completed step is still durable before the next request goes out — as
-/// one `api_automation_run_steps` row, not a rewrite of the whole record.
 const PRUNE_EVERY: usize = 50;
 
-/// `settings.api_client.automation_runs_keep`: newest finished runs kept per
-/// automation (`0`/absent = keep all, the default —
-/// [`otto_state::api_runs::RUNS_KEEP_DEFAULT`]).
 pub(crate) async fn runs_keep(ctx: &ServerCtx, wid: &Id) -> i64 {
     ctx.workspaces
         .get(wid)
@@ -301,8 +288,7 @@ pub(crate) async fn runs_keep(ctx: &ServerCtx, wid: &Id) -> i64 {
         .ok()
         .and_then(|ws| {
             ws.settings
-                .get("api_client")
-                .and_then(|a| a.get("automation_runs_keep"))
+                .pointer("/api_client/automation_runs_keep")
                 .and_then(Value::as_i64)
         })
         .filter(|v| *v > 0)
@@ -332,17 +318,14 @@ pub async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<Vec<ApiAutomationRun>>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    Ok(Json(
-        ApiRunsRepo(ctx.pool.clone())
-            .list(&wid, q.automation_id.as_deref(), q.before.as_deref())
-            .await
-            .map_err(db_error)?,
-    ))
+    let rows = ApiRunsRepo(ctx.pool.clone())
+        .list(&wid, q.automation_id.as_deref(), q.before.as_deref())
+        .await
+        .map_err(db_error)?;
+    Ok(Json(rows))
 }
 #[derive(Deserialize)]
 pub struct GetQuery {
-    /// Delta poll: return only the step results after the first `after` (and
-    /// no `snapshot`) — the running view already holds the rest.
     pub after: Option<usize>,
 }
 pub async fn get(

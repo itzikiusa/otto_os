@@ -22,6 +22,12 @@ use std::io::{BufRead, Write};
 use serde_json::{json, Value};
 
 use crate::dsl::{self, OutlineNode, Parsed, Span};
+use crate::rules::{self, Finding};
+
+struct CachedDoc {
+    parsed: Parsed,
+    findings: Vec<Finding>,
+}
 
 /// The diagnostics' `source`.
 pub const SOURCE: &str = "Jenkinsfile";
@@ -35,7 +41,7 @@ pub fn run_stdio() -> i32 {
 
 /// Serve one client: 0 after `shutdown` + `exit`, 1 when the input ends first.
 pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
-    let mut docs: HashMap<String, Parsed> = HashMap::new();
+    let mut docs: HashMap<String, CachedDoc> = HashMap::new();
     let mut assist = crate::assist::Assist::default();
     let mut shut_down = false;
     while let Some(msg) = read_message(input) {
@@ -86,7 +92,7 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
             "textDocument/didChange" => {
                 let text = docs
                     .get(&uri)
-                    .map(|p| p.text().to_string())
+                    .map(|d| d.parsed.text().to_string())
                     .unwrap_or_default();
                 let changes = params
                     .get("contentChanges")
@@ -113,12 +119,17 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
                 continue;
             }
             "textDocument/codeAction" => match docs.get(&uri) {
-                Some(p) => Value::Array(crate::rules::lsp::code_actions(p, &uri, params)),
+                Some(doc) => Value::Array(code_actions_from_findings(
+                    &doc.parsed,
+                    &doc.findings,
+                    &uri,
+                    params,
+                )),
                 None => json!([]),
             },
             "textDocument/completion" | "textDocument/hover" | "textDocument/definition" => {
                 match docs.get(&uri) {
-                    Some(p) => assist.answer(method, p, params),
+                    Some(doc) => assist.answer(method, &doc.parsed, params),
                     None => Value::Null,
                 }
             }
@@ -127,7 +138,12 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
                 continue;
             }
             "textDocument/documentSymbol" => match docs.get(&uri) {
-                Some(p) => Value::Array(dsl::outline(p).iter().map(|n| symbol(p, n)).collect()),
+                Some(doc) => Value::Array(
+                    dsl::outline(&doc.parsed)
+                        .iter()
+                        .map(|n| symbol(&doc.parsed, n))
+                        .collect(),
+                ),
                 None => json!([]),
             },
             _ => {
@@ -154,26 +170,138 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
     }
 }
 
+fn finding_diagnostic(p: &Parsed, f: &Finding) -> Value {
+    json!({
+        "range": range(p, f.span),
+        "severity": match f.severity { rules::Severity::Warning => 2, rules::Severity::Info => 3 },
+        "source": SOURCE,
+        "code": f.rule,
+        "codeDescription": { "href": rules::doc_url(f.rule) },
+        "message": f.message,
+    })
+}
+
+fn code_actions_from_findings(
+    p: &Parsed,
+    findings: &[Finding],
+    uri: &str,
+    params: &Value,
+) -> Vec<Value> {
+    let asked: Vec<&str> = params
+        .pointer("/context/diagnostics")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    let line = |key: &str| {
+        params
+            .pointer(&format!("/range/{key}/line"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32
+    };
+    let (first, last) = (line("start"), line("end"));
+    let edit = |edits: &[rules::Edit]| {
+        let edits: Vec<Value> = edits
+            .iter()
+            .map(|e| json!({ "range": range(p, e.span), "newText": e.text }))
+            .collect();
+        json!({ "changes": { uri: edits } })
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for f in findings {
+        let (start, end) = (p.lsp_position(f.span.start).0, p.lsp_position(f.span.end).0);
+        if end < first || start > last || !(asked.is_empty() || asked.contains(&f.rule)) {
+            continue;
+        }
+        let diags = json!([finding_diagnostic(p, f)]);
+        let action = match &f.fix {
+            Some(rules::Fix::Edits { title, edits }) => Some(json!({
+                "title": title, "kind": "quickfix", "isPreferred": true, "diagnostics": diags, "edit": edit(edits),
+            })),
+            Some(rules::Fix::PinImage {
+                title,
+                image,
+                registry,
+                span,
+            }) => Some(json!({
+                "title": title, "kind": "quickfix", "isPreferred": true, "diagnostics": diags,
+                "command": { "title": title, "command": rules::lsp::PIN_IMAGE_COMMAND, "arguments": [{ "uri": uri, "range": range(p, *span), "image": image, "registry": registry }] },
+            })),
+            None => None,
+        };
+        let suppress = json!({
+            "title": format!("Suppress {} here (write the reason after the colon)", f.rule),
+            "kind": "quickfix", "diagnostics": diags, "edit": edit(&[rules::suppress_edit(p, f)]),
+        });
+        for a in action.into_iter().chain([suppress]) {
+            if !out.iter().any(|o| o["title"] == a["title"]) {
+                out.push(a);
+            }
+        }
+    }
+    out
+}
+
 fn open(
-    docs: &mut HashMap<String, Parsed>,
+    docs: &mut HashMap<String, CachedDoc>,
     output: &mut impl Write,
     uri: &str,
     text: &str,
     version: Option<&Value>,
 ) {
     let parsed = dsl::parse(text);
-    let mut diagnostics: Vec<Value> = parsed
-        .errors
-        .iter()
-        .map(|e| json!({ "range": range(&parsed, e.span), "severity": 1, "source": SOURCE, "message": e.message }))
-        .collect();
-    diagnostics.extend(crate::rules::lsp::diagnostics(&parsed));
+    let findings = rules::check(&parsed);
+    let mut diagnostics: Vec<Value> = Vec::with_capacity(parsed.errors.len() + findings.len());
+    for e in &parsed.errors {
+        diagnostics.push(json!({
+            "range": range(&parsed, e.span),
+            "severity": 1,
+            "source": SOURCE,
+            "message": e.message,
+        }));
+    }
+    for f in &findings {
+        diagnostics.push(finding_diagnostic(&parsed, f));
+    }
     let mut params = json!({ "uri": uri, "diagnostics": diagnostics });
     if let Some(v) = version.filter(|v| v.is_number()) {
         params["version"] = v.clone();
     }
     notify(output, "textDocument/publishDiagnostics", params);
-    docs.insert(uri.to_string(), parsed);
+    docs.insert(uri.to_string(), CachedDoc { parsed, findings });
+}
+
+/// Compute the byte offset of a 0-based LSP `(line, utf16_character)` via a
+/// lightweight newline scan instead of re-parsing the full AST.
+fn offset_of_lsp_str(text: &str, line: u32, character: u32) -> usize {
+    let mut line_start = 0usize;
+    let mut current_line = 0u32;
+    if line > 0 {
+        let bytes = text.as_bytes();
+        let mut found = false;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                current_line += 1;
+                if current_line == line {
+                    line_start = i + 1;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return text.len();
+        }
+    }
+    let mut units = 0u32;
+    for (i, ch) in text[line_start..].char_indices() {
+        if units >= character || ch == '\n' {
+            return line_start + i;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    text.len()
 }
 
 /// Full-text changes replace the text; ranged ones are applied in order.
@@ -186,7 +314,6 @@ fn apply_changes(mut text: String, changes: &[Value]) -> String {
             text = new.to_string();
             continue;
         };
-        let p = dsl::parse(&text);
         let at = |key: &str| {
             let line = r
                 .pointer(&format!("/{key}/line"))
@@ -196,7 +323,7 @@ fn apply_changes(mut text: String, changes: &[Value]) -> String {
                 .pointer(&format!("/{key}/character"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as u32;
-            p.offset_of_lsp(line, ch)
+            offset_of_lsp_str(&text, line, ch)
         };
         let (start, end) = (at("start"), at("end"));
         if start <= end {

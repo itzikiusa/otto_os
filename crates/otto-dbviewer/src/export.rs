@@ -535,17 +535,224 @@ impl ExportSink<ExportWriter> {
     }
 }
 
+/// Wire-identical shared variant of [`crate::types::QueryStatus`] holding
+/// `Arc<QueryResult>` so HTTP re-attach avoids cloning large results under the
+/// shared mutex and can serialize off-runtime after dropping the lock (G19).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SharedQueryStatus {
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<std::sync::Arc<crate::types::QueryResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+impl SharedQueryStatus {
+    pub(crate) fn unknown() -> Self {
+        Self {
+            status: "unknown",
+            result: None,
+            error: None,
+            elapsed_ms: None,
+        }
+    }
+    pub(crate) fn done_ok(res: std::sync::Arc<crate::types::QueryResult>) -> Self {
+        Self {
+            status: "done",
+            result: Some(res),
+            error: None,
+            elapsed_ms: None,
+        }
+    }
+    pub(crate) fn done_err(err: String) -> Self {
+        Self {
+            status: "done",
+            result: None,
+            error: Some(err),
+            elapsed_ms: None,
+        }
+    }
+}
+
+impl From<crate::types::QueryStatus> for SharedQueryStatus {
+    fn from(s: crate::types::QueryStatus) -> Self {
+        Self {
+            status: s.status,
+            result: s.result.map(std::sync::Arc::new),
+            error: s.error,
+            elapsed_ms: s.elapsed_ms,
+        }
+    }
+}
+
+/// Race an import step against an optional cooperative cancellation token (#62).
+pub(crate) async fn race_import_cancel<T>(
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    fut: impl std::future::Future<Output = otto_core::Result<T>>,
+) -> otto_core::Result<T> {
+    match cancel {
+        Some(tok) => tokio::select! {
+            biased;
+            _ = tok.cancelled() => Err(otto_core::Error::Conflict("import was canceled".into())),
+            res = fut => res,
+        },
+        None => fut.await,
+    }
+}
+
+/// Sibling staging path in `dest`'s parent directory so exports write to a temp
+/// file and atomically rename onto `dest` only on success (#63).
+pub fn export_staging_path(dest: &std::path::Path) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export");
+    let tmp_name = format!(".{name}.otto-export-{}-{seq}.tmp", std::process::id());
+    match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    }
+}
+
+tokio::task_local! {
+    /// Carries the caller's `overwrite` preference into `finalize_staged_export`
+    /// without altering the existing `DbViewerService::export_to_path_staged` signature.
+    static EXPORT_OVERWRITE: bool;
+}
+
+/// Run an export future with `overwrite` scoped for [`finalize_staged_export`].
+pub async fn scope_export_overwrite<F: std::future::Future>(overwrite: bool, f: F) -> F::Output {
+    EXPORT_OVERWRITE.scope(overwrite, f).await
+}
+
+/// Atomically publish `stage` onto `dest` without clobbering an existing file.
+/// Uses `hard_link` + `remove_file` (falling back to `O_CREAT | O_EXCL` copy if
+/// the filesystem does not support hard links) so concurrent exports or external
+/// writers never overwrite `dest` when `overwrite == false`.
+fn publish_no_clobber_sync(stage: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::hard_link(stage, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(stage);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)?;
+            let mut src = match std::fs::File::open(stage) {
+                Ok(f) => f,
+                Err(open_err) => {
+                    let _ = std::fs::remove_file(dest);
+                    return Err(open_err);
+                }
+            };
+            if let Err(copy_err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.flush()) {
+                drop(dst);
+                let _ = std::fs::remove_file(dest);
+                return Err(copy_err);
+            }
+            drop(src);
+            drop(dst);
+            let _ = std::fs::remove_file(stage);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically promote a completed staged export file onto `dest`, or remove
+/// `stage` if the export failed so any existing `dest` is untouched (#63).
+pub async fn finalize_staged_export(
+    result: otto_core::Result<ExportCounts>,
+    stage: &std::path::Path,
+    dest: &std::path::Path,
+) -> otto_core::Result<ExportCounts> {
+    let overwrite = EXPORT_OVERWRITE.try_with(|&v| v).unwrap_or(true);
+    finalize_staged_export_with_overwrite(result, stage, dest, overwrite).await
+}
+
+/// Like [`finalize_staged_export`], with an explicit `overwrite` flag. When
+/// `overwrite` is `false`, publishes atomically without clobbering `dest` and
+/// returns `Error::Conflict("file_exists: ...")` if `dest` already exists.
+pub async fn finalize_staged_export_with_overwrite(
+    result: otto_core::Result<ExportCounts>,
+    stage: &std::path::Path,
+    dest: &std::path::Path,
+    overwrite: bool,
+) -> otto_core::Result<ExportCounts> {
+    match result {
+        Ok(counts) if overwrite => match tokio::fs::rename(stage, dest).await {
+            Ok(()) => Ok(counts),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(stage).await;
+                Err(otto_core::Error::Internal(format!(
+                    "finalize export '{}': {e}",
+                    dest.display()
+                )))
+            }
+        },
+        Ok(counts) => {
+            let stage_pb = stage.to_path_buf();
+            let dest_pb = dest.to_path_buf();
+            let res =
+                tokio::task::spawn_blocking(move || publish_no_clobber_sync(&stage_pb, &dest_pb))
+                    .await
+                    .map_err(|e| {
+                        otto_core::Error::Internal(format!("finalize export task: {e}"))
+                    })?;
+            match res {
+                Ok(()) => Ok(counts),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = tokio::fs::remove_file(stage).await;
+                    Err(otto_core::Error::Conflict(format!(
+                        "file_exists: '{}' already exists",
+                        dest.display()
+                    )))
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(stage).await;
+                    Err(otto_core::Error::Internal(format!(
+                        "finalize export '{}': {e}",
+                        dest.display()
+                    )))
+                }
+            }
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(stage).await;
+            Err(e)
+        }
+    }
+}
+
 /// Drain an export channel into a fresh file at `dest` on the BLOCKING pool:
 /// `File::create` and every `write(2)` happen here, never on a runtime worker
 /// (a slow, external or network volume stalls this thread, not the runtime).
+/// Defers opening/creating `dest` until the first chunk arrives so an export
+/// that errors before emitting any bytes never truncates an existing file (#63).
 /// Returns when the writer side is dropped (the export finished or failed).
 pub async fn drain_to_file(
     dest: std::path::PathBuf,
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || {
+        let Some(first) = rx.blocking_recv() else {
+            return Ok(());
+        };
         let file = std::fs::File::create(&dest)?;
         let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+        writer.write_all(&first)?;
         while let Some(chunk) = rx.blocking_recv() {
             writer.write_all(&chunk)?;
         }
@@ -859,5 +1066,73 @@ mod tests {
         assert_eq!(text.len() as u64, counts.bytes);
         assert!(text.starts_with("n\n0\n1\n"));
         assert!(text.ends_with("\n49999\n"));
+    }
+
+    #[tokio::test]
+    async fn drain_to_file_preserves_existing_file_when_no_chunks_arrive() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("existing.csv");
+        std::fs::write(&dest, "keep,me\n1,2\n").unwrap();
+        let (w, rx) = ExportWriter::channel();
+        drop(w); // simulates query failing before any bytes are written
+        drain_to_file(dest.clone(), rx).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "keep,me\n1,2\n");
+    }
+
+    #[tokio::test]
+    async fn finalize_staged_export_no_clobber_refuses_existing_dest() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.csv");
+        let stage = export_staging_path(&dest);
+        std::fs::write(&dest, "original\n").unwrap();
+        std::fs::write(&stage, "replacement\n").unwrap();
+        let counts = ExportCounts { rows: 1, bytes: 12 };
+
+        let err = scope_export_overwrite(false, finalize_staged_export(Ok(counts), &stage, &dest))
+            .await
+            .expect_err("no-clobber finalize must fail when dest already exists");
+        match err {
+            otto_core::Error::Conflict(msg) => assert!(
+                msg.starts_with("file_exists:"),
+                "expected file_exists prefix, got: {msg}"
+            ),
+            other => panic!("expected Conflict(file_exists:...), got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "original\n",
+            "existing dest must remain untouched"
+        );
+        assert!(
+            !stage.exists(),
+            "staging file must be cleaned up on conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_staged_export_no_clobber_publishes_when_dest_absent_and_overwrite_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("fresh.csv");
+        let stage = export_staging_path(&dest);
+        std::fs::write(&stage, "first\n").unwrap();
+        let counts = ExportCounts { rows: 1, bytes: 6 };
+
+        let got = scope_export_overwrite(false, finalize_staged_export(Ok(counts), &stage, &dest))
+            .await
+            .expect("no-clobber publish succeeds when dest is absent");
+        assert_eq!(got, counts);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "first\n");
+        assert!(!stage.exists(), "staging file must be removed after link");
+
+        // Explicit overwrite=true replaces an existing file.
+        let stage2 = export_staging_path(&dest);
+        std::fs::write(&stage2, "second\n").unwrap();
+        let counts2 = ExportCounts { rows: 1, bytes: 7 };
+        let got2 = finalize_staged_export_with_overwrite(Ok(counts2), &stage2, &dest, true)
+            .await
+            .expect("overwrite=true must replace dest");
+        assert_eq!(got2, counts2);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "second\n");
+        assert!(!stage2.exists());
     }
 }

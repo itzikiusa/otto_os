@@ -10,6 +10,7 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import RedisKeyFilter from './RedisKeyFilter.svelte';
   import { database } from '../../lib/stores/database.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
@@ -28,16 +29,24 @@
   // Redis has no object namespace to search — its key filter already covers it.
   const searchable = $derived(database.queryLanguage !== 'redis');
   const hits = $derived(database.objectSearchHits);
+  const searchError = $derived(
+    database.tree.objectSearchError &&
+      database.tree.objectSearchErrorQuery === database.objectSearchQuery.trim()
+      ? database.tree.objectSearchError
+      : null,
+  );
 
   /** Debounced server-side lookup — one request per pause, not per keystroke. */
   function onSearchInput(e: Event): void {
-    database.objectSearchQuery = (e.currentTarget as HTMLInputElement).value;
+    const q = (e.currentTarget as HTMLInputElement).value;
     if (searchTimer) clearTimeout(searchTimer);
-    const q = database.objectSearchQuery;
     if (!q.trim()) {
-      database.objectSearchHits = null;
+      // Abort any in-flight catalog search and clear stale hits/errors immediately.
+      database.clearObjectSearch();
+      database.objectSearchQuery = q;
       return;
     }
+    database.objectSearchQuery = q;
     if (!searchable) return; // Redis: the client-side key filter already covers it
     searchTimer = setTimeout(() => {
       void database.searchObjects(q, database.activeDb ?? undefined);
@@ -358,54 +367,89 @@
   const win = $derived(windowed ? lw.range(flat.length) : { start: 0, end: flat.length, top: 0, bottom: 0 });
   const visibleFlat = $derived(windowed ? flat.slice(win.start, win.end) : flat);
 
-  // ── Keyboard navigation (roving focus over the rendered treeitems) ─────────
+  // ── Keyboard navigation (roving focus over the full flat tree, revealing
+  // off-window rows when virtualized) ────────────────────────────────────────
   let treeEl = $state<HTMLElement | null>(null);
-  function visibleItems(): HTMLElement[] {
-    return Array.from(treeEl?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? []);
+  function nodeRowSelector(nodeId: string): string {
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(nodeId)
+        : nodeId.replace(/["\\]/g, '\\$&');
+    return `[role="treeitem"][data-node-id="${escaped}"]`;
   }
-  /** Resolve a rendered row back to its SchemaNode via the cached tree. */
-  function findNode(id: string | undefined, list: SchemaNode[] = database.schemaRoot): SchemaNode | null {
-    if (!id) return null;
-    for (const n of list) {
-      if (n.id === id) return n;
-      const kids = database.childrenOf(n.id);
-      if (kids) {
-        const f = findNode(id, kids);
-        if (f) return f;
-      }
+  function findAdjacentNodeIdx(from: number, dir: 1 | -1): number {
+    for (let i = from + dir; i >= 0 && i < flat.length; i += dir) {
+      if (flat[i].t === 'node') return i;
     }
-    return null;
+    return -1;
+  }
+  async function focusFlatNode(flatIdx: number): Promise<void> {
+    const row = flat[flatIdx];
+    if (!row || row.t !== 'node') return;
+    const sel = nodeRowSelector(row.node.id);
+    const existing = treeEl?.querySelector<HTMLElement>(sel);
+    if (existing) {
+      existing.focus();
+      return;
+    }
+    if (windowed) {
+      lw.reveal(flatIdx);
+      lw.refresh();
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      await tick();
+      const mounted = treeEl?.querySelector<HTMLElement>(sel);
+      if (mounted) {
+        mounted.focus();
+        return;
+      }
+      // Fallback for synthetic/headless viewports where scroll doesn't move rect.
+      lw.rel = Math.max(0, flatIdx * lw.rowH - lw.viewH / 2);
+      await tick();
+    }
+    treeEl?.querySelector<HTMLElement>(sel)?.focus();
   }
   function onTreeKey(e: KeyboardEvent): void {
     // Keys typed in the Redis key filter, or pressed on a failed row's Retry,
     // belong to that control: ↑/↓ must move the caret, not jump to the top.
     if ((e.target as HTMLElement | null)?.closest('input, textarea, select, button:not(.node-label)')) return;
-    const items = visibleItems();
-    if (items.length === 0) return;
+    if (flat.length === 0) return;
     // Focus usually sits on a row's inner label button (a click, or a
     // programmatic focus), not the treeitem itself: resolve it to its row, or
     // ↑/↓ restarted at the top and ←/→/Enter did nothing.
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const row = active?.closest<HTMLElement>('[role="treeitem"]') ?? null;
-    const cur = row ? items.indexOf(row) : -1;
+    const curId = row?.dataset.nodeId;
+    const curFlatIdx = curId ? flat.findIndex((r) => r.t === 'node' && r.node.id === curId) : -1;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      const next =
-        e.key === 'ArrowDown'
-          ? Math.min(items.length - 1, cur < 0 ? 0 : cur + 1)
-          : Math.max(0, cur < 0 ? 0 : cur - 1);
-      items[next]?.focus();
+      const nextIdx =
+        curFlatIdx < 0
+          ? findAdjacentNodeIdx(-1, 1)
+          : findAdjacentNodeIdx(curFlatIdx, e.key === 'ArrowDown' ? 1 : -1);
+      if (nextIdx >= 0) void focusFlatNode(nextIdx);
       return;
     }
-    if (cur < 0) return;
-    const el = items[cur];
-    const node = findNode(el.dataset.nodeId);
-    if (!node) return;
+    if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      const targetIdx = e.key === 'Home' ? findAdjacentNodeIdx(-1, 1) : findAdjacentNodeIdx(flat.length, -1);
+      if (targetIdx >= 0) void focusFlatNode(targetIdx);
+      return;
+    }
+    if (curFlatIdx < 0) return;
+    const curRow = flat[curFlatIdx];
+    if (curRow.t !== 'node') return;
+    const node = curRow.node;
     const open = database.isExpanded(node.id);
     if (e.key === 'ArrowRight') {
       e.preventDefault();
       if (node.has_children && !open) void expandNode(node);
-      else if (open) items[cur + 1]?.focus(); // into the first child
+      else if (open) {
+        const nextIdx = findAdjacentNodeIdx(curFlatIdx, 1);
+        if (nextIdx >= 0) {
+          const nextRow = flat[nextIdx];
+          if (nextRow.t === 'node' && nextRow.depth > curRow.depth) void focusFlatNode(nextIdx);
+        }
+      }
       return;
     }
     if (e.key === 'ArrowLeft') {
@@ -414,11 +458,12 @@
         void expandNode(node); // collapse
         return;
       }
-      // Collapsed / leaf → jump to the parent (the previous shallower row).
-      const depth = Number(el.dataset.depth ?? 0);
-      for (let i = cur - 1; i >= 0; i--) {
-        if (Number(items[i].dataset.depth ?? 0) < depth) {
-          items[i].focus();
+      // Collapsed / leaf → jump to the parent (the previous shallower row),
+      // scrolling it into view if it sits outside the virtualized window.
+      for (let i = curFlatIdx - 1; i >= 0; i--) {
+        const r = flat[i];
+        if (r.t === 'node' && r.depth < curRow.depth) {
+          void focusFlatNode(i);
           return;
         }
       }
@@ -628,7 +673,7 @@
         spellcheck="false"
         aria-label="Find an object"
       />
-      {#if database.objectSearchQuery || hits !== null}
+      {#if database.objectSearchQuery || hits !== null || searchError !== null}
         <button class="tree-search-clear" onclick={clearSearch} aria-label="Clear filter" title="Clear filter">
           <Icon name="x" size={12} />
         </button>
@@ -650,6 +695,16 @@
     <div class="tree-empty">No tables while it can’t connect.</div>
   {:else if database.schemaRoot.length === 0}
     <div class="tree-empty">No objects. Test the connection or refresh.</div>
+  {:else if searchError}
+    <div class="tree-search-err">
+      <LoadState
+        variant="compact"
+        what="schema search"
+        error={searchError}
+        empty
+        onretry={() => void database.searchObjects(database.objectSearchQuery, database.activeDb ?? undefined)}
+      />
+    </div>
   {:else if hits !== null}
     <!-- Server-side results: a flat list, each hit labelled with its schema so
          you can tell two same-named tables apart. -->
@@ -957,132 +1012,26 @@
     padding-top: 2px;
     padding-bottom: 2px;
   }
-  .node-failed-retry {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text);
-    font-size: var(--fs-xs);
-    padding: 0 6px;
-    cursor: pointer;
-  }
-  .node-failed-retry:hover {
-    border-color: var(--accent-line);
-    color: var(--accent-text);
-  }
-  .ellipsis {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .back-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 1px 4px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text);
-    font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    cursor: pointer;
-  }
-  .back-btn:hover {
-    border-color: var(--accent);
-  }
-  .hit-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 8px;
-    font-size: var(--fs-s);
-    font-weight: 600;
-    color: var(--text-dim);
-  }
-  .hit-scan {
-    text-transform: none;
-    letter-spacing: 0;
-  }
-  .hit {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    width: 100%;
-    padding: 4px 8px;
-    background: none;
-    border: none;
-    color: var(--text);
-    font-size: var(--fs-s);
-    text-align: start;
-    cursor: pointer;
-  }
-  .hit.selected {
-    background: var(--sel-fill);
-    box-shadow: var(--sel-edge);
-    color: var(--text);
-  }
-  .hit:hover {
-    background: var(--accent-soft);
-  }
-  .hit-name {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .hit-schema {
-    flex: 0 0 auto;
-    max-width: 45%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-  }
-
-  /* Schema-tree filter bar */
-  /* The block's search row (design.md §7.15): the shared .side-search field. */
-  .tree-search {
-    flex-shrink: 0;
-    padding: 8px;
-  }
-  .tree-search-clear {
-    inline-size: 24px;
-    block-size: 24px;
-    display: grid;
-    place-items: center;
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    padding: 0;
-    flex-shrink: 0;
-  }
-  .tree-search-clear.on {
-    color: var(--accent-text);
-  }
-  .tree-search-clear:hover {
-    color: var(--text);
-  }
-
-  /* Phone: larger node rows + readable labels (the desktop sizes are too small
-     to tap/read on a device). */
+  .node-failed-retry { border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font-size: var(--fs-xs); padding: 0 6px; cursor: pointer; }
+  .node-failed-retry:hover { border-color: var(--accent-line); color: var(--accent-text); }
+  .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .back-btn { display: inline-flex; align-items: center; gap: 2px; padding: 1px 4px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; cursor: pointer; }
+  .back-btn:hover { border-color: var(--accent); }
+  .hit-head { display: flex; align-items: center; gap: 6px; padding: 4px 8px; font-size: var(--fs-s); font-weight: 600; color: var(--text-dim); }
+  .hit-scan { text-transform: none; letter-spacing: 0; }
+  .hit { display: flex; align-items: center; gap: 6px; width: 100%; padding: 4px 8px; background: none; border: none; color: var(--text); font-size: var(--fs-s); text-align: start; cursor: pointer; }
+  .hit.selected { background: var(--sel-fill); box-shadow: var(--sel-edge); color: var(--text); }
+  .hit:hover { background: var(--accent-soft); }
+  .hit-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hit-schema { flex: 0 0 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); font-size: var(--fs-xs); }
+  .tree-search { flex-shrink: 0; padding: 8px; }
+  .tree-search-clear { inline-size: 24px; block-size: 24px; display: grid; place-items: center; border: none; background: transparent; color: var(--text-dim); cursor: pointer; padding: 0; flex-shrink: 0; }
+  .tree-search-clear.on { color: var(--accent-text); }
+  .tree-search-clear:hover { color: var(--text); }
   @media (max-width: 640px) {
-    .node {
-      height: 36px;
-    }
-    .nl-text {
-      font-size: var(--fs-l);
-    }
-    .nl-detail {
-      font-size: var(--fs-s);
-    }
-    .tree-loading,
-    .tree-empty {
-      font-size: var(--fs-m);
-    }
+    .node { height: 36px; }
+    .nl-text { font-size: var(--fs-l); }
+    .nl-detail { font-size: var(--fs-s); }
+    .tree-loading, .tree-empty { font-size: var(--fs-m); }
   }
 </style>

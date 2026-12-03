@@ -28,9 +28,13 @@
       : (previous ? 'previous' : pinned ? 'pinned' : null),
   );
   const baseline = $derived(effectiveTarget === 'pinned' ? pinned : effectiveTarget === 'previous' ? previous : null);
-  const delta = $derived(baseline ? summarizeResponseDelta(baseline, current, canonical) : null);
   const beforeFmt = $derived(baseline ? formatForDiff(baseline.body, baseline.content_type, canonical) : null);
   const afterFmt = $derived(formatForDiff(current.body, current.content_type, canonical));
+  const delta = $derived(
+    baseline && beforeFmt
+      ? summarizeResponseDelta(baseline, current, canonical, { before: beforeFmt, after: afterFmt })
+      : null,
+  );
 
   function fmtSignedMs(ms: number): string {
     return `${ms >= 0 ? '+' : ''}${Math.round(ms)} ms`;
@@ -69,7 +73,7 @@
         <Badge label={fmtSignedMs(delta.durationDeltaMs)} title="Latency delta" />
         <Badge label={fmtSignedBytes(delta.sizeDeltaBytes)} title="Body size delta" />
         {#if delta.identical}
-          <Badge tone="ok" label="Identical body" />
+          <Badge tone={delta.comparedTruncated ? 'warn' : 'ok'} label={delta.comparedTruncated ? 'Identical compared text' : 'Identical body'} />
         {/if}
       </div>
 
@@ -92,10 +96,19 @@
       <p class="rdiff-note">One of the responses exceeded the inline body limit — download both responses to compare full payloads.</p>
     {:else if delta.identical}
       <div class="rdiff-same">
-        <Icon name="check" size={16} />
-        <span>No differences{canonical && afterFmt.isJson ? ' (canonical key-sorted JSON)' : ''}.</span>
+        <Icon name={delta.comparedTruncated ? 'info' : 'check'} size={16} />
+        <span>
+          {#if delta.comparedTruncated}
+            No differences in compared text (at least one response was truncated — download both to compare full payloads).
+          {:else}
+            No differences{canonical && afterFmt.isJson ? ' (canonical key-sorted JSON)' : ''}.
+          {/if}
+        </span>
       </div>
     {:else}
+      {#if delta.comparedTruncated}
+        <p class="rdiff-note">Comparing truncated text — download both responses to diff full payloads.</p>
+      {/if}
       <div class="rdiff-body" dir="ltr">
         <DiffView before={beforeFmt.text} after={afterFmt.text} {mode} contextLines={4} />
       </div>

@@ -84,15 +84,33 @@ function workspaceRepoPaths(workspaceId: string): Promise<string[]> {
   return paths;
 }
 
+// Memoize `pathLinkRoots` for hot hover/render lookups (`getCachedPathLink`) so
+// we don't rescan `ws.workspaces` or re-allocate roots arrays on every link.
+interface RootsMemoEntry {
+  session: unknown;
+  workspaces: unknown;
+  cwd: string;
+  roots: string[];
+  more: () => Promise<string[]>;
+}
+const ROOTS_MEMO_MAX = 64;
+const rootsMemo = new Map<string, RootsMemoEntry>();
+
 /** The candidate roots, in order: the session's folder, extraRoots and
  *  `meta.extra_dirs` now; the repo holding that folder, the workspace's other
  *  repos and the workspace folder on demand. */
 export function pathLinkRoots(target: PathLinkTarget): { cwd: string; roots: string[]; more: () => Promise<string[]> } {
   const session = ws.getSession(target.sessionId ?? null);
+  const workspaceId = target.workspaceId ?? session?.workspace_id ?? ws.currentId ?? null;
+  const extraRootsKey = target.extraRoots?.length ? target.extraRoots.join('\x1f') : '';
+  const memoKey = `${target.sessionId ?? ''}\0${target.cwd ?? ''}\0${workspaceId ?? ''}\0${extraRootsKey}`;
+  const hit = rootsMemo.get(memoKey);
+  if (hit && hit.session === session && hit.workspaces === ws.workspaces) {
+    return { cwd: hit.cwd, roots: hit.roots, more: hit.more };
+  }
   const cwd = (target.cwd || session?.cwd || '').replace(/\/+$/, '');
   const extra = session?.meta?.extra_dirs;
   const extraDirs = Array.isArray(extra) ? extra.filter((d): d is string => typeof d === 'string') : [];
-  const workspaceId = target.workspaceId ?? session?.workspace_id ?? ws.currentId ?? null;
   const wsRoot = ws.workspaces.find((w) => w.id === workspaceId)?.root_path ?? null;
   const roots = orderRoots([cwd], target.extraRoots ?? [], extraDirs, [wsRoot]);
   const more = async (): Promise<string[]> => {
@@ -100,6 +118,11 @@ export function pathLinkRoots(target: PathLinkTarget): { cwd: string; roots: str
     const own = repos.filter((r) => cwd === r || cwd.startsWith(`${r.replace(/\/+$/, '')}/`)).sort((a, b) => b.length - a.length);
     return orderRoots(own, repos, [wsRoot]).filter((r) => !roots.includes(r));
   };
+  if (rootsMemo.size >= ROOTS_MEMO_MAX) {
+    const oldest = rootsMemo.keys().next().value;
+    if (oldest !== undefined) rootsMemo.delete(oldest);
+  }
+  rootsMemo.set(memoKey, { session, workspaces: ws.workspaces, cwd, roots, more });
   return { cwd, roots, more };
 }
 

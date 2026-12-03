@@ -27,8 +27,11 @@
     sessionId: string;
     /** Set while this member drives the terminal (enables the composer). */
     grantEpoch: number | null;
+    /** Lifted draft text so unsent prompts survive Chat/Terminal switches and brief reconnects (#111). */
+    draft?: string;
+    ondraft?: (next: string) => void;
   }
-  let { origin, credential, sessionId, grantEpoch }: Props = $props();
+  let { origin, credential, sessionId, grantEpoch, draft: initialDraft = '', ondraft }: Props = $props();
 
   const cadence = new ChatCadence();
   let poller: Poller | null = null;
@@ -40,12 +43,27 @@
   let error = $state('');
   let loaded = $state(false);
   let unavailable = $state('');
-  let draft = $state('');
+  let draft = $state(untrack(() => initialDraft));
+  $effect(() => { ondraft?.(draft); });
   let sending = $state(false);
   let stopping = $state(false);
   let sendError = $state('');
   let scroller: HTMLElement | undefined = $state();
   let lastKey = '';
+
+  const blobUrls = new Map<string, string>();
+  let destroyed = false;
+  async function cachedRoomImageUrl(id: string): Promise<string> {
+    const existing = blobUrls.get(id);
+    if (existing) return existing;
+    const url = await roomImageUrl(origin, credential, id);
+    if (destroyed) {
+      URL.revokeObjectURL(url);
+      return url;
+    }
+    blobUrls.set(id, url);
+    return url;
+  }
 
   const ctx: ConvContext = $state({
     conv,
@@ -54,7 +72,7 @@
     provider: 'claude' as TranscriptProvider,
     queuedLive: [],
     openUrl: (url: string) => void openExternal(url),
-    imageUrl: (id: string) => roomImageUrl(origin, credential, id),
+    imageUrl: (id: string) => cachedRoomImageUrl(id),
     reusePrompt: null,
   });
   setContext(CONV_CTX, ctx);
@@ -63,6 +81,13 @@
     if (!scroller) return true;
     return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   }
+  function transcriptKey(t: Transcript): string {
+    const turns = t.turns ?? [];
+    const last = turns[turns.length - 1];
+    const lastBlock = last?.blocks[last.blocks.length - 1];
+    const lastBlockLen = lastBlock && 'text' in lastBlock && typeof lastBlock.text === 'string' ? lastBlock.text.length : 0;
+    return `${t.cursor}:${turns.length}:${last?.id ?? ''}:${last?.blocks.length ?? 0}:${last?.system.length ?? 0}:${last?.duration_ms ?? -1}:${lastBlock?.kind ?? ''}:${lastBlockLen}:${t.unavailable_reason ?? ''}`;
+  }
   async function refresh(): Promise<boolean> {
     try {
       const t: Transcript = await fetchRoomTranscript(origin, credential);
@@ -70,8 +95,7 @@
       loaded = true;
       unavailable = t.unavailable_reason ? 'The agent’s conversation isn’t available for this session yet.' : '';
       const turns = t.turns ?? [];
-      const last = turns[turns.length - 1];
-      const key = `${turns.length}:${last?.id ?? ''}:${JSON.stringify(last ?? null).length}`;
+      const key = transcriptKey(t);
       if (key === lastKey) {
         cadence.unchanged();
         return true;
@@ -108,7 +132,12 @@
     return () => { p.stop(); if (poller === p) poller = null; };
   });
   let wakeTimer: ReturnType<typeof setTimeout> | null = null;
-  onDestroy(() => { if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = null; } });
+  onDestroy(() => {
+    destroyed = true;
+    if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = null; }
+    for (const url of blobUrls.values()) URL.revokeObjectURL(url);
+    blobUrls.clear();
+  });
   /** Activity: back to the fast cadence and poll now (one chain, lib/poll.ts). */
   function wake(): void {
     cadence.active();

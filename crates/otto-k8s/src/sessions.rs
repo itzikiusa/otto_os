@@ -198,10 +198,10 @@ pub async fn k9s(
         .ok_or_else(|| Error::Invalid(cli::not_installed_message("k9s")))?;
     // S11-303: k9s runs the kubeconfig's credential plugin itself — refuse a
     // cluster whose plugin is not allow-listed (the same derivation kubectl
-    // calls go through; its overlay is unused here).
-    crate::clusters::kubectl_for(ctx, cluster).await?;
-    let env = crate::clusters::aws_env_for(ctx, cluster).await?;
-    let mut spec = k9s_spec(&bin.to_string_lossy(), cluster, env, req.ns.as_deref());
+    // calls go through; its overlay is unused here, while `k.env` carries the
+    // AWS env already resolved for EKS clusters).
+    let k = crate::clusters::kubectl_for(ctx, cluster).await?;
+    let mut spec = k9s_spec(&bin.to_string_lossy(), cluster, k.env, req.ns.as_deref());
     if k9s_readonly(cluster.environment, req.write) {
         spec.args.push("--readonly".into());
     }

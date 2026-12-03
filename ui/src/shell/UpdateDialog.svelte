@@ -36,6 +36,7 @@
       .join(' · '),
   );
   let showNewerNotes = $state(false);
+  let rechecking = $state(false);
   const title = $derived(
     {
       checking: 'Checking for updates…',
@@ -45,7 +46,7 @@
       error: s?.version && !updates.checkError ? `Otto ${s.version}` : 'Check for updates',
     }[view.kind as string] ?? `Otto ${s?.version ?? ''}`,
   );
-  const busy = $derived(updates.restarting || view.kind === 'restarting');
+  const busy = $derived(updates.restarting || rechecking || view.kind === 'restarting');
 
   // Entering the staged step (a download finishing while the dialog is open)
   // counts what a restart would end.
@@ -59,11 +60,35 @@
     showNewerNotes = false;
   });
 
+  async function confirmAndRestart(expectedVersion?: string): Promise<void> {
+    if (rechecking || updates.restarting) return;
+    // Snapshot what was already shown in the dialog, then re-check active work
+    // right before restarting so newly started sessions/runs are surfaced in
+    // the confirmation prompt instead of restarting blindly on a stale count.
+    const prevHadImpact = updates.impact !== null;
+    const prevKeeps = plan.keeps.join('|');
+    const prevEnds = plan.ends.join('|');
+    rechecking = true;
+    try {
+      await updates.loadImpact();
+    } finally {
+      rechecking = false;
+    }
+    const fresh = restartPlan(updates.impact);
+    const changed =
+      !prevHadImpact ||
+      updates.impact === null ||
+      fresh.endCount > 0 ||
+      fresh.ends.join('|') !== prevEnds ||
+      fresh.keeps.join('|') !== prevKeeps;
+    await updates.restart(!changed, expectedVersion);
+  }
+
   function primary(): void {
     const a = view.primary.action;
     if (a === 'download') void updates.download();
     else if (a === 'download_newer') void updates.downloadNewer();
-    else if (a === 'restart') void updates.restart(true, s?.version ?? undefined);
+    else if (a === 'restart') void confirmAndRestart(s?.version ?? undefined);
     else if (view.kind === 'failed') updates.dismissFailed();
     else updates.close();
   }
@@ -186,7 +211,7 @@
     {#if view.kind === 'staged' && s?.newer && !s.blocked && s.version}
       <button
         class="btn"
-        onclick={() => void updates.restart(true, s.version ?? undefined)}
+        onclick={() => void confirmAndRestart(s.version ?? undefined)}
         disabled={busy}
         data-testid="update-install-staged"
       >
@@ -194,7 +219,7 @@
       </button>
     {/if}
     <button class="btn primary" onclick={primary} disabled={(!view.primary.action && view.kind !== 'failed') || busy} data-testid="update-primary">
-      {busy ? 'Restarting…' : view.kind === 'staged' && view.primary.action === 'restart' && updates.impact ? plan.label : view.primary.label}
+      {rechecking ? 'Checking active work…' : updates.restarting || view.kind === 'restarting' ? 'Restarting…' : view.kind === 'staged' && view.primary.action === 'restart' && updates.impact ? plan.label : view.primary.label}
     </button>
   {/snippet}
 </Modal>

@@ -152,10 +152,25 @@
     down: 'Move down',
   };
 
-  function zoneAt(e: DragEvent): Side | 'centre' {
+  let veilGeom: { rect: DOMRect; rtl: boolean } | null = null;
+
+  function onVeilEnter(e: DragEvent): void {
     const target = e.currentTarget as HTMLElement;
-    const r = target.getBoundingClientRect();
-    const rtl = getComputedStyle(target).direction === 'rtl';
+    veilGeom = {
+      rect: target.getBoundingClientRect(),
+      rtl: getComputedStyle(target).direction === 'rtl',
+    };
+  }
+
+  function zoneAt(e: DragEvent): Side | 'centre' {
+    if (!veilGeom) {
+      const target = e.currentTarget as HTMLElement;
+      veilGeom = {
+        rect: target.getBoundingClientRect(),
+        rtl: getComputedStyle(target).direction === 'rtl',
+      };
+    }
+    const { rect: r, rtl } = veilGeom;
     const rawPx = r.width > 0 ? (e.clientX - r.left) / r.width : 0.5;
     const px = rtl ? 1 - rawPx : rawPx;
     const py = r.height > 0 ? (e.clientY - r.top) / r.height : 0.5;
@@ -173,11 +188,17 @@
     zone = zoneAt(e);
   }
 
+  function onVeilLeave(): void {
+    zone = null;
+    veilGeom = null;
+  }
+
   function onVeilDrop(e: DragEvent): void {
     e.preventDefault();
     const from = layout.dragKey;
     const z = zone;
     zone = null;
+    veilGeom = null;
     layout.dragKey = null;
     if (!from || node.kind !== 'leaf' || from === node.key || !z) return;
     if (z === 'centre') layout.swap(from, node.key);
@@ -329,8 +350,9 @@
       class:armed={zone !== null}
       data-zone={zone ?? ''}
       hidden={!layout.dragKey || layout.dragKey === node.key}
+      ondragenter={onVeilEnter}
       ondragover={onVeilOver}
-      ondragleave={() => (zone = null)}
+      ondragleave={onVeilLeave}
       ondrop={onVeilDrop}
     >
       {#if zone}

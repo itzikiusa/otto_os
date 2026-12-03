@@ -14,16 +14,17 @@ use crate::types::{
 };
 
 use super::fs_ops::{
-    build_file_read_resp, build_remote_tree_entries, list_local_dir_sync, mutate_local_fs_in_roots,
-    mutate_remote_fs, normalize_arch_name, normalize_os_name, parse_uname_output,
-    read_bounded_bytes, resolve_local_existing_in_roots, sha256_hex, verify_local_expected_sha,
-    verify_remote_expected_sha, write_local_atomic, HistoryWriteOpts,
+    build_file_read_resp_owned, build_remote_tree_entries, invalidate_dir_listing_cache,
+    list_local_dir_canonical_sync, mutate_local_fs_in_roots, mutate_remote_fs, normalize_arch_name,
+    normalize_os_name, parse_uname_output, read_local_file_sync, resolve_local_existing_in_roots,
+    sha256_hex, verify_local_expected_sha, verify_remote_expected_sha, write_local_atomic,
+    HistoryWriteOpts,
 };
 use super::sdk_paths::{
     is_virtual_archive_uri, read_virtual_java_archive, resolve_local_readable_lazy,
 };
 use super::{
-    map_io_err, remote_parent, resolve_local_prospective_in_roots, resolve_remote_in_roots,
+    remote_parent, resolve_local_prospective_in_roots, resolve_remote_in_roots,
     resolve_remote_in_roots_or_sdk, ResolvedTarget, TargetManager, MAX_FILE_READ_BYTES,
 };
 
@@ -83,13 +84,30 @@ impl TargetManager {
                 actor_id,
                 ..
             } => {
-                let (resolved_dir, matched_root) = resolve_local_existing_in_roots(
-                    root,
-                    additional_roots,
-                    *is_root_user,
-                    path.unwrap_or(""),
-                )?;
-                if path.unwrap_or("").trim().is_empty() {
+                let root_buf = root.clone();
+                let add_roots_buf = additional_roots.clone();
+                let is_root = *is_root_user;
+                let path_owned = path.unwrap_or("").to_string();
+                let path_is_empty = path_owned.trim().is_empty();
+                // Collapse canonicalize + read_dir + in-process gitignore evaluation
+                // into a single spawn_blocking hop.
+                let (resolved_dir, matched_root, mut entries, fallback_cands) =
+                    tokio::task::spawn_blocking(move || {
+                        let (resolved_dir, matched_root) = resolve_local_existing_in_roots(
+                            &root_buf,
+                            &add_roots_buf,
+                            is_root,
+                            &path_owned,
+                        )?;
+                        let mut entries =
+                            list_local_dir_canonical_sync(&resolved_dir, show_hidden, !is_root)?;
+                        let fallback =
+                            super::tree_ignored::mark_git_ignored_sync(&resolved_dir, &mut entries);
+                        Ok::<_, Error>((resolved_dir, matched_root, entries, fallback))
+                    })
+                    .await
+                    .map_err(|e| Error::Internal(format!("list_tree join: {e}")))??;
+                if path_is_empty {
                     if let Some(pool) = &self.lsp_pool {
                         pool.evict_detached_other_roots_for_user(
                             actor_id,
@@ -99,14 +117,14 @@ impl TargetManager {
                         );
                     }
                 }
-                let dir_for_scan = resolved_dir.clone();
-                let restricted = !*is_root_user;
-                let mut entries = tokio::task::spawn_blocking(move || {
-                    list_local_dir_sync(&dir_for_scan, show_hidden, restricted)
-                })
-                .await
-                .map_err(|e| Error::Internal(format!("list_tree join: {e}")))??;
-                super::tree_ignored::mark_git_ignored(&resolved_dir, &mut entries).await;
+                if let Some(cands) = fallback_cands {
+                    super::tree_ignored::finish_git_ignored_fallback(
+                        &resolved_dir,
+                        &mut entries,
+                        cands,
+                    )
+                    .await;
+                }
                 let parent = if resolved_dir == matched_root {
                     None
                 } else {
@@ -176,13 +194,106 @@ impl TargetManager {
                 actor_id,
                 ..
             } => {
-                let (resolved_dir, matched_root) = resolve_local_existing_in_roots(
-                    root,
-                    additional_roots,
-                    *is_root_user,
-                    path.unwrap_or(""),
-                )?;
-                if path.unwrap_or("").trim().is_empty() {
+                let root_buf = root.clone();
+                let add_roots_buf = additional_roots.clone();
+                let is_root = *is_root_user;
+                let path_owned = path.unwrap_or("").to_string();
+                let path_is_empty = path_owned.trim().is_empty();
+                // Collapse path resolution, directory listing, and in-process gitignore
+                // evaluation for primary + all extra dirs into ONE spawn_blocking hop.
+                let (resolved_dir, matched_root, req_paths, mut batch, fallbacks) =
+                    tokio::task::spawn_blocking(move || {
+                        let (resolved_dir, matched_root) = resolve_local_existing_in_roots(
+                            &root_buf,
+                            &add_roots_buf,
+                            is_root,
+                            &path_owned,
+                        )?;
+                        let restricted = !is_root;
+                        let primary =
+                            list_local_dir_canonical_sync(&resolved_dir, show_hidden, restricted)?;
+                        let mut batch: Vec<(std::path::PathBuf, Vec<crate::types::IdeFsEntry>)> =
+                            Vec::with_capacity(1 + more.len());
+                        let mut req_paths: Vec<String> = Vec::with_capacity(more.len());
+                        batch.push((resolved_dir.clone(), primary));
+                        if more.len() >= 8 {
+                            // Bounded scan concurrency for large expanded-folder batches (`I09`),
+                            // preserving exact `more` input order.
+                            let worker_count = std::thread::available_parallelism()
+                                .map(|n| n.get())
+                                .unwrap_or(4)
+                                .clamp(2, 4)
+                                .min(more.len());
+                            type TreeScanSlot =
+                                Option<(String, std::path::PathBuf, Vec<crate::types::IdeFsEntry>)>;
+                            let next = std::sync::atomic::AtomicUsize::new(0);
+                            let slots: Vec<std::sync::Mutex<TreeScanSlot>> = (0..more.len())
+                                .map(|_| std::sync::Mutex::new(None))
+                                .collect();
+                            std::thread::scope(|scope| {
+                                for _ in 0..worker_count {
+                                    let more_ref = &more;
+                                    let slots_ref = &slots;
+                                    let next_ref = &next;
+                                    let root_ref = &root_buf;
+                                    let add_ref = &add_roots_buf;
+                                    scope.spawn(move || loop {
+                                        let idx = next_ref
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if idx >= more_ref.len() {
+                                            break;
+                                        }
+                                        let raw = &more_ref[idx];
+                                        if let Ok((dir, _)) = resolve_local_existing_in_roots(
+                                            root_ref, add_ref, is_root, raw,
+                                        ) {
+                                            if let Ok(entries) = list_local_dir_canonical_sync(
+                                                &dir,
+                                                show_hidden,
+                                                restricted,
+                                            ) {
+                                                *slots_ref[idx]
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner()) =
+                                                    Some((raw.clone(), dir, entries));
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            for slot in slots {
+                                if let Some((raw, dir, entries)) =
+                                    slot.into_inner().unwrap_or_else(|e| e.into_inner())
+                                {
+                                    req_paths.push(raw);
+                                    batch.push((dir, entries));
+                                }
+                            }
+                        } else {
+                            for raw in more {
+                                if let Ok((dir, _)) = resolve_local_existing_in_roots(
+                                    &root_buf,
+                                    &add_roots_buf,
+                                    is_root,
+                                    &raw,
+                                ) {
+                                    if let Ok(entries) =
+                                        list_local_dir_canonical_sync(&dir, show_hidden, restricted)
+                                    {
+                                        req_paths.push(raw);
+                                        batch.push((dir, entries));
+                                    }
+                                }
+                            }
+                        }
+                        let fallbacks =
+                            super::tree_ignored::mark_git_ignored_batch_sync(&mut batch);
+                        Ok::<_, Error>((resolved_dir, matched_root, req_paths, batch, fallbacks))
+                    })
+                    .await
+                    .map_err(|e| Error::Internal(format!("list_tree_with_more join: {e}")))??;
+
+                if path_is_empty {
                     if let Some(pool) = &self.lsp_pool {
                         pool.evict_detached_other_roots_for_user(
                             actor_id,
@@ -192,45 +303,10 @@ impl TargetManager {
                         );
                     }
                 }
-                let restricted = !*is_root_user;
-                // Resolve all extra folder paths upfront; folders that fail (gone, not a folder,
-                // unreadable) are silently omitted to match the existing HTTP contract.
-                let mut resolved_more: Vec<(String, std::path::PathBuf)> =
-                    Vec::with_capacity(more.len());
-                for raw in more {
-                    if let Ok((dir, _)) =
-                        resolve_local_existing_in_roots(root, additional_roots, *is_root_user, &raw)
-                    {
-                        resolved_more.push((raw, dir));
-                    }
+                if !fallbacks.is_empty() {
+                    super::tree_ignored::finish_git_ignored_fallback_batch(&mut batch, fallbacks)
+                        .await;
                 }
-                let primary_dir = resolved_dir.clone();
-                let (primary_entries, more_results) = tokio::task::spawn_blocking(move || {
-                    let primary = list_local_dir_sync(&primary_dir, show_hidden, restricted)?;
-                    let extras: Vec<(String, std::path::PathBuf, Vec<crate::types::IdeFsEntry>)> =
-                        resolved_more
-                            .into_iter()
-                            .filter_map(|(req_path, dir)| {
-                                list_local_dir_sync(&dir, show_hidden, restricted)
-                                    .ok()
-                                    .map(|entries| (req_path, dir, entries))
-                            })
-                            .collect();
-                    Ok::<_, Error>((primary, extras))
-                })
-                .await
-                .map_err(|e| Error::Internal(format!("list_tree_with_more join: {e}")))??;
-
-                // Batch `git check-ignore` across primary + all extra folders in ONE git spawn per repo.
-                let mut batch: Vec<(std::path::PathBuf, Vec<crate::types::IdeFsEntry>)> =
-                    Vec::with_capacity(1 + more_results.len());
-                let mut req_paths: Vec<String> = Vec::with_capacity(more_results.len());
-                batch.push((resolved_dir.clone(), primary_entries));
-                for (req_path, dir, entries) in more_results {
-                    req_paths.push(req_path);
-                    batch.push((dir, entries));
-                }
-                super::tree_ignored::mark_git_ignored_batch(&mut batch).await;
 
                 let mut batch_iter = batch.into_iter();
                 let entries = batch_iter.next().map(|(_, e)| e).unwrap_or_default();
@@ -304,33 +380,23 @@ impl TargetManager {
                     )
                     .await;
                 }
-                let (canonical, force_readonly) = resolve_local_readable_lazy(
-                    root,
-                    additional_roots,
-                    readonly_roots,
-                    *is_root_user,
-                    path,
-                )?;
-                let meta = tokio::fs::metadata(&canonical)
-                    .await
-                    .map_err(|e| map_io_err("stat file", &canonical, e))?;
-                if !meta.is_file() {
-                    return Err(Error::Invalid(format!(
-                        "'{}' is not a regular file",
-                        canonical.display()
-                    )));
-                }
-                let size = meta.len();
-                let read_only = force_readonly || meta.permissions().readonly();
-                let (bytes, truncated) =
-                    read_bounded_bytes(&canonical, MAX_FILE_READ_BYTES).await?;
-                build_file_read_resp(
-                    canonical.to_string_lossy().into_owned(),
-                    &bytes,
-                    size,
-                    read_only,
-                    truncated,
-                )
+                let root_buf = root.clone();
+                let add_roots_buf = additional_roots.clone();
+                let ro_roots = readonly_roots.clone();
+                let is_root = *is_root_user;
+                let path_owned = path.to_string();
+                tokio::task::spawn_blocking(move || {
+                    let (canonical, force_readonly) = resolve_local_readable_lazy(
+                        &root_buf,
+                        &add_roots_buf,
+                        &ro_roots,
+                        is_root,
+                        &path_owned,
+                    )?;
+                    read_local_file_sync(&canonical, MAX_FILE_READ_BYTES, force_readonly)
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("read_file join: {e}")))?
             }
             ResolvedTarget::Ssh {
                 spec,
@@ -358,7 +424,7 @@ impl TargetManager {
                 } else {
                     bytes.len() as u64
                 };
-                build_file_read_resp(remote_path, &bytes, size, force_ro, truncated)
+                build_file_read_resp_owned(remote_path, bytes, size, force_ro, truncated)
             }
         }
     }
@@ -607,7 +673,7 @@ impl TargetManager {
                 is_root_user,
                 ..
             } => {
-                mutate_local_fs_in_roots(
+                let resp = mutate_local_fs_in_roots(
                     root,
                     additional_roots,
                     *is_root_user,
@@ -618,7 +684,10 @@ impl TargetManager {
                     history_opts,
                     self.lsp_pool.as_deref(),
                 )
-                .await
+                .await?;
+                invalidate_dir_listing_cache(std::path::Path::new(&resp.path));
+                invalidate_dir_listing_cache(root);
+                Ok(resp)
             }
             ResolvedTarget::Ssh {
                 spec,

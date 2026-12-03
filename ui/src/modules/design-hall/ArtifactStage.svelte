@@ -36,11 +36,11 @@
     type Scene3dObject,
   } from '../../lib/design/scene3d/schema';
   const Scene3DViewportLazy = lazyComponent(() => import('../../lib/design/scene3d/Scene3DViewport.svelte'));
+  const SiteStudioLazy = lazyComponent(() => import('./site/SiteStudio.svelte'));
   import { renderMermaid } from '../../lib/render/mermaid';
   import { router } from '../../lib/router.svelte';
   import { brandColors, contrastRatio, renderKind } from './model';
   import { canvasEditorRoute } from './nav';
-  import SiteStudio from './site/SiteStudio.svelte';
   import { modelScope } from './studio3d/sources';
 
   interface Props {
@@ -183,9 +183,17 @@
     );
   }
 
-  const svgDataUrl = $derived(
-    shown.kind === 'svg' && shown.src.trim() ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(shown.src)}` : null,
-  );
+  let svgObjectUrl = $state<string | null>(null);
+  $effect(() => {
+    const src = shown.kind === 'svg' && shown.src.trim() ? shown.src : null;
+    if (!src) {
+      svgObjectUrl = null;
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([src], { type: 'image/svg+xml;charset=utf-8' }));
+    svgObjectUrl = url;
+    return () => URL.revokeObjectURL(url);
+  });
 
   // ── scene3d / models ──────────────────────────────────────────────────────
   const sceneParse = $derived(kind === 'scene3d' && source ? parseScene(source) : null);
@@ -252,7 +260,11 @@
 <div class="stage" class:split={hasSourcePane} class:compact>
   <div class="view" data-testid="design-stage">
     {#if artifact.format === 'otto-site'}
-      <SiteStudio {artifact} {source} {dirty} readonly={!editable} {compact} onchange={(s) => editable && onchange?.(s)} />
+      <LazyMount lazy={SiteStudioLazy} what="Site Studio" variant="panel">
+        {#snippet children(SiteStudio)}
+          <SiteStudio {artifact} {source} {dirty} readonly={!editable} {compact} onchange={(s: string) => editable && onchange?.(s)} />
+        {/snippet}
+      </LazyMount>
     {:else if kind === 'html' || inner.kind === 'html'}
       {#if compact || device === 'none'}
         <!-- Fit: render at a 1280px desktop viewport and scale it into the pane,
@@ -276,7 +288,7 @@
       {/if}
     {:else if shown.kind === 'svg'}
       <div class="paper center">
-        {#if svgDataUrl}<img class="svg" src={svgDataUrl} alt={artifact.title} />{:else}<p class="msg">Empty SVG.</p>{/if}
+        {#if svgObjectUrl}<img class="svg" src={svgObjectUrl} alt={artifact.title} />{:else}<p class="msg">Empty SVG.</p>{/if}
       </div>
     {:else if shown.kind === 'mermaid' || shown.kind === 'd2'}
       {#if diagramError}

@@ -214,25 +214,32 @@ pub async fn apply_action(
 /// relevant version, attachments (text mockups inlined), the most recent
 /// discovery report, open questions and notes. Bounded by `CTX_BUDGET`.
 pub(crate) async fn assemble_context(ctx: &dyn ProductStudioHost, story_id: &Id) -> String {
-    let story = match ctx.product_repo().get_story(story_id).await {
+    let body_fut = async {
+        for kind in ["suggested", "draft", "source"] {
+            if let Ok(Some(v)) = ctx
+                .product_repo()
+                .latest_version_of_kind(story_id, kind)
+                .await
+            {
+                if !v.body_md.trim().is_empty() {
+                    return v.body_md;
+                }
+            }
+        }
+        String::new()
+    };
+    let (story_res, mut body, atts_res, questions_res, notes_res) = tokio::join!(
+        ctx.product_repo().get_story(story_id),
+        body_fut,
+        ctx.attachments().list_for_story(story_id),
+        ctx.product_repo().list_questions(story_id),
+        ctx.product_repo().list_notes(story_id),
+    );
+    let story = match story_res {
         Ok(s) => s,
         Err(_) => return String::new(),
     };
 
-    // Latest relevant version: suggested > draft > source > the title.
-    let mut body = String::new();
-    for kind in ["suggested", "draft", "source"] {
-        if let Ok(Some(v)) = ctx
-            .product_repo()
-            .latest_version_of_kind(story_id, kind)
-            .await
-        {
-            if !v.body_md.trim().is_empty() {
-                body = v.body_md;
-                break;
-            }
-        }
-    }
     if body.trim().is_empty() {
         body = story.title.clone();
     }
@@ -243,7 +250,7 @@ pub(crate) async fn assemble_context(ctx: &dyn ProductStudioHost, story_id: &Id)
     // Attachments — inline text mockups (strictly confined under ATTACH_ROOT
     // and byte-capped before loading into RAM); list raster images by path.
     let mut attachments: Vec<(String, String, String, Option<String>)> = Vec::new();
-    if let Ok(atts) = ctx.attachments().list_for_story(story_id).await {
+    if let Ok(atts) = atts_res {
         for a in atts {
             let Some(path) = confine_attachment_path(ctx.data_dir(), &a.storage_path) else {
                 continue;
@@ -258,19 +265,13 @@ pub(crate) async fn assemble_context(ctx: &dyn ProductStudioHost, story_id: &Id)
     }
 
     // Open questions + notes.
-    let questions: Vec<String> = ctx
-        .product_repo()
-        .list_questions(story_id)
-        .await
+    let questions: Vec<String> = questions_res
         .unwrap_or_default()
         .into_iter()
         .filter(|q| q.status == "open")
         .map(|q| q.text)
         .collect();
-    let notes: Vec<String> = ctx
-        .product_repo()
-        .list_notes(story_id)
-        .await
+    let notes: Vec<String> = notes_res
         .unwrap_or_default()
         .into_iter()
         .map(|n| n.body)

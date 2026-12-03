@@ -53,15 +53,13 @@
   import { createPrAiOverlay } from './prAiOverlay.svelte';
   import { NEXT_LABEL, prStatusLine, reviewPlacement } from './prStatus';
 
+  type PrTabDraft = { editMode: boolean; editTitle: string; editDesc: string; newComment: string; showRequestChanges: boolean; requestChangesBody: string };
   interface Props {
-    repoId: string;
-    number: number;
-    onloaded?: (pr: PrSummary) => void;
-    onview?: (tab: PrTabId) => void;
-    lead?: Snippet;
-    ondetails?: (card: Snippet | null) => void;
+    repoId: string; number: number; onloaded?: (pr: PrSummary) => void; onview?: (tab: PrTabId) => void;
+    lead?: Snippet; ondetails?: (card: Snippet | null) => void;
+    initialDraft?: PrTabDraft | null; ondraft?: (draft: PrTabDraft | null) => void;
   }
-  let { repoId, number, onloaded, onview, lead, ondetails }: Props = $props();
+  let { repoId, number, onloaded, onview, lead, ondetails, initialDraft = null, ondraft }: Props = $props();
   $effect(() => (ondetails?.(sideCard), () => ondetails?.(null)));
   let disposed = false;
   onDestroy(() => { disposed = true; });
@@ -126,20 +124,18 @@
   let diffHead = $state('');
   let diffAsked = '';
 
-  let editMode = $state(false);
-  let editTitle = $state('');
-  let editDesc = $state('');
+  let editMode = $state(untrack(() => initialDraft?.editMode ?? false));
+  let editTitle = $state(untrack(() => initialDraft?.editTitle ?? ''));
+  let editDesc = $state(untrack(() => initialDraft?.editDesc ?? ''));
   let busy = $state('');
-  let newComment = $state('');
+  let newComment = $state(untrack(() => initialDraft?.newComment ?? ''));
   let mergeOpen = $state(false);
   let mergeStrategy = $state<MergeStrategy | undefined>(undefined);
-  let showRequestChanges = $state(false);
-  let requestChangesBody = $state('');
-  $effect(() => guardUnsaved(
-    () => (editMode && !!pr && (editTitle !== pr.title || editDesc !== pr.description_md))
-      || newComment.trim() !== '' || requestChangesBody.trim() !== '',
-    { what: `pull request #${number}` },
-  ));
+  let showRequestChanges = $state(untrack(() => initialDraft?.showRequestChanges ?? false));
+  let requestChangesBody = $state(untrack(() => initialDraft?.requestChangesBody ?? ''));
+  const hasUnsavedDraft = (): boolean => (editMode && (!pr || editTitle !== pr.title || editDesc !== pr.description_md)) || newComment.trim() !== '' || requestChangesBody.trim() !== '';
+  $effect(() => guardUnsaved(hasUnsavedDraft, { what: `pull request #${number}` }));
+  $effect(() => { ondraft?.(hasUnsavedDraft() ? { editMode, editTitle, editDesc, newComment, showRequestChanges, requestChangesBody } : null); });
 
   const inlineComments = $derived.by(() => (pr?.comments ?? []).filter((c) => c.path !== null));
   const generalComments = $derived.by(() => (pr?.comments ?? []).filter((c) => c.path === null));

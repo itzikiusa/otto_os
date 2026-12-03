@@ -685,23 +685,25 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 /// Serve a fleet answer from the read cache, computing it at most once per
-/// key at a time (see `cache`).
-async fn cached<F, Fut>(key: String, compute: F) -> ApiResult<Json<Value>>
+/// key at a time (see `cache`), returning a shared `Arc<Value>` to avoid
+/// deep-cloning large responses on cache hits.
+async fn cached<F, Fut>(key: String, compute: F) -> ApiResult<Json<Arc<Value>>>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ApiResult<Json<Value>>>,
 {
-    if let Some(v) = cache::get_fleet(&key) {
+    if let Some(v) = cache::get_fleet_arc(&key) {
         return Ok(Json(v));
     }
     let _flight = cache::flight(&key).await;
-    if let Some(v) = cache::get_fleet(&key) {
+    if let Some(v) = cache::get_fleet_arc(&key) {
         return Ok(Json(v));
     }
     let gen = cache::generation();
     let Json(v) = compute().await?;
-    cache::put_fleet(key, gen, &v);
-    Ok(Json(v))
+    let arc = Arc::new(v);
+    cache::put_fleet_arc(key, gen, arc.clone());
+    Ok(Json(arc))
 }
 
 fn sink_of(ctx: &dyn K8sCtx) -> ApiResult<std::sync::Arc<dyn MonitorSink>> {
@@ -797,7 +799,7 @@ async fn filters(
     State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<Arc<Value>>> {
     let q = scoped(&ctx, &user, q).await?;
     // Cluster names / colours decorate the rows: a registry change is a new key.
     let names = visible_names(cluster_names(&ctx).await, q.scope.as_ref());
@@ -914,7 +916,7 @@ async fn table(
     State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<Arc<Value>>> {
     let q = scoped(&ctx, &user, q).await?;
     // Cluster names / colours decorate the rows: a registry change is a new key.
     let names = visible_names(cluster_names(&ctx).await, q.scope.as_ref());
@@ -1109,7 +1111,7 @@ async fn series(
     State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<Arc<Value>>> {
     let q = scoped(&ctx, &user, q).await?;
     // Cluster names / colours decorate the rows: a registry change is a new key.
     let names = visible_names(cluster_names(&ctx).await, q.scope.as_ref());
@@ -1120,6 +1122,11 @@ async fn series(
 /// Most metrics one `series/batch` request may name.
 const SERIES_BATCH_MAX: usize = 8;
 
+#[derive(serde::Serialize)]
+struct SeriesBatchResp {
+    series: BTreeMap<String, Arc<Value>>,
+}
+
 /// `GET /k8s/monitor/fleet/series/batch?metrics=a,b,…` — the Fleet overview's
 /// charts in ONE request (it was 5 parallel requests per tick, most of the
 /// browser's connection budget). Each metric runs concurrently through the
@@ -1128,7 +1135,7 @@ async fn series_batch(
     State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<SeriesBatchResp>> {
     let q = scoped(&ctx, &user, q).await?;
     let mut list: Vec<String> = Vec::new();
     for m in q.metrics.as_deref().unwrap_or("").split(',').map(str::trim) {
@@ -1160,11 +1167,11 @@ async fn series_batch(
                 .map(|Json(v)| (m, v))
         }
     });
-    let out: serde_json::Map<String, Value> = futures_util::future::try_join_all(futs)
+    let out: BTreeMap<String, Arc<Value>> = futures_util::future::try_join_all(futs)
         .await?
         .into_iter()
         .collect();
-    Ok(Json(json!({ "series": out })))
+    Ok(Json(SeriesBatchResp { series: out }))
 }
 
 async fn series_body(
@@ -1233,7 +1240,7 @@ async fn events(
     State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<Arc<Value>>> {
     let q = scoped(&ctx, &user, q).await?;
     // Cluster names / colours decorate the rows: a registry change is a new key.
     let names = visible_names(cluster_names(&ctx).await, q.scope.as_ref());
@@ -1328,22 +1335,22 @@ async fn requests_body(ctx: Arc<dyn K8sCtx>, q: FleetQuery) -> ApiResult<Json<Va
         )))
     })
     .await?;
-    let rows: Vec<Value> = match raw {
-        Value::Array(a) => a,
-        _ => vec![],
-    }
-    .into_iter()
-    .filter(|r| !str_of(r, "path").is_empty())
-    .map(|r| {
-        let rps = f64_of(&r, "rps");
-        let err = f64_of(&r, "err_rps");
-        json!({
-            "path": str_of(&r, "path"), "method": str_of(&r, "method"),
-            "rps": rps, "err_pct": if rps > 0.0 { 100.0 * err / rps } else { 0.0 },
-            "avg_ms": f64_of(&r, "avg_ms"),
+    let rows: Vec<Value> = raw
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|r| !str_of(r, "path").is_empty())
+        .map(|r| {
+            let rps = f64_of(r, "rps");
+            let err = f64_of(r, "err_rps");
+            json!({
+                "path": str_of(r, "path"), "method": str_of(r, "method"),
+                "rps": rps, "err_pct": if rps > 0.0 { 100.0 * err / rps } else { 0.0 },
+                "avg_ms": f64_of(r, "avg_ms"),
+            })
         })
-    })
-    .collect();
+        .collect();
     Ok(Json(json!({
         "window": label, "enabled_on": enabled_on, "disabled_on": disabled_on, "rows": rows,
     })))

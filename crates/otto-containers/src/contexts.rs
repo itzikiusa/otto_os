@@ -172,47 +172,38 @@ async fn read_docker_current_context(home: &Path) -> String {
 /// Read Docker CLI contexts from `<home>/.docker/contexts/meta/*/meta.json`.
 async fn read_docker_cli_contexts(home: &Path) -> Vec<(String, PathBuf, Option<String>)> {
     let meta_root = home.join(".docker").join("contexts").join("meta");
-    let mut out = Vec::new();
     let Ok(mut entries) = fs::read_dir(&meta_root).await else {
-        return out;
+        return Vec::new();
     };
+    let mut meta_files = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let meta_file = entry.path().join("meta.json");
-        let Ok(raw) = fs::read_to_string(&meta_file).await else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
-        };
-        let Some(name) = val
+        meta_files.push(entry.path().join("meta.json"));
+    }
+    let parsed = join_all(meta_files.into_iter().map(|meta_file| async move {
+        let raw = fs::read_to_string(&meta_file).await.ok()?;
+        let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+        let name = val
             .get("Name")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let Some(host) = val
+            .filter(|s| !s.is_empty())?;
+        let host = val
             .get("Endpoints")
             .and_then(|e| e.get("docker"))
             .and_then(|d| d.get("Host"))
-            .and_then(|h| h.as_str())
-        else {
-            continue;
-        };
-        if let Some(sock) = host.strip_prefix("unix://") {
-            if let Ok(path) = normalize_socket_path(sock) {
-                let desc = val
-                    .get("Metadata")
-                    .and_then(|m| m.get("Description"))
-                    .and_then(|d| d.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                out.push((name.to_string(), path, desc));
-            }
-        }
-    }
-    out
+            .and_then(|h| h.as_str())?;
+        let sock = host.strip_prefix("unix://")?;
+        let path = normalize_socket_path(sock).ok()?;
+        let desc = val
+            .get("Metadata")
+            .and_then(|m| m.get("Description"))
+            .and_then(|d| d.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Some((name.to_string(), path, desc))
+    }))
+    .await;
+    parsed.into_iter().flatten().collect()
 }
 
 /// Quick Unix socket connectability probe (does not send an HTTP request).
@@ -306,8 +297,13 @@ async fn collect_context_candidates(
                 "Rancher Desktop",
             ),
         ];
-        for (name, path, desc) in well_known {
-            let exists = fs::symlink_metadata(&path).await.is_ok();
+        let well_known_checked =
+            join_all(well_known.into_iter().map(|(name, path, desc)| async move {
+                let exists = fs::symlink_metadata(&path).await.is_ok();
+                (name, path, desc, exists)
+            }))
+            .await;
+        for (name, path, desc, exists) in well_known_checked {
             if exists && !seen_names.contains(name) && !seen_paths.contains(&path) {
                 seen_names.insert(name.into());
                 seen_paths.insert(path.clone());

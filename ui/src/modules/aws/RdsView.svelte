@@ -9,7 +9,7 @@
   // and a right-side drawer (AwsDrawer) — Overview (key fields + tags),
   // Metrics (CloudWatch via MetricsPanel), Raw JSON. No start/stop/reboot by
   // design — the daemon has no RDS mutations either.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { aws } from '../../lib/stores/aws.svelte';
   import { awsApi, isLoginRequired } from '../../lib/api/aws';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -113,6 +113,7 @@
   }
 
   let detailRequest = 0;
+  onDestroy(() => { detailRequest += 1; });
   async function openDetail(i: RdsInstance): Promise<void> {
     const request = ++detailRequest;
     const inst = { ...i, region: rowRegion(i) };
@@ -268,11 +269,14 @@
           <button class="btn small" onclick={() => router.go(`aws/${account.id}/logs/${encodeURIComponent(`/aws/rds/instance/${inst.identifier}/`)}/${encodeURIComponent(rowRegion(inst))}`)} title="Open this instance’s exported log groups in CloudWatch Logs (needs log exports enabled)"><Icon name="text" size={12} /> Logs</button>
         </div>
         <dl class="kv">
+          <dt>Identifier</dt>
+          <dd class="mono cp-dd"><span>{inst.identifier}</span><button type="button" class="icon-btn" onclick={() => void copy(inst.identifier, 'identifier')} aria-label="Copy identifier" title="Copy identifier"><Icon name="copy" size={12} /></button></dd>
           <dt>Engine</dt><dd>{inst.engine ?? '—'} {inst.engine_version ?? ''}</dd>
           <dt>Class</dt><dd class="mono">{inst.class ?? '—'}</dd>
           <dt>AZ</dt><dd class="mono">{inst.az ?? '—'}{#if inst.multi_az} <Badge tone="accent" label="Multi-AZ" />{/if}</dd>
           <dt>Storage</dt><dd>{inst.storage_gb != null ? `${inst.storage_gb} GB` : '—'}{#if inst.storage_type} <span class="dim">({inst.storage_type})</span>{/if}</dd>
-          <dt>Endpoint</dt><dd class="mono">{endpointOf(inst) || '—'}</dd>
+          <dt>Endpoint</dt>
+          <dd class="mono cp-dd"><span>{endpointOf(inst) || '—'}</span>{#if inst.endpoint}<button type="button" class="icon-btn" onclick={() => void copy(endpointOf(inst), 'endpoint')} aria-label="Copy endpoint" title="Copy endpoint"><Icon name="copy" size={12} /></button>{/if}</dd>
           <dt>DB name</dt><dd class="mono">{inst.db_name ?? '—'}</dd>
           <dt>Master user</dt><dd class="mono">{inst.master_username ?? '—'}</dd>
           <dt>Public</dt><dd>{inst.publicly_accessible ? 'yes' : 'no'}</dd>
@@ -421,6 +425,11 @@
   .kv dd {
     margin: 0;
     word-break: break-all;
+  }
+  .cp-dd {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
   h3 {
     margin: 6px 0 0;

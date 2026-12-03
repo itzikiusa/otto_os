@@ -45,6 +45,13 @@ export interface K8sSelection {
   name: string;
 }
 
+/** An active k9s terminal session tagged with its owning cluster + namespace (UX #89). */
+export interface K8sK9sSession {
+  id: string;
+  clusterId: string;
+  namespace: string;
+}
+
 const NS_KEY = (clusterId: string): string => `otto_k8s_ns:${auth.me?.id ?? 'anonymous'}:${clusterId}`;
 /** Namespaces this cluster is KNOWN to have — the default namespace plus every
  *  one the user selected and could read. Rancher project-scoped users can't
@@ -157,7 +164,7 @@ class K8sStore {
     this.namespacesError = '';
     this.namespacesPartial = false;
     this.selected = null;
-    this.k9sSessionId = null;
+    this.k9sSession = null;
     this.namespace = '';
     this.filter = '';
     if (change.type === 'decision') {
@@ -223,8 +230,13 @@ class K8sStore {
   rowsError = $state('');
   rowsLoadedAt: number | null = $state(null);
 
-  /** The k9s PTY session open in the workspace (full-pane terminal), if any. */
-  k9sSessionId: string | null = $state(null);
+  /** The k9s PTY session open in the workspace, tagged with its owning
+   *  `(clusterId, namespace)` so switching clusters mid-launch never attaches
+   *  cluster A's terminal under cluster B's label (UX #89). */
+  k9sSession: K8sK9sSession | null = $state(null);
+  get k9sSessionId(): string | null {
+    return this.k9sSession && this.k9sSession.clusterId === this.clusterId ? this.k9sSession.id : null;
+  }
 
   private rowsAbort: AbortController | null = null;
   private refreshTimer: Poller | null = null;
@@ -335,6 +347,7 @@ class K8sStore {
   async deleteCluster(id: string): Promise<void> {
     await k8sApi.deleteCluster(id);
     this.clusters = this.clusters.filter((c) => c.id !== id);
+    if (this.k9sSession?.clusterId === id) this.k9sSession = null;
     if (this.clusterId === id) this.clusterId = null;
   }
 
@@ -360,7 +373,7 @@ class K8sStore {
     this.namespaces = [];
     this.namespacesError = '';
     this.namespacesPartial = false;
-    this.k9sSessionId = null;
+    this.k9sSession = null;
     if (!id) {
       this.filter = '';
       return;
@@ -727,6 +740,7 @@ class K8sStore {
     if (ev.type === 'k8s_cluster_updated') {
       if (ev.deleted) {
         this.clusters = this.clusters.filter((c) => c.id !== ev.cluster_id);
+        if (this.k9sSession?.clusterId === ev.cluster_id) this.k9sSession = null;
         if (this.clusterId === ev.cluster_id) this.clusterId = null;
       } else {
         // perf K8s R5: a burst of updates (bulk import, a probe refresh per

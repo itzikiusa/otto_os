@@ -20,11 +20,21 @@ const MAX_LAUNCH_ARG_LEN: usize = 4096;
 
 static SHOT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-struct TempFileGuard(PathBuf);
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    async fn remove_now(mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+}
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -77,7 +87,7 @@ pub async fn screenshot(
         seq,
         ext
     ));
-    let _cleanup = TempFileGuard(tmp_path.clone());
+    let cleanup = TempFileGuard(Some(tmp_path.clone()));
     let tmp_str = tmp_path.to_string_lossy().into_owned();
 
     // Xcode 27.2's `simctl io <udid> screenshot -` writes a literal `./-` file
@@ -92,12 +102,15 @@ pub async fn screenshot(
         )
         .await?;
     if !out.success() {
+        cleanup.remove_now().await;
         return Err(otto_core::Error::Upstream(format!(
             "simctl screenshot failed: {}",
             out.combined_err()
         )));
     }
-    let bytes = match tokio::fs::read(&tmp_path).await {
+    let read_res = tokio::fs::read(&tmp_path).await;
+    cleanup.remove_now().await;
+    let bytes = match read_res {
         Ok(b) if !b.is_empty() => b,
         _ => {
             if out.stdout.starts_with(b"\x89PNG")

@@ -4,6 +4,7 @@ import {
   RENDER_CAP, dayLabel, formatSize, groupByDay, moveSelection, pasteLabel, title, type ClipEntry,
 } from '../src/modules/clipboard/clipboardList.ts';
 import { loadSource } from './sourceHarness.ts';
+import { componentFunctions } from './componentFunctions.ts';
 
 const NOW = new Date(2026, 10, 20, 15, 0).getTime();
 const DAY = 86_400_000;
@@ -86,4 +87,46 @@ test('outside the desktop app every call refuses instead of pretending', async (
   const { clip, calls } = bridge(false);
   await assert.rejects(clip.status(), /desktop app/);
   assert.equal(calls.length, 0);
+});
+
+test('ClipboardPanel syncFilter bumps queryGen only inside untrack so it never loops infinitely (I3 High #1)', () => {
+  let inUntrack = false;
+  let backingGen = 0;
+  const refreshes: Array<{ gen?: number; resetSelection?: boolean }> = [];
+  const state: Record<string, unknown> = {
+    untrack: <T>(fn: () => T): T => {
+      const prev = inUntrack;
+      inUntrack = true;
+      try { return fn(); } finally { inUntrack = prev; }
+    },
+    searchTimer: null,
+    initializedFilter: false,
+    lastQuery: '',
+    refresh: (opts: { gen?: number; resetSelection?: boolean }) => { refreshes.push(opts); },
+  };
+  const ctx = componentFunctions(new URL('../src/modules/clipboard/ClipboardPanel.svelte', import.meta.url), ['syncFilter'], state);
+  Object.defineProperty(ctx, 'queryGen', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (!inUntrack) throw new Error('effect_update_depth_exceeded: tracked read of queryGen');
+      return backingGen;
+    },
+    set(v: number) {
+      if (!inUntrack) throw new Error('effect_update_depth_exceeded: tracked write of queryGen');
+      backingGen = v;
+    },
+  });
+  ctx.syncFilter('', '');
+  assert.equal(backingGen, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(refreshes)), [{ gen: 1, resetSelection: true }]);
+  // Changing type triggers immediate refresh with untracked gen bump.
+  ctx.syncFilter('', 'text');
+  assert.equal(backingGen, 2);
+  assert.equal(refreshes.length, 2);
+  // Typing a query debounces and returns a cleanup without tracking queryGen.
+  const cleanup = ctx.syncFilter('abc', 'text');
+  assert.equal(backingGen, 3);
+  assert.equal(typeof cleanup, 'function');
+  cleanup();
 });

@@ -22,11 +22,11 @@
 //! (executed, then skipped through chat). Branch- and upstream-skipped nodes
 //! never started, so they take none.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use otto_core::workflows::{NodeRunState, NodeStatus, WorkflowGraph, WorkflowNode};
 
-use crate::graph::{decide_node, dependency_is_relevant, outgoing_edges, EdgeView, NodeDecision};
+use crate::graph::{decide_node, outgoing_edges, EdgeView, NodeDecision};
 
 /// Default per-run step slots (`wf_max_parallel_steps`).
 pub const DEFAULT_MAX_PARALLEL_STEPS: usize = 4;
@@ -175,20 +175,39 @@ impl Scheduler {
         max_parallel_steps: usize,
     ) -> Self {
         let ids: Vec<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
-        let pos = |id: &str| ids.iter().position(|x| x == id);
-        let preds = ids
+        let pos_map: HashMap<&str, usize> = ids
             .iter()
-            .map(|id| {
-                graph
-                    .edges
-                    .iter()
-                    .filter(|e| &e.target == id)
-                    .filter(|e| dependency_is_relevant(&e.source, init.run_set, init.prior))
-                    .filter_map(|e| pos(&e.source).map(|s| (s, e.id.clone())))
-                    .collect()
-            })
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
             .collect();
-        let state = |id: &str| init.states.iter().find(|s| s.node_id == id);
+        let prior_ran: Option<HashSet<&str>> = init.prior.map(|nodes| {
+            nodes
+                .iter()
+                .filter(|n| n.status != NodeStatus::Pending)
+                .map(|n| n.node_id.as_str())
+                .collect()
+        });
+        let mut preds: Vec<Vec<(usize, String)>> = vec![Vec::new(); ids.len()];
+        for e in &graph.edges {
+            let relevant = init.run_set.is_none_or(|set| set.contains(&e.source))
+                || prior_ran
+                    .as_ref()
+                    .is_some_and(|set| set.contains(e.source.as_str()));
+            if !relevant {
+                continue;
+            }
+            if let (Some(&src_idx), Some(&dst_idx)) = (
+                pos_map.get(e.source.as_str()),
+                pos_map.get(e.target.as_str()),
+            ) {
+                preds[dst_idx].push((src_idx, e.id.clone()));
+            }
+        }
+        let state_by_id: HashMap<&str, &NodeRunState> = init
+            .states
+            .iter()
+            .map(|s| (s.node_id.as_str(), s))
+            .collect();
         let outside: Vec<bool> = ids
             .iter()
             .map(|id| init.run_set.is_some_and(|set| !set.contains(id)))
@@ -197,20 +216,29 @@ impl Scheduler {
             .iter()
             .zip(&outside)
             .map(|(id, out)| {
-                state(id)
+                state_by_id
+                    .get(id.as_str())
+                    .copied()
                     .filter(|st| {
                         st.status != NodeStatus::Pending && (init.continue_unfinished || *out)
                     })
                     .map(consumes_number)
             })
             .collect();
+        let order_idxs = order
+            .iter()
+            .filter_map(|id| pos_map.get(id.as_str()).copied())
+            .collect();
+        let errored = ids.iter().map(|id| init.errored.contains(id)).collect();
+        let has_output = ids.iter().map(|id| init.has_output.contains(id)).collect();
+        let slot = vec![Slot::Undecided; ids.len()];
         Self {
-            order: order.iter().filter_map(|id| pos(id)).collect(),
+            order: order_idxs,
             preds,
             slotted: graph.nodes.iter().map(takes_step_slot).collect(),
-            slot: vec![Slot::Undecided; ids.len()],
-            errored: ids.iter().map(|id| init.errored.contains(id)).collect(),
-            has_output: ids.iter().map(|id| init.has_output.contains(id)).collect(),
+            slot,
+            errored,
+            has_output,
             inactive: init.inactive_edges.clone(),
             adopt,
             outside,

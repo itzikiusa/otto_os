@@ -178,8 +178,7 @@
   let phoneOpen = $state(true);
   let openKey = '';
   $effect(() => {
-    const t = database.tabs[database.activeTab];
-    const k = `${database.activeTab}:${database.tabs.length}:${database.mainTab}:${database.selectedConnId}:${database.selectedObjectPath}:${t?.statement}:${database.activePane?.id}`;
+    const k = `${database.activeTab}:${database.tabs.length}:${database.mainTab}:${database.selectedConnId}:${database.selectedObjectPath}:${database.activePane?.id}`;
     untrack(() => {
       if (openKey && k !== openKey) phoneOpen = true;
       openKey = k;

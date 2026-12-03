@@ -21,6 +21,7 @@ class LimitsStore {
   now = $state(Date.now());
   private poller: Poller | null = null;
   private refs = 0;
+  private forceRefresh = false;
   /** Back in front after the slow unfocused pace: read now if past the cadence. */
   private onFocus = (): void => {
     if (Date.now() - this.now >= LIMITS_MS) this.poller?.now({ background: true });
@@ -33,17 +34,21 @@ class LimitsStore {
       const fresh = this.data !== null && this.error === null && Date.now() - this.now < LIMITS_MS;
       this.poller = pollWhileVisible(
         async (signal) => {
-          // Skipped only on a tick: an explicit refresh() (loading) always reads.
-          if (!this.loading && this.data && this.error === null && unfocused() && Date.now() - this.now < UNFOCUSED_MS) return;
+          const force = this.forceRefresh;
+          this.forceRefresh = false;
+          // Skipped only on a tick: an explicit refresh() (loading / force) always reads.
+          if (!force && !this.loading && this.data && this.error === null && unfocused() && Date.now() - this.now < UNFOCUSED_MS) return;
           try {
-            this.data = await api.get<LimitsResp>('/usage/limits', signal);
+            this.data = force
+              ? await api.get<LimitsResp>('/usage/limits?refresh=1', signal, { noDedupe: true })
+              : await api.get<LimitsResp>('/usage/limits', signal);
             this.error = null;
           } catch (e) {
             if (signal.aborted) return;
             this.error = loadErrorText(e);
             return false;
           } finally {
-            this.loading = false;
+            if (!this.forceRefresh) this.loading = false;
             this.now = Date.now();
           }
         },
@@ -61,6 +66,7 @@ class LimitsStore {
   }
 
   refresh(): void {
+    this.forceRefresh = true;
     this.loading = true;
     this.poller?.now();
   }

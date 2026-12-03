@@ -146,15 +146,16 @@
       anchorPaths.length > 0 ||
       rollup !== 'none',
   );
-  const svcShown = $derived(matchFacets(serviceFacets, svcQuery));
-  const tagShown = $derived(matchFacets(tagFacets, tagQuery));
+  const svcShown = $derived(matchFacets(serviceFacets, svcQuery, selServices));
+  const tagShown = $derived(matchFacets(tagFacets, tagQuery, selTags));
 
   /** Facet list narrowed by its search box; selected entries always stay
    *  visible so a filtered search box can never hide what you turned on. */
-  function matchFacets(all: Facet[], q: string): Facet[] {
+  function matchFacets(all: Facet[], q: string, selected: string[]): Facet[] {
     const t = q.trim().toLowerCase();
     if (!t) return all;
-    return all.filter((f) => f.label.toLowerCase().includes(t));
+    const sel = new Set(selected);
+    return all.filter((f) => sel.has(f.label) || f.label.toLowerCase().includes(t));
   }
 
   // Forces (posted live to the worker).
@@ -245,8 +246,8 @@
     if (worker) worker.postMessage(msg, transfer ?? []);
   }
 
-  function spawnWorker(): void {
-    worker?.terminate();
+  function ensureWorker(): void {
+    if (worker) return;
     worker = new Worker(new URL('./graph.worker.ts', import.meta.url), { type: 'module' });
     worker.onmessage = (e: MessageEvent) => {
       const m = e.data as GraphWorkerOut;
@@ -415,7 +416,8 @@
     const pTitles: string[] = [];
     const pMetas: string[] = [];
     const pFlags: number[] = [];
-    const pKeys: string[] = []; // color-group key per projected node
+    const pServiceKeys: string[] = []; // service color key per projected node
+    const pTypeKeys: string[] = []; // type color key per projected node
     const pWeight: number[] = []; // members behind a node (1 = a real note)
     const projOf = new Int32Array(rawN).fill(-1);
     const groupNode = new Map<string, number>();
@@ -433,20 +435,23 @@
           pTitles.push(g);
           pMetas.push('');
           pFlags.push(F_GROUP);
-          pKeys.push(g);
+          pServiceKeys.push(g);
+          pTypeKeys.push(g);
           pWeight.push(0);
         }
         pWeight[gi]++;
         projOf[i] = gi;
         continue;
       }
-      const groupKey = colorBy === 'type' ? typeLabels[rawTypes[i]] : serviceLabels[rawServices[i]];
+      const svcKey = serviceLabels[rawServices[i]] ?? '';
+      const typeKey = typeLabels[rawTypes[i]] ?? '';
       projOf[i] = pPaths.length;
       pPaths.push(rawPaths[i]);
       pTitles.push(rawTitles[i]);
-      pMetas.push(groupKey || '');
+      pMetas.push((colorBy === 'type' ? typeKey : svcKey) || '');
       pFlags.push(rawFlags[i]);
-      pKeys.push(groupKey);
+      pServiceKeys.push(svcKey);
+      pTypeKeys.push(typeKey);
       pWeight.push(1);
     }
 
@@ -495,51 +500,37 @@
       }
     }
 
-    applyProjection(pPaths, pTitles, pMetas, Uint8Array.from(pFlags), pEdges, pWeights, pKeys, pWeight);
+    applyProjection(pPaths, pTitles, pMetas, Uint8Array.from(pFlags), pEdges, pWeights, pServiceKeys, pTypeKeys, pWeight);
+  }
+
+  let projServiceKeys: string[] = [];
+  let projTypeKeys: string[] = [];
+  /** Re-intern color groups locally when `colorBy` flips — no re-projection or worker restart. */
+  function applyColors(): void {
+    const keys = colorBy === 'type' ? projTypeKeys : projServiceKeys;
+    const ix = new Map<string, number>(), labels: string[] = [], g = new Uint16Array(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      let id = ix.get(keys[i]);
+      if (id === undefined) { id = labels.length; ix.set(keys[i], id); labels.push(keys[i]); }
+      g[i] = id;
+      if (!(flagsArr[i] & F_GROUP)) metas[i] = keys[i] || '';
+    }
+    groupsArr = g; groupLabels = labels; buildColors();
+    if (hoverIdx >= 0) hoverTip = { ...hoverTip, meta: metas[hoverIdx] ?? '' };
   }
 
   /** Hand a projected graph to the renderer + layout worker. */
   function applyProjection(
-    pPaths: string[],
-    pTitles: string[],
-    pMetas: string[],
-    pFlags: Uint8Array<ArrayBuffer>,
-    pEdges: Uint32Array<ArrayBuffer>,
-    pWeights: Float32Array | null,
-    pKeys: string[] = [],
-    pWeight: number[] = [],
+    pPaths: string[], pTitles: string[], pMetas: string[], pFlags: Uint8Array<ArrayBuffer>,
+    pEdges: Uint32Array<ArrayBuffer>, pWeights: Float32Array | null,
+    pServiceKeys: string[] = [], pTypeKeys: string[] = [], pWeight: number[] = [],
   ): void {
-    // SD-03: a real change (same vault + query, new generation) carries the
-    // surviving nodes' positions into the new layout and keeps the camera.
     const carry = carryNext ? carrySeed(paths, pos, pPaths) : null;
     carryNext = false;
-    paths = pPaths;
-    titles = pTitles;
-    metas = pMetas;
-    flagsArr = pFlags;
-    edges = pEdges;
-    edgeW = pWeights;
-    // Color groups are a client-side derivation now (colorBy), interned here.
-    {
-      const ix = new Map<string, number>();
-      const labels: string[] = [];
-      const g = new Uint16Array(pKeys.length);
-      for (let i = 0; i < pKeys.length; i++) {
-        let id = ix.get(pKeys[i]);
-        if (id === undefined) {
-          id = labels.length;
-          ix.set(pKeys[i], id);
-          labels.push(pKeys[i]);
-        }
-        g[i] = id;
-      }
-      groupsArr = g;
-      groupLabels = labels;
-    }
-    n = paths.length;
-    E = edges.length >> 1;
-    nodeCount = n;
-    edgeCount = E;
+    paths = pPaths; titles = pTitles; metas = pMetas; flagsArr = pFlags; edges = pEdges; edgeW = pWeights;
+    projServiceKeys = pServiceKeys; projTypeKeys = pTypeKeys;
+    applyColors();
+    n = paths.length; E = edges.length >> 1; nodeCount = n; edgeCount = E;
 
     // Degrees → world radii (clamped sqrt curve) + CSR adjacency for hover
     // highlighting (neighbors of one node without scanning 2M edges).
@@ -586,7 +577,7 @@
       worker?.terminate();
       worker = null;
     } else {
-      spawnWorker();
+      ensureWorker();
       // The worker gets its own edge copy TRANSFERRED (we keep `edges` for
       // drawing); groups ride along past the cluster-seeding threshold.
       const we = edges.slice();
@@ -694,15 +685,23 @@
   let lastSig = '';
   function sigChanged(): boolean {
     const sig = JSON.stringify([
-      selServices, selTypes, selTags, anchorPaths, hops, rollup, expandedGroups, colorBy,
+      selServices, selTypes, selTags, anchorPaths, hops, rollup, expandedGroups,
     ]);
     if (sig === lastSig) return false;
     lastSig = sig;
     return true;
   }
   $effect(() => {
-    // sigChanged() reads every filter — that read is what registers the deps.
+    // sigChanged() reads every structural filter — that read registers the deps.
     if (sigChanged()) project();
+  });
+  // Color-by only re-interns palette indices locally — never restarts the layout.
+  $effect(() => {
+    void colorBy;
+    if (n > 0) {
+      applyColors();
+      invalidate();
+    }
   });
 
   // Live force params → worker (dataRev keeps a fresh worker in sync too).
@@ -763,25 +762,20 @@
     anchorHits = [];
   }
 
-  // Anchor typeahead — server-side fuzzy over title/aliases/path.
+  // Anchor typeahead — debounced + aborted server-side fuzzy over title/aliases/path.
   let anchorSeq = 0;
   $effect(() => {
-    const q = anchorQuery.trim();
-    const v = vault.current;
-    void gen; // content/link changes only
-    const wsId = vault.wsId;
-    if (!q || !v || !wsId) {
-      anchorHits = [];
-      return;
-    }
+    const q = anchorQuery.trim(), v = vault.current, wsId = vault.wsId;
+    void gen;
+    if (!q || !v || !wsId) { anchorSeq++; anchorHits = []; return; }
     const seq = ++anchorSeq;
-    vaultSwitcher(wsId, v.id, q)
-      .then((hits) => {
-        if (seq === anchorSeq) anchorHits = hits.slice(0, 8);
-      })
-      .catch(() => {
-        if (seq === anchorSeq) anchorHits = [];
-      });
+    let aborted = false;
+    const timer = setTimeout(() => {
+      vaultSwitcher(wsId, v.id, q)
+        .then((hits) => { if (!aborted && seq === anchorSeq) anchorHits = hits.slice(0, 8); })
+        .catch(() => { if (!aborted && seq === anchorSeq) anchorHits = []; });
+    }, 120);
+    return () => { aborted = true; clearTimeout(timer); };
   });
 
   // ── Sticky focus, per vault. Labels (never ids) are stored, so a rescan

@@ -396,15 +396,24 @@ impl AgentRuntime {
     /// [`Self::prompt_with`] run to its end even when the caller goes away
     /// (a page reload drops the HTTP request): a provider switch or fresh
     /// start is otherwise left half-done in memory, neither committed nor
-    /// restored.
+    /// restored. Takes ownership of `req` to avoid cloning up to 32 MiB of
+    /// base64 image/file attachments.
+    pub async fn prompt_owned_to_end(
+        &self,
+        id: &Id,
+        req: RuntimePromptReq,
+    ) -> Result<RuntimePromptResp> {
+        let (rt, id) = (self.clone(), id.clone());
+        tokio::spawn(async move { rt.prompt_with(&id, &req).await })
+            .await
+            .map_err(|e| Error::Internal(format!("the prompt task failed: {e}")))?
+    }
+
     pub async fn prompt_to_end(
         &self,
         id: &Id,
         req: &RuntimePromptReq,
     ) -> Result<RuntimePromptResp> {
-        let (rt, id, req) = (self.clone(), id.clone(), req.clone());
-        tokio::spawn(async move { rt.prompt_with(&id, &req).await })
-            .await
-            .map_err(|e| Error::Internal(format!("the prompt task failed: {e}")))?
+        self.prompt_owned_to_end(id, req.clone()).await
     }
 }

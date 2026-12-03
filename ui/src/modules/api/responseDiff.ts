@@ -9,6 +9,7 @@ export interface ResponseSnapshot {
   size_bytes: number;
   content_type: string | null;
   body: string;
+  truncated?: boolean;
   too_large?: boolean;
   label: string;
   capturedAt: number;
@@ -61,6 +62,12 @@ export function formatForDiff(
   return { text: body, isJson: false, truncated: false };
 }
 
+export interface FormattedDiffBody {
+  text: string;
+  isJson: boolean;
+  truncated: boolean;
+}
+
 export interface ResponseDelta {
   statusChanged: boolean;
   statusFrom: number;
@@ -68,16 +75,23 @@ export interface ResponseDelta {
   durationDeltaMs: number;
   sizeDeltaBytes: number;
   identical: boolean;
+  /** True when either response was already truncated by the daemon/history or
+   *  cut at `DIFF_MAX_CHARS`, so matching text only proves equality of the
+   *  compared prefix (UX #77). */
+  comparedTruncated: boolean;
 }
 
-/** Compute compact status, latency, size, and formatted-body equality deltas. */
+/** Compute compact status, latency, size, and formatted-body equality deltas.
+ *  Accepts pre-formatted bodies so callers avoid running `formatForDiff` twice. */
 export function summarizeResponseDelta(
   before: ResponseSnapshot,
   after: ResponseSnapshot,
   canonicalJson = true,
+  preformatted?: { before: FormattedDiffBody; after: FormattedDiffBody },
 ): ResponseDelta {
-  const b = formatForDiff(before.body, before.content_type, canonicalJson);
-  const a = formatForDiff(after.body, after.content_type, canonicalJson);
+  const b = preformatted?.before ?? formatForDiff(before.body, before.content_type, canonicalJson);
+  const a = preformatted?.after ?? formatForDiff(after.body, after.content_type, canonicalJson);
+  const comparedTruncated = Boolean(before.truncated || after.truncated || b.truncated || a.truncated);
   return {
     statusChanged: before.status !== after.status,
     statusFrom: before.status,
@@ -85,6 +99,7 @@ export function summarizeResponseDelta(
     durationDeltaMs: after.duration_ms - before.duration_ms,
     sizeDeltaBytes: after.size_bytes - before.size_bytes,
     identical: !before.too_large && !after.too_large && b.text === a.text,
+    comparedTruncated,
   };
 }
 
@@ -97,6 +112,7 @@ export function snapshotFromResponse(
     size_bytes: number;
     content_type: string | null;
     body: string;
+    truncated?: boolean;
     too_large?: boolean;
   },
   label: string,
@@ -109,6 +125,7 @@ export function snapshotFromResponse(
     size_bytes: r.size_bytes,
     content_type: r.content_type,
     body: r.body,
+    truncated: r.truncated,
     too_large: r.too_large,
     label,
     capturedAt,
@@ -169,5 +186,12 @@ export class ResponseDiffHistory {
 
   get(tabKey: string): TabDiffState {
     return this.map.get(tabKey) ?? { latest: null, previous: null, pinned: null };
+  }
+
+  /** Drop tabs that are no longer open so closed tabs do not retain large bodies. */
+  prune(liveTabKeys: ReadonlySet<string>): void {
+    for (const k of this.map.keys()) {
+      if (!liveTabKeys.has(k)) this.map.delete(k);
+    }
   }
 }

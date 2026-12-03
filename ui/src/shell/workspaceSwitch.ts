@@ -69,6 +69,39 @@ export function activityText(a: WsActivity | undefined): string | undefined {
   return parts.filter(Boolean).join(' · ') || undefined;
 }
 
+/** Shortest trailing path segment(s) distinguishing workspaces that share a name,
+ *  so keyboard and screen-reader users (and filterable menus) can tell them apart. */
+export function disambiguateWorkspaces<W extends { id: Id; name: string; root_path: string }>(
+  list: readonly W[],
+): Map<Id, string> {
+  const groups = new Map<string, W[]>();
+  for (const w of list) {
+    const key = w.name.trim().toLowerCase();
+    const g = groups.get(key);
+    if (g) g.push(w);
+    else groups.set(key, [w]);
+  }
+  const out = new Map<Id, string>();
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const segs = group.map((w) => w.root_path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean));
+    const maxDepth = Math.max(1, ...segs.map((s) => s.length));
+    let depth = 1;
+    let labels = group.map((w, i) => segs[i].slice(-depth).join('/') || w.root_path);
+    while (depth < maxDepth && new Set(labels).size < group.length) {
+      depth++;
+      labels = group.map((w, i) => segs[i].slice(-depth).join('/') || w.root_path);
+    }
+    const counts = new Map<string, number>();
+    for (const l of labels) counts.set(l, (counts.get(l) ?? 0) + 1);
+    group.forEach((w, i) => {
+      const base = labels[i] || w.root_path;
+      out.set(w.id, (counts.get(base) ?? 0) > 1 ? `${base} · ${w.id.slice(0, 6)}` : base);
+    });
+  }
+  return out;
+}
+
 /** The switcher menu: recents, a divider, then everything else. */
 export function switcherItems<W extends { id: Id; name: string; root_path: string }>(
   list: readonly W[],
@@ -77,13 +110,17 @@ export function switcherItems<W extends { id: Id; name: string; root_path: strin
   currentId: Id | null,
   select: (id: Id) => void,
 ): MenuItem[] {
-  const row = (w: W): MenuItem => ({
-    label: w.name,
-    checked: currentId === w.id,
-    title: w.root_path,
-    hint: activityText(activity.get(w.id)),
-    action: () => select(w.id),
-  });
+  const disambig = disambiguateWorkspaces(list);
+  const row = (w: W): MenuItem => {
+    const suffix = disambig.get(w.id);
+    return {
+      label: suffix ? `${w.name} (${suffix})` : w.name,
+      checked: currentId === w.id,
+      title: w.root_path,
+      hint: activityText(activity.get(w.id)),
+      action: () => select(w.id),
+    };
+  };
   const { recent: lead, rest } = switcherOrder(list, recent);
   return lead.length === 0 ? rest.map(row) : [...lead.map(row), { separator: true }, ...rest.map(row)];
 }

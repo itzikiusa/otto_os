@@ -111,6 +111,7 @@
   const vp = createGraphViewport({
     get commits() { return data.commits; },
     get laneNames() { return index.laneNames; },
+    get headSha() { return index.headSha; },
     get loadingMore() { return data.loadingMore; },
     get hasMore() { return data.hasMore; },
     loadMore: () => void data.loadMore(),
@@ -212,9 +213,8 @@
     createPrOpen = true;
   }
 
-  // WIP row: sits on the HEAD commit's lane so the dashed stub visually hangs
-  // off the checked-out branch (falls back to lane 0 while the log loads).
-  const wipCol = $derived(vp.laneRows.find((r) => index.isHeadCommit(r.commit))?.col ?? 0);
+  // WIP row: sits on the HEAD commit's lane (O(1) via `vp.wipCol`).
+  const wipCol = $derived(vp.wipCol);
   const wipStagedCount = $derived(status.changes.filter((c) => c.staged).length);
   const wipConflictCount = $derived(status.changes.filter((c) => c.kind === 'conflicted').length);
 

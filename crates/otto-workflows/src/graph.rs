@@ -243,6 +243,24 @@ pub fn eval_outgoing(
     node_input: &Value,
     run: &Value,
 ) -> (Vec<String>, Vec<String>) {
+    let cond_edges: Vec<&WorkflowEdge> = graph
+        .edges
+        .iter()
+        .filter(|e| e.source == node.id && e.condition.is_some())
+        .collect();
+    if cond_edges.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    eval_outgoing_edges(&cond_edges, node, output, node_input, run)
+}
+
+fn eval_outgoing_edges(
+    cond_edges: &[&WorkflowEdge],
+    node: &WorkflowNode,
+    output: &Value,
+    node_input: &Value,
+    run: &Value,
+) -> (Vec<String>, Vec<String>) {
     let mut inactive = Vec::new();
     let mut logs = Vec::new();
     let ctx = json!({
@@ -251,7 +269,7 @@ pub fn eval_outgoing(
         "node": { "id": node.id, "kind": node.kind, "name": node.name },
         "run": run,
     });
-    for e in outgoing_edges(graph, &node.id) {
+    for e in cond_edges {
         if let Some(cond) = &e.condition {
             if !otto_core::expr::eval_bool(cond, &ctx) {
                 inactive.push(e.id.clone());
@@ -276,26 +294,51 @@ pub fn reconstruct_branches(
     inactive_edges: &mut HashSet<String>,
     errored: &mut HashSet<String>,
 ) {
+    let node_by_id: HashMap<&str, &WorkflowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut incoming_by_target: HashMap<&str, Vec<&WorkflowEdge>> =
+        HashMap::with_capacity(graph.nodes.len());
+    let mut cond_outgoing_by_source: HashMap<&str, Vec<&WorkflowEdge>> = HashMap::new();
+    for e in &graph.edges {
+        incoming_by_target
+            .entry(e.target.as_str())
+            .or_default()
+            .push(e);
+        if e.condition.is_some() {
+            cond_outgoing_by_source
+                .entry(e.source.as_str())
+                .or_default()
+                .push(e);
+        }
+    }
+    let skipped_ids: HashSet<&str> = states
+        .iter()
+        .filter(|s| s.status == NodeStatus::Skipped)
+        .map(|s| s.node_id.as_str())
+        .collect();
     let run_input = run.get("input").cloned().unwrap_or(Value::Null);
     for id in order {
-        let Some(node) = graph.nodes.iter().find(|n| &n.id == id) else {
+        let Some(&node) = node_by_id.get(id.as_str()) else {
             continue;
         };
+        let inc = incoming_by_target
+            .get(id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         if let Some(output) = outputs.get(id) {
-            let sources: Vec<String> = incoming_edges(graph, id)
-                .iter()
-                .filter(|e| outputs.contains_key(&e.source) && !inactive_edges.contains(&e.id))
-                .map(|e| e.source.clone())
-                .collect();
-            let adopted_input = assemble_input(&sources, outputs, &run_input);
-            let (pruned, _) = eval_outgoing(graph, node, output, &adopted_input, run);
-            inactive_edges.extend(pruned);
-        } else if states
-            .iter()
-            .any(|s| &s.node_id == id && s.status == NodeStatus::Skipped)
-            && incoming_edges(graph, id)
-                .iter()
-                .any(|e| errored.contains(&e.source))
+            if let Some(cond_edges) = cond_outgoing_by_source.get(id.as_str()) {
+                let sources: Vec<String> = inc
+                    .iter()
+                    .filter(|e| outputs.contains_key(&e.source) && !inactive_edges.contains(&e.id))
+                    .map(|e| e.source.clone())
+                    .collect();
+                let adopted_input = assemble_input(&sources, outputs, &run_input);
+                let (pruned, _) =
+                    eval_outgoing_edges(cond_edges, node, output, &adopted_input, run);
+                inactive_edges.extend(pruned);
+            }
+        } else if skipped_ids.contains(id.as_str())
+            && inc.iter().any(|e| errored.contains(&e.source))
         {
             // Skipped below an errored source is poison; otherwise the
             // branch simply wasn't taken.

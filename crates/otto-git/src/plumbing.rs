@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use chrono::{FixedOffset, TimeZone};
-use git2::{BranchType, ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
-use otto_core::api::{RefBranch, RefTag, RefsResp, StashInfo};
+use git2::{BranchType, ObjectType, Oid, Repository, Sort, TreeWalkMode, TreeWalkResult};
+use otto_core::api::{CommitInfo, RefBranch, RefTag, RefsResp, StashInfo, WorktreeInfo};
 use otto_core::{Error, Result};
 
 use crate::local::{is_full_oid, off_runtime, LocalGit, ResolvedBase};
@@ -57,8 +57,106 @@ pub(crate) fn common_dir_fs(root: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(&raw).ok().or(Some(raw))
 }
 
+struct BoundedLru<K, V> {
+    cap: usize,
+    tick: u64,
+    entries: HashMap<K, (u64, V)>,
+}
+
+impl<K: Eq + Hash + Clone, V: Copy> BoundedLru<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.0 = self.tick;
+        Some(entry.1)
+    }
+
+    fn put(&mut self, key: K, val: V) {
+        self.tick = self.tick.wrapping_add(1);
+        if self.entries.len() >= self.cap && !self.entries.contains_key(&key) {
+            // Evict the oldest quarter in one pass to amortize eviction cost.
+            let mut ticks: Vec<u64> = self.entries.values().map(|(t, _)| *t).collect();
+            let cut_idx = (ticks.len() / 4).max(1);
+            let (_, &mut cutoff, _) = ticks.select_nth_unstable(cut_idx);
+            self.entries.retain(|_, (t, _)| *t > cutoff);
+        }
+        self.entries.insert(key, (self.tick, val));
+    }
+}
+
+type AheadBehindLru = BoundedLru<(Oid, Oid), (usize, usize)>;
+
+fn ahead_behind_cache() -> &'static Mutex<AheadBehindLru> {
+    static C: OnceLock<Mutex<AheadBehindLru>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(BoundedLru::new(4096)))
+}
+
+fn ancestry_cache() -> &'static Mutex<BoundedLru<(Oid, Oid), bool>> {
+    static C: OnceLock<Mutex<BoundedLru<(Oid, Oid), bool>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(BoundedLru::new(8192)))
+}
+
+fn stash_count_cache() -> &'static Mutex<BoundedLru<Oid, u32>> {
+    static C: OnceLock<Mutex<BoundedLru<Oid, u32>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(BoundedLru::new(512)))
+}
+
+fn cached_ahead_behind(repo: &Repository, local: Oid, upstream: Oid) -> Option<(usize, usize)> {
+    if local == upstream {
+        return Some((0, 0));
+    }
+    let shallow = repo.is_shallow();
+    if !shallow {
+        let mut cache = ahead_behind_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = cache.get(&(local, upstream)) {
+            return Some(hit);
+        }
+        if let Some((b, a)) = cache.get(&(upstream, local)) {
+            return Some((a, b));
+        }
+    }
+    let res = repo.graph_ahead_behind(local, upstream).ok()?;
+    if !shallow {
+        ahead_behind_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put((local, upstream), res);
+    }
+    Some(res)
+}
+
 fn is_ancestor_oid(repo: &Repository, anc: Oid, desc: Oid) -> bool {
-    anc == desc || repo.graph_descendant_of(desc, anc).unwrap_or(false)
+    if anc == desc {
+        return true;
+    }
+    let shallow = repo.is_shallow();
+    if !shallow {
+        if let Some(hit) = ancestry_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(anc, desc))
+        {
+            return hit;
+        }
+    }
+    let res = repo.graph_descendant_of(desc, anc).unwrap_or(false);
+    if !shallow {
+        ancestry_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put((anc, desc), res);
+    }
+    res
 }
 
 fn peel_rev_to_commit_oid(repo: &Repository, rev: &str) -> Option<Oid> {
@@ -100,6 +198,43 @@ fn default_branch_in_repo(repo: &Repository) -> Option<String> {
         }
     }
     None
+}
+
+/// Single-open `libgit2` check for incremental delta reviews: resolves `head`
+/// and `prev` to full commit OIDs and checks whether `prev` is an ancestor of
+/// `head` in ONE repo open (0 git spawns).
+///
+/// Returns:
+/// - `Some(Ok((resolved_head, Some((resolved_prev, fast_forward)))))` when both
+///   resolve;
+/// - `Some(Ok((resolved_head, None)))` when `head` resolves but `prev` is
+///   missing/unreachable (force-pushed away);
+/// - `Some(Err(()))` when `head` does not resolve to a commit;
+/// - `None` when `libgit2` cannot open the repo (e.g. SHA-256), signalling the
+///   caller to fall back to system `git`.
+pub async fn delta_commits_check(
+    root: PathBuf,
+    prev: String,
+    head: String,
+) -> Option<std::result::Result<(String, Option<(String, bool)>), ()>> {
+    off_runtime(usize::MAX, move || {
+        let Ok(repo) = Repository::open(&root) else {
+            return None;
+        };
+        let Some(head_oid) = peel_rev_to_commit_oid(&repo, &head) else {
+            return Some(Err(()));
+        };
+        let resolved_head = head_oid.to_string();
+        let Some(prev_oid) = peel_rev_to_commit_oid(&repo, &prev) else {
+            return Some(Ok((resolved_head, None)));
+        };
+        let resolved_prev = prev_oid.to_string();
+        let ff = prev_oid == head_oid || is_ancestor_oid(&repo, prev_oid, head_oid);
+        Some(Ok((resolved_head, Some((resolved_prev, ff)))))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Resolve multiple revisions to full commit SHAs in ONE `git2` open.
@@ -372,9 +507,7 @@ pub(crate) async fn worktree_counts_batch(
                 let unmerged = if q.is_base {
                     Some(0)
                 } else if let Some(b_oid) = base_oid {
-                    repo.graph_ahead_behind(head_oid, b_oid)
-                        .ok()
-                        .map(|(ahead, _)| ahead as u32)
+                    cached_ahead_behind(&repo, head_oid, b_oid).map(|(ahead, _)| ahead as u32)
                 } else {
                     None
                 };
@@ -425,7 +558,7 @@ pub async fn ahead_behind_batch(
             .map(|(head, base)| {
                 let h = peel_rev_to_commit_oid(&repo, &head)?;
                 let b = peel_rev_to_commit_oid(&repo, &base)?;
-                repo.graph_ahead_behind(h, b).ok()
+                cached_ahead_behind(&repo, h, b)
             })
             .collect()
     })
@@ -471,7 +604,7 @@ pub async fn local_branch_facts(
             return (None, fresh);
         };
         let unpushed = peel_rev_to_commit_oid(&repo, &format!("origin/{source}"))
-            .and_then(|up_oid| repo.graph_ahead_behind(local_oid, up_oid).ok())
+            .and_then(|up_oid| cached_ahead_behind(&repo, local_oid, up_oid))
             .map(|(ahead, _)| ahead as u64);
         (unpushed, fresh)
     })
@@ -522,36 +655,50 @@ pub(crate) async fn stash_list_counted(root: PathBuf, count_cap: usize) -> Resul
                 .unwrap_or_default();
             let branch = crate::parse::parse_stash_branch(&message);
             let files = if idx < count_cap {
-                let mut touched: HashSet<String> = HashSet::new();
-                if let (Ok(p0), Ok(stash_tree)) =
-                    (commit.parent(0).and_then(|c| c.tree()), commit.tree())
-                {
-                    if let Ok(diff) = repo.diff_tree_to_tree(Some(&p0), Some(&stash_tree), None) {
-                        for delta in diff.deltas() {
-                            if let Some(p) =
-                                delta.new_file().path().or_else(|| delta.old_file().path())
-                            {
-                                touched.insert(p.to_string_lossy().into_owned());
+                let cached = stash_count_cache()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&oid);
+                if let Some(n) = cached {
+                    Some(n)
+                } else {
+                    let mut touched: HashSet<String> = HashSet::new();
+                    if let (Ok(p0), Ok(stash_tree)) =
+                        (commit.parent(0).and_then(|c| c.tree()), commit.tree())
+                    {
+                        if let Ok(diff) = repo.diff_tree_to_tree(Some(&p0), Some(&stash_tree), None)
+                        {
+                            for delta in diff.deltas() {
+                                if let Some(p) =
+                                    delta.new_file().path().or_else(|| delta.old_file().path())
+                                {
+                                    touched.insert(p.to_string_lossy().into_owned());
+                                }
                             }
                         }
                     }
-                }
-                if commit.parent_count() >= 3 {
-                    if let Ok(u_tree) = commit.parent(2).and_then(|c| c.tree()) {
-                        let _ = u_tree.walk(TreeWalkMode::PreOrder, |prefix, te| {
-                            if te.kind() == Some(ObjectType::Blob) {
-                                let name = String::from_utf8_lossy(te.name_bytes());
-                                if prefix.is_empty() {
-                                    touched.insert(name.into_owned());
-                                } else {
-                                    touched.insert(format!("{prefix}{name}"));
+                    if commit.parent_count() >= 3 {
+                        if let Ok(u_tree) = commit.parent(2).and_then(|c| c.tree()) {
+                            let _ = u_tree.walk(TreeWalkMode::PreOrder, |prefix, te| {
+                                if te.kind() == Some(ObjectType::Blob) {
+                                    let name = String::from_utf8_lossy(te.name_bytes());
+                                    if prefix.is_empty() {
+                                        touched.insert(name.into_owned());
+                                    } else {
+                                        touched.insert(format!("{prefix}{name}"));
+                                    }
                                 }
-                            }
-                            TreeWalkResult::Ok
-                        });
+                                TreeWalkResult::Ok
+                            });
+                        }
                     }
+                    let count = touched.len() as u32;
+                    stash_count_cache()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .put(oid, count);
+                    Some(count)
                 }
-                Some(touched.len() as u32)
             } else {
                 None
             };
@@ -673,6 +820,92 @@ pub(crate) async fn resolve_base_local(
     .unwrap_or_else(|_| BaseResolveOutcome::Failed(Vec::new()))
 }
 
+fn compute_merged_oids(
+    repo: &Repository,
+    base_oid: Oid,
+    candidates: impl Iterator<Item = Oid>,
+    cap: usize,
+) -> HashSet<Oid> {
+    const MERGED_WALK_CAP: usize = 50_000;
+    let mut remaining: HashSet<Oid> = HashSet::with_capacity(cap);
+    remaining.extend(candidates);
+    let mut merged_oids: HashSet<Oid> = HashSet::new();
+    if remaining.remove(&base_oid) {
+        merged_oids.insert(base_oid);
+    }
+    let shallow = repo.is_shallow();
+    if !shallow && !remaining.is_empty() {
+        let mut cache = ancestry_cache().lock().unwrap_or_else(|p| p.into_inner());
+        remaining.retain(|&oid| match cache.get(&(oid, base_oid)) {
+            Some(true) => {
+                merged_oids.insert(oid);
+                false
+            }
+            Some(false) => false,
+            None => true,
+        });
+    }
+    if remaining.is_empty() {
+        return merged_oids;
+    }
+    // When only a few candidate tips are uncached (e.g., 1 branch moved after a
+    // commit), direct generation-pruned ancestry checks avoid walking up to 50k
+    // commits of history for an unmerged branch.
+    if remaining.len() <= 4 {
+        for oid in remaining {
+            if is_ancestor_oid(repo, oid, base_oid) {
+                merged_oids.insert(oid);
+            }
+        }
+        return merged_oids;
+    }
+    let mut truncated = false;
+    let mut newly_merged: Vec<Oid> = Vec::new();
+    if let Ok(mut walk) = repo.revwalk() {
+        let _ = walk.set_sorting(Sort::NONE);
+        if walk.push(base_oid).is_ok() {
+            let mut steps = 0usize;
+            for oid in walk.flatten() {
+                if remaining.remove(&oid) {
+                    merged_oids.insert(oid);
+                    newly_merged.push(oid);
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
+                steps += 1;
+                if steps >= MERGED_WALK_CAP {
+                    truncated = true;
+                    break;
+                }
+            }
+        } else {
+            truncated = true;
+        }
+    } else {
+        truncated = true;
+    }
+    if !shallow && (!newly_merged.is_empty() || (!truncated && !remaining.is_empty())) {
+        let mut cache = ancestry_cache().lock().unwrap_or_else(|p| p.into_inner());
+        for oid in newly_merged {
+            cache.put((oid, base_oid), true);
+        }
+        if !truncated {
+            for &oid in &remaining {
+                cache.put((oid, base_oid), false);
+            }
+        }
+    }
+    if truncated {
+        for oid in remaining {
+            if is_ancestor_oid(repo, oid, base_oid) {
+                merged_oids.insert(oid);
+            }
+        }
+    }
+    merged_oids
+}
+
 /// Full `RefsResp` (local branches with tracking/ahead/behind, remote branches,
 /// tags sorted newest-first, cleanup base, and `merged_into` / `merged_into_base`
 /// flags) computed in ONE `git2` open with per-(repo, base) memoization.
@@ -741,7 +974,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                                 .get()
                                 .peel_to_commit()
                                 .ok()
-                                .and_then(|c| repo.graph_ahead_behind(oid, c.id()).ok())
+                                .and_then(|c| cached_ahead_behind(&repo, oid, c.id()))
                                 .map(|(a, b)| (a as u32, b as u32))
                                 .unwrap_or((0, 0));
                             ((!up_short.is_empty()).then_some(up_short), a, b)
@@ -903,20 +1136,22 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
             }
             let mut ml = HashSet::new();
             let mut mr = HashSet::new();
-            let mut oid_cache: HashMap<Oid, bool> = HashMap::new();
+            let merged_oids = compute_merged_oids(
+                &repo,
+                base_oid,
+                locals
+                    .iter()
+                    .map(|l| l.oid)
+                    .chain(remotes.iter().map(|r| r.oid)),
+                locals.len() + remotes.len(),
+            );
             for l in &locals {
-                let merged = *oid_cache
-                    .entry(l.oid)
-                    .or_insert_with(|| is_ancestor_oid(&repo, l.oid, base_oid));
-                if merged {
+                if merged_oids.contains(&l.oid) {
                     ml.insert(l.name.clone());
                 }
             }
             for r in &remotes {
-                let merged = *oid_cache
-                    .entry(r.oid)
-                    .or_insert_with(|| is_ancestor_oid(&repo, r.oid, base_oid));
-                if merged {
+                if merged_oids.contains(&r.oid) {
                     mr.insert(r.name.clone());
                 }
             }
@@ -1241,4 +1476,326 @@ pub(crate) async fn resolve_preflight_target(
         Ok(("HEAD".to_string(), bname, head_exists))
     })
     .await?
+}
+
+/// Fast single-worktree path: if `.git` is a directory and `.git/worktrees`
+/// does not exist or is empty, there are no linked worktrees — read the main
+/// worktree's HEAD and branch in-process via `libgit2` (0 git spawns).
+/// Returns `None` when linked worktrees exist or `libgit2` cannot open the repo.
+pub(crate) async fn single_worktree_fast(root: PathBuf) -> Option<Vec<WorktreeInfo>> {
+    off_runtime(usize::MAX, move || {
+        let dot_git = root.join(".git");
+        let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        let wt_dir = dot_git.join("worktrees");
+        if let Ok(mut rd) = std::fs::read_dir(&wt_dir) {
+            if rd.next().is_some() {
+                return None;
+            }
+        }
+        let repo = Repository::open(&root).ok()?;
+        let workdir = repo.workdir().unwrap_or(&root);
+        let canon = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+        let (head, branch) = match repo.find_reference("HEAD") {
+            Ok(h) => {
+                let branch = match h.kind() {
+                    Some(git2::ReferenceType::Symbolic) => h
+                        .symbolic_target()
+                        .ok()
+                        .flatten()
+                        .and_then(|t| t.strip_prefix("refs/heads/"))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    _ => None,
+                };
+                let sha = h
+                    .peel_to_commit()
+                    .map(|c| c.id().to_string())
+                    .unwrap_or_default();
+                (sha, branch)
+            }
+            Err(_) => (String::new(), None),
+        };
+        Some(vec![WorktreeInfo {
+            path: canon.to_string_lossy().into_owned(),
+            head,
+            branch,
+            is_main: true,
+            locked: false,
+            lock_reason: None,
+            ..WorktreeInfo::default()
+        }])
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// In-process `worktree_refs` (local branch tracking + remote branch names +
+/// default branch name) in ONE `libgit2` open (0 git spawns).
+/// Returns `None` when `libgit2` cannot open the repo so the caller falls back
+/// to `git for-each-ref`.
+pub(crate) async fn worktree_refs_fast(
+    root: PathBuf,
+) -> Option<(
+    HashMap<String, (String, String)>,
+    Vec<String>,
+    Option<String>,
+)> {
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).ok()?;
+        let mut tracking: HashMap<String, (String, String)> = HashMap::new();
+        let mut remote_refs: Vec<String> = Vec::new();
+        if let Ok(refs) = repo.references() {
+            for r in refs.flatten() {
+                let Ok(full) = r.name().map(str::to_string) else {
+                    continue;
+                };
+                if let Some(name) = full.strip_prefix("refs/heads/") {
+                    let oid = r.peel_to_commit().ok().map(|c| c.id());
+                    let branch = git2::Branch::wrap(r);
+                    let (up, track) = match branch.upstream() {
+                        Ok(up_branch) => {
+                            let up_full = up_branch.get().name().unwrap_or("");
+                            let up_short = up_full
+                                .strip_prefix("refs/remotes/")
+                                .or_else(|| up_full.strip_prefix("refs/heads/"))
+                                .unwrap_or(up_full)
+                                .to_string();
+                            let up_oid = up_branch.get().peel_to_commit().ok().map(|c| c.id());
+                            let track = match (oid, up_oid) {
+                                (Some(a), Some(b)) => match cached_ahead_behind(&repo, a, b) {
+                                    Some((0, 0)) | None => String::new(),
+                                    Some((ahead, 0)) => format!("ahead {ahead}"),
+                                    Some((0, behind)) => format!("behind {behind}"),
+                                    Some((ahead, behind)) => {
+                                        format!("ahead {ahead}, behind {behind}")
+                                    }
+                                },
+                                _ => String::new(),
+                            };
+                            (up_short, track)
+                        }
+                        Err(_) => {
+                            let up_short = repo
+                                .branch_upstream_name(&full)
+                                .ok()
+                                .and_then(|buf| {
+                                    let s = buf.as_str().ok()?;
+                                    let short = s
+                                        .strip_prefix("refs/remotes/")
+                                        .or_else(|| s.strip_prefix("refs/heads/"))
+                                        .unwrap_or(s);
+                                    (!short.is_empty()).then(|| short.to_string())
+                                })
+                                .unwrap_or_default();
+                            let track = if up_short.is_empty() {
+                                String::new()
+                            } else {
+                                "gone".to_string()
+                            };
+                            (up_short, track)
+                        }
+                    };
+                    tracking.insert(name.to_string(), (up, track));
+                } else if let Some(short) = full.strip_prefix("refs/remotes/") {
+                    if !short.ends_with("/HEAD") {
+                        remote_refs.push(short.to_string());
+                    }
+                }
+            }
+        }
+        let base_name = default_branch_in_repo(&repo);
+        Some((tracking, remote_refs, base_name))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// In-process `libgit2::Revwalk` fast path for unfiltered log queries
+/// (`!follow && path.is_none() && grep.is_none() && author.is_none()`).
+/// Seeds from ALL `refs/*` (branches, remotes, tags, stashes, and custom refs)
+/// when `all == true` so it matches `git log --all --date-order` and supports
+/// `until` jump-to-commit with identical page offsets.
+/// Returns `None` if `libgit2` cannot open the repo (e.g. SHA-256) so the
+/// caller falls back cleanly to system `git log`.
+pub(crate) async fn log_fast(
+    root: PathBuf,
+    limit: u32,
+    skip: u32,
+    all: bool,
+    until: Option<String>,
+) -> Option<Result<Vec<CommitInfo>>> {
+    off_runtime(usize::MAX, move || {
+        let Ok(repo) = Repository::open(&root) else {
+            return None;
+        };
+
+        let mut decos: HashMap<Oid, Vec<String>> = HashMap::new();
+        let mut all_tips: Vec<Oid> = Vec::new();
+        let mut head_branch: Option<String> = None;
+
+        if let Ok(head_ref) = repo.find_reference("HEAD") {
+            let head_oid = head_ref.peel_to_commit().ok().map(|c| c.id());
+            if let Some(oid) = head_oid {
+                all_tips.push(oid);
+                match head_ref.kind() {
+                    Some(git2::ReferenceType::Symbolic) => {
+                        if let Some(bname) = head_ref
+                            .symbolic_target()
+                            .ok()
+                            .flatten()
+                            .and_then(|t| t.strip_prefix("refs/heads/"))
+                            .filter(|s| !s.is_empty())
+                        {
+                            decos
+                                .entry(oid)
+                                .or_default()
+                                .push(format!("HEAD -> {bname}"));
+                            head_branch = Some(bname.to_string());
+                        } else {
+                            decos.entry(oid).or_default().push("HEAD".to_string());
+                        }
+                    }
+                    _ => {
+                        decos.entry(oid).or_default().push("HEAD".to_string());
+                    }
+                }
+            }
+        }
+
+        if let Ok(refs) = repo.references() {
+            for r in refs.flatten() {
+                let Ok(full) = r.name().map(str::to_string) else {
+                    continue;
+                };
+                if let Some(name) = full.strip_prefix("refs/heads/") {
+                    if let Ok(c) = r.peel_to_commit() {
+                        let oid = c.id();
+                        if all {
+                            all_tips.push(oid);
+                        }
+                        if head_branch.as_deref() != Some(name) {
+                            decos.entry(oid).or_default().push(name.to_string());
+                        }
+                    }
+                } else if let Some(name) = full.strip_prefix("refs/remotes/") {
+                    if let Ok(c) = r.peel_to_commit() {
+                        let oid = c.id();
+                        if all {
+                            all_tips.push(oid);
+                        }
+                        decos.entry(oid).or_default().push(name.to_string());
+                    }
+                } else if let Some(name) = full.strip_prefix("refs/tags/") {
+                    if let Ok(c) = r.peel_to_commit() {
+                        let oid = c.id();
+                        if all {
+                            all_tips.push(oid);
+                        }
+                        decos.entry(oid).or_default().push(format!("tag: {name}"));
+                    }
+                } else if full.starts_with("refs/") {
+                    if let Ok(c) = r.peel_to_commit() {
+                        let oid = c.id();
+                        if all {
+                            all_tips.push(oid);
+                        }
+                        decos.entry(oid).or_default().push(full);
+                    }
+                }
+            }
+        }
+
+        let Ok(mut walk) = repo.revwalk() else {
+            return None;
+        };
+        if all {
+            if all_tips.is_empty() {
+                return Some(Ok(Vec::new()));
+            }
+            if walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME).is_err() {
+                return None;
+            }
+            let mut seen_tips: HashSet<Oid> = HashSet::with_capacity(all_tips.len());
+            for oid in all_tips {
+                if seen_tips.insert(oid) {
+                    let _ = walk.push(oid);
+                }
+            }
+        } else {
+            if walk.set_sorting(Sort::TIME).is_err() {
+                return None;
+            }
+            match walk.push_head() {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+                    ) =>
+                {
+                    return Some(Ok(Vec::new()));
+                }
+                Err(_) => return None,
+            }
+        }
+
+        let cap = if limit == 0 {
+            256
+        } else {
+            (limit as usize).min(10_000)
+        };
+        let mut out = Vec::with_capacity(cap);
+        let mut seen_until = false;
+        let min_records = limit as usize;
+        let max_records = if until.is_some() || limit == 0 {
+            usize::MAX
+        } else {
+            limit as usize
+        };
+        for oid_res in walk.skip(skip as usize).take(max_records) {
+            let Ok(oid) = oid_res else {
+                return None;
+            };
+            let Ok(commit) = repo.find_commit(oid) else {
+                return None;
+            };
+            let sha = oid.to_string();
+            let short_sha = sha[..7.min(sha.len())].to_string();
+            let author = String::from_utf8_lossy(commit.author().name_bytes()).into_owned();
+            let date = chrono::DateTime::from_timestamp(commit.author().when().seconds(), 0)
+                .unwrap_or_default();
+            let subject = commit
+                .summary_bytes()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            let parents = commit.parent_ids().map(|p| p.to_string()).collect();
+            let refs = decos.get(&oid).cloned().unwrap_or_default();
+            if let Some(ref target) = until {
+                if !seen_until && sha.starts_with(target.as_str()) {
+                    seen_until = true;
+                }
+            }
+            out.push(CommitInfo {
+                sha,
+                short_sha,
+                author,
+                date,
+                subject,
+                parents,
+                refs,
+            });
+            if until.is_some() && seen_until && out.len() >= min_records {
+                break;
+            }
+        }
+        Some(Ok(out))
+    })
+    .await
+    .ok()
+    .flatten()
 }

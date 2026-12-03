@@ -48,13 +48,13 @@
     }
     try {
       const list = await api.bg.get<Workflow[]>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, signal);
-      if (mine !== seq || signal?.aborted) return true;
+      if (mine !== seq || signal?.aborted) return false;
       workflows = list;
       loaded = true;
       error = '';
       return true;
     } catch (e) {
-      if (mine !== seq || signal?.aborted) return true;
+      if (mine !== seq || signal?.aborted) return false;
       error = loadErrorText(e);
       return false;
     } finally {

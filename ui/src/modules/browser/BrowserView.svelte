@@ -34,18 +34,18 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import BrowserMenu from './BrowserMenu.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import BrowserSummary from './BrowserSummary.svelte';
   import ReaderView from './ReaderView.svelte';
   import NotesRail from './NotesRail.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
-  import AgentDock from './AgentDock.svelte';
   import AskBar from './AskBar.svelte';
   import BrowserUrlBar from './BrowserUrlBar.svelte';
   import type LiveBrowserStageView from './live/LiveBrowserStage.svelte';
   import type { LiveViewState } from './live/protocol';
   import LiveEngineSetup from './live/LiveEngineSetup.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const AgentDockChunk = lazyComponent(() => import('./AgentDock.svelte'));
+  const BrowserSummaryChunk = lazyComponent(() => import('./BrowserSummary.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
   // The live (remote engine) stage loads with the first live tab.
   const LiveBrowserStage = lazyComponent(() => import('./live/LiveBrowserStage.svelte'));
@@ -108,12 +108,57 @@
     return () => window.removeEventListener('hashchange', run);
   });
 
-  // Keep the URL bar in sync with the active tab — unless the field is
-  // focused (typing a new URL) or a live tab's in-page navigation is
-  // updating it, handled by the onUrlChange listener below instead.
+  // Sync URL bar only when the active tab ID or URL changes (keep draft on blur — Codex UX #119).
+  let lastSyncedTabId: string | null = null;
+  let lastSyncedTabUrl: string | null = null;
   $effect(() => {
-    if (!urlFocused) urlInput = browser.activeTab?.url ?? urlInput;
+    const id = browser.activeTab?.id ?? null;
+    const url = browser.activeTab?.url ?? null;
+    if (id === lastSyncedTabId && url === lastSyncedTabUrl) return;
+    lastSyncedTabId = id; lastSyncedTabUrl = url;
+    if (!urlFocused && url !== null) urlInput = url;
   });
+
+  // Per-tab Reader Back/Forward history (Codex UX #118).
+  const readerHistory = new Map<string, { stack: string[]; idx: number }>();
+  let readerHistoryTick = $state(0);
+  function recordReaderVisit(tabId: string, url: string): void {
+    if (!tabId || !url) return;
+    const e = readerHistory.get(tabId);
+    if (!e) { readerHistory.set(tabId, { stack: [url], idx: 0 }); readerHistoryTick++; return; }
+    if (e.stack[e.idx] === url) return;
+    e.stack.splice(e.idx + 1);
+    e.stack.push(url);
+    if (e.stack.length > 50) e.stack.shift();
+    e.idx = e.stack.length - 1;
+    readerHistoryTick++;
+  }
+  $effect(() => {
+    const tab = browser.activeTab;
+    if (tab && tab.mode === 'reader' && tab.url) untrack(() => recordReaderVisit(tab.id, tab.url));
+  });
+  const activeReaderEntry = $derived.by(() => {
+    void readerHistoryTick;
+    const tab = browser.activeTab;
+    return tab && tab.mode === 'reader' ? (readerHistory.get(tab.id) ?? null) : null;
+  });
+  const readerCanBack = $derived(!!activeReaderEntry && activeReaderEntry.idx > 0);
+  const readerCanForward = $derived(!!activeReaderEntry && activeReaderEntry.idx < activeReaderEntry.stack.length - 1);
+  async function readerNav(nav: 'back' | 'forward' | 'reload'): Promise<void> {
+    const tab = browser.activeTab;
+    if (!tab) return;
+    if (nav === 'reload') {
+      if (tab.url) await browser.loadPage(tab.url, { fresh: true }).catch((e) => { if (!browser.pageError) toastError('Couldn’t reload page', e); });
+      return;
+    }
+    const entry = readerHistory.get(tab.id);
+    const nextIdx = entry ? (nav === 'back' ? entry.idx - 1 : entry.idx + 1) : -1;
+    if (!entry || nextIdx < 0 || nextIdx >= entry.stack.length) return;
+    entry.idx = nextIdx; readerHistoryTick++;
+    urlInput = entry.stack[nextIdx];
+    try { await browser.navigate(urlInput); browser.summary = ''; }
+    catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
+  }
 
   // Live tab renderers: native (desktop Tauri child webview) or remote
   // (daemon-owned Chromium streamed into RemoteLiveView).
@@ -242,54 +287,41 @@
     return { x: r.left * z, y: r.top * z, width: r.width * z, height: r.height * z };
   }
 
-  // Show the active live tab's webview over the host rect; hide every other
-  // live tab this view has opened. A native webview always paints above the
-  // HTML, so it must also hide when an SPA overlay is open.
+  // Show active live webview; hide only previously shown native webview (no broadcast hide IPC).
+  let shownNativeId: string | null = null;
   $effect(() => {
     if (!nativeBrowserAvailable) return;
-    const tabs = browser.tabs; // reactive dep
-    const active = activeLive; // reactive dep
+    const active = activeLive;
     const overlay = ui.overlayOpen || ctxMenu.open;
-    for (const t of tabs) {
-      if (t.mode === 'live' && (!active || t.id !== active.id || overlay)) {
-        void nativeBrowser.hide(t.id);
-      }
-    }
+    const targetId = active && !overlay ? active.id : null;
+    if (shownNativeId && shownNativeId !== targetId) { void nativeBrowser.hide(shownNativeId); shownNativeId = null; }
     if (!active || overlay) return;
     const r = hostRect();
     if (!r) return;
-    // `liveWebviews` outlives this view, so a re-mount (or a tab switch)
-    // only shows the webview, keeping its scroll / form / app state.
+    shownNativeId = active.id;
     if (liveWebviews.action(active.id, active.url) === 'navigate') {
       liveWebviews.set(active.id, active.url);
-      // create-or-navigate + show, then arm the picker overlay on the fresh
-      // page (a same-tab URL change reloads the DOM, dropping any overlay a
-      // previous injection installed).
       void nativeBrowser.open(active.id, active.url, r).then(() => injectOverlay(active.id));
     } else {
-      // Places + shows it (re-creates one another host closed): the shell
-      // never re-navigates a webview to the URL it already shows.
       void nativeBrowser.open(active.id, active.url, r);
     }
   });
 
-  // Keep the active live tab's webview aligned with the pane as it resizes.
+  // Coalesce native webview bounds IPC to at most once per animation frame.
   $effect(() => {
     if (!nativeBrowserAvailable || !activeLive || !liveHostEl) return;
     const id = activeLive.id;
-    const _z = ui.zoom; // re-align immediately when the page zoom changes
+    const _z = ui.zoom;
+    let rafId = 0;
     const sync = (): void => {
-      const r = hostRect();
-      if (r) void nativeBrowser.bounds(id, r);
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => { rafId = 0; const r = hostRect(); if (r) void nativeBrowser.bounds(id, r); });
     };
     const ro = new ResizeObserver(sync);
     ro.observe(liveHostEl);
     window.addEventListener('resize', sync);
     sync();
-    return () => {
-      ro.disconnect();
-      window.removeEventListener('resize', sync);
-    };
+    return () => { if (rafId) cancelAnimationFrame(rafId); ro.disconnect(); window.removeEventListener('resize', sync); };
   });
 
   let pickMode = $state(false);
@@ -506,67 +538,39 @@
   }
   const remoteDown = $derived.by(() => !!activeRemote && remoteState?.status !== 'live');
 
-  // Hide (not close — this view doesn't own destroying a tab's session state)
-  // every live tab's webview when the module unmounts, so navigating away
-  // from Browser doesn't leave one floating over whatever's shown next.
-  $effect(() => () => {
-    if (!nativeBrowserAvailable) return;
-    for (const t of browser.tabs) {
-      if (t.mode === 'live') void nativeBrowser.hide(t.id);
-    }
-  });
+  // Hide currently shown native webview on unmount; prune closed tabs' reader history.
+  $effect(() => () => { if (nativeBrowserAvailable && shownNativeId) { void nativeBrowser.hide(shownNativeId); shownNativeId = null; } });
+  $effect(() => { const alive = new Set(browser.tabs.map((t) => t.id)); for (const id of readerHistory.keys()) if (!alive.has(id)) readerHistory.delete(id); });
 
   function normalize(raw: string): string {
     const t = raw.trim();
-    if (!t) return t;
-    return /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`;
+    return !t ? t : /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`;
   }
-
   async function go(): Promise<void> {
     const url = normalize(urlInput);
     if (!url) return;
     urlInput = url;
     try {
       await browser.navigate(url);
+      const tab = browser.activeTab;
+      if (tab && tab.mode === 'reader') recordReaderVisit(tab.id, tab.url || url);
       browser.summary = '';
-    } catch (e) {
-      if (!browser.pageError) toastError('Couldn’t load page', e); // else it says so inline, with Retry
-    }
+    } catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
   }
+  function newTab(): void { urlInput = ''; browser.deselect(); }
 
-  function newTab(): void {
-    urlInput = '';
-    browser.deselect();
-  }
-
-  // A live tab with no renderer here (an older daemon without live
-  // streaming, off the desktop app) shows Reader instead — say so rather than
-  // highlighting a mode that isn't running.
   const liveUnavailable = $derived(browser.activeTab?.mode === 'live' && !activeLive && !activeRemote);
   const liveCapable = $derived(nativeBrowserAvailable || browserLive.supported !== false);
+  function openInOwnBrowser(): void { const url = browser.activeTab?.url; if (url) window.open(url, '_blank', 'noopener,noreferrer'); }
 
-  /** Open the page in a real tab of the viewer's own browser — the useful
-   *  "live" view in a remote session (sites refuse to be framed). */
-  function openInOwnBrowser(): void {
-    const url = browser.activeTab?.url;
-    if (url) window.open(url, '_blank', 'noopener,noreferrer');
-  }
-
-  function toggleMode(mode: 'reader' | 'live'): void {
+  // Codex UX #120: await mode patch before tearing down the remote Chromium renderer.
+  async function toggleMode(mode: 'reader' | 'live'): Promise<void> {
     const tab = browser.activeTab;
     if (!tab) return;
-    if (mode === 'live' && !liveCapable) {
-      openInOwnBrowser();
-      return;
-    }
-    // Leaving live on the daemon engine frees its Chromium session (the
-    // daemon would idle-reap it anyway; this just doesn't make it wait).
-    if (mode === 'reader' && activeRemote?.id === tab.id) {
-      void liveApi.closeLive(tab.id).catch(() => {
-        /* no session / already gone: nothing to free */
-      });
-    }
-    void browser.setMode(tab.id, mode);
+    if (mode === 'live' && !liveCapable) { openInOwnBrowser(); return; }
+    const wasRemoteId = mode === 'reader' && activeRemote?.id === tab.id ? tab.id : null;
+    try { await browser.setMode(tab.id, mode); } catch (e) { toastError('Couldn’t switch mode', e); return; }
+    if (wasRemoteId) void liveApi.closeLive(wasRemoteId).catch(() => {});
   }
 
   async function doSummarize(): Promise<void> {
@@ -729,13 +733,16 @@
       canShowMarksRail,
       showMarksRail: showMarksRail && view === 'marks',
       showAgent: agentShown && view === 'agent',
+      readerCanBack,
+      readerCanForward,
     }}
     actions={{
       onUrlInput: (v) => (urlInput = v),
       onUrlFocus: (f) => (urlFocused = f),
       go: () => void go(),
       liveNav,
-      toggleMode,
+      readerNav: (nav) => void readerNav(nav),
+      toggleMode: (m) => void toggleMode(m),
       chooseRenderer,
       setGuard: (on) => remoteView?.setGuard(on) ?? false,
       togglePick,
@@ -751,7 +758,7 @@
     }}
   />
 
-  <BrowserSummary />
+  {#if browser.summarizing || browser.summary}<LazyMount lazy={BrowserSummaryChunk} what="page summary" quiet />{/if}
 
   <div class="body" class:sim-split={!!mirroredSim && simSplit}>
     {#if !fullSimActive}
@@ -822,7 +829,7 @@
         {/snippet}
         <div class="pane-view" hidden={view !== 'marks'}><NotesRail annotations={browser.annotations} liveMode={!!activeLive || !!activeRemote}
           onfocusmark={!activeLive && !activeRemote && browser.page ? (sel) => readerView?.scrollToMark(sel) : undefined} /></div>
-        {#if !embedded}<div class="pane-view" hidden={view !== 'agent'}><AgentDock /></div>{/if}
+        {#if !embedded && view === 'agent'}<div class="pane-view"><LazyMount lazy={AgentDockChunk} what="browser agent" quiet /></div>{/if}
       </DetailPane>
     {/if}
   </div>
@@ -862,55 +869,13 @@
 {/if}
 
 <style>
-  .browser {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-    min-width: 0;
-  }
-  .body,
-  .web-pane {
-    flex: 1;
-    display: flex;
-    min-height: 0;
-    min-width: 0;
-    position: relative;
-  }
-  @media (max-width: 640px) {
-    .body.sim-split {
-      flex-direction: column;
-    }
-  }
-  @media (max-width: 640px), (max-height: 500px) {
-    .web-pane {
-      flex-direction: column;
-    }
-  }
+  .browser { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; }
+  .body, .web-pane { flex: 1; display: flex; min-height: 0; min-width: 0; position: relative; }
+  @media (max-width: 640px) { .body.sim-split { flex-direction: column; } }
+  @media (max-width: 640px), (max-height: 500px) { .web-pane { flex-direction: column; } }
   .pane-view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   .pane-view[hidden] { display: none; }
-  .live-note {
-    position: absolute;
-    inset-inline: 12px;
-    inset-block-start: 8px;
-    z-index: 2;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    padding-block: 6px; padding-inline: 10px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--info-soft);
-    color: var(--text);
-    font-size: var(--fs-s);
-  }
+  .live-note { position: absolute; inset-inline: 12px; inset-block-start: 8px; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-block: 6px; padding-inline: 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--info-soft); color: var(--text); font-size: var(--fs-s); }
   .live-note .grow { flex: 1; }
-  .live-host {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    /* Empty on purpose — the Tauri child webview paints natively above this
-       rect; ResizeObserver above keeps its bounds synced to this div. */
-  }
+  .live-host { flex: 1; min-width: 0; min-height: 0; }
 </style>

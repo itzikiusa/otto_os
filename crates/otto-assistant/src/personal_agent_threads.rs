@@ -127,7 +127,7 @@ async fn run_thread(
     if let Some(p) = out_path.parent() {
         let _ = tokio::fs::create_dir_all(p).await;
     }
-    let _ = std::fs::remove_file(&out_path);
+    let _ = tokio::fs::remove_file(&out_path).await;
     let augmented = ctx.augment_report_prompt(prompt, &out_path.to_string_lossy());
     let req = CreateRuntimeSessionReq {
         title_auto: false,
@@ -184,7 +184,7 @@ async fn run_thread(
     // Done (or failed) — nothing of the agent's is still running: the
     // thread stops and stays in History, where it can be reopened.
     let _ = ctx.agent_runtime().close(&id).await;
-    let _ = std::fs::remove_file(&out_path);
+    let _ = tokio::fs::remove_file(&out_path).await;
     Ok(match result {
         Ok(report) => AgentSessionOutcome {
             report: Some(report),
@@ -325,7 +325,11 @@ pub async fn chat_thread(
             .into_iter()
             .filter(|t| open(t) && t.meta_flag("personal_agent_chat"))
             .filter(|t| {
-                t.meta.as_ref().and_then(|m| m.get("personal_agent")) == Some(&json!(agent.id))
+                t.meta
+                    .as_ref()
+                    .and_then(|m| m.get("personal_agent"))
+                    .and_then(Value::as_str)
+                    == Some(agent.id.as_str())
             })
             .max_by(|a, b| a.created_at.cmp(&b.created_at));
         if let Some(t) = own {

@@ -174,20 +174,38 @@ export function applySemanticTokenEdits(
   return out;
 }
 
-const docTextMemo = new WeakMap<EditorState['doc'], string>();
-function docToStringCached(doc: EditorState['doc']): string {
-  let s = docTextMemo.get(doc);
-  if (s === undefined) {
-    s = doc.toString();
-    docTextMemo.set(doc, s);
+interface DocFingerprint {
+  len: number;
+  h1: number;
+  h2: number;
+}
+
+const docFingerprintMemo = new WeakMap<EditorState['doc'], DocFingerprint>();
+function docFingerprint(doc: EditorState['doc']): DocFingerprint {
+  let fp = docFingerprintMemo.get(doc);
+  if (fp) return fp;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  const iter = doc.iter();
+  for (iter.next(); !iter.done; iter.next()) {
+    const chunk = iter.value;
+    for (let i = 0; i < chunk.length; i++) {
+      const c = chunk.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+    }
   }
-  return s;
+  fp = { len: doc.length, h1: h1 >>> 0, h2: h2 >>> 0 };
+  docFingerprintMemo.set(doc, fp);
+  return fp;
 }
 
 const setLspSemanticDecos = StateEffect.define<DecorationSet>();
 
 interface CachedSemanticTokens {
-  content: string;
+  len: number;
+  h1: number;
+  h2: number;
   data: number[];
   resultId?: string;
   tokenTypes: readonly string[];
@@ -195,23 +213,46 @@ interface CachedSemanticTokens {
 }
 
 const MAX_CACHED_SEMANTIC_DOCS = 64;
+/** Byte budget for cached document-wide semantic token arrays (`I18`). */
+const MAX_CACHED_SEMANTIC_BYTES = 16 * 1024 * 1024;
+const SEMANTIC_RANGE_MARGIN_LINES = 100;
 const semanticTokensCache = new Map<string, CachedSemanticTokens>();
+let semanticCacheBytes = 0;
+
+function estimateSemanticBytes(entry: CachedSemanticTokens): number {
+  return entry.data.length * 8;
+}
+
+function deleteCachedSemanticTokens(uri: string): void {
+  const prev = semanticTokensCache.get(uri);
+  if (!prev) return;
+  semanticCacheBytes = Math.max(0, semanticCacheBytes - estimateSemanticBytes(prev));
+  semanticTokensCache.delete(uri);
+}
 
 function getCachedSemanticTokens(uri: string, doc: EditorState['doc']): CachedSemanticTokens | null {
   const entry = semanticTokensCache.get(uri);
-  if (!entry || entry.content.length !== doc.length || entry.content !== docToStringCached(doc)) return null;
+  if (!entry || entry.len !== doc.length) return null;
+  const fp = docFingerprint(doc);
+  if (entry.h1 !== fp.h1 || entry.h2 !== fp.h2) return null;
   semanticTokensCache.delete(uri);
   semanticTokensCache.set(uri, entry);
   return entry;
 }
 
 function putCachedSemanticTokens(uri: string, entry: CachedSemanticTokens): void {
-  semanticTokensCache.delete(uri);
+  const entryBytes = estimateSemanticBytes(entry);
+  if (entryBytes > MAX_CACHED_SEMANTIC_BYTES) {
+    deleteCachedSemanticTokens(uri);
+    return;
+  }
+  deleteCachedSemanticTokens(uri);
   semanticTokensCache.set(uri, entry);
-  while (semanticTokensCache.size > MAX_CACHED_SEMANTIC_DOCS) {
+  semanticCacheBytes += entryBytes;
+  while (semanticTokensCache.size > MAX_CACHED_SEMANTIC_DOCS || semanticCacheBytes > MAX_CACHED_SEMANTIC_BYTES) {
     const oldest = semanticTokensCache.keys().next().value;
     if (oldest === undefined) break;
-    semanticTokensCache.delete(oldest);
+    deleteCachedSemanticTokens(oldest);
   }
 }
 
@@ -324,6 +365,8 @@ export function createLspSemanticTokensExtension(opts: {
     private lastResultId: string | undefined = undefined;
     private lastFullData: number[] | null = null;
     private hasPaintedFull = false;
+    private coveredRangeSpan: { from: number; to: number } | null = null;
+    private rangeModeActive = false;
     private readonly offServerRefresh: (() => void) | null;
     private readonly offProgressIdle: (() => void) | null;
     private readonly view: EditorView;
@@ -337,14 +380,15 @@ export function createLspSemanticTokensExtension(opts: {
         this.hasPaintedFull = true;
       }
       this.offServerRefresh = opts.onServerRefresh?.(() => {
-        semanticTokensCache.delete(opts.documentUri);
+        deleteCachedSemanticTokens(opts.documentUri);
         this.lastResultId = undefined;
         this.hasPaintedFull = false;
+        this.coveredRangeSpan = null;
         this.failures = 0;
         this.schedule(view, 0, true);
       }) ?? null;
       this.offProgressIdle = opts.onProgressIdle?.(() => {
-        if (!this.hasPaintedFull || this.failures > 0) {
+        if ((!this.hasPaintedFull && !this.rangeModeActive) || this.failures > 0) {
           this.failures = 0;
           this.schedule(view, 0, true);
         }
@@ -358,7 +402,15 @@ export function createLspSemanticTokensExtension(opts: {
     update(u: ViewUpdate) {
       if (u.docChanged) {
         this.failures = 0;
-        this.schedule(u.view, 180, false);
+        this.coveredRangeSpan = null;
+        this.schedule(u.view, 180, Boolean(opts.fetchRangeTokens && u.state.doc.lines > 60));
+        return;
+      }
+      if (u.viewportChanged && this.rangeModeActive && !this.hasPaintedFull && opts.fetchRangeTokens) {
+        const vis = this.visibleLineBounds(u.view);
+        if (!this.coveredRangeSpan || vis.from < this.coveredRangeSpan.from || vis.to > this.coveredRangeSpan.to) {
+          this.schedule(u.view, 60, true);
+        }
       }
     }
 
@@ -385,15 +437,26 @@ export function createLspSemanticTokensExtension(opts: {
       }, delayMs);
     }
 
-    private visibleLspRange(view: EditorView): LspSemanticRange {
+    private visibleLineBounds(view: EditorView): { from: number; to: number } {
       const { doc } = view.state;
       const vr = view.visibleRanges;
-      const fromLine = vr.length ? doc.lineAt(vr[0].from).number : 1;
-      const toLine = vr.length ? doc.lineAt(vr[vr.length - 1].to).number : Math.min(doc.lines, 80);
-      const endLineObj = doc.line(Math.min(doc.lines, toLine));
+      const from = vr.length ? doc.lineAt(vr[0].from).number : 1;
+      const to = vr.length ? doc.lineAt(vr[vr.length - 1].to).number : Math.min(doc.lines, 80);
+      return { from, to };
+    }
+
+    private visibleLspRange(view: EditorView, marginLines = 0): { range: LspSemanticRange; span: { from: number; to: number } } {
+      const { doc } = view.state;
+      const vis = this.visibleLineBounds(view);
+      const fromLine = Math.max(1, vis.from - marginLines);
+      const toLine = Math.min(doc.lines, vis.to + marginLines);
+      const endLineObj = doc.line(toLine);
       return {
-        start: { line: Math.max(0, fromLine - 1), character: 0 },
-        end: { line: endLineObj.number - 1, character: endLineObj.length },
+        span: { from: fromLine, to: toLine },
+        range: {
+          start: { line: fromLine - 1, character: 0 },
+          end: { line: endLineObj.number - 1, character: endLineObj.length },
+        },
       };
     }
 
@@ -420,21 +483,21 @@ export function createLspSemanticTokensExtension(opts: {
           if (this.destroyed || ac.signal.aborted || !view.dom.isConnected || view.state.doc !== snapshotDoc) return;
         }
 
-        // Phase 1 on cold open: fetch visible viewport via `semanticTokens/range` first for instant paint.
+        // Range-plus-margin refresh when supported on large documents (`I18`):
+        // avoids scheduling immediate document-wide token rebuilds after range paint.
         if (preferRangeFirst && opts.fetchRangeTokens && snapshotDoc.lines > 60) {
-          const rangeRes = await opts.fetchRangeTokens(opts.documentUri, this.visibleLspRange(view), ac.signal);
+          const { range, span } = this.visibleLspRange(view, SEMANTIC_RANGE_MARGIN_LINES);
+          const rangeRes = await opts.fetchRangeTokens(opts.documentUri, range, ac.signal);
           if (this.destroyed || ac.signal.aborted || !view.dom.isConnected || view.state.doc !== snapshotDoc) return;
           if (rangeRes?.data?.length) {
             const tokenTypes = rangeRes.tokenTypes ?? DEFAULT_LSP_TOKEN_TYPES;
             const tokenModifiers = rangeRes.tokenModifiers ?? DEFAULT_LSP_TOKEN_MODIFIERS;
+            this.failures = 0;
+            this.rangeModeActive = true;
+            this.coveredRangeSpan = span;
             view.dispatch({
               effects: setLspSemanticDecos.of(buildSemanticDecoSet(snapshotDoc, rangeRes.data, tokenTypes, tokenModifiers)),
             });
-            // Hydrate full document tokens in background without blocking the first paint.
-            this.fullBgTimer = setTimeout(() => {
-              this.fullBgTimer = null;
-              void this.refresh(view, false);
-            }, 30);
             return;
           }
         }
@@ -473,8 +536,11 @@ export function createLspSemanticTokensExtension(opts: {
           prev.resultId = res.resultId;
           return;
         }
+        const fp = docFingerprint(snapshotDoc);
         putCachedSemanticTokens(opts.documentUri, {
-          content: docToStringCached(snapshotDoc),
+          len: fp.len,
+          h1: fp.h1,
+          h2: fp.h2,
           data: resolvedData,
           resultId: res.resultId,
           tokenTypes,

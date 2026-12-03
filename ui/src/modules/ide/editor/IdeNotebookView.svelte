@@ -89,6 +89,22 @@
   let disposed = false;
   let viewToken = 0;
   let streamCtl: AbortController | null = null;
+  let pendingSerializeTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingSerializeDoc: NotebookDoc | null = null;
+  let pendingSerializePath = '';
+
+  const normOutputsMemo = new WeakMap<readonly NotebookOutput[], ReturnType<typeof normalizeNotebookOutputs>>();
+  function cachedNormalizeOutputs(outputs: readonly NotebookOutput[]): ReturnType<typeof normalizeNotebookOutputs> {
+    let hit = normOutputsMemo.get(outputs);
+    if (!hit) {
+      hit = normalizeNotebookOutputs(outputs);
+      normOutputsMemo.set(outputs, hit);
+    }
+    return hit;
+  }
+
+  const jupyterKernels = $derived(kernels.filter((k) => k.kind === 'jupyter'));
+  const builtinKernels = $derived(kernels.filter((k) => k.kind === 'builtin'));
 
   const selected = $derived(kernels.find((k) => k.id === selectedKernelId));
   const isJupyter = $derived(selected?.kind === 'jupyter');
@@ -102,7 +118,24 @@
     chipState === 'dead' ? 'bad' : chipState === 'busy' ? 'warn' : chipState === 'idle' ? 'ok' : 'neutral',
   );
 
+  function flushPendingCommit(): void {
+    if (pendingSerializeTimer !== null) {
+      clearTimeout(pendingSerializeTimer);
+      pendingSerializeTimer = null;
+    }
+    if (!pendingSerializeDoc || !pendingSerializePath) return;
+    const nextDoc = pendingSerializeDoc;
+    const targetPath = pendingSerializePath;
+    pendingSerializeDoc = null;
+    pendingSerializePath = '';
+    const json = serializeIpynb(nextDoc);
+    lastParsedPath = targetPath;
+    lastSerialized = json;
+    onchange(targetPath, json);
+  }
+
   onDestroy(() => {
+    flushPendingCommit();
     disposed = true;
     viewToken += 1;
     runningAll = false;
@@ -110,6 +143,7 @@
   });
 
   function switchToRawText(): void {
+    flushPendingCommit();
     const origPath = path;
     disposed = true;
     viewToken += 1;
@@ -133,6 +167,7 @@
     const p = path;
     untrack(() => {
       if (p === effectPath) return;
+      flushPendingCommit();
       effectPath = p;
       viewToken += 1;
       runningCellId = null;
@@ -184,11 +219,31 @@
 
   function commitDoc(next: NotebookDoc, targetPath: string = path): void {
     if (disposed || targetPath !== path) return;
+    if (pendingSerializeTimer !== null) {
+      clearTimeout(pendingSerializeTimer);
+      pendingSerializeTimer = null;
+    }
+    pendingSerializeDoc = null;
+    pendingSerializePath = '';
     doc = next;
     const json = serializeIpynb(next);
     lastParsedPath = targetPath;
     lastSerialized = json;
     onchange(targetPath, json);
+  }
+
+  // Debounce full `.ipynb` JSON serialization during cell typing (300 ms);
+  // flushed synchronously on blur, run, save, tab switch, or unmount.
+  function commitDocDebounced(next: NotebookDoc, targetPath: string = path): void {
+    if (disposed || targetPath !== path) return;
+    doc = next;
+    pendingSerializeDoc = next;
+    pendingSerializePath = targetPath;
+    if (pendingSerializeTimer !== null) clearTimeout(pendingSerializeTimer);
+    pendingSerializeTimer = setTimeout(() => {
+      pendingSerializeTimer = null;
+      flushPendingCommit();
+    }, 300);
   }
 
   async function refreshKernels(targetPath: string = path): Promise<void> {
@@ -247,6 +302,7 @@
   }
 
   async function runCellById(cellId: string): Promise<boolean> {
+    flushPendingCommit();
     kernelError = null;
     return executeNotebookCellGuarded(cellId, {
       getDoc: () => doc,
@@ -403,6 +459,7 @@
   }
 
   async function debugCell(index: number): Promise<void> {
+    flushPendingCommit();
     const cell = doc.cells[index];
     if (!cell || cell.cell_type !== 'code' || isJupyter) return;
     const origPath = path;
@@ -430,8 +487,13 @@
   }
 
   function handleCellKeydown(e: KeyboardEvent, index: number): void {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      flushPendingCommit();
+      return;
+    }
     if ((e.metaKey || e.ctrlKey || e.shiftKey) && e.key === 'Enter') {
       e.preventDefault();
+      flushPendingCommit();
       void runCell(index);
     }
   }
@@ -501,16 +563,16 @@
         {#if kernels.length === 0}
           <option value="">{kernelsLoading ? 'Finding kernels…' : 'No kernel found'}</option>
         {:else}
-          {#if kernels.some((k) => k.kind === 'jupyter')}
+          {#if jupyterKernels.length > 0}
             <optgroup label="Jupyter kernels">
-              {#each kernels.filter((k) => k.kind === 'jupyter') as k (k.id)}
+              {#each jupyterKernels as k (k.id)}
                 <option value={k.id}>{k.display_name}</option>
               {/each}
             </optgroup>
           {/if}
-          {#if kernels.some((k) => k.kind === 'builtin')}
+          {#if builtinKernels.length > 0}
             <optgroup label="Built-in">
-              {#each kernels.filter((k) => k.kind === 'builtin') as k (k.id)}
+              {#each builtinKernels as k (k.id)}
                 <option value={k.id}>{k.display_name}</option>
               {/each}
             </optgroup>
@@ -555,7 +617,7 @@
       {#each doc.cells as cell, idx (cell.id)}
         {@const isRunning = runningCellId === cell.id}
         {@const showLive = isRunning && liveRunId !== null}
-        {@const normOutputs = normalizeNotebookOutputs(showLive ? liveOutputs : cell.outputs)}
+        {@const normOutputs = cachedNormalizeOutputs(showLive ? liveOutputs : cell.outputs)}
         <section class="nb-cell" class:is-code={cell.cell_type === 'code'} data-testid={`ide-nb-cell-${idx}`}>
           <div class="nb-cell-head">
             <div class="nb-cell-meta">
@@ -623,7 +685,8 @@
             readonly={readOnly}
             aria-label={`Cell ${idx + 1} source`}
             value={cell.source}
-            oninput={(e) => commitDoc(updateNotebookCellSource(doc, idx, (e.currentTarget as HTMLTextAreaElement).value))}
+            oninput={(e) => commitDocDebounced(updateNotebookCellSource(doc, idx, (e.currentTarget as HTMLTextAreaElement).value))}
+            onblur={flushPendingCommit}
             onkeydown={(e) => handleCellKeydown(e, idx)}
           ></textarea>
 

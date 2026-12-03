@@ -6,7 +6,6 @@
   import DetailPane from '../../../lib/components/side/DetailPane.svelte';
   import { DetailOpen } from '../../../lib/components/side/detailOpen.svelte';
   import { toastError } from '../../../lib/toastError';
-  import { copyWithToast } from '../../../lib/clipboard';
   import { untrack, type Snippet } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -16,13 +15,11 @@
   import { registry } from '../../../lib/commands.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { api, ApiError } from '../../../lib/api/client';
-  import { downloadText } from '../../../lib/components/exporters';
   import * as dapi from '../../../lib/api/design';
   import * as mapi from '../../../lib/api/media';
   import { listTurns, startAssist as startTurn } from '../assist/api';
   import { designAssistBus } from '../../../lib/events.svelte';
   import { loadErrorText as errText } from '../../../lib/loadError';
-  import { blenderSourceOf, downloadBlenderScript } from '../exportMenu';
   import type {
     CommentPin3d,
     DesignArtifact,
@@ -38,17 +35,13 @@
     addCameraPreset,
     addGltfSrc,
     editTargetState,
-    emptyScene,
     exportObjectToGlb,
-    glbFileName,
     initialState,
     mergeFaceIntoSelection,
     parseScene,
     resolveColor,
-    removeCameraPreset,
     serializeScene,
     setBrand,
-    updateCameraPreset,
     type BrandSwatch,
     type EnvPresetId,
     type MeshTopologyStats,
@@ -73,6 +66,14 @@
   import Studio3dModals from './Studio3dModals.svelte';
   import Studio3dToolbar from './Studio3dToolbar.svelte';
   import { anchorEventNearLeftPanel, bytesToB64, exportViewportAs, listImportable3dModels, renderAndPutThumbnail, saveBlob, uploadGlbFileArtifact } from './studio3dExport';
+  import {
+    buildExportMenuItems,
+    buildGenerateMenuItems,
+    buildPipelineMenuItems,
+    buildSyntheticModelDoc,
+    buildViewMenuItems,
+    hasColorToken,
+  } from './studio3dMenus';
   import { blenderRefinePrompt, blockoutPrompt, type Gen3dContext, type Gen3dKind } from './providers';
   import { loadBrandKit, modelScope, type BrandKit } from './sources';
   import { openArtifact } from '../nav';
@@ -129,18 +130,7 @@
   let modelEnvPreset = $state<EnvPresetId>('studio-soft');
   const parsed = $derived(!isModelArtifact && source ? parseScene(source) : null);
   const doc = $derived.by<Scene3dDoc | null>(() => {
-    if (isModelArtifact) {
-      const base = emptyScene();
-      return {
-        ...base,
-        environment: { preset: modelEnvPreset, background: true, intensity: 1 },
-        // No 20 m floor slab under a standalone model: the grid marks the ground and the slab
-        // hid whatever of the model (an animated character's legs) dipped below it.
-        objects: [
-          { id: 'model', name: artifact.title, type: 'gltf', attachment_id: artifact.id, position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
-        ],
-      };
-    }
+    if (isModelArtifact) return buildSyntheticModelDoc(artifact, modelEnvPreset);
     return parsed?.ok ? parsed.doc : null;
   });
 
@@ -251,16 +241,9 @@
     genKind = 'text';
   }
   /** Pipeline stages for a model artifact (in the toolbar's ⋯), when a ready provider offers one. */
-  const pipelineItems = $derived.by<MenuItem[]>(() => {
-    if (!isModelArtifact || !stageProviders.length) return [];
-    const has = (s: Media3dPipelineStage) => stageProviders.some((p) => p.capabilities.supported_stages.includes(s));
-    const off = !auth.can('design', 'edit');
-    return [
-      { label: 'Make game-ready (retopo / bake)…', icon: 'zap', disabled: off || !has('gameready'), action: () => openStage('gameready') },
-      { label: 'Rig skeleton…', icon: 'layers', disabled: off || !has('rig'), action: () => openStage('rig') },
-      { label: 'Animate model…', icon: 'play', disabled: off || !has('animate'), action: () => openStage('animate') },
-    ];
-  });
+  const pipelineItems = $derived<MenuItem[]>(
+    buildPipelineMenuItems(isModelArtifact, stageProviders, auth.can('design', 'edit'), openStage),
+  );
   function onCommentSubMesh(m: SubMeshInfo): void {
     if (!canComment) return;
     activeMeshUid = m.uid;
@@ -271,12 +254,18 @@
       draftAnchor = a;
     }
   }
-  // C toggles 3D Polygon Comment mode; Esc exits it.
+  // C toggles 3D Polygon Comment mode; Esc exits it (disabled in Scene JSON mode).
+  $effect(() => {
+    if (showSource && (pickMode || draftAnchor)) {
+      pickMode = false;
+      draftAnchor = null;
+    }
+  });
   $effect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return;
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
-      if ((e.key === 'c' || e.key === 'C') && canComment && !e.shiftKey) {
+      if ((e.key === 'c' || e.key === 'C') && canComment && !showSource && !e.shiftKey) {
         e.preventDefault();
         pickMode = !pickMode;
         if (!pickMode) draftAnchor = null;
@@ -308,7 +297,7 @@
     // Brand colours need a kit to resolve against: the first token pins the
     // scene to the kit it was picked from (a `uses_tokens` link on save).
     let d = next;
-    if (!d.brand && kit && JSON.stringify(d.objects).includes('"token:color.')) d = setBrand(d, kit.uri);
+    if (!d.brand && kit && hasColorToken(d.objects)) d = setBrand(d, kit.uri);
     onchange(serializeScene(d));
   }
 
@@ -433,48 +422,47 @@
   }
 
   function generateMenu(e: MouseEvent): void {
-    const canGen = auth.can('design', 'edit');
-    const items: MenuItem[] = [
-      { label: 'Generate 3D asset…', title: 'Otto Forge on this Mac; other generators are under Advanced', icon: 'sparkle', disabled: !canGen, action: () => { genInitialPrompt = ''; genKind = 'text'; } },
-      { label: 'Image → 3D model…', icon: 'image', disabled: !canGen, action: () => { genInitialPrompt = ''; genKind = 'image'; } },
-      ...(!isModelArtifact ? [{ label: 'Blockout from prompt (scene JSON)…', icon: 'box' as const, disabled: readonly, action: () => void blockout() }] : []),
-      { separator: true },
-      { label: 'Manage 3D providers…', icon: 'gear', action: () => (providersOpen = true) },
-      ...(!isModelArtifact ? [{ label: 'Refine in Blender (MCP)…', icon: 'layers' as const, disabled: readonly, action: () => void refineInBlender() }] : []),
-    ];
-    ctxMenu.show(e, items);
+    ctxMenu.show(e, buildGenerateMenuItems({
+      canGen: auth.can('design', 'edit'), isModelArtifact, readonly,
+      onText: () => { genInitialPrompt = ''; genKind = 'text'; },
+      onImage: () => { genInitialPrompt = ''; genKind = 'image'; },
+      onBlockout: () => void blockout(),
+      onManageProviders: () => (providersOpen = true),
+      onRefineBlender: () => void refineInBlender(),
+    }));
   }
 
   // ── Export ────────────────────────────────────────────────────────────────
+  function requireViewport(actionLabel: string): boolean {
+    if (!showSource && vp) return true;
+    toasts.info(`${actionLabel} needs the 3D viewport`, 'Switch out of Scene JSON source mode to use viewport tools.');
+    return false;
+  }
   async function exportAs(kind: 'glb' | 'usdz' | 'png' | 'sheet'): Promise<void> {
-    if (!vp) return;
+    if (!requireViewport('Export')) return;
     try {
-      await exportViewportAs(vp, artifact.title, kind);
+      await exportViewportAs(vp!, artifact.title, kind);
     } catch (e) {
       toastError('Couldn’t export the model', e);
     }
   }
   function exportItems(): MenuItem[] {
-    return [
-      ...(isModelArtifact ? [{ label: 'Export to Workspace…', icon: 'folder' as const, disabled: !auth.can('design', 'edit'), action: () => (exportWsOpen = true) }, { separator: true as const }] : []),
-      { label: 'GLB (.glb)', icon: 'download', action: () => void exportAs('glb') },
-      { label: 'USDZ (.usdz) — AR Quick Look', icon: 'download', action: () => void exportAs('usdz') },
-      { label: 'PNG snapshot', icon: 'image', action: () => void exportAs('png') },
-      { label: 'PNG turntable (8 frames)', icon: 'image', action: () => void exportAs('sheet') },
-      ...(!isModelArtifact ? [{ label: 'Scene JSON', icon: 'file' as const, disabled: !source, action: () => source && downloadText(source, `${glbFileName(artifact.title).replace(/\.glb$/, '')}.scene3d.json`, 'application/json') }] : []),
-      { separator: true },
-      { label: 'Optimize for web (meshopt)…', icon: 'zap', action: () => void optimize() },
-      ...(blenderSourceOf(artifact) ? [{ label: 'Blender script (.py)', icon: 'file' as const, action: () => void downloadBlenderScript(artifact) }] : []),
-    ];
+    return buildExportMenuItems({
+      artifact, source, isModelArtifact, canEdit: auth.can('design', 'edit'),
+      vpUnavailable: showSource || !vp,
+      onExportWorkspace: () => (exportWsOpen = true),
+      onExportAs: (kind) => void exportAs(kind),
+      onOptimize: () => void optimize(),
+    });
   }
 
   let opt = $state<OptimizeState | null>(null);
   let savingGlb = $state(false);
   async function optimize(): Promise<void> {
-    if (!vp) return;
+    if (!requireViewport('Web optimization')) return;
     opt = { phase: 'running' };
     try {
-      const root = vp.contentRoot();
+      const root = vp!.contentRoot();
       if (!root) throw new Error('The viewport isn’t ready yet');
       const glb = await exportObjectToGlb(root);
       const { optimizeGlb } = await import('../../../lib/design/scene3d/optimize');
@@ -545,52 +533,22 @@
 
   // ── Views (named cameras) ─────────────────────────────────────────────────
   async function saveView(): Promise<void> {
-    if (!doc || !vp) return;
+    if (!doc || !requireViewport('Save view')) return;
     const name = await confirmer.promptText('Name this camera view. Site embeds can ask for it as #view:<id>.', {
       title: 'Save view',
       confirmLabel: 'Save view',
       placeholder: doc.cameras?.length ? 'Detail angle' : 'Hero angle',
     });
-    if (!name) return;
+    if (!name || !vp) return;
     edit(addCameraPreset(doc, name, vp.currentView()).doc);
   }
   function viewMenu(e: MouseEvent, id: string): void {
     if (!doc) return;
-    const cam = doc.cameras?.find((c) => c.id === id);
-    if (!cam) return;
-    ctxMenu.show(e, [
-      { label: 'Go to view', icon: 'eye', action: () => vp?.goToView(cam) },
-      { label: 'Update to the current view', icon: 'refresh', disabled: readonly, action: () => vp && edit(updateCameraPreset(doc!, id, vp.currentView())) },
-      {
-        label: 'Rename…',
-        icon: 'edit',
-        disabled: readonly,
-        action: async () => {
-          const n = await confirmer.promptText('View name', { title: 'Rename view', confirmLabel: 'Rename', initial: cam.name ?? cam.id });
-          if (n) edit(updateCameraPreset(doc!, id, { name: n }));
-        },
-      },
-      {
-        label: 'Copy embed reference',
-        icon: 'link',
-        action: () => void copyWithToast(`otto://design/${artifact.id}@approved#view:${id}`, 'embed reference'),
-      },
-      { separator: true },
-      {
-        label: 'Delete view…',
-        icon: 'trash',
-        danger: true,
-        disabled: readonly,
-        action: async () => {
-          const ok = await confirmer.ask(`Delete the view “${cam.name ?? cam.id}”? Embeds that point at #view:${id} fall back to the default camera.`, {
-            title: 'Delete view',
-            confirmLabel: 'Delete',
-            danger: true,
-          });
-          if (ok) edit(removeCameraPreset(doc!, id));
-        },
-      },
-    ]);
+    const items = buildViewMenuItems({
+      artifactId: artifact.id, doc, camId: id, readonly, vpOff: showSource || !vp,
+      goToView: (cam) => vp?.goToView(cam), currentView: () => vp?.currentView() ?? null, edit,
+    });
+    if (items) ctxMenu.show(e, items);
   }
 
   // ── Thumbnails: a rendered frame after each save keeps Design Hall cards real ──
@@ -696,15 +654,15 @@
       <Studio3dToolbar
         {isModelArtifact}
         canEdit={auth.can('design', 'edit')}
-        {canComment}
+        canComment={canComment && !showSource}
         detailsOpen={details.open}
         ondetails={() => details.toggle()}
         ongenerate={generateMenu}
         {exportItems}
         {pipelineItems}
-        oncamera={readonly || isModelArtifact ? undefined : () => vp?.saveViewAsCamera()}
+        oncamera={readonly || isModelArtifact || showSource ? undefined : () => vp?.saveViewAsCamera()}
         {pickMode}
-        onpickmode={(on) => { pickMode = on; if (!on) draftAnchor = null; }}
+        onpickmode={(on) => { if (showSource && on) return; pickMode = on; if (!on) draftAnchor = null; }}
         bind:shading
         bind:wireframeOverlay
         bind:scaleRef

@@ -91,13 +91,30 @@
 
   /** Continue as a goal: the Workflows page opens the Goal form filled from
    *  this loop (workflows/goal/goalDraft.ts takes the staged id). */
-  function continueAsGoal(): void {
+  async function continueAsGoal(): Promise<void> {
+    const payload = JSON.stringify({
+      target: 'goal',
+      loop_id: id,
+      title: loop?.definition?.title || loop?.name || '',
+      prompt: loop?.definition?.summary || '',
+    });
     try {
-      sessionStorage.setItem('otto:automation-draft', JSON.stringify({ target: 'goal', loop_id: id }));
+      sessionStorage.setItem('otto:automation-draft', payload);
     } catch {
-      /* private storage: the page still opens */
+      toasts.error(
+        'Couldn’t continue as a goal',
+        'Browser storage is unavailable, so this loop couldn’t be handed off to Workflows.',
+      );
+      return;
     }
-    router.go('workflows');
+    const moved = await router.goChecked('workflows');
+    if (!moved) {
+      try {
+        sessionStorage.removeItem('otto:automation-draft');
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   // Irreversible: confirm first, and only leave the page once the delete landed.
@@ -131,7 +148,7 @@
   {/snippet}
   {#snippet actions()}
     {#if continuable}
-      <button class="btn small primary" data-testid="loop-continue" title="Go on in this loop’s kept work, as a goal in Workflows" onclick={continueAsGoal}>
+      <button class="btn small primary" data-testid="loop-continue" title="Go on in this loop’s kept work, as a goal in Workflows" onclick={() => void continueAsGoal()}>
         <Icon name="play" size={12} /> {viewport.isPhone ? 'Continue' : 'Continue as a goal'}
       </button>
     {/if}
@@ -151,6 +168,9 @@
   >
   {#if loop}
     <section class="overview card-box" aria-label="Progress">
+      {#if viewport.isPhone}
+        <div class="phone-status" data-testid="loop-phone-status"><StatusBadge status={loopStatusOf(loop)} /></div>
+      {/if}
       <div class="progress-row">
         <div class="bar" role="progressbar" aria-label="Progress toward the goal" aria-valuemin={0} aria-valuemax={100} aria-valuenow={loop.progress_pct}>
           <span class="bar-fill {progressFill(loop.status)}" style:width={`${loop.progress_pct}%`}></span>
@@ -333,6 +353,9 @@
     flex-wrap: wrap;
     gap: 8px 28px;
     margin: 14px 0 0;
+  }
+  .phone-status {
+    margin-bottom: 8px;
   }
   .stats > div {
     display: flex;

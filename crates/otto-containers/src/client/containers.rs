@@ -9,7 +9,7 @@ use otto_core::{Error, Result};
 use serde_json::{json, Value};
 
 use crate::types::{
-    ContainerActionResp, ContainerDetail, ContainerLogsResp, ContainerStatsResp, ContainerSummary,
+    ContainerActionResp, ContainerDetail, ContainerLogsResp, ContainerStatsResp,
     ContainersListResp, PullImageReq, RunContainerReq, RunContainerResp, StackActionFailure,
     StackActionResp,
 };
@@ -142,17 +142,33 @@ impl DockerClient {
             "{API_PREFIX}/containers/{}/start",
             encode_query_component(&id)
         );
-        let start_resp = self
-            .request(
-                Method::POST,
-                &start_path,
-                None,
-                false,
-                DEFAULT_TIMEOUT,
-                MAX_JSON_BODY,
-            )
-            .await?;
-        check_status(&start_resp)?;
+        let start_result = async {
+            let start_resp = self
+                .request(
+                    Method::POST,
+                    &start_path,
+                    None,
+                    false,
+                    DEFAULT_TIMEOUT,
+                    MAX_JSON_BODY,
+                )
+                .await?;
+            check_status(&start_resp)
+        }
+        .await;
+        if let Err(start_err) = start_result {
+            // Roll back the newly created, unstarted container so retrying with
+            // fixed settings (e.g. a different host port) doesn't hit a name
+            // conflict (UX #85). Keep volumes (`v=false`).
+            if let Err(rm_err) = self.remove_container(&id, true, false).await {
+                tracing::warn!(
+                    container_id = %id,
+                    error = %rm_err,
+                    "failed to clean up unstarted container after start failure"
+                );
+            }
+            return Err(start_err);
+        }
 
         Ok(RunContainerResp {
             short_id: short_id(&id),
@@ -242,15 +258,45 @@ impl DockerClient {
     /// Batch start/stop/restart all containers belonging to a Compose project
     /// concurrently with bounded parallelism.
     pub async fn stack_action(&self, project: &str, action: &str) -> Result<StackActionResp> {
+        #[derive(serde::Deserialize)]
+        struct StackContainerRow {
+            #[serde(rename = "Id", default)]
+            id: String,
+            #[serde(rename = "Names", default)]
+            names: Vec<String>,
+            #[serde(rename = "Labels", default)]
+            labels: std::collections::HashMap<String, String>,
+        }
+
         let project_trimmed = project.trim();
         if project_trimmed.is_empty() {
             return Err(Error::Invalid("project name cannot be empty".into()));
         }
-        let list = self.list_containers(true).await?;
-        let targets: Vec<ContainerSummary> = list
-            .containers
+        let filter_json = serde_json::to_string(&json!({
+            "label": [format!("com.docker.compose.project={project_trimmed}")]
+        }))?;
+        let path = format!(
+            "{API_PREFIX}/containers/json?all=true&filters={}",
+            encode_query_component(&filter_json)
+        );
+        let raw: Vec<StackContainerRow> = self.get_json(&path, false, DEFAULT_TIMEOUT).await?;
+        let targets: Vec<(String, String)> = raw
             .into_iter()
-            .filter(|c| c.compose_project.as_deref() == Some(project_trimmed))
+            .filter(|c| {
+                c.labels
+                    .get("com.docker.compose.project")
+                    .map(String::as_str)
+                    == Some(project_trimmed)
+            })
+            .map(|c| {
+                let name = c
+                    .names
+                    .first()
+                    .map(|s| s.trim_start_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| short_id(&c.id));
+                (c.id, name)
+            })
             .collect();
         if targets.is_empty() {
             return Err(Error::NotFound(format!(
@@ -263,9 +309,9 @@ impl DockerClient {
             None
         };
         let outcomes: Vec<(String, String, Result<ContainerActionResp>)> = stream::iter(targets)
-            .map(|c| async move {
-                let res = self.container_action(&c.id, action, query).await;
-                (c.id, c.name, res)
+            .map(|(id, name)| async move {
+                let res = self.container_action(&id, action, query).await;
+                (id, name, res)
             })
             .buffer_unordered(STACK_ACTION_CONCURRENCY)
             .collect()
@@ -301,8 +347,15 @@ impl DockerClient {
     ) -> Result<ContainerLogsResp> {
         validate_id("container id", id)?;
         let capped_tail = tail.clamp(1, 5000);
+        // When polling incrementally with `since`, ask Docker for one extra line
+        // so we can reliably detect whether a burst exceeded `capped_tail` (M07 / UX #87).
+        let request_tail = if since.is_some() {
+            capped_tail.saturating_add(1)
+        } else {
+            capped_tail
+        };
         let mut path = format!(
-            "{API_PREFIX}/containers/{}/logs?stdout=true&stderr=true&tail={capped_tail}&timestamps={timestamps}",
+            "{API_PREFIX}/containers/{}/logs?stdout=true&stderr=true&tail={request_tail}&timestamps={timestamps}",
             encode_query_component(id)
         );
         if let Some(ts) = since {
@@ -324,11 +377,17 @@ impl DockerClient {
             )
             .await?;
         check_status(&resp)?;
-        let lines = decode_docker_log_stream(&resp.body, timestamps);
+        let mut lines = decode_docker_log_stream(&resp.body, timestamps);
+        let mut truncated = resp.truncated;
+        if since.is_some() && lines.len() > capped_tail as usize {
+            let excess = lines.len() - capped_tail as usize;
+            lines.drain(..excess);
+            truncated = true;
+        }
         Ok(ContainerLogsResp {
             container_id: id.to_string(),
             lines,
-            truncated: resp.truncated,
+            truncated,
         })
     }
 
@@ -533,4 +592,139 @@ pub fn validate_image_ref(reference: &str) -> Result<()> {
         return Err(Error::Invalid(format!("invalid image reference: `{s}`")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    async fn spawn_mock_docker<F>(
+        handler: F,
+    ) -> (tempfile::TempDir, DockerClient, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str, &str) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("docker.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let (status, body) = h(method, path);
+                    let reason = match status {
+                        200 => "OK",
+                        201 => "Created",
+                        204 => "No Content",
+                        500 => "Internal Server Error",
+                        _ => "Error",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+        (dir, DockerClient::new(sock), task)
+    }
+
+    #[tokio::test]
+    async fn run_container_cleans_up_unstarted_container_when_start_fails() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        let (_dir, client, task) = spawn_mock_docker(move |method, path| {
+            seen_srv.lock().unwrap().push(format!("{method} {path}"));
+            if method == "POST" && path.contains("/containers/create") {
+                (
+                    201,
+                    br#"{"Id":"deadbeef1234567890","Warnings":[]}"#.to_vec(),
+                )
+            } else if method == "POST" && path.contains("/containers/deadbeef1234567890/start") {
+                (
+                    500,
+                    br#"{"message":"Bind for 0.0.0.0:8080 failed: port is already allocated"}"#
+                        .to_vec(),
+                )
+            } else if method == "DELETE" && path.contains("/containers/deadbeef1234567890") {
+                (204, Vec::new())
+            } else {
+                (404, Vec::new())
+            }
+        })
+        .await;
+
+        let req = RunContainerReq {
+            image: "nginx:alpine".into(),
+            name: Some("web".into()),
+            cmd: Vec::new(),
+            env: Vec::new(),
+            ports: Vec::new(),
+            volumes: Vec::new(),
+            working_dir: None,
+            restart_policy: None,
+            auto_remove: false,
+            pull_if_missing: false,
+        };
+        let err = client.run_container(&req).await.unwrap_err();
+        assert!(
+            err.to_string().contains("port is already allocated"),
+            "{err}"
+        );
+
+        let calls = seen.lock().unwrap().clone();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "DELETE /v1.47/containers/deadbeef1234567890?force=true&v=false"),
+            "expected cleanup DELETE after failed start, got: {calls:?}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn container_logs_with_since_detects_burst_truncation() {
+        let seen_path = Arc::new(Mutex::new(String::new()));
+        let seen_srv = seen_path.clone();
+        let (_dir, client, task) = spawn_mock_docker(move |_, path| {
+            *seen_srv.lock().unwrap() = path.to_string();
+            // Return 3 lines when tail=2 (+1 probe) was requested.
+            let body = concat!(
+                "2026-01-01T00:00:01.000000000Z line-1\n",
+                "2026-01-01T00:00:02.000000000Z line-2\n",
+                "2026-01-01T00:00:03.000000000Z line-3\n"
+            );
+            (200, body.as_bytes().to_vec())
+        })
+        .await;
+
+        let resp = client
+            .container_logs("c123", 2, Some(1_767_225_600), true)
+            .await
+            .unwrap();
+        assert!(seen_path.lock().unwrap().contains("tail=3"));
+        assert!(seen_path.lock().unwrap().contains("since=1767225600"));
+        assert!(resp.truncated, "burst > tail must flag truncated");
+        assert_eq!(resp.lines.len(), 2);
+        assert_eq!(resp.lines[0].text, "line-2");
+        assert_eq!(resp.lines[1].text, "line-3");
+        task.abort();
+    }
 }

@@ -192,6 +192,18 @@
 
   async function runTest(): Promise<void> {
     if (saving || toggling || testBusy) return;
+    if (cfg) {
+      syncNamespaces();
+      errors = validate(cfg);
+      if (Object.keys(errors).length) {
+        testOpen = false;
+        await tick();
+        const first = settingsEl?.querySelector<HTMLElement>('[aria-invalid="true"]');
+        first?.scrollIntoView({ block: 'center' });
+        first?.focus();
+        return;
+      }
+    }
     const id = cluster.id;
     const generation = loadGeneration;
     testBusy = true;
@@ -200,7 +212,6 @@
     try {
       // Test what is on screen: save first so the daemon sees the same probes.
       if (cfg) {
-        syncNamespaces();
         const r = await k8sApi.monitorSave(id, cfg);
         if (id !== cluster.id || generation !== loadGeneration) return;
         savedConfig = structuredClone(r.config);

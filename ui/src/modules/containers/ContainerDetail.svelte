@@ -16,6 +16,7 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import type { ContainerDetail, ContainerSummary } from '../../lib/api/types/containers';
+  import type { ContainerLifecycleAction } from './containersStore.svelte';
   import {
     containerHealthInfo,
     containerStateInfo,
@@ -29,7 +30,7 @@
     dockerCliAvailable: boolean;
     refreshTick: number;
     ontabchange: (t: ContainerDetailTab) => void;
-    onaction: (c: ContainerSummary, action: 'start' | 'stop' | 'restart' | 'pause' | 'unpause' | 'remove') => void;
+    onaction: (c: ContainerSummary, action: ContainerLifecycleAction) => void;
   }
 
   let {
@@ -50,6 +51,8 @@
   let revealedKeys = $state<Set<string>>(new Set());
   let loadSeq = 0;
   let activeAbort: AbortController | null = null;
+  let loadedForId: string | null = null;
+  let loadedAtTick = -1;
 
   const DETAIL_TABS: readonly TabItem<ContainerDetailTab>[] = [
     { id: 'overview', label: 'Overview', icon: 'info' },
@@ -64,6 +67,7 @@
     activeAbort = ac;
     const seq = ++loadSeq;
     const targetId = container.id;
+    const tick = refreshTick;
     loading = !detail;
     error = null;
     try {
@@ -72,6 +76,8 @@
         : await containersApi.inspect(targetId, ac.signal);
       if (seq !== loadSeq || ac.signal.aborted || container.id !== targetId) return;
       detail = d;
+      loadedForId = targetId;
+      loadedAtTick = tick;
       if (revealSecrets) secretsLoaded = true;
     } catch (e) {
       if (seq !== loadSeq || ac.signal.aborted || container.id !== targetId) return;
@@ -82,15 +88,21 @@
   }
 
   $effect(() => {
-    void container.id;
-    void refreshTick;
+    const id = container.id;
+    const tick = refreshTick;
+    const activeTab = tab;
     untrack(() => {
-      if (detail?.id !== container.id) {
+      if (detail?.id !== id) {
         detail = null;
+        error = null;
         secretsLoaded = false;
         revealedKeys = new Set();
+        loadedForId = null;
+        loadedAtTick = -1;
       }
-      void loadDetail(secretsLoaded);
+      if (activeTab === 'overview' && (loadedForId !== id || loadedAtTick !== tick)) {
+        void loadDetail(secretsLoaded);
+      }
     });
     return () => {
       activeAbort?.abort();
@@ -136,13 +148,20 @@
   /** One action follows the state (Resume / Stop / Start); the rest — and
    *  Remove, never beside Stop — sit in ⋯. */
   function moreMenu(e: MouseEvent): void {
-    const items: MenuItem[] = isRunning
-      ? [
-          { label: 'Restart', icon: 'refresh', disabled: busy, action: () => onaction(container, 'restart') },
-          { label: 'Pause', icon: 'pause', disabled: busy, action: () => onaction(container, 'pause') },
-          { separator: true },
-        ]
-      : [];
+    const items: MenuItem[] = [];
+    if (isRunning) {
+      items.push(
+        { label: 'Restart', icon: 'refresh', disabled: busy, action: () => onaction(container, 'restart') },
+        { label: 'Pause', icon: 'pause', disabled: busy, action: () => onaction(container, 'pause') },
+        { separator: true },
+        { label: 'Kill (SIGKILL)…', icon: 'zap', danger: true, disabled: busy, action: () => onaction(container, 'kill') },
+      );
+    } else if (isPaused) {
+      items.push(
+        { label: 'Kill (SIGKILL)…', icon: 'zap', danger: true, disabled: busy, action: () => onaction(container, 'kill') },
+        { separator: true },
+      );
+    }
     items.push({ label: 'Remove container…', icon: 'trash', danger: true, disabled: busy, action: () => onaction(container, 'remove') });
     ctxMenu.show(e, items);
   }
@@ -225,7 +244,13 @@
         onhideallsecrets={() => (revealedKeys = new Set())}
       />
     {:else if tab === 'logs'}
-      <ContainerLogsTab containerId={container.id} containerName={container.name} />
+      {#key container.id}
+        <ContainerLogsTab
+          containerId={container.id}
+          containerName={container.name}
+          running={isRunning}
+        />
+      {/key}
     {:else if tab === 'terminal'}
       <ContainerTerminalTab
         containerId={container.id}

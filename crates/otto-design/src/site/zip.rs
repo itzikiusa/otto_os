@@ -5,15 +5,29 @@
 //! ZIP64 (the exporter caps the archive far below 4 GiB). Pure; unit-tested
 //! with a reader that checks names, sizes and CRCs.
 
-/// CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320).
+/// Compile-time 256-entry IEEE 802.3 CRC-32 lookup table (poly 0xEDB88320).
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320) via 256-entry lookup table.
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     !crc
 }
@@ -40,8 +54,15 @@ fn u32le(out: &mut Vec<u8>, v: u32) {
 pub fn write(files: &[(String, Vec<u8>)], (time, date): (u16, u16)) -> Vec<u8> {
     const FLAG_UTF8: u16 = 1 << 11;
     const VERSION: u16 = 20;
-    let mut out: Vec<u8> = Vec::new();
-    let mut central: Vec<u8> = Vec::new();
+    let cd_cap: usize = files.iter().map(|(n, _)| 46 + n.len()).sum();
+    let total_cap: usize = files
+        .iter()
+        .map(|(n, d)| 30 + n.len() + d.len())
+        .sum::<usize>()
+        + cd_cap
+        + 22;
+    let mut out: Vec<u8> = Vec::with_capacity(total_cap);
+    let mut central: Vec<u8> = Vec::with_capacity(cd_cap);
     for (name, data) in files {
         let offset = out.len() as u32;
         let crc = crc32(data);

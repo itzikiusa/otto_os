@@ -30,7 +30,9 @@ use otto_core::domain::{Session, SessionKind, SessionStatus};
 use otto_core::event::Event;
 use otto_core::Id;
 use otto_state::improvements::is_run_in_progress;
-use otto_state::{ImprovementsRepo, SessionsRepo, WorkspacesRepo};
+#[cfg(test)]
+use otto_state::ImprovementsRepo;
+use otto_state::{SessionsRepo, WorkspacesRepo};
 use tokio::sync::{broadcast, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -170,13 +172,17 @@ impl LiveEvolver {
                     return;
                 }
                 // Recheck lifecycle and opt-in after the debounce, since either
-                // may have changed while the timer was armed.
+                // may have changed while the timer was armed. Fetch the
+                // workspace ONCE and pass it through to evidence + engine.
                 let Ok(session) = sessions.get(&session_id).await else {
                     return;
                 };
-                if session.status != SessionStatus::Idle || !watched(&workspaces, &session).await {
+                if session.status != SessionStatus::Idle {
                     return;
                 }
+                let Some((ws, cfg)) = watched_workspace(&workspaces, &session).await else {
+                    return;
+                };
                 {
                     let mut map = episodes.lock().await;
                     let Some(e) = map.get_mut(&session_id) else {
@@ -187,20 +193,43 @@ impl LiveEvolver {
                     }
                     e.in_flight = true;
                 }
-                // Peek for new evidence BEFORE `evolve_session` writes a run
-                // row: an idle blip with nothing new costs no row and no turn.
-                let fresh = has_new_evidence(
-                    &engine.sessions,
-                    &engine.improvements,
-                    engine.library_root.parent().unwrap_or(Path::new(".")),
-                    &session,
-                    lookback_hours(&workspaces, &session).await,
-                )
-                .await;
-                let outcome = match fresh {
-                    Ok(true) => Some(engine.evolve_session(&session_id).await),
-                    Ok(false) => None,
+                // Claim + collect evidence ONCE and pass the batch + workspace
+                // straight into the engine (no run row written if there is no
+                // new evidence, and no second/third transcript re-read).
+                let source = format!("session:{}", session.id);
+                let outcome = match engine.improvements.claim_evidence(&source).await {
+                    Ok(None) => None,
                     Err(e) => Some(Err(e)),
+                    Ok(Some(claim)) => {
+                        match crate::evidence::collect(
+                            &session,
+                            &engine.sessions,
+                            &engine.improvements,
+                            engine.library_root.parent().unwrap_or(Path::new(".")),
+                            &claim.checkpoint,
+                            cfg.lookback_hours,
+                        )
+                        .await
+                        {
+                            Ok(batch) => {
+                                match engine
+                                    .evolve_session_with_evidence(&session_id, &ws, claim, batch)
+                                    .await
+                                {
+                                    Ok(Some(run_id)) => Some(Ok(run_id)),
+                                    Ok(None) => None,
+                                    Err(e) => Some(Err(e)),
+                                }
+                            }
+                            Err(e) => {
+                                let _ = engine
+                                    .improvements
+                                    .finish_evidence(&source, &claim.token, None)
+                                    .await;
+                                Some(Err(e))
+                            }
+                        }
+                    }
                 };
                 match outcome {
                     None => debug!(session = %session_id, "live evolve skipped: no new evidence"),
@@ -236,15 +265,21 @@ impl LiveEvolver {
     }
 }
 
-async fn watched(workspaces: &WorkspacesRepo, session: &Session) -> bool {
+async fn watched_workspace(
+    workspaces: &WorkspacesRepo,
+    session: &Session,
+) -> Option<(otto_core::domain::Workspace, SelfImprovementConfig)> {
     // Cheap, settings-free refusals first: most idle events are background.
     if !watchable(session) {
-        return false;
+        return None;
     }
-    match workspaces.get(&session.workspace_id).await {
-        Ok(ws) => watch_decision(session, &effective_config(&ws.settings)),
-        Err(_) => false,
-    }
+    let ws = workspaces.get(&session.workspace_id).await.ok()?;
+    let cfg = effective_config(&ws.settings);
+    watch_decision(session, &cfg).then_some((ws, cfg))
+}
+
+async fn watched(workspaces: &WorkspacesRepo, session: &Session) -> bool {
+    watched_workspace(workspaces, session).await.is_some()
 }
 
 /// A session the live evolver may ever look at: a live, foreground agent the
@@ -269,20 +304,7 @@ fn watch_decision(session: &Session, cfg: &SelfImprovementConfig) -> bool {
     cfg.live_evolve || session.meta.get("evolve").and_then(|v| v.as_bool()) == Some(true)
 }
 
-/// The workspace's evidence look-back (the engine reads the same setting).
-async fn lookback_hours(workspaces: &WorkspacesRepo, session: &Session) -> u32 {
-    workspaces
-        .get(&session.workspace_id)
-        .await
-        .map(|ws| effective_config(&ws.settings).lookback_hours)
-        .unwrap_or_else(|_| SelfImprovementConfig::default().lookback_hours)
-}
-
-/// Whether `session` has evidence the last successful analysis has not seen.
-/// Leases the evidence stream, reads the same delta the engine would, and
-/// releases the lease WITHOUT advancing the cursor, so the engine's own pass
-/// re-reads exactly this delta. A stream another pass holds counts as nothing
-/// new (that pass consumes it).
+#[cfg(test)]
 async fn has_new_evidence(
     sessions: &SessionsRepo,
     improvements: &ImprovementsRepo,

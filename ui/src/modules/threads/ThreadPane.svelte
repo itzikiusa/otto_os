@@ -22,10 +22,9 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { startThreadTerminal } from './runtime/threadTerminalStart';
-  import { runtimeThreadMenu } from './runtime/runtimeMenu';
   import { threadsHostCommands } from './runtime/threadsHost';
   import { asThreadSession, runtimeThreads } from './runtime/runtimeThreads.svelte';
-  import { paneSeatLabel } from './runtime/councilStore.svelte';
+  import { paneSeatLabel } from './runtime/paneSeatLabel';
   import { runtimeViews } from './runtime/runtimeView.svelte';
   import { formatTokens, threadTokenTotal } from './runtime/turnUsage';
   // The structured-runtime conversation loads with the first runtime thread.
@@ -69,7 +68,33 @@
   // A council seat reads "Seat 2 · Opus · High" (two seats of one agent stay
   // apart); its tokens show once its conversation is loaded (never fetched for this).
   const seat = $derived(runtime ? paneSeatLabel(paneId) : null);
-  const tokens = $derived(formatTokens(threadTokenTotal(runtimeViews.projections[paneId]?.turns ?? [])));
+  let lastTurnsForTokens: readonly { turn_token_usage?: unknown }[] | null = null;
+  let lastTurnUsages: unknown[] = [];
+  let lastTokensText = '';
+  const tokens = $derived.by(() => {
+    const turns = runtimeViews.projections[paneId]?.turns;
+    if (!turns || turns.length === 0) {
+      lastTurnsForTokens = null;
+      lastTurnUsages = [];
+      lastTokensText = '';
+      return '';
+    }
+    if (turns === lastTurnsForTokens) return lastTokensText;
+    let sameUsage = turns.length === lastTurnUsages.length;
+    if (sameUsage) {
+      for (let i = 0; i < turns.length; i++) {
+        if (turns[i].turn_token_usage !== lastTurnUsages[i]) {
+          sameUsage = false;
+          break;
+        }
+      }
+    }
+    lastTurnsForTokens = turns;
+    if (sameUsage) return lastTokensText;
+    lastTurnUsages = turns.map((t) => t.turn_token_usage);
+    lastTokensText = formatTokens(threadTokenTotal(turns));
+    return lastTokensText;
+  });
   // A narrow pane (Grid at 1280) keeps its composer: secondary header
   // buttons move into its ⋯.
   let paneW = $state(0);
@@ -105,7 +130,7 @@
   // A runtime thread has no terminal of its own: its drawer is a plain shell in
   // the thread's folder (`meta.terminal_of`, out of the thread lists like the
   // dock's shells), started on first open — once; a failure toasts.
-  const runtimeShell = $derived(runtime ? (ws.sessions.find((s) => !s.archived && s.meta?.terminal_of === paneId) ?? null) : null);
+  const runtimeShell = $derived(runtime ? threads.terminalOf(paneId) : null);
   let shellFailed = $state<Record<string, boolean>>({});
   $effect(() => { if (!showTerminal) delete shellFailed[paneId]; });
   $effect(() => {
@@ -244,8 +269,14 @@
         : [];
     const prefix = [...zoomItem, ...swapItems, ...term];
     const sep: MenuItem[] = prefix.length ? [{ separator: true }] : [];
-    if (runtime) ctxMenu.show(e, [...prefix, ...sep, ...runtimeThreadMenu(paneId), { separator: true }, relatedThreadsItem(paneId)]);
-    else if (session) ctxMenu.show(e, [...prefix, ...sep, ...buildThreadMenu(session)]);
+    if (runtime) {
+      const ev = { preventDefault() {}, stopPropagation() {}, currentTarget: e.currentTarget, type: e.type, detail: e.detail, clientX: e.clientX, clientY: e.clientY } as unknown as MouseEvent;
+      e.preventDefault();
+      e.stopPropagation();
+      void import('./runtime/runtimeMenu').then(({ runtimeThreadMenu }) => {
+        ctxMenu.show(ev, [...prefix, ...sep, ...runtimeThreadMenu(paneId), { separator: true }, relatedThreadsItem(paneId)]);
+      });
+    } else if (session) ctxMenu.show(e, [...prefix, ...sep, ...buildThreadMenu(session)]);
   }
   function paneFocus(node: HTMLElement): { destroy(): void } {
     const mark = (): void => {

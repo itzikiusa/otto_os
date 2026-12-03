@@ -425,21 +425,32 @@ pub async fn import_kubeconfig(
         )
         .await;
     if let Err(e) = res {
-        let _ = std::fs::remove_file(&path);
+        let _ = tokio::fs::remove_file(&path).await;
         return Err(e);
     }
-    if !path.is_file() {
+    let is_file = tokio::fs::metadata(&path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !is_file {
         return Err(Error::Upstream(
             "aws eks update-kubeconfig produced no kubeconfig file".into(),
         ));
     }
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+    tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .await
         .map_err(|e| Error::Internal(format!("chmod kubeconfig: {e}")))?;
     // S11-303: what `aws eks update-kubeconfig` wrote must name an
     // allow-listed credential plugin (normally `aws eks get-token`) before the
     // cluster is registered — the token cache re-checks it on every use.
-    if let Err(e) = check_generated_kubeconfig(&path, &alias) {
-        let _ = std::fs::remove_file(&path);
+    let check_path = path.clone();
+    let check_alias = alias.clone();
+    let check_res =
+        tokio::task::spawn_blocking(move || check_generated_kubeconfig(&check_path, &check_alias))
+            .await
+            .map_err(|e| Error::Internal(format!("verify generated kubeconfig: {e}")))?;
+    if let Err(e) = check_res {
+        let _ = tokio::fs::remove_file(&path).await;
         return Err(e);
     }
 

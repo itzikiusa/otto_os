@@ -13,30 +13,27 @@
   } from './util';
 
   let { node, set, onzoom }: { node: WorkflowNode; set: SetParam; onzoom: (field: string, label: string) => void } = $props();
-  function loopSteps(): LoopStep[] {
-    return loopStepsOf(node);
-  }
-  function setLoopSteps(steps: LoopStep[]): void {
-    set('steps', steps.length ? steps : undefined);
+  const steps = $derived(loopStepsOf(node));
+  const providers = $derived(agentProviders());
+  const defProvider = $derived(defaultAgentProvider());
+  function setLoopSteps(next: LoopStep[]): void {
+    set('steps', next.length ? next : undefined);
   }
   function addLoopStep(): void {
-    setLoopSteps([...loopSteps(), { kind: 'agent_prompt', name: '', params: {} }]);
+    setLoopSteps([...steps, { kind: 'agent_prompt', name: '', params: {} }]);
   }
   function removeLoopStep(i: number): void {
-    setLoopSteps(loopSteps().filter((_, idx) => idx !== i));
+    setLoopSteps(steps.filter((_, idx) => idx !== i));
   }
   function updateLoopStep(i: number, patch: Partial<LoopStep>): void {
-    setLoopSteps(loopSteps().map((s, idx) => (idx === i ? { ...s, ...patch } : s)));
+    setLoopSteps(steps.map((s, idx) => (idx === i ? { ...s, ...patch } : s)));
   }
-  const loopStepParam = (i: number, key: string): string => stepParam(loopSteps()[i], key);
-  const loopStepParamList = (i: number, key: string): string => stepParamList(loopSteps()[i], key);
-  const loopStepSummarizer = (i: number): string => stepSummarizer(loopSteps()[i]);
   function updateLoopStepParam(i: number, key: string, value: unknown): void {
-    const step = loopSteps()[i];
+    const step = steps[i];
     if (step) updateLoopStep(i, { params: withLoopStepParam(step, key, value) });
   }
   function updateLoopStepSummarizer(i: number, provider: string): void {
-    const step = loopSteps()[i];
+    const step = steps[i];
     if (step) updateLoopStep(i, { params: withLoopStepSummarizer(step, provider) });
   }
 </script>
@@ -67,10 +64,10 @@
     <Icon name="plus" size={12} /> Add step
   </button>
 </div>
-{#if loopSteps().length === 0}
+{#if steps.length === 0}
   <p class="insp-note">No steps yet — add one (e.g. a <code>review_run</code> then an <code>agent_prompt</code> “fix”).</p>
 {/if}
-{#each loopSteps() as step, i (i)}
+{#each steps as step, i (i)}
   <div class="rv-row">
     <div class="rv-top">
       <select aria-label="Step kind"
@@ -97,23 +94,23 @@
         class="rv-instr np-prompt"
         rows="6"
         placeholder="prompt / instructions for this agent step"
-        value={loopStepParam(i, 'prompt')}
+        value={stepParam(step, 'prompt')}
         oninput={(e) => updateLoopStepParam(i, 'prompt', e.currentTarget.value)}
       ></textarea>
       <div class="ls-pm">
         <select aria-label="Step provider"
           class="ls-prov"
-          value={loopStepParam(i, 'provider')}
+          value={stepParam(step, 'provider')}
           onchange={(e) => updateLoopStepParam(i, 'provider', e.currentTarget.value || undefined)}
         >
-          <option value="">default ({defaultAgentProvider()})</option>
-          {#each agentProviders() as pv (pv)}<option value={pv}>{pv}</option>{/each}
+          <option value="">default ({defProvider})</option>
+          {#each providers as pv (pv)}<option value={pv}>{pv}</option>{/each}
         </select>
         <input dir="ltr" aria-label="Step model"
           class="ls-model"
           type="text"
           placeholder="model (optional)"
-          value={loopStepParam(i, 'model')}
+          value={stepParam(step, 'model')}
           oninput={(e) => updateLoopStepParam(i, 'model', e.currentTarget.value || undefined)}
         />
       </div>
@@ -122,14 +119,14 @@
         class="rv-lens"
         type="text"
         placeholder="reviewer providers (comma-separated, e.g. claude, codex)"
-        value={loopStepParamList(i, 'providers')}
+        value={stepParamList(step, 'providers')}
         oninput={(e) => updateLoopStepParam(i, 'providers', e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean))}
       />
       <input dir="auto" aria-label="Summarizer provider"
         class="rv-lens"
         type="text"
         placeholder="summarizer provider (optional)"
-        value={loopStepSummarizer(i)}
+        value={stepSummarizer(step)}
         oninput={(e) => updateLoopStepSummarizer(i, e.currentTarget.value)}
       />
     {:else}

@@ -7,7 +7,7 @@
   // Optimize, the start form and New workflow are lazy chunks. The page owns
   // the Runs · Workflows header, the start form (Run…, Run again…), the list
   // the screens share, ⌘K and the agent UI port.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -51,20 +51,25 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let loadSeq = 0;
+  let loadAc: AbortController | null = null;
+  onDestroy(() => loadAc?.abort());
   async function load(): Promise<void> {
     const wsId = ws.currentId;
     if (!wsId) return;
+    loadAc?.abort();
+    const ac = new AbortController();
+    loadAc = ac;
     const seq = ++loadSeq;
     loading = true;
     try {
-      const rows = await api.get<Workflow[]>(`/workspaces/${wsId}/workflows`);
-      if (seq !== loadSeq) return;
+      const rows = await api.get<Workflow[]>(`/workspaces/${wsId}/workflows`, ac.signal);
+      if (seq !== loadSeq || ac.signal.aborted) return;
       workflows = rows;
       error = null;
     } catch (e) {
-      if (seq === loadSeq) error = loadErrorText(e);
+      if (seq === loadSeq && !ac.signal.aborted) error = loadErrorText(e);
     } finally {
-      if (seq === loadSeq) loading = false;
+      if (seq === loadSeq && !ac.signal.aborted) loading = false;
     }
   }
   // Per workspace, and again whenever a tab is shown (a save or a run in

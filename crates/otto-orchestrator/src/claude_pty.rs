@@ -258,7 +258,7 @@ async fn drive(
                     .into(),
             ));
         }
-        if !handle.scrollback(1).is_empty() && handle.last_output_at().elapsed() >= SETTLE {
+        if handle.has_output() && handle.last_output_at().elapsed() >= SETTLE {
             break;
         }
         if tokio::time::Instant::now() >= settle_deadline {
