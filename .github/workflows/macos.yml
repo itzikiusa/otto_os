@@ -219,7 +219,7 @@ jobs:
     name: macOS · daemon crates & desktop app
     needs: changes
     if: (needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.mac_tests == 'true')) || needs.changes.outputs.desktop == 'true'
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
     permissions:
       contents: read
