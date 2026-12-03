@@ -333,12 +333,35 @@ pub fn spawn_event_trigger_listener_with_signal(
     spawn_event_trigger_listener_erased(Arc::new(ctx), cancel);
 }
 
+/// Bump this generation when event triggers are created, updated, or deleted
+/// so the background event-trigger listener refreshes its in-memory cache
+/// immediately on the next event.
+static EVENT_TRIGGERS_CACHE_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Force the event-trigger listener to reload enabled event triggers on the
+/// next fireable event.
+pub fn invalidate_event_triggers_cache() {
+    EVENT_TRIGGERS_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+const EVENT_TRIGGERS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn spawn_event_trigger_listener_erased(
     ctx: Arc<dyn WorkflowCtx>,
     cancel: otto_core::cancel_signal::CancelSignal,
 ) {
     let mut rx = ctx.events().subscribe();
     tokio::spawn(async move {
+        let triggers_repo = TriggersRepo::new(ctx.pool().clone());
+        let workflows_repo = WorkflowsRepo::new(ctx.pool().clone());
+        let mut cached_by_kind: std::collections::HashMap<
+            String,
+            Vec<otto_state::WorkflowTrigger>,
+        > = std::collections::HashMap::new();
+        let mut cached_at: Option<std::time::Instant> = None;
+        let mut cached_gen: u64 = 0;
+
         loop {
             if cancel.is_cancelled() {
                 return;
@@ -365,25 +388,43 @@ fn spawn_event_trigger_listener_erased(
             let Some(kind_str) = event_to_kind(&event) else {
                 continue;
             };
-            // Serialized once for `filter_json` matching against payload fields.
-            let event_payload = serde_json::to_value(&event).unwrap_or(Value::Null);
 
-            // Load enabled event triggers whose spec declares this kind.
-            let triggers_repo = TriggersRepo::new(ctx.pool().clone());
-            let triggers = match triggers_repo.list_enabled_by_kind("event").await {
-                Ok(t) => t,
-                Err(e) => {
-                    warn!("workflow event-trigger listener: list triggers: {e}");
-                    continue;
+            // Refresh cached enabled event triggers only on cache miss, explicit
+            // invalidation, or TTL expiry — avoids querying SQLite and serializing
+            // every event on the bus when no matching event triggers exist.
+            let cur_gen = EVENT_TRIGGERS_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+            let stale = cached_at.is_none_or(|t| t.elapsed() >= EVENT_TRIGGERS_CACHE_TTL)
+                || cached_gen != cur_gen;
+            if stale {
+                match triggers_repo.list_enabled_by_kind("event").await {
+                    Ok(triggers) => {
+                        cached_by_kind.clear();
+                        for t in triggers {
+                            if let Some(ek) = t.spec.get("event_kind").and_then(Value::as_str) {
+                                cached_by_kind.entry(ek.to_string()).or_default().push(t);
+                            }
+                        }
+                        cached_at = Some(std::time::Instant::now());
+                        cached_gen = cur_gen;
+                    }
+                    Err(e) => {
+                        warn!("workflow event-trigger listener: list triggers: {e}");
+                        continue;
+                    }
                 }
+            }
+
+            let Some(kind_triggers) = cached_by_kind.get(kind_str) else {
+                continue;
             };
 
-            let matching: Vec<_> = triggers
-                .into_iter()
-                .filter(|t| {
-                    t.spec.get("event_kind").and_then(Value::as_str) == Some(kind_str)
-                        && filter_matches(t.spec.get("filter_json"), &event_payload)
-                })
+            // Serialized once — and only when at least one enabled trigger
+            // listens for `kind_str`.
+            let event_payload = serde_json::to_value(&event).unwrap_or(Value::Null);
+            let matching: Vec<_> = kind_triggers
+                .iter()
+                .filter(|t| filter_matches(t.spec.get("filter_json"), &event_payload))
+                .cloned()
                 .collect();
 
             if matching.is_empty() {
@@ -392,7 +433,6 @@ fn spawn_event_trigger_listener_erased(
 
             // Cache workflow & workspace lookups per event dispatch to avoid
             // repeated N+1 DB reads when multiple triggers share a workflow/workspace.
-            let workflows_repo = WorkflowsRepo::new(ctx.pool().clone());
             let mut wf_cache: std::collections::HashMap<
                 otto_core::Id,
                 Option<otto_core::workflows::Workflow>,

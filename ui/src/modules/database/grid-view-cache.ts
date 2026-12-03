@@ -14,8 +14,12 @@
 //
 // Pure (no Svelte, no DOM): `cell` — the display stringifier — is passed in.
 
+import { registerGridCacheHooks } from '../../lib/stores/db-result-budget.ts';
+
 /** Cap per row / cell so one blob can't dominate memory; text past it is not scanned. */
 export const SCAN_MAX = 65536;
+/** Inactive tab derived grid caches are dropped after 30 s and rebuild lazily on focus/search. */
+export const GRID_CACHE_IDLE_MS = 30_000;
 
 export interface ViewRow {
   row: unknown[];
@@ -27,22 +31,76 @@ interface Entry {
   /** Lower-cased search text per row; rows [0, scanDone) are built. */
   scan: string[] | null;
   scanDone: number;
+  scanBytes: number;
   /** Display text per column (null = SQL NULL); rows [0, done) built. */
-  cols: Map<number, { text: (string | null)[]; done: number }>;
+  cols: Map<number, { text: (string | null)[]; done: number; bytes: number }>;
   filter: { key: string; view: ViewRow[] } | null;
   sort: { base: ViewRow[]; key: string; view: ViewRow[] } | null;
 }
 
 const cache = new WeakMap<unknown[][], Entry>();
+const evictTimers = new Map<unknown[][], ReturnType<typeof setTimeout>>();
 
 function entry(rows: unknown[][]): Entry {
   let e = cache.get(rows);
   if (!e) {
-    e = { scan: null, scanDone: 0, cols: new Map(), filter: null, sort: null };
+    e = { scan: null, scanDone: 0, scanBytes: 0, cols: new Map(), filter: null, sort: null };
     cache.set(rows, e);
   }
   return e;
 }
+
+/** Estimated JS heap held by cached search/column/filter/sort views for `rows`. */
+export function estimateGridCacheBytes(rows: unknown[][] | null | undefined): number {
+  if (!rows) return 0;
+  const e = cache.get(rows);
+  if (!e) return 0;
+  let bytes = e.scanBytes;
+  for (const c of e.cols.values()) bytes += c.bytes;
+  if (e.filter) bytes += e.filter.view.length * 24;
+  if (e.sort) bytes += e.sort.view.length * 24;
+  return bytes;
+}
+
+/** Drop every derived view cache for `rows` (rebuilds lazily on next search/sort/focus). */
+export function evictGridCache(rows: unknown[][]): void {
+  cancelGridCacheEvict(rows);
+  const e = cache.get(rows);
+  if (!e) return;
+  e.scan = null;
+  e.scanDone = 0;
+  e.scanBytes = 0;
+  e.cols.clear();
+  e.filter = null;
+  e.sort = null;
+}
+
+/** Cancel a pending inactive-tab eviction timer for `rows`. */
+export function cancelGridCacheEvict(rows: unknown[][]): void {
+  const t = evictTimers.get(rows);
+  if (t !== undefined) {
+    clearTimeout(t);
+    evictTimers.delete(rows);
+  }
+}
+
+/** Schedule lazy eviction of `rows`' derived caches after `delayMs` of tab inactivity. */
+export function scheduleGridCacheEvict(rows: unknown[][], delayMs = GRID_CACHE_IDLE_MS): void {
+  if (!cache.has(rows)) return;
+  cancelGridCacheEvict(rows);
+  const t = setTimeout(() => {
+    evictTimers.delete(rows);
+    evictGridCache(rows);
+  }, delayMs);
+  evictTimers.set(rows, t);
+}
+
+registerGridCacheHooks({
+  bytesOf: estimateGridCacheBytes,
+  scheduleEvict: scheduleGridCacheEvict,
+  cancelEvict: cancelGridCacheEvict,
+  evictNow: evictGridCache,
+});
 
 /** One row's search text: every non-NULL cell's display text, NUL-separated,
  *  clipped to SCAN_MAX and lower-cased. */
@@ -62,35 +120,45 @@ function clipScan(s: string): string {
 
 /** Build search text up to row `to` (exclusive); returns rows built so far. */
 function buildScan(rows: unknown[][], e: Entry, to: number, cell: CellText): number {
-  if (!e.scan) e.scan = new Array<string>(rows.length);
+  if (!e.scan) {
+    e.scan = new Array<string>(rows.length);
+    e.scanBytes = rows.length * 8;
+  }
   const scan = e.scan;
   let i = e.scanDone;
-  for (; i < to; i++) scan[i] = rowScanText(rows[i], cell);
+  for (; i < to; i++) {
+    const s = rowScanText(rows[i], cell);
+    scan[i] = s;
+    e.scanBytes += 16 + s.length * 2;
+  }
   e.scanDone = i;
   return i;
 }
 
-function colSlot(rows: unknown[][], e: Entry, ci: number): { text: (string | null)[]; done: number } {
+function colSlot(rows: unknown[][], e: Entry, ci: number): { text: (string | null)[]; done: number; bytes: number } {
   let c = e.cols.get(ci);
   if (!c) {
-    c = { text: new Array<string | null>(rows.length), done: 0 };
+    c = { text: new Array<string | null>(rows.length), done: 0, bytes: rows.length * 8 };
     e.cols.set(ci, c);
   }
   return c;
 }
 
-function buildCol(rows: unknown[][], c: { text: (string | null)[]; done: number }, ci: number, to: number, cell: CellText): void {
+function buildCol(rows: unknown[][], c: { text: (string | null)[]; done: number; bytes: number }, ci: number, to: number, cell: CellText): void {
   const text = c.text;
   let i = c.done;
   for (; i < to; i++) {
     const v = rows[i][ci];
-    text[i] = v === null || v === undefined ? null : clipScan(cell(v));
+    const s = v === null || v === undefined ? null : clipScan(cell(v));
+    text[i] = s;
+    if (s !== null) c.bytes += 16 + s.length * 2;
   }
   c.done = i;
 }
 
 /** The complete search text for `rows` (finishes what idle slices left). */
 export function scanFor(rows: unknown[][], cell: CellText): string[] {
+  cancelGridCacheEvict(rows);
   const e = entry(rows);
   if (e.scanDone < rows.length || !e.scan) buildScan(rows, e, rows.length, cell);
   return e.scan as string[];
@@ -98,6 +166,7 @@ export function scanFor(rows: unknown[][], cell: CellText): string[] {
 
 /** The complete display text of column `ci` for `rows`. */
 export function colScanFor(rows: unknown[][], ci: number, cell: CellText): (string | null)[] {
+  cancelGridCacheEvict(rows);
   const c = colSlot(rows, entry(rows), ci);
   if (c.done < rows.length) buildCol(rows, c, ci, rows.length, cell);
   return c.text;
@@ -142,6 +211,7 @@ export function prebuild(
   cell: CellText,
   opts: PrebuildOptions = {},
 ): () => void {
+  cancelGridCacheEvict(rows);
   const sliceMs = opts.sliceMs ?? 8;
   const schedule = opts.schedule ?? defaultSchedule;
   const now = opts.now ?? (() => performance.now());
@@ -181,6 +251,7 @@ export function dropScan(rows: unknown[][]): void {
   if (!e) return;
   e.scan = null;
   e.scanDone = 0;
+  e.scanBytes = 0;
 }
 
 /** Free every column's text of `rows` except `keep` (filters cleared). */
@@ -193,6 +264,7 @@ export function dropColScans(rows: unknown[][], keep: ReadonlySet<number>): void
 /** The filtered view of `rows` for `key` (search + column filters + chips):
  *  the last one is kept per result, so returning to it is O(1). */
 export function memoFilter(rows: unknown[][], key: string, compute: () => ViewRow[]): ViewRow[] {
+  cancelGridCacheEvict(rows);
   const e = entry(rows);
   if (e.filter && e.filter.key === key) return e.filter.view;
   const view = compute();
@@ -203,6 +275,7 @@ export function memoFilter(rows: unknown[][], key: string, compute: () => ViewRo
 /** The sorted view of `base` (a view over `rows`) for `key` (column + dir):
  *  the last one is kept per result. */
 export function memoSort(rows: unknown[][], base: ViewRow[], key: string, compute: () => ViewRow[]): ViewRow[] {
+  cancelGridCacheEvict(rows);
   const e = entry(rows);
   if (e.sort && e.sort.base === base && e.sort.key === key) return e.sort.view;
   const view = compute();

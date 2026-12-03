@@ -1,7 +1,13 @@
 /** Terminal text recognition is independent of session state and side effects.
- * Which file a printed relative path names is decided on click, against the
- * session's folders (lib/pathLinks): nothing here joins it onto a cwd. */
-import { looksLikeNonPath } from '../pathLinks/resolve.ts';
+ * Which file a printed relative path names is verified against the daemon
+ * (`POST /api/v1/fs/resolve`, lib/pathLinks): nothing here guesses a cwd. */
+import {
+  KNOWN_EXTENSIONLESS_NAMES,
+  KNOWN_FILE_EXTS,
+  hasFileExtParentSegment,
+  looksLikeNonPath,
+  splitLocation,
+} from '../pathLinks/resolve.ts';
 
 export interface TerminalLink {
   start: number;
@@ -10,36 +16,61 @@ export interface TerminalLink {
   text: string;
   path?: string;
   line?: number;
+  endLine?: number;
   col?: number;
+  endCol?: number;
 }
-const SOURCE_EXTS = new Set('rs ts tsx js jsx mjs cjs go py rb java kt c h cc cpp hpp cs php swift scala sh bash zsh sql html css scss svelte vue json toml yaml yml md mdx txt xml proto lock cfg ini env csv log'.split(' '));
-const SOURCE_NAMES = new Set(['Dockerfile', 'Makefile', 'Justfile', 'LICENSE', 'README', '.gitignore', '.env']);
 
-// `file`: needs an extension or a known name (prose is full of `a/b`).
+const LOC_SUFFIX_SRC =
+  '(?::[1-9]\\d*(?::[1-9]\\d*)?(?:-[1-9]\\d*(?::[1-9]\\d*)?)?|#L[1-9]\\d*(?:-L[1-9]\\d*|[C:][1-9]\\d*)?|\\([1-9]\\d*(?:,\\s*[1-9]\\d*)?\\))';
+
+// `file`: needs a known extension or known name (prose is full of `a/b`).
 // `dir`: also a folder printed with its trailing slash (`marketing/tour/`).
 // `any`: an explicit OSC8 target — the program said it is a link.
-function fileTarget(raw: string, mode: 'file' | 'dir' | 'any' = 'file'): Pick<TerminalLink, 'path' | 'line' | 'col'> | null {
+function fileTarget(
+  raw: string,
+  mode: 'file' | 'dir' | 'any' = 'file',
+): Pick<TerminalLink, 'path' | 'line' | 'endLine' | 'col' | 'endCol'> | null {
   if (!raw || /[\n\r\x00]/.test(raw) || /^[a-z][a-z\d+.-]*:\/\//i.test(raw)) return null;
-  const location = /(?::([1-9]\d*)(?::([1-9]\d*))?|#L([1-9]\d*)(?:C([1-9]\d*))?)$/.exec(raw);
-  const path = location ? raw.slice(0, location.index) : raw;
-  if (/[<>|*?]/.test(path) || path.includes(':') || path === '/' || looksLikeNonPath(path)) return null;
+  const loc = splitLocation(raw);
+  const path = loc.path;
+  if (!path || /[<>|*?:│]/.test(path) || path === '/' || looksLikeNonPath(path)) return null;
+  if (hasFileExtParentSegment(path)) return null;
   const folder = path.endsWith('/');
-  if (folder && (mode === 'file' || location || (mode === 'dir' && !/^(?:~\/|\.{1,2}\/|\/)?[\p{L}\p{N}_@.+-]+(?:\/[\p{L}\p{N}_@.+-]+)*\/$/u.test(path)))) return null;
+  if (
+    folder &&
+    (mode === 'file' ||
+      loc.line !== undefined ||
+      (mode === 'dir' &&
+        !/^(?:~\/|\.{1,2}\/|\/)?[\p{L}\p{N}_@.+-]+(?:\/[\p{L}\p{N}_@.+-]+)*\/$/u.test(path)))
+  ) {
+    return null;
+  }
   const name = path.split('/').at(-1) ?? '';
   const ext = /\.([a-z\d]{1,12})$/i.exec(name)?.[1].toLowerCase();
-  if (!folder && mode !== 'any' && !SOURCE_NAMES.has(name) && !(ext && (path.includes('/') || SOURCE_EXTS.has(ext)))) return null;
-  const line = location ? Number(location[1] ?? location[3]) : undefined;
-  const col = location?.[2] || location?.[4] ? Number(location[2] ?? location[4]) : undefined;
-  if ((line !== undefined && !Number.isSafeInteger(line)) || (col !== undefined && !Number.isSafeInteger(col))) return null;
-  return { path, line, col };
+  if (
+    !folder &&
+    mode !== 'any' &&
+    !KNOWN_EXTENSIONLESS_NAMES.has(name) &&
+    !(ext && (path.includes('/') ? /^[a-z]/i.test(ext) : KNOWN_FILE_EXTS.has(ext)))
+  ) {
+    return null;
+  }
+  return { path, line: loc.line, endLine: loc.endLine, col: loc.col, endCol: loc.endCol };
 }
 
 // Printed rooted paths can contain directory spaces. Stop at the first file
-// boundary rather than greedily consuming following prose or another reference.
+// boundary, shell operators, apostrophes, or closing brackets rather than
+// greedily consuming following prose or another reference.
 function firstRootedFile(raw: string): string | null {
-  const bounded = raw.slice(0, 2048).split(/[\n\r\t<>"'`(){}\[\]|]/, 1)[0]
+  const bounded = raw
+    .slice(0, 2048)
+    .split(/[\n\r\t<>"'`(){}\[\]|│;]|&&|\|\||->|=>|\b\w+'[a-z]+/i, 1)[0]
     .split(/\s+(?:(?:and|or|then|but)\s+|(?=~?\/|\.{1,2}\/))/, 1)[0];
-  const end = /\.[a-z\d]{1,12}(?::[1-9]\d*(?::[1-9]\d*)?|#L[1-9]\d*(?:C[1-9]\d*)?)?(?=$|[\s,;!?]|\.(?=\s|$))/i.exec(bounded);
+  const end = new RegExp(
+    `\\.[a-z][a-z\\d]{0,11}${LOC_SUFFIX_SRC}?(?=$|[\\s,;!?):]|\\.(?=\\s|$))`,
+    'i',
+  ).exec(bounded);
   if (!end) return null;
   const candidate = bounded.slice(0, end.index + end[0].length);
   const target = fileTarget(candidate);
@@ -50,21 +81,52 @@ function firstRootedFile(raw: string): string | null {
   return candidate;
 }
 
+const TOKEN_RE = new RegExp(
+  `(?<![\\p{L}\\p{N}_@.+/:~-])(?:~\\/|\\.{1,2}\\/|\\/)?[\\p{L}\\p{N}_@.+-]+(?:\\/[\\p{L}\\p{N}_@.+-]+)*(?:\\/(?![\\p{L}\\p{N}_@+-])|${LOC_SUFFIX_SRC})?`,
+  'gu',
+);
+
 export function scanTerminalLinks(text: string, allowFiles = true): TerminalLink[] {
   const hits: TerminalLink[] = [];
   const occupied: { start: number; end: number }[] = [];
-  const overlap = (start: number, end: number) => occupied.some(h => start < h.end && end > h.start);
+  const overlap = (start: number, end: number) => occupied.some((h) => start < h.end && end > h.start);
   const add = (raw: string, start: number) => {
-    if (overlap(start, start + raw.length)) return;
+    if (!raw || overlap(start, start + raw.length)) return;
     if (/^https?:\/\//i.test(raw)) {
       hits.push({ start, end: start + raw.length, text: raw, kind: 'url' });
-    } else {
-      const target = allowFiles ? fileTarget(raw, 'dir') : null;
-      if (!target) return;
-      hits.push({ start, end: start + raw.length, text: raw, kind: 'file', ...target });
+      occupied.push({ start, end: start + raw.length });
+      return;
     }
+    if (!allowFiles) return;
+    // Slash-separated prose list containing an intermediate file extension
+    // (e.g. `Icon.svelte/VirtualList/.../keys.ts` or `foo.ts/bar.ts`): NEVER
+    // emit the combined string as one path — test each segment individually.
+    if (raw.includes('/') && hasFileExtParentSegment(splitLocation(raw).path)) {
+      let offset = 0;
+      for (const part of raw.split('/')) {
+        if (part) {
+          const target = fileTarget(part, 'file');
+          if (target && !overlap(start + offset, start + offset + part.length)) {
+            hits.push({
+              start: start + offset,
+              end: start + offset + part.length,
+              text: part,
+              kind: 'file',
+              ...target,
+            });
+            occupied.push({ start: start + offset, end: start + offset + part.length });
+          }
+        }
+        offset += part.length + 1;
+      }
+      return;
+    }
+    const target = fileTarget(raw, 'dir');
+    if (!target) return;
+    hits.push({ start, end: start + raw.length, text: raw, kind: 'file', ...target });
     occupied.push({ start, end: start + raw.length });
   };
+
   // Delimited destinations are parsed first, retaining spaces rather than
   // trying to guess where a path ends in ordinary prose.
   for (const match of text.matchAll(/\]\(([^)\n]+)\)|(["'`])([^\n]*?)\2/g)) {
@@ -72,7 +134,7 @@ export function scanTerminalLinks(text: string, allowFiles = true): TerminalLink
     const start = match.index + (match[1] !== undefined ? 2 : 1);
     add(raw, start);
   }
-  for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'`()\[\]]+/gi)) {
+  for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'`()\[\]\x00]+/gi)) {
     add(match[0].replace(/[.,;:!?]+$/, ''), match.index);
   }
   if (allowFiles) {
@@ -80,10 +142,9 @@ export function scanTerminalLinks(text: string, allowFiles = true): TerminalLink
       const raw = firstRootedFile(text.slice(match.index));
       if (raw) add(raw, match.index);
     }
-    // Tokenize separately from classifying: no guessing routes, host:port, or
-    // task identifiers merely because they contain slash characters.
-    for (const match of text.matchAll(/(?<![\p{L}\p{N}_@.+/:~-])(?:~\/|\.{1,2}\/|\/)?[\p{L}\p{N}_@.+-]+(?:\/[\p{L}\p{N}_@.+-]+)*(?:\/(?![\p{L}\p{N}_@+-])|(?::\d+(?::\d+)?|#L\d+(?:C\d+)?))?/gu)) {
-      add(match[0].replace(/[.,;]+$/, ''), match.index);
+    for (const match of text.matchAll(TOKEN_RE)) {
+      const cleaned = match[0].replace(/[.,;:]+$/, '');
+      add(cleaned, match.index);
     }
   }
   return hits.sort((a, b) => a.start - b.start);
@@ -104,7 +165,9 @@ export function oscTerminalLink(target: string, allowFiles: boolean): TerminalLi
       const original = /^file:\/\/[^/?#]*(\/[^?#]*)(#[^\s]*)?$/i.exec(raw);
       if (!original) return null;
       raw = decodeURIComponent(original[1]) + (original[2] ?? '');
-    } catch { return null; }
+    } catch {
+      return null;
+    }
   } else if (/^[a-z][a-z\d+.-]*:/i.test(raw)) return null;
   const parsed = fileTarget(raw, 'any');
   return parsed?.path ? { start: 0, end: target.length, text: target, kind: 'file', ...parsed, path: parsed.path } : null;
@@ -115,18 +178,45 @@ interface Cell {
   getWidth(): number;
   getFgColorMode?(): number;
   getFgColor?(): number;
+  getBgColorMode?(): number;
+  getBgColor?(): number;
   isBold?(): number;
+  isItalic?(): number;
+  isUnderline?(): number;
 }
-interface BufferLine { isWrapped: boolean; length: number; getCell(x: number): Cell | undefined }
-interface Buffer { length: number; getLine(y: number): BufferLine | undefined }
-interface Point { x: number; y: number }
-export interface TerminalBufferLink extends TerminalLink { range: { start: Point; end: Point } }
+interface BufferLine {
+  isWrapped: boolean;
+  length: number;
+  getCell(x: number): Cell | undefined;
+}
+interface Buffer {
+  length: number;
+  getLine(y: number): BufferLine | undefined;
+}
+interface Point {
+  x: number;
+  y: number;
+}
+export interface TerminalBufferLink extends TerminalLink {
+  range: { start: Point; end: Point };
+}
 
 interface MappedRow {
   text: string;
   starts: Point[];
   ends: Point[];
   styles: (string | null)[];
+}
+
+function cellStyle(cell: Cell | undefined): string | null {
+  if (!cell) return null;
+  const fgMode = cell.getFgColorMode?.() ?? 0;
+  const bgMode = cell.getBgColorMode?.() ?? 0;
+  const bold = cell.isBold?.() ?? 0;
+  const italic = cell.isItalic?.() ?? 0;
+  const underline = cell.isUnderline?.() ?? 0;
+  if (!fgMode && !bgMode && !bold && !italic && !underline) return null;
+  return `${fgMode}:${cell.getFgColor?.() ?? 0}:${bgMode}:${cell.getBgColor?.() ?? 0}:${bold}:${italic}:${underline}`;
 }
 
 function mappedRow(buffer: Buffer, y: number, keepPadding = false): MappedRow {
@@ -136,11 +226,11 @@ function mappedRow(buffer: Buffer, y: number, keepPadding = false): MappedRow {
   let last = line.length;
   if (!keepPadding) while (last > 0 && !line.getCell(last - 1)?.getChars()) last--;
   for (let x = 0; x < last; x++) {
-    const cell = line.getCell(x), width = cell?.getWidth() ?? 1;
+    const cell = line.getCell(x),
+      width = cell?.getWidth() ?? 1;
     if (!width) continue;
     const chars = cell?.getChars() || ' ';
-    const colorMode = cell?.getFgColorMode?.() ?? 0, bold = cell?.isBold?.() ?? 0;
-    const style = colorMode || bold ? `${colorMode}:${cell?.getFgColor?.() ?? 0}:${bold}` : null;
+    const style = cellStyle(cell);
     result.text += chars;
     for (let i = 0; i < chars.length; i++) {
       result.starts.push({ x: x + 1, y: y + 1 });
@@ -151,7 +241,35 @@ function mappedRow(buffer: Buffer, y: number, keepPadding = false): MappedRow {
   return result;
 }
 
-interface LogicalRow extends MappedRow { endY: number }
+/** Replace any `/` that sits on a cell-style boundary (e.g. styled inline code
+ *  `Icon.svelte` + unstyled `/` + styled `VirtualList`) with `\x00` so the
+ *  scanner splits tokens cleanly while preserving 1:1 character offsets. */
+function applyStyleBoundaries(text: string, styles: (string | null)[]): string {
+  let out = '';
+  let changed = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '/' && i > 0 && i + 1 < text.length) {
+      // Never split URL scheme slashes (`://`).
+      const isUrlSlash =
+        (text[i - 1] === ':' && text[i + 1] === '/') ||
+        (i >= 2 && text[i - 2] === ':' && text[i - 1] === '/');
+      if (!isUrlSlash && (styles[i - 1] !== styles[i] || styles[i] !== styles[i + 1])) {
+        if (!changed) {
+          out = text.slice(0, i);
+          changed = true;
+        }
+        out += '\x00';
+        continue;
+      }
+    }
+    if (changed) out += text[i];
+  }
+  return changed ? out : text;
+}
+
+interface LogicalRow extends MappedRow {
+  endY: number;
+}
 
 function logicalStart(buffer: Buffer, y: number): number | null {
   let count = 0;
@@ -194,20 +312,25 @@ function hardWrappedLinks(buffer: Buffer, row: number): TerminalBufferLink[] {
   for (const y of candidates) {
     const first = mappedLogicalRow(buffer, y);
     if (!first) continue;
-    for (const match of first.text.matchAll(/(?<![\p{L}\p{N}_@.+/:~-])(?:~\/|\.{1,2}\/|\/|[\p{L}\p{N}_@.+-]+\/)/gu)) {
+    for (const match of first.text.matchAll(
+      /(?<![\p{L}\p{N}_@.+/:~-])(?:~\/|\.{1,2}\/|\/|[\p{L}\p{N}_@.+-]+\/)/gu,
+    )) {
       const prefix = first.text.slice(match.index).trimEnd();
       if (!prefix || prefix.length > 2048 || fileTarget(prefix) || /[<>|?*:"'`(){}\[\]]/.test(prefix)) continue;
       const before = first.text.slice(0, match.index).trimEnd().at(-1);
       const closing = before === '(' ? ')' : before === '"' || before === "'" || before === '`' ? before : null;
       const style = first.styles[match.index];
-      const uniform = (part: MappedRow, start: number, end: number) => !!style && part.styles.slice(start, end).every(value => value === style);
+      const uniform = (part: MappedRow, s: number, e: number) =>
+        !!style && part.styles.slice(s, e).every((value) => value === style);
       const atEdge = (part: MappedRow, end: number) => {
         const point = part.ends[end - 1];
         return !!point && point.x >= (buffer.getLine(point.y - 1)?.length ?? 0) - 8;
       };
       const prefixEnd = match.index + prefix.length;
-      const relativeBold = /^\.{1,2}\//.test(prefix) && !!buffer.getLine(first.starts[match.index].y - 1)?.getCell(first.starts[match.index].x - 1)?.isBold?.()
-        && prefixEnd === first.text.length;
+      const relativeBold =
+        /^\.{1,2}\//.test(prefix) &&
+        !!buffer.getLine(first.starts[match.index].y - 1)?.getCell(first.starts[match.index].x - 1)?.isBold?.() &&
+        prefixEnd === first.text.length;
       if (!closing && !uniform(first, match.index, prefixEnd)) continue;
       const edge = atEdge(first, prefixEnd);
       if (!closing && !edge && !relativeBold) continue;
@@ -220,19 +343,19 @@ function hardWrappedLinks(buffer: Buffer, row: number): TerminalBufferLink[] {
         nextY = next.endY + 1;
         const indent = /^[ \t]{1,8}(?=\S)/.exec(next.text)?.[0].length;
         if (!indent) break;
-        let fragment = next.text.slice(indent), complete = false;
+        let fragment = next.text.slice(indent),
+          complete = false;
         if (closing) {
           const end = fragment.indexOf(closing);
-          if (end >= 0) { fragment = fragment.slice(0, end); complete = true; }
-          else fragment = fragment.trimEnd();
+          if (end >= 0) {
+            fragment = fragment.slice(0, end);
+            complete = true;
+          } else fragment = fragment.trimEnd();
           if (/[<>|?*:"'`(){}\[\]]/.test(fragment)) break;
         } else {
           fragment = /^[\p{L}\p{N}_@.+~/#:-]+/u.exec(fragment)?.[0] ?? '';
           fragment = fragment.replace(/[.,;]+$/, '');
           if (!fragment || !uniform(next, indent, indent + fragment.length)) break;
-          // Claude can replay its bold ../path after the viewport grew. A
-          // leading slash continues that relative directory, with no need to
-          // mistake unrelated absolute references for wrapped text.
           if (count === 0 && !edge && !(relativeBold && fragment.startsWith('/'))) break;
           complete = !!fileTarget(text + fragment);
           if (!complete && (!atEdge(next, indent + fragment.length) || indent + fragment.length !== next.text.length)) break;
@@ -245,18 +368,48 @@ function hardWrappedLinks(buffer: Buffer, row: number): TerminalBufferLink[] {
         if (target) {
           for (const segment of segments) {
             const positions = segment.part.starts.slice(segment.start, segment.end);
-            const firstIndex = positions.findIndex(point => point.y === row);
-            const lastIndex = positions.findLastIndex(point => point.y === row);
-            const start = segment.part.starts[segment.start + firstIndex], end = segment.part.ends[segment.start + lastIndex];
-            if (firstIndex >= 0 && start && end) links.push({ start: segment.start, end: segment.end, kind: 'file', text, ...target, range: { start, end } });
+            const firstIndex = positions.findIndex((point) => point.y === row);
+            const lastIndex = positions.findLastIndex((point) => point.y === row);
+            const sPt = segment.part.starts[segment.start + firstIndex],
+              ePt = segment.part.ends[segment.start + lastIndex];
+            if (firstIndex >= 0 && sPt && ePt) {
+              links.push({
+                start: segment.start,
+                end: segment.end,
+                kind: 'file',
+                text,
+                ...target,
+                range: { start: sPt, end: ePt },
+              });
+            }
           }
         }
         break;
       }
     }
   }
-  // The first (longest rooted) reconstruction claims its cells before a suffix.
-  return links.filter((link, index) => !links.slice(0, index).some(previous => previous.range.start.x <= link.range.end.x && previous.range.end.x >= link.range.start.x));
+  return links.filter(
+    (link, index) =>
+      !links.slice(0, index).some((previous) => previous.range.start.x <= link.range.end.x && previous.range.end.x >= link.range.start.x),
+  );
+}
+
+// Per-buffer row parse cache keyed by logical text + style signature so mouse
+// hovers over the same terminal row avoid re-running all link regexes.
+const ROW_CACHE_MAX = 128;
+const rowParseCache = new WeakMap<Buffer, Map<string, { sig: string; links: TerminalBufferLink[] }>>();
+
+function styleSignature(styles: (string | null)[]): string {
+  let sig = '';
+  let prev: string | null | undefined;
+  for (let i = 0; i < styles.length; i++) {
+    const s = styles[i];
+    if (s !== prev) {
+      sig += `${i}:${s ?? ''};`;
+      prev = s;
+    }
+  }
+  return sig;
 }
 
 /** xterm rows are 1-based; link end cells are inclusive. Match a logical line
@@ -267,19 +420,50 @@ export function terminalLinksForRow(buffer: Buffer, row: number, allowFiles: boo
   if (first === null) return [];
   const mapped = mappedLogicalRow(buffer, first);
   if (!mapped) return [];
-  const { text, starts, ends } = mapped;
+  const { text, starts, ends, styles } = mapped;
   const hard = allowFiles ? hardWrappedLinks(buffer, row) : [];
-  const ordinary = scanTerminalLinks(text, allowFiles).flatMap(hit => {
-    const start = starts[hit.start], end = ends[hit.end - 1];
-    return start && end && start.y <= row && end.y >= row ? [{ ...hit, range: { start, end } }] : [];
-  });
-  return [...hard, ...ordinary.filter(link => !hard.some(h =>
-    (link.range.start.y < row || link.range.start.x <= h.range.end.x)
-    && (link.range.end.y > row || link.range.end.x >= h.range.start.x)))];
+
+  let bufCache = rowParseCache.get(buffer);
+  const cacheKey = `${row}:${allowFiles ? 1 : 0}`;
+  const sig = `${text}\0${styleSignature(styles)}`;
+  let ordinary: TerminalBufferLink[];
+  const cached = bufCache?.get(cacheKey);
+  if (cached && cached.sig === sig) {
+    ordinary = cached.links;
+  } else {
+    const scanText = applyStyleBoundaries(text, styles);
+    ordinary = scanTerminalLinks(scanText, allowFiles).flatMap((hit) => {
+      const start = starts[hit.start],
+        end = ends[hit.end - 1];
+      return start && end && start.y <= row && end.y >= row ? [{ ...hit, range: { start, end } }] : [];
+    });
+    if (!bufCache) {
+      bufCache = new Map();
+      rowParseCache.set(buffer, bufCache);
+    }
+    bufCache.set(cacheKey, { sig, links: ordinary });
+    if (bufCache.size > ROW_CACHE_MAX) {
+      const oldest = bufCache.keys().next().value;
+      if (oldest !== undefined) bufCache.delete(oldest);
+    }
+  }
+
+  return [
+    ...hard,
+    ...ordinary.filter(
+      (link) =>
+        !hard.some(
+          (h) =>
+            (link.range.start.y < row || link.range.start.x <= h.range.end.x) &&
+            (link.range.end.y > row || link.range.end.x >= h.range.start.x),
+        ),
+    ),
+  ];
 }
 
 /** The link under a cell (1-based column and row, as the ranges): a touch tap's target. */
 export function terminalLinkAt(buffer: Buffer, col: number, row: number, allowFiles: boolean): TerminalBufferLink | undefined {
-  return terminalLinksForRow(buffer, row, allowFiles).find(({ range: r }) =>
-    (row > r.start.y || col >= r.start.x) && (row < r.end.y || col <= r.end.x));
+  return terminalLinksForRow(buffer, row, allowFiles).find(
+    ({ range: r }) => (row > r.start.y || col >= r.start.x) && (row < r.end.y || col <= r.end.x),
+  );
 }

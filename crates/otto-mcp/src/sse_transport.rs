@@ -192,12 +192,27 @@ pub(crate) struct EventParser {
 
 impl EventParser {
     pub(crate) fn feed(&mut self, chunk: &[u8], out: &mut Vec<Event>) -> Result<(), String> {
-        self.pending.extend_from_slice(chunk);
-        while let Some(i) = self.pending.iter().position(|&b| b == b'\n') {
-            let raw: Vec<u8> = self.pending.drain(..=i).collect();
-            let line = String::from_utf8_lossy(&raw[..raw.len() - 1]).into_owned();
-            self.line(line.strip_suffix('\r').unwrap_or(&line), out);
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(chunk);
+        let mut cursor = 0usize;
+        while let Some(rel) = buf[cursor..].iter().position(|&b| b == b'\n') {
+            let line_end = cursor + rel;
+            let raw = &buf[cursor..line_end];
+            // Strip optional trailing CR (0x0d) in CRLF-framed SSE streams.
+            let raw = raw.strip_suffix(&[0x0d]).unwrap_or(raw);
+            match std::str::from_utf8(raw) {
+                Ok(s) => self.line(s, out),
+                Err(_) => {
+                    let owned = String::from_utf8_lossy(raw).into_owned();
+                    self.line(&owned, out);
+                }
+            }
+            cursor = line_end + 1;
         }
+        if cursor > 0 {
+            buf.drain(..cursor);
+        }
+        self.pending = buf;
         let held = self.pending.len() + self.data.as_ref().map_or(0, String::len);
         if held > MAX_EVENT_BYTES {
             return Err("an event exceeded the size cap".into());

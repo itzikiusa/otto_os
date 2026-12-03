@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use otto_core::api::{TestConnectionResp, UpsertConnectionReq};
 use otto_core::auth::BoxFuture;
-use otto_core::domain::{Connection, ConnectionKind, ConnectionSection, Session};
+use otto_core::domain::{Connection, ConnectionKind, ConnectionSection, Session, User};
 use otto_core::secrets::SecretStore;
 use otto_core::{Error, Id, Result};
 use otto_pty::CommandSpec;
@@ -315,7 +315,18 @@ impl ConnectionsService {
 
     pub async fn authorize(&self, id: &Id, user_id: &Id, operation: &str) -> Result<()> {
         let conn = self.repo.get(id).await?;
-        crate::access::check(&self.repo.pool(), &conn, user_id, operation).await
+        self.authorize_conn(&conn, user_id, operation).await
+    }
+
+    /// [`Self::authorize`] against an already-loaded connection row (avoids a
+    /// redundant `SELECT * FROM connections WHERE id = ?` read).
+    pub async fn authorize_conn(
+        &self,
+        conn: &Connection,
+        user_id: &Id,
+        operation: &str,
+    ) -> Result<()> {
+        crate::access::check(&self.repo.pool(), conn, user_id, operation).await
     }
 
     /// Explicit root-only portable export. Read the profile and its credential
@@ -407,22 +418,36 @@ impl ConnectionsService {
     /// per-row discover/configure evaluation (it used to cost 4 sequential
     /// queries plus the global credentials lock per row, SI-05).
     pub async fn list_for(&self, ws: &Id, user_id: &Id) -> Result<Vec<Connection>> {
-        let private = otto_state::SettingsRepo::new(self.repo.pool())
-            .get("connections.owner_private")
-            .await?
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
         let user = otto_state::UsersRepo::new(self.repo.pool())
             .get(user_id)
             .await?;
-        let enforced = otto_state::resource_access::ResourceAccessRepo::new(self.repo.pool())
-            .enforced_policies(otto_core::access::ResourceKind::Connection)
-            .await?;
+        self.list_for_user(ws, &user).await
+    }
+
+    /// [`Self::list_for`] when the caller already has `&User` (avoids a
+    /// redundant `UsersRepo::get`), using cached `connections.owner_private`
+    /// and running independent SQLite reads concurrently.
+    pub async fn list_for_user(&self, ws: &Id, user: &User) -> Result<Vec<Connection>> {
+        let settings_repo = otto_state::SettingsRepo::new(self.repo.pool());
+        let access_repo = otto_state::resource_access::ResourceAccessRepo::new(self.repo.pool());
+        let private_fut = async {
+            Ok::<bool, Error>(
+                settings_repo
+                    .get_cached("connections.owner_private", Duration::from_secs(10))
+                    .await?
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            )
+        };
+        let enforced_fut =
+            access_repo.enforced_policies(otto_core::access::ResourceKind::Connection);
+        let list_fut = self.repo.list_visible(ws);
+        let (private, enforced, rows) = tokio::try_join!(private_fut, enforced_fut, list_fut)?;
         let mut access = None;
-        let mut visible = Vec::new();
-        for conn in self.repo.list_visible(ws).await? {
+        let mut visible = Vec::with_capacity(rows.len());
+        for conn in rows {
             let Some(policy) = enforced.get(&conn.id) else {
-                if private && !user.is_root && conn.created_by != *user_id {
+                if private && !user.is_root && conn.created_by != user.id {
                     continue;
                 }
                 match self.finish_listed(conn).await {

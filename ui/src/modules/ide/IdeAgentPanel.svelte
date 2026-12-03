@@ -16,6 +16,7 @@
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { PATH_LINK_CTX } from '../../lib/pathLinks/open';
   import { harnessLabel } from '../../lib/providers';
   import {
     CONV_CTX,
@@ -87,6 +88,12 @@
       }
     },
   });
+
+  setContext(PATH_LINK_CTX, () => ({
+    sessionId: ideAgent.sessionId ?? undefined,
+    cwd: ideAgent.activeRuntimeSession?.cwd ?? ideAgent.resolveProjectCwd(),
+    extraRoots: [ide.target.root, ideAgent.resolveProjectCwd()],
+  }));
 
   const activeThread = $derived(ideAgent.activeThread);
   const sessionTitle = $derived(activeThread?.title?.trim() || 'New thread');

@@ -54,9 +54,19 @@
   }
 
   let panel: HTMLDivElement | undefined = $state();
-  // Once shown inline, keep its state when the mobile drawer is closed too.
+  // Once shown inline, preserve state briefly across breakpoint flips / drawer
+  // closes, then evict hidden DOM after 30 s idle so closed right-panel trees
+  // do not stay pinned in memory forever.
+  const EVICT_IDLE_MS = 30_000;
   let kept = $state(false);
   $effect(() => { if (inline) kept = true; });
+  $effect(() => {
+    if (inline || open || !kept) return;
+    const timer = setTimeout(() => {
+      kept = false;
+    }, EVICT_IDLE_MS);
+    return () => clearTimeout(timer);
+  });
   $effect.pre(() => {
     void inline;
     // Changing display:contents into the overlay box can blur a descendant.

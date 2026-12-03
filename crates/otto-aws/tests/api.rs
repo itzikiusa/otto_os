@@ -1708,7 +1708,15 @@ async fn logs_tail_and_ec2_list_are_native_with_static_creds() {
     assert_eq!(inst["instances"][0]["instance_id"], "i-0abc1234");
     assert_eq!(inst["instances"][0]["name"], "web");
 
-    let seen = seen.lock().unwrap().clone();
+    let seen: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(target, _, _, body)| {
+            !(target.is_empty() && body.contains("Action=GetCallerIdentity"))
+        })
+        .cloned()
+        .collect();
     assert_eq!(seen.len(), 3, "{seen:?}");
     let (target, auth, tok, body) = &seen[0];
     assert_eq!(target, "Logs_20140328.FilterLogEvents");

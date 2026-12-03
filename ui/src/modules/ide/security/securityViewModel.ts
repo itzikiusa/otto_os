@@ -58,6 +58,8 @@ const STAGE_LABELS: Record<SecurityScanStage, string> = {
   saving: 'Saving',
 };
 
+export type SecurityComparisonFilter = 'all' | 'new' | 'persisted';
+
 export interface SecurityFilterState {
   severity: string;
   checkFilter: string;
@@ -66,6 +68,9 @@ export interface SecurityFilterState {
   relevanceFilter: SecurityRelevanceFilter;
   search: string;
   showSuppressed: boolean;
+  fixAvailableOnly?: boolean;
+  hasCveOnly?: boolean;
+  comparisonFilter?: SecurityComparisonFilter;
 }
 
 export interface RepoCount {
@@ -232,12 +237,12 @@ export function matchesRelevance(finding: SecurityFinding, filter: SecurityRelev
   return rel === filter;
 }
 
-export function matchesSearch(finding: SecurityFinding, rawQuery: string): boolean {
-  const query = rawQuery.trim().toLowerCase();
-  if (!query) return true;
-  const terms = query.split(/\s+/).filter(Boolean);
-  if (!terms.length) return true;
-  const haystack = [
+const findingHaystackCache = new WeakMap<SecurityFinding, string>();
+
+function findingHaystack(finding: SecurityFinding): string {
+  const cached = findingHaystackCache.get(finding);
+  if (cached !== undefined) return cached;
+  const built = [
     finding.rule,
     finding.title,
     finding.description,
@@ -257,14 +262,47 @@ export function matchesSearch(finding: SecurityFinding, rawQuery: string): boole
     ...(finding.cve_ids ?? []),
     ...(finding.cwe_ids ?? []),
   ].join(' ').toLowerCase();
-  return terms.every((term) => haystack.includes(term));
+  findingHaystackCache.set(finding, built);
+  return built;
+}
+
+function parseSearchTerms(rawQuery: string): string[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return [];
+  return query.split(/\s+/).filter(Boolean);
+}
+
+function matchesSearchTerms(finding: SecurityFinding, terms: readonly string[]): boolean {
+  if (terms.length === 0) return true;
+  const haystack = findingHaystack(finding);
+  for (let i = 0; i < terms.length; i += 1) {
+    if (!haystack.includes(terms[i])) return false;
+  }
+  return true;
+}
+
+export function matchesSearch(finding: SecurityFinding, rawQuery: string): boolean {
+  return matchesSearchTerms(finding, parseSearchTerms(rawQuery));
+}
+
+export function findingHasFix(finding: SecurityFinding): boolean {
+  return Boolean(finding.fixed_version?.trim() || finding.fix?.trim());
+}
+
+export function findingHasCve(finding: SecurityFinding): boolean {
+  return (finding.cve_ids?.length ?? 0) > 0;
 }
 
 export function filterFindings(
   findings: readonly SecurityFinding[],
   suppressions: Record<string, string>,
   filters: SecurityFilterState,
+  existing?: ReadonlySet<string>,
 ): SecurityFinding[] {
+  const terms = parseSearchTerms(filters.search);
+  const fixOnly = Boolean(filters.fixAvailableOnly);
+  const cveOnly = Boolean(filters.hasCveOnly);
+  const cmp = filters.comparisonFilter ?? 'all';
   const out: SecurityFinding[] = [];
   for (let i = 0; i < findings.length; i += 1) {
     const finding = findings[i];
@@ -274,7 +312,14 @@ export function filterFindings(
     if (filters.checkFilter !== 'all' && finding.check !== filters.checkFilter) continue;
     if (filters.engineFilter !== 'all' && finding.engine !== filters.engineFilter) continue;
     if (filters.repoFilter !== 'all' && finding.root !== filters.repoFilter) continue;
-    if (!matchesSearch(finding, filters.search)) continue;
+    if (fixOnly && !findingHasFix(finding)) continue;
+    if (cveOnly && !findingHasCve(finding)) continue;
+    if (cmp !== 'all' && existing) {
+      const isExisting = existing.has(finding.fingerprint);
+      if (cmp === 'new' && isExisting) continue;
+      if (cmp === 'persisted' && !isExisting) continue;
+    }
+    if (terms.length > 0 && !matchesSearchTerms(finding, terms)) continue;
     out.push(finding);
   }
   return out;
@@ -288,6 +333,9 @@ export function countActiveSecondaryFilters(filters: SecurityFilterState): numbe
   if (filters.repoFilter !== 'all') count += 1;
   if (filters.relevanceFilter !== 'actionable') count += 1;
   if (filters.showSuppressed) count += 1;
+  if (filters.fixAvailableOnly) count += 1;
+  if (filters.hasCveOnly) count += 1;
+  if (filters.comparisonFilter && filters.comparisonFilter !== 'all') count += 1;
   return count;
 }
 

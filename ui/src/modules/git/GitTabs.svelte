@@ -9,13 +9,13 @@
   // trailing + button opens a picker of repos not already open. Styled like
   // ApiPage's `.req-tabs`. Workspace-independent — driven entirely by the git
   // store's open-tabs state, which persists across restarts.
-  import { flushSync, tick, untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import type { Repo } from '../../lib/api/types';
   import { git } from '../../lib/stores/git.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { onTabKey } from '../../lib/tabKeys';
-  import { branchMode, buildRepoTabMenu, repoTabLabel } from './repoTabFit';
+  import { buildRepoTabMenu, computeTabFit, repoTabLabel, syncTabMeasureFonts } from './repoTabFit';
 
   interface Props {
     /** Open a repo as a tab (parent loads/wires the active RepoView). */
@@ -133,9 +133,20 @@
 
   function tabMenu(e: MouseEvent, id: string): void {
     const rtl = getComputedStyle(e.currentTarget as Element).direction === 'rtl';
+    const lastClosed = git.lastClosedRepoTab;
+    const closedRepo = lastClosed ? byId.get(lastClosed.repoId) : null;
     ctxMenu.show(e, buildRepoTabMenu(git.openRepoIds, id, rtl, {
       move: (dir) => moveTab(id, dir),
       close: (ids) => { for (const x of ids) git.closeRepoTab(x); },
+      reopen: lastClosed
+        ? {
+            label: closedRepo ? `Reopen closed tab (${closedRepo.name})` : 'Reopen closed tab',
+            action: () => {
+              const reopened = git.reopenLastClosedRepoTab();
+              if (reopened) onopen(reopened);
+            },
+          }
+        : null,
     }) as MenuItem[]);
   }
 
@@ -170,120 +181,31 @@
   }
 
   // ── Which tabs show, and their branch chips ──────────────────────────────
-  // One computation per real change (the open tabs, their names / branches /
-  // dirty words, the active tab, the header row's width, the verbs' text),
-  // from widths that do not depend on what the last pass showed: in one
-  // synchronous "measure" layout every tab is shown at its natural width,
-  // Focus has its word, "+N" is gone and the verbs have their labels (state
-  // words aside). The set is then derived arithmetically — the active tab,
-  // then the others in strip order while they fit beside a fixed-width "+N"
-  // — so the same inputs always give the same set, and nothing this pass
-  // writes (hidden tabs, Focus as an icon, the verbs giving way to icons) is
-  // read back by the next one. Only the row and the verbs' text are observed,
-  // never the strip itself.
-  const GAP = 2;
-  /** What the header's title, labelled verbs, view icons and ⋯ need at most:
-   *  the tabs take the rest of the row. */
-  const TOOLBAR_W = 660;
-  /** A tab other than the active one can shrink to about this (ellipsis). */
-  const TAB_SHRUNK = 120;
-  /** A tab's CSS min-width (.git-tab). */
-  const MIN_TAB = 64;
-  /** What the header row's title, labelled verbs, ⋯, padding and gaps take
-   *  (read inside the measure layout). */
-  function othersWidth(row: HTMLElement): number {
-    const rs = getComputedStyle(row);
-    const kids = Array.from(row.children as HTMLCollectionOf<HTMLElement>).filter((k) => k.offsetWidth > 0 || k.classList.contains('ph-tabs-inline'));
-    let w = parseFloat(rs.paddingInlineStart) + parseFloat(rs.paddingInlineEnd) + (parseFloat(rs.columnGap) || 0) * Math.max(0, kids.length - 1);
-    for (const k of kids) {
-      if (k.classList.contains('ph-tabs-inline')) continue;
-      if (!k.classList.contains('ph-actions-wrap')) {
-        w += k.offsetWidth;
-        continue;
-      }
-      // The wrap grows into free room: add up what it holds (the actions'
-      // content and ⋯) instead of its own width.
-      const ws = getComputedStyle(k);
-      const parts = Array.from(k.children as HTMLCollectionOf<HTMLElement>).filter((c) => c.offsetWidth > 0);
-      w += parseFloat(ws.paddingInlineStart) + parseFloat(ws.paddingInlineEnd) + (parseFloat(ws.columnGap) || 0) * Math.max(0, parts.length - 1);
-      for (const c of parts) w += c.classList.contains('ph-actions') ? c.scrollWidth : c.offsetWidth;
-    }
-    return w;
-  }
+  // Pure JS overflow calculation (`computeTabFit` in repoTabFit.ts) driven by a
+  // single batched ResizeObserver — zero flushSync() and zero forced DOM reflows.
+  let observedRowW = 0;
+  let observedOtherW = 0;
+
   function fitTabs(): void {
     const el = listEl;
     const strip = stripEl;
     if (!el || !strip) return;
-    const row = strip.closest('.ph-tabs-inline')?.parentElement ?? null;
-    const acts = row?.querySelector<HTMLElement>(':scope > .ph-actions-wrap > .ph-actions') ?? null;
-    // ── Measure (synchronous: set, read, restore — no frame sees it). ──
-    el.style.maxWidth = '';
-    el.setAttribute('data-branches', 'measure');
-    strip.setAttribute('data-fit', 'measure');
-    acts?.setAttribute('data-git-fit', 'measure');
-    const tabs = Array.from(el.querySelectorAll<HTMLElement>('.git-tab'));
-    const ids = tabs.map((t) => t.querySelector<HTMLElement>('[data-repo-id]')?.dataset.repoId ?? '');
-    const measures = tabs.map((t) => {
-      const chip = t.querySelector<HTMLElement>('.git-tab-branch');
-      return { full: t.getBoundingClientRect().width + GAP, branch: chip ? chip.getBoundingClientRect().width + 6 : 0 };
+    const repos = untrack(() => openRepos);
+    const res = computeTabFit({
+      tabs: repos.map((r) => ({ id: r.id, name: r.name, branch: untrack(() => branchOf(r.id)), dirty: untrack(() => isDirty(r.id)) })),
+      activeId: untrack(() => selectedId),
+      embedded,
+      hasFocusBtn: Boolean(ontogglefocus && untrack(() => git.allRepos.length > 0)),
+      rowW: observedRowW,
+      otherW: observedOtherW,
     });
-    const active = untrack(() => (selectedId ? ids.indexOf(selectedId) : -1));
-    const keep = active >= 0 ? active : 0;
-    const keepName = tabs[keep]?.querySelector<HTMLElement>('.git-tab-name')?.scrollWidth ?? 0;
-    const word = strip.querySelector<HTMLElement>('.git-focus-word');
-    const wordW = word ? word.offsetWidth + 4 + 9 : 0; // the word, its gap, the separator
-    // "+N" has one fixed width (CSS); Focus with its word, + (and the
-    // focus-ring room around them).
-    const moreW = strip.querySelector<HTMLElement>('.git-tab-more')?.offsetWidth ?? 0;
-    const chrome = strip.scrollWidth - el.clientWidth - (moreW ? moreW + GAP : 0) + 8;
-    const others = row ? othersWidth(row) : 0;
-    const rowW = row?.clientWidth ?? 0;
-    acts?.removeAttribute('data-git-fit');
-    strip.removeAttribute('data-fit');
-    // ── Derive (pure arithmetic from the measures above). ──
-    const shrunk = measures.map((m, i) => (i === active ? m.full - m.branch : Math.min(m.full - m.branch, TAB_SHRUNK)));
-    // The active tab never goes under "+N": when even it alone is too wide it
-    // ellipsizes, its name kept to ~80 px (the verbs give way first).
-    const activeMin = tabs.length ? Math.min(shrunk[keep], shrunk[keep] - keepName + Math.min(keepName, 80)) : 0;
-    let room = row ? rowW - Math.min(TOOLBAR_W, others) - chrome : Infinity;
-    const more = tabs.length > 1 ? moreW + GAP : 0;
-    const icon = tabs.length > 0 && room < activeMin + more;
-    if (icon) room += wordW;
-    const shown = tabs.map(() => true);
-    let tabsRoom = room;
-    if (shrunk.reduce((a, b) => a + b, 0) > room) {
-      tabsRoom = room - more;
-      let used = shrunk[keep];
-      shown.fill(false);
-      shown[keep] = true;
-      for (let i = 0; i < tabs.length && used < tabsRoom; i++) {
-        if (i === keep) continue;
-        // Whole (down to ~120 px), or the last one ellipsized into what is left.
-        if (used + shrunk[i] <= tabsRoom || used + MIN_TAB <= tabsRoom) {
-          shown[i] = true;
-          used += shrunk[i];
-        }
-      }
-    }
-    const off = ids.filter((_, i) => !shown[i]);
-    const vis = measures.filter((_, i) => shown[i]);
-    const visFull = vis.reduce((a, m) => a + m.full, 0);
-    const branches = visFull <= tabsRoom + 0.5 ? 'all' : branchMode(vis, tabsRoom, shown[active] ? shown.slice(0, active).filter(Boolean).length : -1);
-    // ── Apply (writes only). ──
-    if (off.join() !== hiddenIds.join() || icon !== focusIcon) {
-      hiddenIds = off;
-      focusIcon = icon;
-      flushSync();
-    }
-    el.style.setProperty('--git-active-min', `${Math.ceil(activeMin)}px`);
-    el.style.maxWidth = Number.isFinite(tabsRoom) ? `${Math.floor(Math.max(activeMin, tabsRoom))}px` : '';
-    el.setAttribute('data-branches', branches);
-    // The room the strip needs (GitToolbar's verbs give way before the tabs
-    // go below it) and, before the repo's state words may stay, the shown
-    // tabs whole with their branches.
-    const base = chrome - (icon ? wordW : 0) + (off.length ? more : 0);
-    strip.dataset.floor = String(Math.round(base + Math.max(activeMin, Math.min(tabsRoom, shrunk.reduce((a, w, i) => a + (shown[i] ? w : 0), 0)))));
-    strip.dataset.want = String(Math.round(base + visFull));
+    if (res.overflowIds.join() !== untrack(() => hiddenIds).join()) hiddenIds = res.overflowIds;
+    if (res.focusIconOnly !== untrack(() => focusIcon)) focusIcon = res.focusIconOnly;
+    el.style.setProperty('--git-active-min', `${Math.ceil(res.activeMin)}px`);
+    el.style.maxWidth = Number.isFinite(res.tabsRoom) ? `${Math.floor(Math.max(res.activeMin, res.tabsRoom))}px` : '';
+    el.setAttribute('data-branches', res.branches);
+    strip.dataset.floor = String(res.floor);
+    strip.dataset.want = String(res.want);
   }
   let fitFrame = 0;
   function scheduleFit(): void {
@@ -296,33 +218,54 @@
   $effect(() => {
     const el = listEl;
     if (!el) return;
-    // Inputs only: the header row's width (the page, not the strip), and the
-    // verbs' text (counts, Push / Publish, "Fetching…") — not their classes,
-    // so the verbs giving way to icons never re-runs the fit.
-    const row = el.closest('.ph-tabs-inline')?.parentElement;
-    const acts = row?.querySelector(':scope > .ph-actions-wrap > .ph-actions');
-    let lastW = -1;
-    const ro = new ResizeObserver(() => {
-      const w = row?.clientWidth ?? 0;
-      if (w !== lastW) {
-        lastW = w;
+    syncTabMeasureFonts(el);
+    const row = el.closest('.ph-tabs-inline')?.parentElement ?? null;
+    if (!row) {
+      scheduleFit();
+      return;
+    }
+    const siblingWidths = new Map<Element, number>();
+    const updateSiblings = (): void => {
+      let sum = 28; // header horizontal padding + gaps estimate
+      for (const [node, w] of siblingWidths) {
+        if (w > 0) sum += w + 8;
+        else if (node.classList.contains('ph-more')) sum += 36;
+      }
+      observedOtherW = sum;
+    };
+    const ro = new ResizeObserver((entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        const w = Math.round(entry.contentRect.width);
+        if (entry.target === row) {
+          if (w !== observedRowW) {
+            observedRowW = w;
+            changed = true;
+          }
+        } else {
+          if (siblingWidths.get(entry.target) !== w) {
+            siblingWidths.set(entry.target, w);
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        updateSiblings();
         scheduleFit();
       }
     });
-    if (row) ro.observe(row);
-    let lastActsText = acts?.textContent ?? '';
-    const mo = new MutationObserver(() => {
-      if (!acts || acts.getAttribute('data-git-fit') === 'measure') return;
-      const nextText = acts.textContent ?? '';
-      if (nextText === lastActsText) return;
-      lastActsText = nextText;
-      scheduleFit();
-    });
-    if (acts) mo.observe(acts, { childList: true, subtree: true, characterData: true });
+    ro.observe(row);
+    for (const child of Array.from(row.children)) {
+      if (child.classList.contains('ph-tabs-inline')) continue;
+      if (child.classList.contains('ph-actions-wrap')) {
+        for (const part of Array.from(child.children)) ro.observe(part);
+      } else {
+        ro.observe(child);
+      }
+    }
     scheduleFit();
     return () => {
       ro.disconnect();
-      mo.disconnect();
       if (fitFrame) cancelAnimationFrame(fitFrame);
       fitFrame = 0;
     };

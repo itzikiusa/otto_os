@@ -5,7 +5,9 @@
   // keeps today's form (NodeParams) without a provider on steps that run no
   // agent. Desktop: the right column; phone: the step sheet.
   import type { NodeTypeSpec, WorkflowGraph, WorkflowNode } from '../../../lib/api/types';
+  import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import AgentStep from './AgentStep.svelte';
   import Check from './Check.svelte';
   import CheckoutPr from './CheckoutPr.svelte';
@@ -34,9 +36,23 @@
     /** Change the node (the editor marks the workflow unsaved). */
     onedit: (mutate: (n: WorkflowNode) => void) => void;
     onzoom: (field: string, label: string) => void;
+    onduplicate?: (id: string) => void;
+    ondelete?: (id: string) => void;
   }
-  let { node, graph, types, wsId, pickers, defaultProvider, workflowName, onedit, onzoom }: Props = $props();
+  let { node, graph, types, wsId, pickers, defaultProvider, workflowName, onedit, onzoom, onduplicate, ondelete }: Props = $props();
   const ids = $props.id();
+
+  function openStepActions(e: MouseEvent): void {
+    const items: MenuItem[] = [];
+    if (onduplicate && node.kind !== 'manual_trigger') {
+      items.push({ label: 'Duplicate step', icon: 'copy', action: () => onduplicate(node.id) });
+    }
+    items.push({ label: 'Copy step ID', icon: 'code', action: () => void copyWithToast(node.id, 'Step ID') });
+    if (ondelete && node.kind !== 'manual_trigger') {
+      items.push({ separator: true }, { label: 'Delete step', icon: 'trash', danger: true, action: () => ondelete(node.id) }); // ui-guards: allow
+    }
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
+  }
 
   const set = (field: string, value: unknown): void => onedit((n) => (n.params = withParam(n.params, field, value)));
   const KIND_WORDS: Record<string, string> = {
@@ -51,7 +67,12 @@
 </script>
 
 <div class="si" data-testid="wf-step-inspector" data-node-id={node.id}>
-  <p class="si-kind"><Icon name={nodeIcon(node.kind)} size={12} />{kindWord}{#if file && AGENT_KINDS.includes(node.kind)}{' · writes '}{file}{/if}</p>
+  <div class="si-head">
+    <p class="si-kind"><Icon name={nodeIcon(node.kind)} size={12} />{kindWord}{#if file && AGENT_KINDS.includes(node.kind)}{' · writes '}{file}{/if}</p>
+    <button type="button" class="icon-btn" aria-label="Step actions" title="Step actions" onclick={openStepActions}>
+      <Icon name="more" size={14} />
+    </button>
+  </div>
   <label class="si-name-l" for="{ids}-name">Name</label>
   <input dir="auto" id="{ids}-name" class="si-name" type="text" value={node.name} oninput={(e) => { const v = e.currentTarget.value; onedit((n) => (n.name = v)); }} />
 
@@ -103,6 +124,12 @@
     flex-direction: column;
     gap: 6px;
     min-inline-size: 0;
+  }
+  .si-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
   }
   .si-kind {
     display: flex;

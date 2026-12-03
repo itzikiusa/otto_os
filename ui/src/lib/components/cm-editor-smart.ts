@@ -4,7 +4,7 @@
 import { completionStatus } from '@codemirror/autocomplete';
 import { indentWithTab } from '@codemirror/commands';
 import { indentUnit } from '@codemirror/language';
-import { EditorSelection, EditorState, Prec, type Extension } from '@codemirror/state';
+import { EditorSelection, EditorState, Prec, StateEffect, StateField, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { IDE_CURSOR_POS_KEY, isSecretIdePath } from './cm-ide-drafts.ts';
 import {
@@ -90,6 +90,33 @@ function computeSmartEnterOnLine(
   return { from, to, insert, cursorPos: from + insert.length };
 }
 
+export const setTabMovesFocusEffect = StateEffect.define<boolean>();
+
+/** Accessibility escape hatch: when toggled on (`Ctrl-m`), `Tab` / `Shift-Tab` leaves the editor instead of indenting. */
+export const tabMovesFocusField = StateField.define<boolean>({
+  create: () => false,
+  update(val, tr) {
+    for (const ef of tr.effects) {
+      if (ef.is(setTabMovesFocusEffect)) return ef.value;
+    }
+    return val;
+  },
+  provide: (f) =>
+    EditorView.editorAttributes.from(f, (on): Record<string, string> =>
+      on ? { 'data-tab-moves-focus': 'true' } : {},
+    ),
+});
+
+export function isTabMovesFocus(state: EditorState): boolean {
+  return state.field(tabMovesFocusField, false) ?? false;
+}
+
+export function toggleTabMovesFocus(view: EditorView): boolean {
+  const next = !isTabMovesFocus(view.state);
+  view.dispatch({ effects: setTabMovesFocusEffect.of(next) });
+  return true;
+}
+
 export function createSmartIndentExtension(getUnit: () => string, getLang: () => string): Extension {
   const unit = getUnit();
   const tabWidth = unit === '\t' ? 4 : Math.max(1, unit.length);
@@ -157,9 +184,17 @@ export function createSmartIndentExtension(getUnit: () => string, getLang: () =>
   return [
     EditorState.tabSize.of(tabWidth),
     indentUnit.of(unit),
+    tabMovesFocusField,
     enterBinding,
     closeDedentHandler,
-    keymap.of([indentWithTab]),
+    keymap.of([
+      { key: 'Ctrl-m', run: toggleTabMovesFocus },
+      {
+        key: 'Tab',
+        run: (view) => (isTabMovesFocus(view.state) ? false : Boolean(indentWithTab.run?.(view))),
+        shift: (view) => (isTabMovesFocus(view.state) ? false : Boolean(indentWithTab.shift?.(view))),
+      },
+    ]),
   ];
 }
 

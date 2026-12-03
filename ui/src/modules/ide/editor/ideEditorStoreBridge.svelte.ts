@@ -152,30 +152,55 @@ export function fetchIdeGitBlame(rootPath: string, filePath: string, signal?: Ab
   return import('./ideEditorActionsLazy').then((m) => m.runFetchIdeGitBlame(rootPath, filePath, signal));
 }
 
-const persistedGitBaseByPath: Record<string, string | null | undefined> = {};
+export const GIT_BASE_CLEAN_SENTINEL = '__CLEAN__';
+const MAX_PERSISTED_GIT_BASE_ENTRIES = 8;
+const persistedGitBaseByPath = new Map<string, string | null | undefined>();
 const persistedGitBaseDigestByPath = new Map<string, string>();
 
+export function resolvePersistedIdeGitBase(
+  raw: string | null | undefined,
+  savedContent: string | null,
+): string | null | undefined {
+  return raw === GIT_BASE_CLEAN_SENTINEL ? savedContent : raw;
+}
+
 export function getPersistedIdeGitBaseSnapshot(): Record<string, string | null | undefined> {
-  return { ...persistedGitBaseByPath };
+  const out: Record<string, string | null | undefined> = {};
+  for (const [k, v] of persistedGitBaseByPath) out[k] = v;
+  return out;
 }
 
 export function getPersistedIdeGitBaseDigest(filePath: string): string | undefined {
   return persistedGitBaseDigestByPath.get(filePath);
 }
 
-export function setPersistedIdeGitBase(filePath: string, base: string | null | undefined, digest: string): void {
-  persistedGitBaseByPath[filePath] = base;
+export function setPersistedIdeGitBase(
+  filePath: string,
+  base: string | null | undefined,
+  digest: string,
+  savedContent?: string | null,
+): void {
+  // Deduplicate clean files: avoid retaining a duplicate copy of `savedContent` per tab.
+  const stored = savedContent != null && base === savedContent ? GIT_BASE_CLEAN_SENTINEL : base;
+  persistedGitBaseByPath.delete(filePath);
+  persistedGitBaseByPath.set(filePath, stored);
   persistedGitBaseDigestByPath.set(filePath, digest);
+  while (persistedGitBaseByPath.size > MAX_PERSISTED_GIT_BASE_ENTRIES) {
+    const oldest = persistedGitBaseByPath.keys().next().value;
+    if (oldest === undefined) break;
+    persistedGitBaseByPath.delete(oldest);
+    persistedGitBaseDigestByPath.delete(oldest);
+  }
 }
 
 export function evictPersistedIdeGitBase(paths: Iterable<string> | 'all'): void {
   if (paths === 'all') {
-    for (const k of Object.keys(persistedGitBaseByPath)) delete persistedGitBaseByPath[k];
+    persistedGitBaseByPath.clear();
     persistedGitBaseDigestByPath.clear();
     return;
   }
   for (const p of paths) {
-    delete persistedGitBaseByPath[p];
+    persistedGitBaseByPath.delete(p);
     persistedGitBaseDigestByPath.delete(p);
   }
 }

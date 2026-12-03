@@ -16,8 +16,8 @@ use crate::providers::{varr, vstr, vu64, RemoteRef};
 
 /// At most this many notes get their awards read per MR open.
 const AWARD_READS: usize = 30;
-/// Concurrent award reads.
-const AWARD_FANOUT: usize = 6;
+/// Concurrent award reads over the shared pooled HTTP/2 client.
+const AWARD_FANOUT: usize = 12;
 
 /// GitLab's award-emoji name for a key.
 pub(crate) fn award_name(key: ReactionKey) -> &'static str {
@@ -69,13 +69,6 @@ impl Gitlab {
         Self::mr_path(r, &format!("/{number}/notes/{note}/award_emoji"))
     }
 
-    /// One note's award-emoji list.
-    async fn award_rows(&self, r: &RemoteRef, number: u64, note: u64) -> Result<Value> {
-        self.http
-            .get_cached_json(self.req(reqwest::Method::GET, &Self::awards_path(r, number, note)))
-            .await
-    }
-
     /// Fill `reactions` on `comments` (heads and replies). `note_ids[i]` holds
     /// the note ids of `comments[i]`: the head's first, then each reply's.
     pub(super) async fn fill_reactions(
@@ -96,22 +89,30 @@ impl Gitlab {
         if wanted.is_empty() {
             return;
         }
-        // Plain batches, not a `Stream` (see the GitHub twin): a stream
-        // closure borrowing `self` / `me` is "not general enough" here.
-        let mut found: HashMap<u64, Vec<PrReaction>> = HashMap::new();
-        for batch in wanted.chunks(AWARD_FANOUT) {
-            let mut pending = Vec::with_capacity(batch.len());
-            for note in batch {
-                pending.push(self.award_rows(r, number, *note));
-            }
-            let answers = futures_util::future::join_all(pending).await;
-            for (note, rows) in batch.iter().zip(answers) {
-                match rows {
-                    Ok(v) => {
-                        found.insert(*note, from_awards(varr(&v, &[]), me));
-                    }
-                    Err(e) => tracing::debug!("gitlab: award emoji unavailable: {e}"),
+        use futures_util::stream::{self, StreamExt};
+        let jobs: Vec<(u64, reqwest::RequestBuilder)> = wanted
+            .into_iter()
+            .map(|note| {
+                let rb = self.req(reqwest::Method::GET, &Self::awards_path(r, number, note));
+                (note, rb)
+            })
+            .collect();
+        let http = self.http.clone();
+        let answers: Vec<(u64, Result<Value>)> = stream::iter(jobs)
+            .map(|(note, rb)| {
+                let http = http.clone();
+                async move { (note, http.get_cached_json(rb).await) }
+            })
+            .buffer_unordered(AWARD_FANOUT)
+            .collect()
+            .await;
+        let mut found: HashMap<u64, Vec<PrReaction>> = HashMap::with_capacity(answers.len());
+        for (note, rows) in answers {
+            match rows {
+                Ok(v) => {
+                    found.insert(note, from_awards(varr(&v, &[]), me));
                 }
+                Err(e) => tracing::debug!("gitlab: award emoji unavailable: {e}"),
             }
         }
         for (c, ids) in comments.iter_mut().zip(note_ids) {

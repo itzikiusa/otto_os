@@ -233,10 +233,31 @@ function matchBracket(s: string, openIdx: number): number {
   return -1;
 }
 
+/** Combine two non-empty Mongo filter objects with `$and` so duplicate keys
+ *  (e.g. filtering twice on the same field or combining `$or` with a field)
+ *  never silently overwrite each other. */
+function andMongoObjects(existingObj: string, addedObj: string): string {
+  const existingBody = objectBody(existingObj);
+  const addedBody = objectBody(addedObj);
+  if (!existingBody) return addedObj;
+  if (!addedBody) return existingObj;
+  // If existing is already `{ "$and": [ ... ] }` (single top-level $and), append to it.
+  const andHead = /^\s*(?:"\$and"|'\$and'|\$and)\s*:\s*\[/.exec(existingBody);
+  if (andHead) {
+    const arrStart = andHead[0].length - 1;
+    const arrEnd = matchBracket(existingBody, arrStart);
+    if (arrEnd >= 0 && existingBody.slice(arrEnd + 1).trim() === '') {
+      const items = existingBody.slice(arrStart + 1, arrEnd).trim().replace(/,\s*$/, '');
+      return items ? `{ "$and": [${items}, ${addedObj}] }` : `{ "$and": [${addedObj}] }`;
+    }
+  }
+  return `{ "$and": [${existingObj}, ${addedObj}] }`;
+}
+
 /** Merge/replace the first argument (the filter object) of `db.<coll>.find(…)`.
- *  'set' → the filter becomes `{ <cond> }`; 'and' → `<cond>` is merged into the
- *  existing object. Returns null when there is no recognizable `find(...)` whose
- *  first argument is empty or an object literal. */
+ *  'set' → the filter becomes `{ <cond> }`; 'and' → `<cond>` is combined via
+ *  `$and` so duplicate keys are never created. Returns null when there is no
+ *  recognizable `find(...)` whose first argument is empty or an object literal. */
 export function applyMongoFilter(
   sql: string,
   col: string,
@@ -265,11 +286,8 @@ export function applyMongoFilter(
     if (mode === 'set') {
       return sql.slice(0, k) + `{ ${cond} }` + sql.slice(objEnd + 1);
     }
-    const inner = sql
-      .slice(k + 1, objEnd)
-      .trim()
-      .replace(/,\s*$/, '');
-    const merged = inner ? `{ ${inner}, ${cond} }` : `{ ${cond} }`;
+    const existingObj = sql.slice(k, objEnd + 1);
+    const merged = andMongoObjects(existingObj, `{ ${cond} }`);
     return sql.slice(0, k) + merged + sql.slice(objEnd + 1);
   }
   return null;
@@ -283,21 +301,35 @@ export function isBalancedObject(src: string): boolean {
   return matchBracket(t, 0) === t.length - 1;
 }
 
+/** Extract the first argument filter object from a single `db.<coll>.find(...)`,
+ *  or null when the statement is not a supported find call. */
+export function extractMongoFilterObject(sql: string): string | null {
+  const t = sql.trim();
+  if (/;\s*\S/.test(t.replace(/;\s*$/, ''))) return null;
+  if (looksLikeMongoshScript(t)) return null;
+  const m = t.match(/^db\.[A-Za-z0-9_$.-]+\.find\s*\(/i);
+  if (!m) return null;
+  const open = m[0].length - 1;
+  const closeParen = matchBracket(t, open);
+  if (closeParen < 0) return null;
+  const argStart = open + 1;
+  if (t.slice(argStart, closeParen).trim().length === 0) return '{}';
+  let k = argStart;
+  while (k < closeParen && /\s/.test(t[k])) k++;
+  if (t[k] !== '{') return null;
+  const objEnd = matchBracket(t, k);
+  if (objEnd < 0) return null;
+  return t.slice(k, objEnd + 1).trim();
+}
+
 /** Strip the outer braces of a `{ … }` literal and any trailing comma, for
  *  merging two object bodies: `{ a: 1, }` → `a: 1`. */
 function objectBody(src: string): string {
   return src.trim().slice(1, -1).trim().replace(/,\s*$/, '');
 }
 
-/** The filter bar's rewrite: replace (`set`) or merge (`and`) a whole
- *  `{ … }` object into the first argument of the statement's `find(...)`.
- *  `and` yields `{ <existing body>, <new body> }` (an empty existing filter
- *  becomes just the new object; an empty new object leaves the existing one).
- *  Returns null — and the caller hides the bar — unless the statement is ONE
- *  `db.<coll>.find(...)` (no aggregate, no `;`-batch, no mongosh script)
- *  whose first argument is empty or an object literal, and `filterSrc` is a
- *  balanced `{ … }`. The chain after the call (`.sort(…).limit(…)`) and a
- *  projection second argument are kept as-is. */
+/** The filter bar's rewrite: replace (`set`) or `$and` (`and`) a whole
+ *  `{ … }` object into the first argument of the statement's `find(...)`. */
 export function applyMongoFilterObject(
   sql: string,
   filterSrc: string,
@@ -324,10 +356,8 @@ export function applyMongoFilterObject(
   if (objEnd < 0) return null;
   let next = filter;
   if (mode === 'and') {
-    const existing = objectBody(t.slice(k, objEnd + 1));
-    const added = objectBody(filter);
-    if (existing && added) next = `{ ${existing}, ${added} }`;
-    else if (existing) next = t.slice(k, objEnd + 1);
+    const existingObj = t.slice(k, objEnd + 1);
+    next = andMongoObjects(existingObj, filter);
   }
   return t.slice(0, k) + next + t.slice(objEnd + 1);
 }

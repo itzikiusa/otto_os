@@ -107,6 +107,9 @@ class RuntimeThreads {
   private allById = $state.raw<Record<string, RuntimeSession>>({});
   private liveById = $state.raw<Record<string, RuntimeSession>>({});
   private closedById = $state.raw<Record<string, RuntimeSession>>({});
+  /** Per-parent index of live child threads (oldest first) so callers avoid
+   *  scanning `Object.values(byId)` on every unrelated thread tick. */
+  childrenByParentId = $state.raw<Record<string, RuntimeSession[]>>({});
   get byId(): Record<string, RuntimeSession> { return this.allById; }
   set byId(next: Record<string, RuntimeSession>) { this.commitPartitioned(next); }
   /** Threads in Plan mode: every prompt asks for a plan until the person
@@ -153,25 +156,71 @@ class RuntimeThreads {
   private unreadable = new Set<string>();
 
   private rawGet(id: string): RuntimeSession | undefined { return this.allById[id]; }
+  private removeFromParentIndex(parentId: string | null | undefined, childId: string): void {
+    if (!parentId) return;
+    const prev = this.childrenByParentId[parentId];
+    if (!prev || !prev.some((c) => c.id === childId)) return;
+    const filtered = prev.filter((c) => c.id !== childId);
+    if (filtered.length === 0) {
+      const { [parentId]: _gone, ...rest } = this.childrenByParentId;
+      this.childrenByParentId = rest;
+    } else {
+      this.childrenByParentId = { ...this.childrenByParentId, [parentId]: filtered };
+    }
+  }
+  private upsertParentIndex(r: RuntimeSession): void {
+    const pid = r.parent_id;
+    if (!pid) return;
+    const prev = this.childrenByParentId[pid] ?? [];
+    const idx = prev.findIndex((c) => c.id === r.id);
+    const next = idx >= 0 ? prev.map((c, i) => (i === idx ? r : c)) : [...prev, r].sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
+    this.childrenByParentId = { ...this.childrenByParentId, [pid]: next };
+  }
   private setRow(r: RuntimeSession): void {
+    const prev = this.allById[r.id];
     this.allById = { ...this.allById, [r.id]: r };
+    if (prev?.parent_id && (prev.parent_id !== r.parent_id || r.status === 'closed')) {
+      this.removeFromParentIndex(prev.parent_id, r.id);
+    }
     if (r.status === 'closed') {
       if (r.id in this.liveById) { const { [r.id]: _, ...rest } = this.liveById; this.liveById = rest; }
       this.closedById = { ...this.closedById, [r.id]: r };
     } else {
       if (r.id in this.closedById) { const { [r.id]: _, ...rest } = this.closedById; this.closedById = rest; }
       this.liveById = { ...this.liveById, [r.id]: r };
+      if (r.parent_id) this.upsertParentIndex(r);
     }
   }
   private deleteRow(id: string): void {
+    const prev = this.allById[id];
+    if (prev?.parent_id) this.removeFromParentIndex(prev.parent_id, id);
     if (id in this.allById) { const { [id]: _, ...rest } = this.allById; this.allById = rest; }
     if (id in this.liveById) { const { [id]: _, ...rest } = this.liveById; this.liveById = rest; }
     if (id in this.closedById) { const { [id]: _, ...rest } = this.closedById; this.closedById = rest; }
   }
   private commitPartitioned(all: Record<string, RuntimeSession>): void {
-    const nextLive: Record<string, RuntimeSession> = {}, nextClosed: Record<string, RuntimeSession> = {};
-    for (const id of Object.keys(all)) { const row = all[id]; if (row.status === 'closed') nextClosed[id] = row; else nextLive[id] = row; }
-    this.allById = all; this.liveById = nextLive; this.closedById = nextClosed;
+    const nextLive: Record<string, RuntimeSession> = {};
+    const nextClosed: Record<string, RuntimeSession> = {};
+    const nextChildren: Record<string, RuntimeSession[]> = {};
+    for (const id of Object.keys(all)) {
+      const row = all[id];
+      if (row.status === 'closed') nextClosed[id] = row;
+      else {
+        nextLive[id] = row;
+        if (row.parent_id) (nextChildren[row.parent_id] ??= []).push(row);
+      }
+    }
+    for (const pid of Object.keys(nextChildren)) {
+      nextChildren[pid].sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
+    }
+    this.allById = all;
+    this.liveById = nextLive;
+    this.closedById = nextClosed;
+    this.childrenByParentId = nextChildren;
+  }
+  /** Live child threads of `parentId` (oldest first), O(1) indexed lookup. */
+  childrenOf(parentId: string | null | undefined): RuntimeSession[] {
+    return parentId ? (this.childrenByParentId[parentId] ?? []) : [];
   }
   patchUiControl(id: string, grant: RuntimeSession['ui_control']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, ui_control: grant }); }
   constructor() { if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('otto:auth-changed', () => this.unreadable.clear()); }
@@ -183,8 +232,8 @@ class RuntimeThreads {
   get(id: string | null | undefined): RuntimeSession | null { return id ? (this.allById[id] ?? null) : null; }
 
   /** Memoized live/closed user-facing sessions, newest activity first. */
-  private liveList = $derived(Object.values(this.liveById).filter((s) => !isEngineThread(s.meta)).sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)));
-  private closedList = $derived(Object.values(this.closedById).filter((s) => !isEngineThread(s.meta)).sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)));
+  private liveList = $derived(Object.values(this.liveById).filter((s) => !isEngineThread(s.meta)).sort((a, b) => (b.last_active_at ?? '').localeCompare(a.last_active_at ?? '')));
+  private closedList = $derived(Object.values(this.closedById).filter((s) => !isEngineThread(s.meta)).sort((a, b) => (b.last_active_at ?? '').localeCompare(a.last_active_at ?? '')));
   liveRows: Session[] = $derived(this.liveList.map(asThreadSession));
   closedRows: Session[] = $derived(this.closedList.map(asThreadSession));
   live(closed = false): RuntimeSession[] { return closed ? this.closedList : this.liveList; }
@@ -433,10 +482,11 @@ class RuntimeThreads {
   group(id: string | null | undefined): RuntimeSession[] {
     const s = this.get(id);
     if (!s) return [];
-    const root = s.parent_id ?? s.id;
-    return Object.values(this.liveById)
-      .filter((r) => r.id === root || r.parent_id === root)
-      .sort((a, b) => (a.id === root ? -1 : b.id === root ? 1 : a.created_at.localeCompare(b.created_at)));
+    const rootId = s.parent_id ?? s.id;
+    const root = this.liveById[rootId];
+    const kids = this.childrenByParentId[rootId] ?? [];
+    if (!root) return kids;
+    return kids.length > 0 ? [root, ...kids] : [root];
   }
 
   /** The newest status an event carried per thread, kept even while its row
@@ -614,7 +664,7 @@ class RuntimeThreads {
       (r) => !r.parent_id && (r.id === rememberedId || (r.meta?.source === source && originOf(r) === originId)),
     );
     const closed = (r: RuntimeSession): number => (r.status === 'closed' ? 1 : 0);
-    mine.sort((a, b) => closed(a) - closed(b) || b.last_active_at.localeCompare(a.last_active_at));
+    mine.sort((a, b) => closed(a) - closed(b) || (b.last_active_at ?? '').localeCompare(a.last_active_at ?? ''));
     const hit = mine[0] ?? null;
     if (hit) this.setRow(hit);
     return hit;

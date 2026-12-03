@@ -32,7 +32,7 @@ pub fn stage_blender_skills(dir: &Path) -> io::Result<Vec<String>> {
     let claude_root = dir.join(".claude").join("skills");
     let mut staged = Vec::with_capacity(names.len());
     for name in names {
-        let Some((skill_dir, _cat)) = bundled_dir(&name) else {
+        let Some(skill_dir) = bundled_dir(&name) else {
             continue;
         };
         replace_tree(&neutral_root.join(&name), |tmp| seed_dir(skill_dir, tmp))?;

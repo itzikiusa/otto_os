@@ -28,60 +28,15 @@ use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+pub(crate) use otto_sessions::host_util::{
+    host_allowed_in, host_cow, host_of, is_ip_literal, is_loopback_name, parse_host_list,
+    tailscale_name_allowed, ClientIpTrust,
+};
+
 /// Extra host names from `OTTO_ALLOWED_HOSTS` (lower-cased, trimmed). Read once.
 fn configured_hosts() -> &'static [String] {
     static HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     HOSTS.get_or_init(|| parse_host_list(&std::env::var("OTTO_ALLOWED_HOSTS").unwrap_or_default()))
-}
-
-fn parse_host_list(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
-        .filter(|h| !h.is_empty())
-        .collect()
-}
-
-/// The host part of a `Host` header / origin authority (port stripped,
-/// lower-cased; a bracketed IPv6 literal keeps its brackets).
-pub(crate) fn host_of(authority: &str) -> String {
-    let a = authority.trim();
-    let host = if a.starts_with('[') {
-        match a.find(']') {
-            Some(end) => &a[..=end],
-            None => a,
-        }
-    } else {
-        a.rsplit_once(':')
-            .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
-            .map(|(h, _)| h)
-            .unwrap_or(a)
-    };
-    host.trim_end_matches('.').to_ascii_lowercase()
-}
-
-pub(crate) fn is_ip_literal(host: &str) -> bool {
-    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        return inner.parse::<std::net::Ipv6Addr>().is_ok();
-    }
-    host.parse::<std::net::Ipv4Addr>().is_ok()
-}
-
-pub(crate) fn is_loopback_name(host: &str) -> bool {
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host == "[::1]"
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
-/// Whether a `*.ts.net` name is trusted: any, unless `extra` pins specific ones.
-pub(crate) fn tailscale_name_allowed(host: &str, extra: &[String]) -> bool {
-    if !host.ends_with(".ts.net") {
-        return false;
-    }
-    let pinned: Vec<&String> = extra.iter().filter(|h| h.ends_with(".ts.net")).collect();
-    pinned.is_empty() || pinned.iter().any(|p| p.as_str() == host)
 }
 
 /// This Mac's own mDNS names: the TLS listener's `otto.local` plus the Bonjour
@@ -121,16 +76,6 @@ pub fn warm_own_mdns_names() {
     tokio::task::spawn_blocking(|| {
         let _ = own_mdns_names();
     });
-}
-
-/// Pure verdict for a (port-stripped, lower-cased) host, given the trusted
-/// `.local` names.
-pub(crate) fn host_allowed_in(host: &str, extra: &[String], own_local: &[String]) -> bool {
-    is_ip_literal(host)
-        || is_loopback_name(host)
-        || own_local.iter().any(|h| h == host)
-        || tailscale_name_allowed(host, extra)
-        || extra.iter().any(|h| h == host)
 }
 
 /// [`host_allowed_in`] with this Mac's own mDNS names.
@@ -196,7 +141,7 @@ pub(crate) fn request_host_raw<'a>(
     };
     let auth = uri.authority().map(|a| a.as_str());
     match (hdr, auth) {
-        (Some(h), Some(a)) if host_of(h) != host_of(a) => Err(()),
+        (Some(h), Some(a)) if host_cow(h) != host_cow(a) => Err(()),
         (Some(h), _) => Ok(Some(h)),
         (None, Some(a)) => Ok(Some(a)),
         (None, None) => Ok(None),
@@ -210,55 +155,13 @@ pub async fn host_guard(req: Request, next: Next) -> Response {
         Err(()) => return misdirected(),
     };
     if let Some(v) = raw {
-        if !host_allowed(&host_of(v)) {
+        if !host_allowed(&host_cow(v)) {
             return misdirected();
         }
     } else if missing_required_host(&req) {
         return missing_host();
     }
     next.run(req).await
-}
-
-/// Which forwarded-client header (if any) the host guard trusts on a loopback
-/// request that named a non-loopback DNS host — i.e. one that came through a
-/// tunnel daemon running on this Mac (S8-301 / S8-309).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ClientIpTrust {
-    /// `trusted_client_ip_header` unset: the legacy Cloudflare default —
-    /// `CF-Connecting-IP`, only for the `share_base_url` host, and never when
-    /// that host is a Tailscale Funnel name (`*.ts.net`: Funnel forwards a
-    /// client-chosen `CF-Connecting-IP` untouched).
-    Default,
-    /// `trusted_client_ip_header` = `""` / `"none"` / `"off"`: never trust one.
-    Off,
-    /// `trusted_client_ip_header` = a header name: trust it for EVERY allowed
-    /// non-loopback DNS host (the share host, `OTTO_ALLOWED_HOSTS`, `*.ts.net`)
-    /// — the operator asserted their tunnel sets it.
-    Header(String),
-}
-
-impl ClientIpTrust {
-    pub(crate) fn parse(raw: Option<&str>) -> Self {
-        match raw.map(|v| v.trim().to_ascii_lowercase()) {
-            None => Self::Default,
-            Some(v) if v.is_empty() || v == "none" || v == "off" => Self::Off,
-            Some(v) => match axum::http::HeaderName::from_bytes(v.as_bytes()) {
-                Ok(_) => Self::Header(v),
-                // An unusable name trusts nothing (fail closed).
-                Err(_) => Self::Off,
-            },
-        }
-    }
-
-    /// The header to read for a tunnelled request to `host`, if trusted.
-    pub(crate) fn header_for(&self, host: &str, share_host: Option<&str>) -> Option<&str> {
-        match self {
-            Self::Off => None,
-            Self::Header(h) => Some(h.as_str()),
-            Self::Default => (share_host == Some(host) && !host.ends_with(".ts.net"))
-                .then_some("cf-connecting-ip"),
-        }
-    }
 }
 
 /// When the guard settings were read: the `share_base_url` host and the
@@ -328,33 +231,27 @@ pub async fn host_guard_with_settings(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let mut host: Option<String> = None;
     let mut trusted_header: Option<String> = None;
-    let raw_host = match request_host_raw(req.headers(), req.uri()) {
-        Ok(v) => v.map(str::to_owned),
+    let host = match request_host_raw(req.headers(), req.uri()) {
+        Ok(v) => v.map(host_of),
         Err(()) => return misdirected(),
     };
-    if let Some(raw) = raw_host {
-        let name = host_of(&raw);
-        let statically_ok = host_allowed(&name);
-        // The tunnel host is a DNS name; a loopback/IP-literal Host never is,
-        // so the desktop hot path never consults the settings cache.
-        let tunnel_candidate = !is_loopback_name(&name) && !is_ip_literal(&name);
+    if let Some(ref name) = host {
+        let statically_ok = host_allowed(name);
+        let tunnel_candidate = !is_loopback_name(name) && !is_ip_literal(name);
         let (share_host, trust) = if !statically_ok || tunnel_candidate {
             st.guard_settings().await
         } else {
             (None, ClientIpTrust::Off)
         };
-        let is_share_host = share_host.as_deref() == Some(name.as_str());
-        if !statically_ok && !is_share_host {
+        if !statically_ok && share_host.as_deref() != Some(name.as_str()) {
             return misdirected();
         }
         if tunnel_candidate {
             trusted_header = trust
-                .header_for(&name, share_host.as_deref())
+                .header_for(name, share_host.as_deref())
                 .map(str::to_string);
         }
-        host = Some(name);
     } else if missing_required_host(&req) {
         return missing_host();
     }

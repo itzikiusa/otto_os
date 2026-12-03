@@ -1279,9 +1279,16 @@ impl KafkaClient {
                     // paying the cost of allocation / pushing to results.
                     if let Some(ref filter) = key_filter_lower {
                         let matches = m.key().is_some_and(|k| {
-                            String::from_utf8_lossy(k)
-                                .to_lowercase()
-                                .contains(filter.as_str())
+                            if filter.is_ascii() {
+                                let needle = filter.as_bytes();
+                                needle.is_empty()
+                                    || k.windows(needle.len())
+                                        .any(|w| w.eq_ignore_ascii_case(needle))
+                            } else {
+                                String::from_utf8_lossy(k)
+                                    .to_lowercase()
+                                    .contains(filter.as_str())
+                            }
                         });
                         if !matches {
                             if offset + 1 >= high_of.get(&part).copied().unwrap_or(i64::MAX) {
@@ -1509,6 +1516,72 @@ impl KafkaClient {
                 })
                 .collect(),
         })
+    }
+
+    /// Resolve target offsets for many topic-partitions in a single batched
+    /// watermark pass (plus one batched `offsets_for_times` RPC for Timestamp
+    /// mode) instead of N serial per-partition broker round-trips.
+    pub fn resolve_offsets_batch(
+        &self,
+        targets: &[(&str, i32)],
+        mode: &OffsetResetMode,
+        timestamp_ms: Option<i64>,
+    ) -> Result<HashMap<(String, i32), i64>> {
+        if targets.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let wm = self.batch_watermarks(targets);
+        let mut out = HashMap::with_capacity(targets.len());
+        match mode {
+            OffsetResetMode::Earliest => {
+                for &(topic, partition) in targets {
+                    let (low, _) = required_watermark(&wm, topic, partition)?;
+                    out.insert((topic.to_string(), partition), low);
+                }
+            }
+            OffsetResetMode::Latest => {
+                for &(topic, partition) in targets {
+                    let (_, high) = required_watermark(&wm, topic, partition)?;
+                    out.insert((topic.to_string(), partition), high);
+                }
+            }
+            OffsetResetMode::Offset { offset } => {
+                for &(topic, partition) in targets {
+                    let (low, high) = required_watermark(&wm, topic, partition)?;
+                    out.insert((topic.to_string(), partition), (*offset).clamp(low, high));
+                }
+            }
+            OffsetResetMode::Timestamp => {
+                let ts = timestamp_ms.unwrap_or(0);
+                let mut q = TopicPartitionList::new();
+                for &(topic, partition) in targets {
+                    let _ = required_watermark(&wm, topic, partition)?;
+                    q.add_partition_offset(topic, partition, Offset::Offset(ts))
+                        .map_err(kerr)?;
+                }
+                let resolved = self
+                    .consumer
+                    .offsets_for_times(q, WATERMARK_TIMEOUT)
+                    .map_err(kerr)?;
+                for elem in resolved.elements() {
+                    let (low, high) = required_watermark(&wm, elem.topic(), elem.partition())?;
+                    let off = match elem.offset() {
+                        Offset::Offset(o) => o,
+                        Offset::End => high,
+                        _ => low,
+                    };
+                    out.insert((elem.topic().to_string(), elem.partition()), off);
+                }
+                for &(topic, partition) in targets {
+                    let key = (topic.to_string(), partition);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = out.entry(key) {
+                        let (low, _) = required_watermark(&wm, topic, partition)?;
+                        entry.insert(low);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Resolve the target offset for a single topic-partition given a reset mode.

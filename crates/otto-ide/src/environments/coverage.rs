@@ -291,10 +291,13 @@ fn parse_go_profile(text: &str, cwd: &Path, raw: &mut Raw) {
             c.hit |= ran;
         }
     }
+    let module_prefix = module
+        .as_ref()
+        .map(|(root, name)| (root.as_path(), format!("{name}/")));
     for (file, mut lines) in files {
-        let path = match &module {
-            Some((root, name)) if file.starts_with(&format!("{name}/")) => {
-                root.join(&file[name.len() + 1..])
+        let path = match &module_prefix {
+            Some((root, prefix)) if file.starts_with(prefix.as_str()) => {
+                root.join(&file[prefix.len()..])
             }
             _ if Path::new(file).is_absolute() => PathBuf::from(file),
             _ => continue,
@@ -334,10 +337,8 @@ fn parse_lcov(text: &str, report: &Path, cwd: &Path, raw: &mut Raw) {
                     hits.trim().parse::<f64>().is_ok_and(|h| h > 0.0);
             }
         } else if let Some(b) = l.strip_prefix("BRDA:") {
-            let parts: Vec<&str> = b.split(',').collect();
-            if let (Some(Ok(n)), Some(taken)) =
-                (parts.first().map(|s| s.parse::<u32>()), parts.get(3))
-            {
+            let mut it = b.split(',');
+            if let (Some(Ok(n)), Some(taken)) = (it.next().map(str::parse::<u32>), it.nth(2)) {
                 if matches!(taken.trim(), "-" | "0") {
                     lines.entry(n).or_default().missed_part = true;
                 }
@@ -354,15 +355,50 @@ fn parse_lcov(text: &str, report: &Path, cwd: &Path, raw: &mut Raw) {
     }
 }
 
+/// Zero-allocation XML attribute value slice lookup for `key="value"` pairs.
+fn xml_attr_raw<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let kbytes = key.as_bytes();
+    let klen = kbytes.len();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'-') {
+            i += 1;
+        }
+        let name_end = i;
+        if i + 1 < bytes.len() && bytes[i] == b'=' && bytes[i + 1] == b'"' {
+            let val_start = i + 2;
+            let Some(rel_end) = attrs[val_start..].find('"') else {
+                break;
+            };
+            let val_end = val_start + rel_end;
+            if name_end - name_start == klen && &bytes[name_start..name_end] == kbytes {
+                return Some(&attrs[val_start..val_end]);
+            }
+            i = val_end + 1;
+        } else {
+            // Advance past any unexpected token character.
+            i = i.max(name_start + 1);
+        }
+    }
+    None
+}
+
 fn xml_attr(attrs: &str, key: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r#"([A-Za-z-]+)="([^"]*)""#).unwrap());
-    re.captures_iter(attrs).find(|c| &c[1] == key).map(|c| {
-        c[2].replace("&amp;", "&")
+    let raw = xml_attr_raw(attrs, key)?;
+    if !raw.contains('&') {
+        return Some(raw.to_string());
+    }
+    Some(
+        raw.replace("&amp;", "&")
             .replace("&quot;", "\"")
             .replace("&lt;", "<")
-            .replace("&gt;", ">")
-    })
+            .replace("&gt;", ">"),
+    )
 }
 
 /// JaCoCo XML (`jacoco:report`, `jacocoTestReport`): `<package name="a/b">` >
@@ -380,7 +416,7 @@ fn parse_jacoco(xml: &str, report: &Path, raw: &mut Raw) {
     let mut package = String::new();
     let mut file: Option<(PathBuf, BTreeMap<u32, LineCov>)> = None;
     let num = |attrs: &str, k: &str| {
-        xml_attr(attrs, k)
+        xml_attr_raw(attrs, k)
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0)
     };
@@ -409,7 +445,7 @@ fn parse_jacoco(xml: &str, report: &Path, raw: &mut Raw) {
                 let Some((_, lines)) = file.as_mut() else {
                     continue;
                 };
-                let Some(nr) = xml_attr(attrs, "nr").and_then(|v| v.parse::<u32>().ok()) else {
+                let Some(nr) = xml_attr_raw(attrs, "nr").and_then(|v| v.parse::<u32>().ok()) else {
                     continue;
                 };
                 let hit = num(attrs, "ci") > 0;
@@ -454,15 +490,16 @@ fn parse_cobertura(xml: &str, report: &Path, cwd: &Path, raw: &mut Raw) {
                 .unwrap_or_else(|| resolve(&name, cwd, report));
             file = Some((path, BTreeMap::new()));
         } else if let Some((_, lines)) = file.as_mut() {
-            let Some(n) = xml_attr(attrs, "number").and_then(|v| v.parse::<u32>().ok()) else {
+            let Some(n) = xml_attr_raw(attrs, "number").and_then(|v| v.parse::<u32>().ok()) else {
                 continue;
             };
-            let hit = xml_attr(attrs, "hits")
+            let hit = xml_attr_raw(attrs, "hits")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0)
                 > 0;
             let missed_part = hit
-                && xml_attr(attrs, "condition-coverage").is_some_and(|cc| !cc.starts_with("100%"));
+                && xml_attr_raw(attrs, "condition-coverage")
+                    .is_some_and(|cc| !cc.starts_with("100%"));
             lines
                 .entry(n)
                 .or_default()

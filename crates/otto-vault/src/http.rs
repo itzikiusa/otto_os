@@ -562,12 +562,15 @@ pub(crate) fn is_passive_mime(mime: &str) -> bool {
     }
 }
 
-fn build_asset_response(mime_essence: &str, bytes: Vec<u8>) -> Response {
+fn build_asset_response_body(mime_essence: &str, body: Body, len: Option<u64>) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_essence)
         .header(header::CACHE_CONTROL, "private, max-age=60")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if let Some(len) = len {
+        builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+    }
     if !is_passive_mime(mime_essence) {
         builder = builder
             .header(
@@ -577,21 +580,34 @@ fn build_asset_response(mime_essence: &str, bytes: Vec<u8>) -> Response {
             .header(header::CONTENT_DISPOSITION, "attachment");
     }
     builder
-        .body(Body::from(bytes))
+        .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Stream an attachment (image/pdf/…) with a best-effort content type.
+#[cfg(test)]
+fn build_asset_response(mime_essence: &str, bytes: Vec<u8>) -> Response {
+    let len = bytes.len() as u64;
+    build_asset_response_body(mime_essence, Body::from(bytes), Some(len))
+}
+
+/// Stream an attachment (image/pdf/…) with a best-effort content type without
+/// buffering the entire file in RAM.
 async fn asset(
     State(c): State<Arc<dyn VaultCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsVaultPath { ws, id }): Path<WsVaultPath>,
     Query(q): Query<PathQ>,
 ) -> ApiResult<Response> {
+    use tokio::io::AsyncReadExt as _;
     require(c.as_ref(), &user, &ws, WorkspaceRole::Viewer).await?;
-    let (abs, bytes) = c.vault().read_asset(&ws, id, &q.path).await?;
+    let (abs, file, len) = c.vault().open_asset(&ws, id, &q.path).await?;
     let mime = mime_guess::from_path(&abs).first_or_octet_stream();
-    Ok(build_asset_response(mime.essence_str(), bytes))
+    let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), 64 * 1024);
+    Ok(build_asset_response_body(
+        mime.essence_str(),
+        Body::from_stream(stream),
+        Some(len),
+    ))
 }
 
 /// Build the vault router. Paths are relative to the `/api/v1` mount point.

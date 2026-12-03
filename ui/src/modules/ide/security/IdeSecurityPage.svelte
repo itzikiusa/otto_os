@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import { api } from '../../../lib/api/client';
   import { loadErrorText } from '../../../lib/loadError';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
   import { announceShown } from '../../../lib/announce.svelte';
+  import { toasts } from '../../../lib/toast.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import type {
     ConfirmPassiveAudit, DiscoveredEndpoint, PassiveAuditTarget, ProjectPassiveAudit, ProjectScans, RunDastRequest,
@@ -19,7 +21,10 @@
   import type { IdeDiagnostic } from '../store/ideTypes';
   import { diagnostics, latestFileScan, projectSecurityPath, scanDetailChanged } from './projectSecurityData';
   import { getSecurityUiState, setSecurityUiState, type SecurityGroupBy, type SecurityRelevanceFilter } from './projectSecurity.svelte';
-  import { buildScannedScopeSummary, countActiveSecondaryFilters, engineLabel, filterFindings, groupFindings, summarizeFindings } from './securityViewModel';
+  import {
+    buildScannedScopeSummary, countActiveSecondaryFilters, engineLabel, filterFindings,
+    groupFindings, summarizeFindings, type SecurityComparisonFilter,
+  } from './securityViewModel';
   import { clearSnippetCache } from './securitySnippet';
   import { downloadJsonReport, downloadMarkdownReport, downloadSarifReport } from './securityReportExport';
   import { activeDastPrompt, confirmPassivePrompt, owaspZapPrompt, scheduledActivePrompt } from './securityDastPrompts';
@@ -50,8 +55,8 @@
     ['license', 'Licenses'], ['sast', 'Source analysis'],
   ];
 
-  let overview = $state<ProjectScans | null>(null);
-  let detail = $state<SecurityScanDetail | null>(null);
+  let overview = $state.raw<ProjectScans | null>(null);
+  let detail = $state.raw<SecurityScanDetail | null>(null);
   let selected = $state(initialUi.selected);
   let settings = $state<ScanSettings | null>(null);
   let loading = $state(true);
@@ -68,6 +73,13 @@
   let relevanceFilter = $state<SecurityRelevanceFilter>(initialUi.relevanceFilter);
   let groupBy = $state<SecurityGroupBy>(initialUi.groupBy);
   let search = $state(initialUi.search);
+  let debouncedSearch = $state(initialUi.search);
+  let fixAvailableOnly = $state(false);
+  let hasCveOnly = $state(false);
+  let comparisonFilter = $state<SecurityComparisonFilter>('all');
+  let forceExpanded = $state<boolean | null>(null);
+  let forceExpandedSeq = $state(0);
+  let selectedFingerprints = new SvelteSet<string>();
   let selectedScanRoots = $state<string[] | null>(initialUi.selectedScanRoots);
   let customScopeOpen = $state(false);
   let limit = $state(100);
@@ -113,13 +125,19 @@
   const suppressions = $derived(detail?.annotations.suppressions ?? {});
   const existing = $derived(new Set(detail?.annotations.existing));
   const baseline = $derived(new Set(detail?.annotations.baseline));
-  const filterState = $derived({ severity, checkFilter, engineFilter, repoFilter, relevanceFilter, search, showSuppressed });
+  const filterState = $derived({ severity, checkFilter, engineFilter, repoFilter, relevanceFilter, search: debouncedSearch, showSuppressed, fixAvailableOnly, hasCveOnly, comparisonFilter });
   const summary = $derived(summarizeFindings(detail, showSuppressed, relevanceFilter));
   const scannedScope = $derived(buildScannedScopeSummary(detail, projectRoots));
-  const filteredFindings = $derived(filterFindings(detail?.findings ?? [], suppressions, filterState));
+  const filteredFindings = $derived(filterFindings(detail?.findings ?? [], suppressions, filterState, existing));
   const groups = $derived(groupFindings(filteredFindings, groupBy));
   const visibleGroups = $derived(groups.slice(0, limit));
+  const hasMultiGroups = $derived(groups.some((g) => g.findings.length > 1));
   const activeSecondaryFilters = $derived(countActiveSecondaryFilters(filterState));
+  const installedEngines = $derived.by(() => {
+    if (!overview) return [] as Array<{ name: string; version: string; updated_at: string }>;
+    const raw: Array<[string, ProjectScans['engine'] | undefined]> = [['Trivy', overview.engine], ['Opengrep', overview.opengrep], ['gosec', overview.gosec], ['Gitleaks', overview.gitleaks], ['govulncheck', overview.govulncheck], ['Nuclei', overview.nuclei], ['OWASP ZAP', overview.zap]];
+    return raw.filter((e): e is [string, NonNullable<ProjectScans['engine']>] => typeof e[1] === 'object' && e[1] !== null).map(([name, meta]) => ({ name, version: meta.version, updated_at: meta.updated_at }));
+  });
   const isTruncated = $derived(Boolean(detail?.truncated || detail?.scan.truncated));
   const liveProgress = $derived(
     detail?.scan.status === 'queued' || detail?.scan.status === 'running'
@@ -131,6 +149,13 @@
   const when = (date: string, timeZone?: string) => new Date(date).toLocaleString(undefined, { timeZone });
 
   $effect(() => {
+    const q = search;
+    if (!q.trim()) { debouncedSearch = ''; return; }
+    const timer = setTimeout(() => { debouncedSearch = q; }, 100);
+    return () => clearTimeout(timer);
+  });
+
+  $effect(() => {
     setSecurityUiState(projectId, {
       selected, showSettings, showFilters, severity, checkFilter, engineFilter,
       repoFilter, relevanceFilter, groupBy, search, showSuppressed, selectedScanRoots,
@@ -138,9 +163,11 @@
   });
 
   $effect(() => {
-    void [selected, severity, checkFilter, engineFilter, repoFilter, relevanceFilter, groupBy, search, showSuppressed];
+    void [selected, severity, checkFilter, engineFilter, repoFilter, relevanceFilter, groupBy, debouncedSearch, showSuppressed, fixAvailableOnly, hasCveOnly, comparisonFilter];
     limit = 100;
   });
+
+  $effect(() => { void selected; selectedFingerprints.clear(); forceExpanded = null; });
 
   function resetSettings(saved: ProjectScans) {
     const rawRootExcludes = saved.settings.root_excludes ?? {};
@@ -444,7 +471,7 @@
     void action(async () => {
       if (schedule) await manage({ action: 'preview_schedule', schedule });
       const saved = await api.put<ScanSettings>(base, config);
-      if (overview) overview.settings = saved;
+      if (overview) overview = { ...overview, settings: saved };
       schedulePreview = await manage<SecuritySchedule | null>({ action: 'set_schedule', schedule });
       await refresh();
       if (!error) showSettings = false;
@@ -474,34 +501,46 @@
     });
   }
 
+  function toggleSelectFingerprints(fingerprints: string[], checked: boolean) {
+    for (let i = 0; i < fingerprints.length; i += 1) {
+      if (checked) selectedFingerprints.add(fingerprints[i]); else selectedFingerprints.delete(fingerprints[i]);
+    }
+  }
+  function selectAllVisibleFindings() {
+    for (let i = 0; i < filteredFindings.length; i += 1) { const fp = filteredFindings[i].fingerprint; if (!suppressions[fp]) selectedFingerprints.add(fp); }
+  }
+  async function bulkSuppressSelected() {
+    const targets = [...selectedFingerprints].filter((fp) => !suppressions[fp]);
+    if (targets.length === 0) { selectedFingerprints.clear(); return; }
+    const plural = targets.length === 1 ? 'finding' : 'findings';
+    const reason = await confirmer.promptText(`Why should these ${targets.length} ${plural} be suppressed?`, {
+      title: `Suppress ${targets.length} ${plural}`, confirmLabel: 'Suppress',
+      validate: (value) => value.trim() && new TextEncoder().encode(value).length <= 800 ? null : 'Enter a reason of 1–800 bytes.',
+    });
+    if (reason === null) return;
+    await action(async () => {
+      await Promise.all(targets.map((fingerprint) => manage({ action: 'set_suppression', fingerprint, reason })));
+      selectedFingerprints.clear();
+      await refresh();
+      toasts.success(`Suppressed ${targets.length} ${plural}`);
+    });
+  }
   function exportSarif() {
     if (detail?.scan.status !== 'completed') return;
     const id = detail.scan.id;
-    void action(() => downloadSarifReport(base, id));
+    void action(async () => { await downloadSarifReport(base, id); toasts.success('Exported SARIF report'); });
   }
-
   function exportReport(format: 'markdown' | 'json') {
     if (detail?.scan.status !== 'completed') return;
     const id = detail.scan.id;
-    void action(() => (format === 'markdown' ? downloadMarkdownReport(base, id, true) : downloadJsonReport(base, id, true)));
-  }
-
-  function openDiscoveredEndpoint(endpoint: DiscoveredEndpoint) {
-    onOpen({
-      fingerprint: `route:${endpoint.root}:${endpoint.method}:${endpoint.path}`,
-      engine: endpoint.framework,
-      check: 'sast',
-      severity: 'low',
-      root: endpoint.root,
-      path: endpoint.file,
-      line: endpoint.line ?? 1,
-      rule: `${endpoint.method} ${endpoint.path}`,
-      title: `${endpoint.method} ${endpoint.path}`,
-      description: '',
-      fix: '',
+    void action(async () => {
+      if (format === 'markdown') await downloadMarkdownReport(base, id, true); else await downloadJsonReport(base, id, true);
+      toasts.success(format === 'markdown' ? 'Exported Markdown report' : 'Exported JSON report');
     });
   }
-
+  function openDiscoveredEndpoint(endpoint: DiscoveredEndpoint) {
+    onOpen({ fingerprint: `route:${endpoint.root}:${endpoint.method}:${endpoint.path}`, engine: endpoint.framework, check: 'sast', severity: 'low', root: endpoint.root, path: endpoint.file, line: endpoint.line ?? 1, rule: `${endpoint.method} ${endpoint.path}`, title: `${endpoint.method} ${endpoint.path}`, description: '', fix: '' });
+  }
   function importSarif(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
@@ -514,24 +553,14 @@
       await refresh(result.scan_id);
     });
   }
-
-  function toggleSeverityChip(level: SecuritySeverity) {
-    severity = severity === level ? 'all' : level;
-  }
-
-  function toggleEngineChip(engine: string) {
-    engineFilter = engineFilter === engine ? 'all' : engine;
-  }
-
+  function toggleSeverityChip(level: SecuritySeverity) { severity = severity === level ? 'all' : level; }
+  function toggleEngineChip(engine: string) { engineFilter = engineFilter === engine ? 'all' : engine; }
   function resetAllFilters() {
-    severity = 'all';
-    checkFilter = 'all';
-    engineFilter = 'all';
-    repoFilter = 'all';
-    relevanceFilter = 'actionable';
-    search = '';
-    showSuppressed = false;
+    severity = 'all'; checkFilter = 'all'; engineFilter = 'all'; repoFilter = 'all';
+    relevanceFilter = 'actionable'; search = ''; debouncedSearch = '';
+    showSuppressed = false; fixAvailableOnly = false; hasCveOnly = false; comparisonFilter = 'all';
   }
+  function toggleExpandAllGroups() { forceExpanded = !forceExpanded; forceExpandedSeq += 1; }
 
   function securityMore(): MenuItem[] {
     const completed = detail?.scan.status === 'completed';
@@ -541,27 +570,14 @@
       { label: 'Export SARIF', disabled: acting || !completed, action: exportSarif },
       { label: 'Import SARIF', disabled: acting, action: () => importInput?.click() },
       { label: showRoutes ? 'Hide API routes / OpenAPI' : 'Discover API routes / OpenAPI', disabled: acting, action: () => { showRoutes = !showRoutes; } },
-      { label: overview?.baseline && overview.baseline === detail?.scan.id ? 'Clear baseline' : 'Set baseline',
-        disabled: acting || !completed, action: selectBaseline },
+      { label: overview?.baseline && overview.baseline === detail?.scan.id ? 'Clear baseline' : 'Set baseline', disabled: acting || !completed, action: selectBaseline },
     ];
     if (passiveRunReady) {
-      items.push({
-        label: 'Run active scan (Nuclei)…',
-        disabled: acting || passiveLoading || !!active,
-        action: () => void runActiveDast(),
-      });
-      items.push({
-        label: 'Run OWASP ZAP baseline…',
-        disabled: acting || passiveLoading || !!active,
-        action: () => void runOwaspZap(),
-      });
+      items.push({ label: 'Run active scan (Nuclei)…', disabled: acting || passiveLoading || !!active, action: () => void runActiveDast() });
+      items.push({ label: 'Run OWASP ZAP baseline…', disabled: acting || passiveLoading || !!active, action: () => void runOwaspZap() });
     }
     if (typeof onAudit === 'function') {
-      items.push({
-        label: 'Run defensive security audit (Thread)…',
-        disabled: acting,
-        action: () => onAudit?.(),
-      });
+      items.push({ label: 'Run defensive security audit (Thread)…', disabled: acting, action: () => onAudit?.() });
     }
     return items;
   }
@@ -569,41 +585,30 @@
 
 {#snippet findingsSection()}
   <SecurityFindingsToolbar
-    bind:search
-    bind:groupBy
-    bind:showFilters
-    bind:severity
-    bind:checkFilter
-    bind:engineFilter
-    bind:repoFilter
-    bind:relevanceFilter
-    bind:showSuppressed
-    {activeSecondaryFilters}
-    {summary}
-    groupCount={groups.length}
-    findingCount={filteredFindings.length}
-    onReset={resetAllFilters}
+    bind:search bind:groupBy bind:showFilters bind:severity bind:checkFilter bind:engineFilter
+    bind:repoFilter bind:relevanceFilter bind:showSuppressed bind:fixAvailableOnly bind:hasCveOnly bind:comparisonFilter
+    hasExistingHistory={existing.size > 0} {hasMultiGroups} allExpanded={Boolean(forceExpanded)}
+    selectedCount={selectedFingerprints.size} {acting} {activeSecondaryFilters} {summary}
+    groupCount={groups.length} findingCount={filteredFindings.length}
+    onReset={resetAllFilters} onToggleExpandAll={toggleExpandAllGroups} onToggleSeverity={toggleSeverityChip}
+    onSelectAllVisible={selectAllVisibleFindings} onClearSelection={() => selectedFingerprints.clear()}
+    onBulkSuppress={() => void bulkSuppressSelected()}
   />
   {#if groups.length === 0}
     <EmptyState
       icon="shield"
       title={detail?.findings.length ? 'No matching findings' : 'No findings in this scan'}
-      body={detail?.findings.length && (activeSecondaryFilters > 0 || search.trim())
-        ? 'Try clearing a filter or showing runtime-mitigated findings.'
-        : undefined}
+      body={detail?.findings.length && (activeSecondaryFilters > 0 || search.trim()) ? 'Try clearing a filter or showing runtime-mitigated findings.' : undefined}
+      actionLabel={detail?.findings.length && (activeSecondaryFilters > 0 || search.trim()) ? 'Reset filters' : undefined}
+      onaction={detail?.findings.length && (activeSecondaryFilters > 0 || search.trim()) ? resetAllFilters : undefined}
     />
   {:else}
     <ul class="sec-groups" aria-label="Security findings">
       {#each visibleGroups as group (group.key)}
         <SecurityFindingGroup
-          {group}
-          {suppressions}
-          {existing}
-          {baseline}
-          {acting}
-          {onOpen}
-          {onDraft}
-          onSuppress={(finding) => void suppress(finding)}
+          {group} {suppressions} {existing} {baseline} {acting} {forceExpanded} {forceExpandedSeq}
+          selectedSet={selectedFingerprints} onToggleSelect={toggleSelectFingerprints}
+          {onOpen} {onDraft} onSuppress={(finding) => void suppress(finding)}
         />
       {/each}
     </ul>
@@ -676,36 +681,19 @@
       {/if}
 
       {#if showRoutes}
-        <SecurityRoutesPanel
-          {base}
-          {projectName}
-          onOpenEndpoint={openDiscoveredEndpoint}
-          onClose={() => { showRoutes = false; }}
-        />
+        <SecurityRoutesPanel {base} {projectName} onOpenEndpoint={openDiscoveredEndpoint} onClose={() => { showRoutes = false; }} />
       {/if}
-
       {#if overview?.schedule && !showSettings}
         <p class="sec-muted">Next scan {overview.schedule.next_runs[0] ? when(overview.schedule.next_runs[0], overview.schedule.timezone) : 'unavailable'} · {overview.schedule.timezone}</p>
       {/if}
-      {#if overview?.engine || overview?.opengrep || overview?.gosec || overview?.gitleaks || overview?.govulncheck || overview?.nuclei || overview?.zap}
-        <div class="sec-engine-list">
-          {#each [['Trivy', overview.engine], ['Opengrep', overview.opengrep], ['gosec', overview.gosec], ['Gitleaks', overview.gitleaks], ['govulncheck', overview.govulncheck], ['Nuclei', overview.nuclei], ['OWASP ZAP', overview.zap]] as [name, metadata] (name)}
-            {#if typeof metadata === 'object' && metadata}
-              <span>{name} {metadata.version} · updated {when(metadata.updated_at)}</span>
-            {/if}
-          {/each}
-        </div>
+      {#if installedEngines.length > 0}
+        <details class="sec-engines-details">
+          <summary>Scanners ({installedEngines.length} ready) · {installedEngines.map((e) => e.name).join(', ')}</summary>
+          <div class="sec-engine-list">{#each installedEngines as eng (eng.name)}<span>{eng.name} {eng.version} · updated {when(eng.updated_at)}</span>{/each}</div>
+        </details>
       {/if}
-
       {#if projectRoots.length > 1 && !active}
-        <SecurityScanScopePicker
-          {projectRoots}
-          {activeProjectRoots}
-          bind:selectedScanRoots
-          bind:customScopeOpen
-          onScopeSelect={handleScopeSelect}
-          onToggleRoot={toggleCustomScanRoot}
-        />
+        <SecurityScanScopePicker {projectRoots} {activeProjectRoots} bind:selectedScanRoots bind:customScopeOpen onScopeSelect={handleScopeSelect} onToggleRoot={toggleCustomScanRoot} />
       {/if}
 
       {#if !overview?.scans.length}
@@ -784,4 +772,7 @@
   .sec-trend ul { list-style: none; margin: var(--sp-4) 0 0; padding: 0; }
   .sec-trend li { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-4); padding-block: var(--sp-2); font-size: var(--fs-s); }
   .sec-trend meter { min-inline-size: 50px; flex: 1; }
+  .sec-engines-details { font-size: var(--fs-xs); color: var(--text-dim); }
+  .sec-engines-details summary { cursor: pointer; user-select: none; }
+  .sec-engines-details .sec-engine-list { margin-block-start: var(--sp-3); padding: var(--sp-3) var(--sp-4); border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface); }
 </style>

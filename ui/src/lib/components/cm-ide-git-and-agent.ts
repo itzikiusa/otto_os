@@ -132,10 +132,21 @@ export function computeIdeDiffHunks(
   savedContent: string | null | undefined,
   baselineSource: IdeDiffBaselineSource = 'git',
 ): IdeDiffHunk[] {
+  if (savedContent == null) return [];
+  if (savedContent === docText) return [];
   const savedLines = parseSavedLines(savedContent);
   if (!savedLines) return [];
   const st = EditorState.create({ doc: docText });
   return buildDiffState(st.doc, savedLines, baselineSource).hunks;
+}
+
+function isDocEqualToRawBaseline(doc: EditorState['doc'], raw: string | null | undefined): boolean {
+  if (raw == null) return true;
+  // Fast O(1) length check before materializing doc.toString() (LF-normalized docs match raw LF baselines directly).
+  if (raw.length === doc.length && !raw.includes('\r')) {
+    return doc.toString() === raw;
+  }
+  return false;
 }
 
 function buildDiffState(
@@ -380,14 +391,18 @@ export function createIdeGitAndAgentExtensions(opts: CreateIdeGitAndAgentOptions
   const diffField = StateField.define<{
     /** Raw baseline text last applied: an identical re-send (every auto-save re-sends the git base) is a no-op. */
     raw: string | null | undefined;
-    savedLines: string[] | null;
+    /** Lazily parsed saved lines (`undefined` = not split yet because file opened clean). */
+    savedLines: string[] | null | undefined;
     baselineSource: IdeDiffBaselineSource;
     markers: RangeSet<GutterMarker>;
     hunks: IdeDiffHunk[];
   }>({
     create(st) {
-      const savedLines = parseSavedLines(opts.savedContent);
       const baselineSource = opts.baselineSource ?? 'git';
+      if (isDocEqualToRawBaseline(st.doc, opts.savedContent)) {
+        return { raw: opts.savedContent, savedLines: undefined, baselineSource, markers: RangeSet.empty, hunks: [] };
+      }
+      const savedLines = parseSavedLines(opts.savedContent);
       return { raw: opts.savedContent, savedLines, baselineSource, ...buildDiffState(st.doc, savedLines, baselineSource) };
     },
     update(cur, tr) {
@@ -396,17 +411,21 @@ export function createIdeGitAndAgentExtensions(opts: CreateIdeGitAndAgentOptions
       for (const ef of tr.effects) {
         if (ef.is(setSavedContentEffect) && ef.value !== raw) {
           raw = ef.value;
-          savedLines = parseSavedLines(ef.value);
+          savedLines = undefined;
           baselineChanged = true;
         } else if (ef.is(setBaselineSourceEffect) && ef.value !== baselineSource) {
           baselineSource = ef.value;
           baselineChanged = true;
         } else if (ef.is(setComputedDiffEffect)) {
-          return { raw, savedLines, baselineSource, markers: ef.value.markers, hunks: ef.value.hunks };
+          return { raw, savedLines: savedLines === undefined ? parseSavedLines(raw) : savedLines, baselineSource, markers: ef.value.markers, hunks: ef.value.hunks };
         }
       }
       if (baselineChanged) {
-        return { raw, savedLines, baselineSource, ...buildDiffState(tr.state.doc, savedLines, baselineSource) };
+        if (isDocEqualToRawBaseline(tr.state.doc, raw)) {
+          return { raw, savedLines: undefined, baselineSource, markers: RangeSet.empty, hunks: [] };
+        }
+        const parsed = savedLines === undefined ? parseSavedLines(raw) : savedLines;
+        return { raw, savedLines: parsed, baselineSource, ...buildDiffState(tr.state.doc, parsed, baselineSource) };
       }
       if (!tr.docChanged) return cur;
       return { raw, savedLines, baselineSource, markers: cur.markers.map(tr.changes), hunks: cur.hunks };
@@ -425,8 +444,11 @@ export function createIdeGitAndAgentExtensions(opts: CreateIdeGitAndAgentOptions
         if (this.destroyed || !targetView.dom.isConnected) return;
         const st = targetView.state.field(diffField, false);
         if (!st) return;
+        const result = isDocEqualToRawBaseline(targetView.state.doc, st.raw)
+          ? { markers: RangeSet.empty, hunks: [] }
+          : buildDiffState(targetView.state.doc, st.savedLines === undefined ? parseSavedLines(st.raw) : st.savedLines, st.baselineSource);
         targetView.dispatch({
-          effects: setComputedDiffEffect.of(buildDiffState(targetView.state.doc, st.savedLines, st.baselineSource)),
+          effects: setComputedDiffEffect.of(result),
         });
       }, 200);
     }

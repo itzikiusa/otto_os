@@ -2,7 +2,7 @@
   // Live screen preview, screenshot capture, Open URL bar, and tap input for IDE Devices.
   // Keys stream lifecycle strictly on primitive `deviceId`/`deviceBooted` so rotating or toggling
   // appearance never interrupts an active Live View stream.
-  import { onDestroy, untrack } from 'svelte';
+  import { getContext, onDestroy, untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
@@ -27,6 +27,10 @@
   }
 
   let { device, detectedServers, urlInput, onurlchange, onopenbrowser }: Props = $props();
+
+  const isDockVisible = getContext<(() => boolean) | undefined>('ide-dock-visible');
+  let pageVisible = $state(typeof document === 'undefined' ? true : document.visibilityState !== 'hidden');
+  const stageVisible = $derived(pageVisible && (isDockVisible ? isDockVisible() : true));
 
   let streaming = $state(false);
   let userPaused = $state(false);
@@ -189,7 +193,8 @@
   }
 
   // Embedded-first: auto-start the live stream when a booted device is selected
-  // (unless explicitly paused by the user). Keyed strictly on primitive id/booted.
+  // (unless explicitly paused by the user or the Tools dock / tab is hidden).
+  // Keyed strictly on primitive id/booted/stageVisible.
   // Busy is tracked too: a restart or Android pop-out ends the old stream while the
   // device stays booted in the store, so the view resumes once the action settles.
   let prevDeviceId: string | null = null;
@@ -198,6 +203,7 @@
     const booted = deviceBooted;
     const canStream = deviceCanStream;
     const paused = userPaused;
+    const visible = stageVisible;
     const busy = Boolean(ideDevices.busyById[id]);
     untrack(() => {
       if (id !== prevDeviceId) {
@@ -206,10 +212,12 @@
         stopStream();
         revokeFrame();
         frameError = null;
-        if (booted && canStream) startStream(device);
+        if (booted && canStream && visible) startStream(device);
       } else if (!booted) {
         stopStream();
         frameError = null;
+      } else if (!visible) {
+        stopStream();
       } else if (booted && canStream && !paused && !busy && !streaming) {
         startStream(device);
       }
@@ -221,6 +229,12 @@
     revokeFrame();
   });
 </script>
+
+<svelte:document
+  onvisibilitychange={() => {
+    pageVisible = document.visibilityState !== 'hidden';
+  }}
+/>
 
 <div class="sim-preview-pane">
   <form

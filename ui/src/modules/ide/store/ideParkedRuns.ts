@@ -17,6 +17,8 @@ import type { IdeRunState, IdeTargetSpec } from './ideTypes';
 
 export const PARKED_RUNS_KEY = 'otto.ide.parkedRuns';
 const WATCH_MS = 3000;
+const OFF_IDE_WATCH_MS = 10_000;
+const FINAL_OUTPUT_TTL_MS = 60_000;
 const MAX_PARKED = 12;
 
 export interface ParkedRunTarget {
@@ -48,7 +50,38 @@ export interface RunHost {
 
 let parked: ParkedRun[] = readParked();
 let watchTimer: Poller | null = null;
+let lastWatchTickAt = 0;
+const finalOutputTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let follower: { runId: string; key: string; poller: Poller } | null = null;
+
+function isOnIdeRoute(): boolean {
+  if (typeof window === 'undefined' || typeof window.location?.hash !== 'string') return true;
+  const h = window.location.hash;
+  return !h || h.startsWith('#/ide');
+}
+
+function scheduleFinalOutputRelease(p: ParkedRun): void {
+  const prev = finalOutputTimers.get(p.runId);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    finalOutputTimers.delete(p.runId);
+    if (p.final && p.final.output.length > 0) {
+      p.final = { ...p.final, output: [] };
+    }
+  }, FINAL_OUTPUT_TTL_MS);
+  if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof (timer as { unref?: () => void }).unref === 'function') {
+    (timer as { unref: () => void }).unref();
+  }
+  finalOutputTimers.set(p.runId, timer);
+}
+
+function clearFinalOutputTimer(runId: string): void {
+  const t = finalOutputTimers.get(runId);
+  if (t) {
+    clearTimeout(t);
+    finalOutputTimers.delete(runId);
+  }
+}
 /** Switches back to a project; installed by the wiring (keeps this module free of the store). */
 let reopen: ((t: ParkedRunTarget) => void) | null = null;
 let currentKey: (() => string) | null = null;
@@ -106,6 +139,7 @@ export function parkRun(host: RunHost, key: string, label: string, target: Parke
 export async function adoptParkedRun(host: RunHost, key: string): Promise<IdeRunState | null> {
   const entry = parked.find((p) => p.targetKey === key);
   if (!entry) return null;
+  clearFinalOutputTimer(entry.runId);
   parked = parked.filter((p) => p !== entry);
   persist();
   const stillHere = (): boolean => targetKeyOf(host) === key;
@@ -171,8 +205,13 @@ export function stopFollowing(): void {
 
 function ensureWatcher(): void {
   if (watchTimer || !parked.some((p) => !p.notified)) return;
-  // Paused while the window is hidden; one check runs on return.
-  watchTimer = pollWhileVisible(() => watchOnce(), { ms: WATCH_MS, immediate: false });
+  // Paused while the window is hidden; throttled to 10s when off the IDE route.
+  watchTimer = pollWhileVisible(() => {
+    const now = Date.now();
+    if (!isOnIdeRoute() && lastWatchTickAt > 0 && now - lastWatchTickAt < OFF_IDE_WATCH_MS) return;
+    lastWatchTickAt = now;
+    return watchOnce();
+  }, { ms: WATCH_MS, immediate: false });
 }
 
 /** One background check of every parked, not-yet-ended run. Exported for tests. */
@@ -183,27 +222,31 @@ export async function watchOnce(): Promise<void> {
     watchTimer = null;
     return;
   }
-  for (const p of pending) {
-    let ended: IdeRunState | null = null;
-    try {
-      const run = (await api.bg.get<{ run: IdeRunState }>(`/ide/runs/${encodeURIComponent(p.runId)}`)).run;
-      if (run.status !== 'running') ended = bounded(run);
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 404) ended = { id: p.runId, title: p.title, runner: '', status: 'failed', output: [], tests: [] };
-      else continue; // daemon hiccup: try again next tick
-    }
-    if (!ended || !parked.includes(p)) continue;
-    p.final = ended;
-    if (currentKey?.() === p.targetKey) {
-      // Back on that project already (adoption raced the watch): nothing to announce.
-      parked = parked.filter((x) => x !== p);
+  await Promise.allSettled(
+    pending.map(async (p) => {
+      let ended: IdeRunState | null = null;
+      try {
+        const run = (await api.bg.get<{ run: IdeRunState }>(`/ide/runs/${encodeURIComponent(p.runId)}`)).run;
+        if (run.status !== 'running') ended = bounded(run);
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) ended = { id: p.runId, title: p.title, runner: '', status: 'failed', output: [], tests: [] };
+        else return; // daemon hiccup: try again next tick
+      }
+      if (!ended || !parked.includes(p)) return;
+      p.final = ended;
+      if (currentKey?.() === p.targetKey) {
+        // Back on that project already (adoption raced the watch): nothing to announce.
+        clearFinalOutputTimer(p.runId);
+        parked = parked.filter((x) => x !== p);
+        persist();
+        return;
+      }
+      p.notified = true;
+      scheduleFinalOutputRelease(p);
       persist();
-      continue;
-    }
-    p.notified = true;
-    persist();
-    announceEnded(p, ended);
-  }
+      announceEnded(p, ended);
+    }),
+  );
 }
 
 /** After "Failed": the exit code, or why a run that exited 0 failed (`cargo llvm-cov
@@ -230,6 +273,9 @@ function announceEnded(p: ParkedRun, run: IdeRunState): void {
 /** Test seam. */
 export function resetParkedRunsForTests(): void {
   parked = [];
+  lastWatchTickAt = 0;
+  for (const t of finalOutputTimers.values()) clearTimeout(t);
+  finalOutputTimers.clear();
   stopFollowing();
   watchTimer?.stop();
   watchTimer = null;

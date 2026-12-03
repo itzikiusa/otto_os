@@ -55,12 +55,18 @@ export async function runPush(
     body.force_with_lease = true;
     body.expected_target = opts.target;
   }
+  const resolvedDestBranch = opts?.target?.destination_ref
+    ? opts.target.destination_ref.replace(/^refs\/heads\//, '')
+    : status.branch;
+  const resolvedDestLabel = opts?.target
+    ? `${opts.target.remote}/${resolvedDestBranch}`
+    : (status.upstream ?? null);
   try {
     if (!opts?.skipPreflight && typeof runPushPreflight === 'function') {
       const remote = opts?.target?.remote ?? (status.upstream?.includes('/') ? status.upstream.split('/')[0] : undefined);
       const gate = await runPushPreflight(repoId, {
         remote,
-        branch: status.branch,
+        branch: resolvedDestBranch,
         force: Boolean(opts?.forceWithLease),
       });
       if (!gate.ok) return false;
@@ -69,7 +75,7 @@ export async function runPush(
     onstatus(s);
     toasts.success(
       opts?.forceWithLease ? 'Force pushed' : status.upstream ? 'Pushed' : 'Branch published',
-      s.upstream ?? status.branch,
+      resolvedDestLabel ?? s.upstream ?? status.branch,
     );
     return true;
   } catch (e) {

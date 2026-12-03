@@ -7,6 +7,8 @@ import type { MenuItem } from '../../lib/contextmenu.svelte';
 
 export interface EditorBar {
   readonly canRun: boolean;
+  /** Explicit Run button label ("Run selection" / "Run statement" / "Run script" / "Run"). */
+  readonly runLabel: string;
   /** Why Run is disabled, else what it will run. */
   readonly runTitle: string;
   readonly running: boolean;

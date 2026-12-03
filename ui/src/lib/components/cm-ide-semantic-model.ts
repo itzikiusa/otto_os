@@ -71,11 +71,44 @@ export interface FileSymbolModel {
 
 interface BracketPair { open: number; close: number; level: 1 | 2 | 3 | 4 }
 
+export interface SortedBracketEntry {
+  pos: number;
+  level: 1 | 2 | 3 | 4 | 'unmatched';
+  pair: BracketPair | null;
+}
+
 export interface CachedBracketIndex {
   pairs: BracketPair[];
   posToPair: Map<number, BracketPair>;
   stack: Array<{ ch: string; pos: number; level: 1 | 2 | 3 | 4 }>;
   unmatched: number[];
+  /** All bracket offsets sorted ascending for O(log N) viewport binary search. */
+  sorted: SortedBracketEntry[];
+}
+
+// 128-entry ASCII identifier lookup table (zero per-char RegExp overhead):
+// bit 1 = [A-Za-z_$], bit 2 = [A-Za-z0-9_$], bit 4 = [A-Za-z_], bit 8 = [A-Za-z0-9_]
+const ASCII_IDENT = new Uint8Array(128);
+for (let c = 65; c <= 90; c++) ASCII_IDENT[c] = 1 | 2 | 4 | 8; // A-Z
+for (let c = 97; c <= 122; c++) ASCII_IDENT[c] = 1 | 2 | 4 | 8; // a-z
+for (let c = 48; c <= 57; c++) ASCII_IDENT[c] = 2 | 8; // 0-9
+ASCII_IDENT[95] = 1 | 2 | 4 | 8; // _
+ASCII_IDENT[36] = 1 | 2; // $
+
+export function isAsciiIdentStart(code: number): boolean {
+  return code < 128 && (ASCII_IDENT[code] & 1) !== 0;
+}
+
+export function isAsciiIdentCont(code: number): boolean {
+  return code < 128 && (ASCII_IDENT[code] & 2) !== 0;
+}
+
+export function isAsciiWordStart(code: number): boolean {
+  return code < 128 && (ASCII_IDENT[code] & 4) !== 0;
+}
+
+export function isAsciiWordCont(code: number): boolean {
+  return code < 128 && (ASCII_IDENT[code] & 8) !== 0;
 }
 
 export interface CachedSemanticDoc {
@@ -357,15 +390,24 @@ export function inferGoImportPkgNames(importPath: string, alias?: string): { nam
   return { names: [...candidates], certain: false };
 }
 
-export function analyzeGoImports(
-  docText: string,
-  prefs?: { unusedImports?: boolean },
-): {
+type GoImportsAnalysis = {
   diagnostics: ClientIdeDiagnostic[];
   importedPkgs: Set<string>;
   unusedRanges: Array<{ from: number; to: number }>;
   entries: Array<{ line: number; path: string; names: string[]; certain: boolean; used: boolean }>;
-} {
+};
+
+const goImportsCache: Array<{ docText: string; checkUnused: boolean; result: GoImportsAnalysis }> = [];
+
+export function analyzeGoImports(
+  docText: string,
+  prefs?: { unusedImports?: boolean },
+): GoImportsAnalysis {
+  const checkUnused = prefs?.unusedImports !== false;
+  for (let i = 0; i < goImportsCache.length; i++) {
+    const hit = goImportsCache[i];
+    if (hit.checkUnused === checkUnused && hit.docText === docText) return hit.result;
+  }
   const importedPkgs = new Set<string>();
   const diagnostics: ClientIdeDiagnostic[] = [];
   const unusedRanges: Array<{ from: number; to: number }> = [];
@@ -418,17 +460,16 @@ export function analyzeGoImports(
       p = jumped;
       continue;
     }
-    if (/[A-Za-z_]/.test(docText[p])) {
+    if (isAsciiWordStart(docText.charCodeAt(p))) {
       let e = p + 1;
-      while (e < bodyLimit && /\w/.test(docText[e])) e++;
+      while (e < bodyLimit && isAsciiWordCont(docText.charCodeAt(e))) e++;
       let nx = e;
-      while (nx < bodyLimit && (docText[nx] === ' ' || docText[nx] === '\t')) nx++;
-      if (docText[nx] === '.') usedQualifiers.add(docText.slice(p, e));
+      while (nx < bodyLimit && (docText.charCodeAt(nx) === 32 || docText.charCodeAt(nx) === 9)) nx++;
+      if (nx < bodyLimit && docText.charCodeAt(nx) === 46) usedQualifiers.add(docText.slice(p, e));
       p = e - 1;
     }
   }
 
-  const checkUnused = prefs?.unusedImports !== false;
   for (const imp of rawImports) {
     const cleanPath = imp.path.slice(1, -1);
     const { names, certain } = inferGoImportPkgNames(cleanPath, imp.alias);
@@ -445,7 +486,10 @@ export function analyzeGoImports(
       });
     }
   }
-  return { diagnostics, importedPkgs, unusedRanges, entries };
+  const result: GoImportsAnalysis = { diagnostics, importedPkgs, unusedRanges, entries };
+  goImportsCache.unshift({ docText, checkUnused, result });
+  if (goImportsCache.length > 4) goImportsCache.length = 4;
+  return result;
 }
 
 export function buildSymbolModel(
@@ -647,7 +691,30 @@ function buildBracketIndex(docText: string): CachedBracketIndex {
       }
     }
   }
-  return { pairs, posToPair, stack, unmatched };
+  const sorted: SortedBracketEntry[] = [];
+  for (let i = 0; i < pairs.length; i++) {
+    const p = pairs[i];
+    sorted.push({ pos: p.open, level: p.level, pair: p }, { pos: p.close, level: p.level, pair: p });
+  }
+  for (let i = 0; i < stack.length; i++) {
+    sorted.push({ pos: stack[i].pos, level: stack[i].level, pair: null });
+  }
+  for (let i = 0; i < unmatched.length; i++) {
+    sorted.push({ pos: unmatched[i], level: 'unmatched', pair: null });
+  }
+  sorted.sort((a, b) => a.pos - b.pos);
+  return { pairs, posToPair, stack, unmatched, sorted };
+}
+
+function lowerBoundBrackets(sorted: readonly SortedBracketEntry[], target: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid].pos < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 export function visibleBracketSpansFromIndex(
@@ -655,9 +722,24 @@ export function visibleBracketSpansFromIndex(
   visibleRanges: readonly { from: number; to: number }[],
   cursorPos?: number | null,
 ): RainbowBracketSpan[] {
-  const inVis = (p: number): boolean => visibleRanges.some((r) => p >= r.from && p < r.to);
   const active = cursorPos == null ? null : (idx.posToPair.get(cursorPos) ?? idx.posToPair.get(cursorPos - 1) ?? null);
   const out: RainbowBracketSpan[] = [];
+  const sorted = idx.sorted;
+  if (sorted && sorted.length > 0) {
+    let lastPos = -1;
+    for (let rIdx = 0; rIdx < visibleRanges.length; rIdx++) {
+      const r = visibleRanges[rIdx];
+      let j = lowerBoundBrackets(sorted, r.from);
+      while (j < sorted.length && sorted[j].pos < r.to) {
+        const e = sorted[j++];
+        if (e.pos <= lastPos) continue;
+        lastPos = e.pos;
+        out.push({ from: e.pos, to: e.pos + 1, level: e.level, active: active !== null && e.pair === active });
+      }
+    }
+    return out;
+  }
+  const inVis = (p: number): boolean => visibleRanges.some((r) => p >= r.from && p < r.to);
   for (const p of idx.pairs) {
     if (inVis(p.open)) out.push({ from: p.open, to: p.open + 1, level: p.level, active: active === p });
     if (inVis(p.close)) out.push({ from: p.close, to: p.close + 1, level: p.level, active: active === p });

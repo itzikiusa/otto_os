@@ -100,20 +100,42 @@ export function orbitTime(state: RunState, span: string, typical?: string): { la
 /** The run's word (ux.md §2.1). `startedAt`/`now` tick "Working 12m". `raw`:
  *  the state as sent, for a state this build does not know. */
 export function runWord(ov: OverviewLike, opts: { startedAt?: string | null; now?: number; raw?: string } = {}): Word {
+  const since = (iso?: string | null): string => {
+    if (!opts.now || !iso) return '';
+    const parsed = Date.parse(iso);
+    return Number.isFinite(parsed) && opts.now >= parsed ? elapsed(opts.now - parsed) : '';
+  };
   switch (ov.state) {
-    case 'needs_you': return { word: attentionWord(ov.attention[0]?.kind), tone: 'warning' };
+    case 'needs_you': {
+      const base = attentionWord(ov.attention[0]?.kind);
+      const dur = since(ov.attention[0]?.since);
+      return { word: dur ? `${base} · ${dur}` : base, tone: 'warning' };
+    }
     case 'failed': return { word: 'Failed', tone: 'danger' };
-    case 'queued': return calm(ov.queue?.position ? `Queued · ${ordinal(ov.queue.position)}` : 'Queued');
-    case 'waiting': return calm('Waiting');
+    case 'queued': {
+      const base = ov.queue?.position ? `Queued · ${ordinal(ov.queue.position)}` : 'Queued';
+      const dur = since(opts.startedAt);
+      return calm(dur ? `${base} · ${dur}` : base);
+    }
+    case 'waiting': {
+      const dur = since(opts.startedAt);
+      return calm(dur ? `Waiting ${dur}` : 'Waiting');
+    }
     case 'running': {
-      const t = opts.startedAt ? Date.parse(opts.startedAt) : NaN;
-      return calm(opts.now && Number.isFinite(t) ? `Working ${elapsed(opts.now - t)}` : 'Working');
+      const dur = since(opts.startedAt);
+      return calm(dur ? `Working ${dur}` : 'Working');
     }
     case 'canceled': return calm('Canceled');
     case 'succeeded': return { word: 'Done', tone: 'success' };
     case 'paused': return calm('Paused');
-    case 'blocked': return { word: 'Blocked', tone: 'warning' };
-    case 'exhausted': return { word: 'Out of budget', tone: 'warning' };
+    case 'blocked': {
+      const dur = since(ov.hold?.since);
+      return { word: dur ? `Blocked · ${dur}` : 'Blocked', tone: 'warning' };
+    }
+    case 'exhausted': {
+      const dur = since(ov.hold?.since);
+      return { word: dur ? `Out of budget · ${dur}` : 'Out of budget', tone: 'warning' };
+    }
     default: {
       const raw = (opts.raw ?? ov.state ?? '').replace(/_/g, ' ');
       return calm(raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : 'Unknown');
@@ -273,7 +295,17 @@ export function runLine3(r: InboxRun, now: number): string {
   if (live && ov?.typical_ms) parts.push(`usually ~${elapsed(ov.typical_ms)}`);
   const waitSince = ov?.attention[0]?.since;
   if (r.state === 'needs_you' && waitSince) parts.push(ago(now - t(waitSince)));
-  else if (inboxFold(r.state) === 'recent' && r.finishedAt) parts.push(ago(now - t(r.finishedAt)));
+  else if (inboxFold(r.state) === 'recent') {
+    if (r.durationMs != null && r.durationMs > 0) {
+      const dur = elapsed(r.durationMs);
+      if (ov?.typical_ms && Math.abs(r.durationMs - ov.typical_ms) >= ov.typical_ms * 0.15) {
+        parts.push(`${dur} (usually ~${elapsed(ov.typical_ms)})`);
+      } else if (!head.includes(dur)) {
+        parts.push(dur);
+      }
+    }
+    if (r.finishedAt) parts.push(ago(now - t(r.finishedAt)));
+  }
   return parts.filter(Boolean).join(' · ');
 }
 

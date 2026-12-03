@@ -285,49 +285,54 @@ impl ActivityRepo {
         // Accumulate by session id (BTreeMap keeps a stable order).
         let mut map: BTreeMap<String, SessionActivitySummary> = BTreeMap::new();
 
-        // Build the task query — join to sessions when a user filter is needed
-        // so we only aggregate tasks for sessions the caller owns.
+        // Build the task + trail queries and execute them concurrently over the
+        // reader pool — join to sessions when a user filter is needed so we
+        // only aggregate tasks for sessions the caller owns.
         let (task_rows, trail_rows) = if let Some(uid) = user_id {
-            let task_rows = sqlx::query(
-                "SELECT t.session_id, t.status, t.title FROM agent_tasks t
-                 JOIN sessions s ON s.id = t.session_id
-                 WHERE t.workspace_id = ? AND s.created_by = ?
-                 ORDER BY t.session_id, t.position",
-            )
-            .bind(workspace_id)
-            .bind(uid)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("summary tasks (user)"))?;
-
-            // Per session, the newest trail row via the min/max optimisation
-            // on `idx_agent_trail_session` — O(sessions · log n) instead of a
-            // GROUP BY over every trail row in the workspace (r3-07-04).
-            let trail_rows = sqlx::query(sqlx::AssertSqlSafe(summary_trail_sql(true)))
+            let tasks_fut = async {
+                sqlx::query(
+                    "SELECT t.session_id, t.status, t.title FROM agent_tasks t
+                     JOIN sessions s ON s.id = t.session_id
+                     WHERE t.workspace_id = ? AND s.created_by = ?
+                     ORDER BY t.session_id, t.position",
+                )
                 .bind(workspace_id)
                 .bind(uid)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(dberr("summary trail (user)"))?;
-
-            (task_rows, trail_rows)
+                .map_err(dberr("summary tasks (user)"))
+            };
+            // Per session, the newest trail row via the min/max optimisation
+            // on `idx_agent_trail_session` — O(sessions · log n) instead of a
+            // GROUP BY over every trail row in the workspace (r3-07-04).
+            let trail_fut = async {
+                sqlx::query(sqlx::AssertSqlSafe(summary_trail_sql(true)))
+                    .bind(workspace_id)
+                    .bind(uid)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(dberr("summary trail (user)"))
+            };
+            tokio::try_join!(tasks_fut, trail_fut)?
         } else {
-            let task_rows = sqlx::query(
-                "SELECT session_id, status, title FROM agent_tasks
-                 WHERE workspace_id = ? ORDER BY session_id, position",
-            )
-            .bind(workspace_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("summary tasks"))?;
-
-            let trail_rows = sqlx::query(sqlx::AssertSqlSafe(summary_trail_sql(false)))
+            let tasks_fut = async {
+                sqlx::query(
+                    "SELECT session_id, status, title FROM agent_tasks
+                     WHERE workspace_id = ? ORDER BY session_id, position",
+                )
                 .bind(workspace_id)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(dberr("summary trail"))?;
-
-            (task_rows, trail_rows)
+                .map_err(dberr("summary tasks"))
+            };
+            let trail_fut = async {
+                sqlx::query(sqlx::AssertSqlSafe(summary_trail_sql(false)))
+                    .bind(workspace_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(dberr("summary trail"))
+            };
+            tokio::try_join!(tasks_fut, trail_fut)?
         };
 
         for r in &task_rows {

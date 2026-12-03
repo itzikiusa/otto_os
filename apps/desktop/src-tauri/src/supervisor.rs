@@ -7,9 +7,12 @@ use std::{fs::File, io::Read};
 
 use serde::Serialize;
 
-const HEALTH_URL: &str = "http://127.0.0.1:7700/api/v1/health";
 const META_URL: &str = "http://127.0.0.1:7700/api/v1/meta";
 const LAUNCHD_LABEL: &str = "com.otto.daemon";
+/// Minimum binary size for trusting the `.stamp` fast-path (avoids coarse-mtime
+/// ambiguity on tiny test fixtures while skipping 300+ MB byte-compares on real
+/// `ottod` binaries).
+const STAMP_MIN_BYTES: u64 = 65_536;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DaemonReport {
@@ -97,17 +100,24 @@ fn http_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
-async fn health() -> bool {
+/// Single-request health + version probe against `/api/v1/meta` (eliminates
+/// redundant sequential `/health` + `/meta` round-trips).
+async fn probe_daemon() -> (bool, Option<String>) {
     let Some(client) = http_client() else {
-        return false;
+        return (false, None);
     };
-    matches!(client.get(HEALTH_URL).send().await, Ok(r) if r.status().is_success())
-}
-
-async fn daemon_version() -> Option<String> {
-    let client = http_client()?;
-    let v: serde_json::Value = client.get(META_URL).send().await.ok()?.json().await.ok()?;
-    v.get("version")?.as_str().map(String::from)
+    let Ok(resp) = client.get(META_URL).send().await else {
+        return (false, None);
+    };
+    if !resp.status().is_success() {
+        return (false, None);
+    }
+    let version = resp
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("version")?.as_str().map(String::from));
+    (true, version)
 }
 
 /// Locate the ottod binary bundled as a Tauri sidecar next to the app binary.
@@ -172,6 +182,7 @@ fn install_binary(src: &PathBuf, dst: &PathBuf) -> Result<bool, String> {
         let _ = std::fs::remove_file(&tmp);
         format!("swap ottod into place: {e}")
     })?;
+    write_install_stamp(src, dst);
     Ok(true)
 }
 
@@ -347,6 +358,42 @@ mod keep_previous_tests {
     }
 }
 
+fn stamp_path(dst: &std::path::Path) -> Option<PathBuf> {
+    let mut name = dst.file_name()?.to_os_string();
+    name.push(".stamp");
+    Some(dst.with_file_name(name))
+}
+
+fn mtime_nanos(meta: &std::fs::Metadata) -> Option<u128> {
+    meta.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
+
+fn pair_stamp(a: &std::fs::Metadata, b: &std::fs::Metadata) -> Option<String> {
+    Some(format!(
+        "{}:{}:{}:{}",
+        a.len(),
+        mtime_nanos(a)?,
+        b.len(),
+        mtime_nanos(b)?
+    ))
+}
+
+fn write_install_stamp(src: &std::path::Path, dst: &std::path::Path) {
+    let (Ok(a), Ok(b)) = (std::fs::metadata(src), std::fs::metadata(dst)) else {
+        return;
+    };
+    if a.len() < STAMP_MIN_BYTES {
+        return;
+    }
+    if let (Some(path), Some(stamp)) = (stamp_path(dst), pair_stamp(&a, &b)) {
+        let _ = std::fs::write(path, stamp);
+    }
+}
+
 fn files_differ(a: &PathBuf, b: &PathBuf) -> std::io::Result<bool> {
     let a_meta = std::fs::metadata(a)?;
     let b_meta = std::fs::metadata(b)?;
@@ -354,10 +401,21 @@ fn files_differ(a: &PathBuf, b: &PathBuf) -> std::io::Result<bool> {
         return Ok(true);
     }
 
+    let expected_stamp = if a_meta.len() >= STAMP_MIN_BYTES {
+        pair_stamp(&a_meta, &b_meta)
+    } else {
+        None
+    };
+    if let (Some(path), Some(expected)) = (stamp_path(b), expected_stamp.as_deref()) {
+        if std::fs::read_to_string(&path).is_ok_and(|s| s.trim() == expected) {
+            return Ok(false);
+        }
+    }
+
     let mut a_file = File::open(a)?;
     let mut b_file = File::open(b)?;
-    let mut a_buf = [0_u8; 8192];
-    let mut b_buf = [0_u8; 8192];
+    let mut a_buf = vec![0_u8; 65_536];
+    let mut b_buf = vec![0_u8; 65_536];
     loop {
         let a_read = a_file.read(&mut a_buf)?;
         let b_read = b_file.read(&mut b_buf)?;
@@ -365,6 +423,9 @@ fn files_differ(a: &PathBuf, b: &PathBuf) -> std::io::Result<bool> {
             return Ok(true);
         }
         if a_read == 0 {
+            if let (Some(path), Some(expected)) = (stamp_path(b), expected_stamp) {
+                let _ = std::fs::write(path, expected);
+            }
             return Ok(false);
         }
         if a_buf[..a_read] != b_buf[..b_read] {
@@ -539,15 +600,16 @@ fn libc_getuid() -> u32 {
     501
 }
 
-/// Poll [`health`] every 500 ms for up to `budget`.
-async fn wait_healthy(budget: Duration) -> bool {
+/// Poll [`probe_daemon`] every 500 ms for up to `budget`.
+async fn wait_healthy(budget: Duration) -> (bool, Option<String>) {
     let deadline = tokio::time::Instant::now() + budget;
     loop {
-        if health().await {
-            return true;
+        let (ok, version) = probe_daemon().await;
+        if ok {
+            return (true, version);
         }
         if tokio::time::Instant::now() >= deadline {
-            return false;
+            return (false, None);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -628,7 +690,7 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
         .await
         .unwrap_or_else(|e| Err(format!("update check panicked: {e}")));
     let target = format!("gui/{}/{LAUNCHD_LABEL}", libc_getuid());
-    let healthy = health().await;
+    let (healthy, daemon_version) = probe_daemon().await;
     let loaded = !healthy && service_loaded_async(&target).await;
 
     match recovery_plan(&needs_install, healthy, loaded) {
@@ -636,7 +698,7 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
             return DaemonReport {
                 healthy: true,
                 installed: installed_bin().exists(),
-                daemon_version: daemon_version().await,
+                daemon_version,
                 app_version,
                 detail: match needs_install {
                     Err(e) => format!("daemon healthy; update check failed: {e}"),
@@ -655,26 +717,25 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
                     BOOT_WAIT.as_secs() + 10
                 ),
             });
-            let healthy = wait_healthy(BOOT_WAIT).await || {
-                // Still silent: start it if launchd isn't running it (no -k —
-                // never kill a live instance), then give it one more window.
-                let t = target.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    std::process::Command::new("launchctl")
-                        .args(["kickstart", &t])
-                        .output()
-                })
-                .await;
-                wait_healthy(Duration::from_secs(10)).await
+            let (healthy, daemon_version) = match wait_healthy(BOOT_WAIT).await {
+                (true, v) => (true, v),
+                (false, _) => {
+                    // Still silent: start it if launchd isn't running it (no -k —
+                    // never kill a live instance), then give it one more window.
+                    let t = target.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        std::process::Command::new("launchctl")
+                            .args(["kickstart", &t])
+                            .output()
+                    })
+                    .await;
+                    wait_healthy(Duration::from_secs(10)).await
+                }
             };
             return DaemonReport {
                 healthy,
                 installed: installed_bin().exists(),
-                daemon_version: if healthy {
-                    daemon_version().await
-                } else {
-                    None
-                },
+                daemon_version,
                 app_version,
                 detail: if healthy {
                     "daemon healthy (waited for boot)".into()
@@ -696,11 +757,12 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
     };
 
     // Give launchd + ottod enough room to finish DB startup/compaction.
-    if wait_healthy(POST_INSTALL_WAIT).await {
+    let (healthy, daemon_version) = wait_healthy(POST_INSTALL_WAIT).await;
+    if healthy {
         return DaemonReport {
             healthy: true,
             installed: true,
-            daemon_version: daemon_version().await,
+            daemon_version,
             app_version,
             detail,
         };
@@ -719,11 +781,11 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
 /// diagnosis (a window opened after the boot event still shows it).
 #[tauri::command]
 pub async fn daemon_status() -> DaemonReport {
-    let healthy = health().await;
+    let (healthy, daemon_version) = probe_daemon().await;
     DaemonReport {
         healthy,
         installed: installed_bin().exists(),
-        daemon_version: daemon_version().await,
+        daemon_version,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         detail: if healthy {
             String::new()

@@ -268,6 +268,8 @@ pub struct TelemetryService {
     dropped: AtomicU64,
     exported: AtomicU64,
     ready: AtomicBool,
+    nav_table_ready: AtomicBool,
+    op_table_ready: AtomicBool,
     error: RwLock<Option<String>>,
     persisted: RwLock<Persisted>,
     runtime: tokio::sync::Mutex<Runtime>,
@@ -335,6 +337,8 @@ impl TelemetryService {
             dropped: AtomicU64::new(0),
             exported: AtomicU64::new(0),
             ready: AtomicBool::new(false),
+            nav_table_ready: AtomicBool::new(false),
+            op_table_ready: AtomicBool::new(false),
             error: RwLock::new(None),
             persisted: RwLock::new(persisted),
             runtime: tokio::sync::Mutex::new(Runtime::default()),
@@ -641,7 +645,7 @@ impl TelemetryService {
     pub async fn overview(&self, hours: u32) -> Result<TelemetryOverview> {
         let hours = hours.clamp(1, self.config().metrics_days * 24);
         self.refresh_on_read();
-        if !self.enabled() {
+        if !self.enabled() && !self.op_table_ready.load(Ordering::Relaxed) {
             let exists=self.usage.query_rows("SELECT count() n FROM system.tables WHERE database='otto_telemetry' AND name='operation_minutes'").await;
             if !exists.is_ok_and(|rows| rows.first().is_some_and(|row| number(row, "n") > 0.0)) {
                 return Ok(TelemetryOverview {
@@ -651,6 +655,7 @@ impl TelemetryService {
                     status: self.status(),
                 });
             }
+            self.op_table_ready.store(true, Ordering::Relaxed);
         }
         let op_hours = hours.min(self.config().traces_days * 24);
         let resources_sql = schema::resources(hours);
@@ -690,14 +695,21 @@ impl TelemetryService {
     /// Navigations per module and device class over the last `days` (1–30),
     /// from the daily roll-up; empty before telemetry ever ran.
     pub async fn navigation(&self, days: u32) -> Result<Vec<NavigationCount>> {
-        let exists = self.usage.query_rows("SELECT count() n FROM system.tables WHERE database='otto_telemetry' AND name='navigation_days'").await;
-        if !exists.is_ok_and(|rows| rows.first().is_some_and(|row| number(row, "n") > 0.0)) {
-            return Ok(Vec::new());
+        if !self.nav_table_ready.load(Ordering::Relaxed) {
+            let exists = self.usage.query_rows("SELECT count() n FROM system.tables WHERE database='otto_telemetry' AND name='navigation_days'").await;
+            if !exists.is_ok_and(|rows| rows.first().is_some_and(|row| number(row, "n") > 0.0)) {
+                return Ok(Vec::new());
+            }
+            self.nav_table_ready.store(true, Ordering::Relaxed);
         }
-        Ok(self
-            .usage
-            .query_rows(&schema::navigation(days))
-            .await?
+        let rows = match self.usage.query_rows(&schema::navigation(days)).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                self.nav_table_ready.store(false, Ordering::Relaxed);
+                return Err(err.into());
+            }
+        };
+        Ok(rows
             .into_iter()
             .map(|r| NavigationCount {
                 module: string(&r, "module"),
@@ -722,6 +734,7 @@ impl TelemetryService {
                 errors: number(&r, "errors") as u64,
                 p50_ms: number(&r, "p50_ms"),
                 p95_ms: number(&r, "p95_ms"),
+                p99_ms: None,
                 max_ms: number(&r, "max_ms"),
                 total_ms: number(&r, "total_ms"),
                 trace_id: string(&r, "trace_id"),
@@ -740,33 +753,32 @@ impl TelemetryService {
             c.analysis_window_hours.min(c.logs_days * 24)
         );
         let ops_and_self = async {
-            let operations = self.operation_query(&schema::slow_operations(&c)).await?;
-            // Self time is best effort: without it ranking falls back to the
-            // inclusive total (still collapsing candidates that share a trace).
-            let self_ms: std::collections::HashMap<(String, String), f64> = if operations.is_empty()
-            {
-                Default::default()
-            } else {
+            let mut operations = self.operation_query(&schema::slow_operations(&c)).await?;
+            // Self time & p99 are best effort: without them ranking falls back to
+            // the inclusive total (still collapsing candidates that share a trace).
+            let mut self_ms: std::collections::HashMap<(String, String), f64> = Default::default();
+            if !operations.is_empty() {
                 let names: Vec<&str> = operations.iter().map(|op| op.name.as_str()).collect();
-                match schema::self_times(&c, &names) {
-                    Some(sql) => self
-                        .usage
-                        .query_rows(&sql)
-                        .await
-                        .map(|rows| {
-                            rows.iter()
-                                .map(|r| {
-                                    (
-                                        (string(r, "component"), string(r, "name")),
-                                        number(r, "self_ms"),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    None => Default::default(),
+                if let Some(sql) = schema::self_times(&c, &names) {
+                    if let Ok(rows) = self.usage.query_rows(&sql).await {
+                        let mut p99_map: std::collections::HashMap<(String, String), f64> =
+                            std::collections::HashMap::with_capacity(rows.len());
+                        for r in &rows {
+                            let key = (string(r, "component"), string(r, "name"));
+                            self_ms.insert(key.clone(), number(r, "self_ms"));
+                            let p99 = number(r, "p99_ms");
+                            if p99 > 0.0 {
+                                p99_map.insert(key, p99);
+                            }
+                        }
+                        for op in &mut operations {
+                            op.p99_ms = p99_map
+                                .get(&(op.component.clone(), op.name.clone()))
+                                .copied();
+                        }
+                    }
                 }
-            };
+            }
             Ok::<_, anyhow::Error>((operations, self_ms))
         };
         let ((operations, self_ms), spike_rows) = tokio::try_join!(ops_and_self, async {
@@ -778,7 +790,7 @@ impl TelemetryService {
         let mut suggestions = analysis::rank(&operations, &self_ms, &c, now);
         for row in spike_rows {
             let component = string(&row, "process");
-            suggestions.push(Suggestion{id:analysis::id("resource",&component,"resource.spike"),kind:"resource".into(),component,name:"resource.spike".into(),count:number(&row,"count")as u64,p50_ms:0.0,p95_ms:0.0,max_ms:0.0,total_ms:0.0,self_ms:None,threshold_ms:0.0,window_hours:c.analysis_window_hours.min(c.logs_days*24),observed_at:now,action:"Compare measured process CPU and RSS around this spike. If it recurs in the daemon, capture a native profile and inspect the sampled functions.".into(),trace_id:String::new(),dismissed:false,peak_cpu_percent:Some(number(&row,"cpu")),peak_rss_mb:Some(number(&row,"rss"))});
+            suggestions.push(Suggestion{id:analysis::id("resource",&component,"resource.spike"),kind:"resource".into(),component,name:"resource.spike".into(),count:number(&row,"count")as u64,p50_ms:0.0,p95_ms:0.0,p99_ms:None,max_ms:0.0,total_ms:0.0,self_ms:None,threshold_ms:0.0,window_hours:c.analysis_window_hours.min(c.logs_days*24),observed_at:now,action:"Compare measured process CPU and RSS around this spike. If it recurs in the daemon, capture a native profile and inspect the sampled functions.".into(),trace_id:String::new(),dismissed:false,peak_cpu_percent:Some(number(&row,"cpu")),peak_rss_mb:Some(number(&row,"rss"))});
         }
         {
             let mut state = self.persisted.write().unwrap();
@@ -1233,6 +1245,8 @@ impl TelemetryService {
         let result = async {
             if !fresh {
                 schema::ensure(&ch, c).await?;
+                self.nav_table_ready.store(true, Ordering::Relaxed);
+                self.op_table_ready.store(true, Ordering::Relaxed);
                 self.runtime.lock().await.schema = Some((ch.clone(), revision));
             }
             self.export(&collector.endpoint, &mut exported).await?;

@@ -96,6 +96,7 @@ export interface CursorChangeInfo {
   column: number;
   cursorCount: number;
   selectedLines: number;
+  selectedChars: number;
   selectionLength: number;
   selections: { anchor: number; head: number }[];
 }
@@ -262,6 +263,7 @@ export function computeCursorChangeInfo(state: EditorState): CursorChangeInfo {
     column: head - mainLn.from + 1,
     cursorCount: state.selection.ranges.length,
     selectedLines: touched.size,
+    selectedChars: selLen,
     selectionLength: selLen,
     selections: state.selection.ranges.map((r) => ({ anchor: r.anchor, head: r.head })),
   };
@@ -642,6 +644,22 @@ export function parkEditorHistory(opts: {
   if (json) saveEditorState(hk.key, json, opts.scrollTop, hk.persist && opts.state.doc.length <= PERSIST_MAX_BYTES);
 }
 
+export interface KeptTabFingerprint {
+  readOnly: boolean;
+  placeholder: string;
+  wrap: boolean;
+  themeKey: string;
+  plain: boolean;
+  completionSource: CompletionSource | null;
+  securityKey: string;
+  coverage: unknown;
+  ideKeymapPreset: 'jetbrains' | 'standard' | 'vim';
+  indentKey: string;
+  ideMounted: boolean;
+  ideProps: Record<string, unknown[]> | null;
+  ariaLabel: string;
+}
+
 export interface KeptTabStateEntry {
   state: EditorState;
   scroll: StateEffect<unknown>;
@@ -650,14 +668,15 @@ export interface KeptTabStateEntry {
   langReady: boolean;
   language: string | undefined;
   savedContent?: string | null;
+  meta?: KeptTabFingerprint;
 }
 
-export const IDE_MAX_KEPT = 24;
+export const IDE_MAX_KEPT = 12;
 
 export function createEditorStateCache() {
   const keptStates = new Map<string, KeptTabStateEntry>();
   const lightTabMeta = new Map<string, { scrollTop: number; anchor: number; head: number }>();
-  const MAX_KEPT = 24;
+  const MAX_KEPT = 12;
   const KEPT_MAX_CHARS = 512_000;
   const IDE_MAX_TOTAL_CHARS = 8 * 1024 * 1024;
   const MAX_META = 300;

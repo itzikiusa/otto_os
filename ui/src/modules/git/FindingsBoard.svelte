@@ -31,6 +31,7 @@
   import { acceptFinding, falsePositiveFinding } from '../../lib/api/client';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toastError } from '../../lib/toastError';
+  import { copyWithToast } from '../../lib/clipboard';
   import { git } from '../../lib/stores/git.svelte';
   import { router } from '../../lib/router.svelte';
   import { buildIdeRoute } from './gitQuickJump';
@@ -196,12 +197,34 @@
       toastError(action === 'accept' ? 'Couldn’t accept the finding' : 'Couldn’t dismiss the finding', e);
     }
   }
+  function ideRouteFor(f: Finding): string | null {
+    if (!f.path) return null;
+    const repoPath = git.allRepos.find((r) => r.id === f.repo_id)?.path ?? git.repos.find((r) => r.id === f.repo_id)?.path;
+    return buildIdeRoute(repoPath, f.path, f.line);
+  }
+
+  function openFindingLocation(f: Finding, copyOnly = false): void {
+    const label = loc(f);
+    if (!label) return;
+    if (copyOnly) {
+      void copyWithToast(label, 'Location');
+      return;
+    }
+    const route = ideRouteFor(f);
+    if (route) router.go(route);
+    else void copyWithToast(label, 'Location');
+  }
+
   function onListKey(e: KeyboardEvent): void {
     if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement).closest('input, textarea, select')) return;
     const f = ordered[focusIdx];
     if (e.key === 'j' || e.key === 'k') {
       focusIdx = moveFocus(focusIdx, e.key, ordered.length);
       listEl?.querySelector<HTMLElement>(`[data-finding-id="${ordered[focusIdx]?.id}"] .fb-card-head`)?.focus();
+    } else if ((e.key === 'Enter' || e.key === ' ') && f) {
+      toggle(f.id);
+    } else if (e.key === 'o' && f) {
+      openFindingLocation(f);
     } else if (e.key === 'x' && f) toggleSelect(f.id);
     else if (e.key === 'a' && f) void quick(f, 'accept');
     else if (e.key === 'd' && f) void quick(f, 'false_positive');
@@ -310,7 +333,7 @@
         <button class="icon-btn fb-keys-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts" aria-expanded={showKeys} onclick={() => (showKeys = !showKeys)}>?</button>
       </div>
       {#if showKeys}
-        <p class="dim fb-keys" data-testid="findings-keys">Focus a finding, then: <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>x</kbd> select · <kbd>a</kbd> accept · <kbd>d</kbd> not a problem · <kbd>?</kbd> this hint</p>
+        <p class="dim fb-keys" data-testid="findings-keys">Focus a finding, then: <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>Enter</kbd>/<kbd>Space</kbd> expand · <kbd>o</kbd> open · <kbd>x</kbd> select · <kbd>a</kbd> accept · <kbd>d</kbd> not a problem · <kbd>?</kbd> this hint</p>
       {/if}
     </div>
 
@@ -347,10 +370,17 @@
 
           <div class="fb-meta">
             {#if f.category}<span class="fb-cat">{f.category}</span>{/if}
-            {#if loc(f)}<span class="mono fb-loc">{loc(f)}</span>{/if}
+            {#if loc(f)}
+              {@const fIdeRoute = ideRouteFor(f)}
+              <button
+                type="button"
+                class="mono fb-loc fb-loc-btn"
+                title={fIdeRoute ? `Open ${loc(f)} in IDE (Shift-click to copy)` : `Copy ${loc(f)}`}
+                onclick={(e) => openFindingLocation(f, e.shiftKey)}
+              >{loc(f)}</button>
+            {/if}
             {#if f.path}
-              {@const fRepoPath = git.allRepos.find((r) => r.id === f.repo_id)?.path ?? git.repos.find((r) => r.id === f.repo_id)?.path}
-              {@const fIdeRoute = buildIdeRoute(fRepoPath, f.path, f.line)}
+              {@const fIdeRoute = ideRouteFor(f)}
               {#if fIdeRoute}
                 <button
                   type="button"
@@ -380,7 +410,16 @@
             <div class="fb-detail">
               {#if f.evidence}
                 <div class="fb-field">
-                  <span class="fb-field-label">Evidence</span>
+                  <div class="fb-field-head">
+                    <span class="fb-field-label">Evidence</span>
+                    <button
+                      type="button"
+                      class="btn small ghost fb-copy-btn"
+                      aria-label="Copy evidence"
+                      title="Copy evidence"
+                      onclick={() => void copyWithToast(f.evidence!, 'Evidence')}
+                    ><Icon name="copy" size={12} /> Copy</button>
+                  </div>
                   <pre class="fb-pre">{f.evidence}</pre>
                 </div>
               {/if}
@@ -392,7 +431,16 @@
               {/if}
               {#if f.suggested_fix}
                 <div class="fb-field">
-                  <span class="fb-field-label">Suggested fix</span>
+                  <div class="fb-field-head">
+                    <span class="fb-field-label">Suggested fix</span>
+                    <button
+                      type="button"
+                      class="btn small ghost fb-copy-btn"
+                      aria-label="Copy suggested fix"
+                      title="Copy suggested fix"
+                      onclick={() => void copyWithToast(f.suggested_fix!, 'Suggested fix')}
+                    ><Icon name="copy" size={12} /> Copy</button>
+                  </div>
                   <pre class="fb-pre">{f.suggested_fix}</pre>
                 </div>
               {/if}
@@ -541,6 +589,17 @@
     overflow-wrap: anywhere;
     max-width: 100%;
   }
+  .fb-loc-btn {
+    border: none;
+    background: none;
+    padding: 0;
+    color: var(--accent-text);
+    cursor: pointer;
+    text-align: start;
+  }
+  .fb-loc-btn:hover {
+    text-decoration: underline;
+  }
   .fb-reviewer { font-size: var(--fs-xs); }
   .fb-artifact {
     font-size: var(--fs-xs);
@@ -560,6 +619,17 @@
     gap: 8px;
   }
   .fb-field { display: flex; flex-direction: column; gap: 2px; }
+  .fb-field-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .fb-copy-btn {
+    padding: 0 6px;
+    height: 22px;
+    font-size: var(--fs-xs);
+  }
   .fb-field-label {
     font-size: var(--fs-xs);
     font-weight: 600;

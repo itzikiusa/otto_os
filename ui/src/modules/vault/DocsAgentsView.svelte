@@ -41,6 +41,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { kindLabel, runStateLabel, severityLabel } from '../../lib/labels';
+  import { rel } from '../../lib/stores/now.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import type { BadgeTone } from '../../lib/status';
   import { DOCS_TEMPLATES } from './docsTemplates';
@@ -91,12 +92,49 @@
   // template pivots its scope to packages + exported interfaces + consumers.
   let tplInfra = $state(false);
   let tplSkills = $state<string[]>([]);
+  let promptEl = $state<HTMLTextAreaElement | null>(null);
   const tpl = $derived(DOCS_TEMPLATES.find((t) => t.id === tplId) ?? null);
 
   function applyTemplate(): void {
     if (!tpl) return;
-    prompt = tpl.build(tplRepo.trim(), tplInfra);
-    tplSkills = [...tpl.skills];
+    const built = tpl.build(tplRepo.trim(), tplInfra);
+    if (prompt.trim() && promptEl) {
+      const start = promptEl.selectionStart ?? prompt.length;
+      const end = promptEl.selectionEnd ?? prompt.length;
+      const before = prompt.slice(0, start);
+      const after = prompt.slice(end);
+      const sep = before && !before.endsWith('\n') ? '\n\n' : '';
+      prompt = `${before}${sep}${built}${after}`;
+    } else if (prompt.trim()) {
+      prompt = `${prompt.trimEnd()}\n\n${built}`;
+    } else {
+      prompt = built;
+    }
+    tplSkills = [...new Set([...tplSkills, ...tpl.skills])];
+  }
+
+  function pipelineSteps(r: VaultDocsRun): { label: string; state: 'done' | 'active' | 'pending' }[] {
+    const s = r.state;
+    const hasReview = r.kind === 'docs' && r.review && r.review.state !== 'skipped';
+    const hasSum = r.kind !== 'refine' && r.agents.length > 1;
+    const idx =
+      s === 'running' ? 0 : s === 'summarizing' ? 1 : s === 'reviewing' || s === 'revising' ? 2 : 3;
+    const raw = [
+      { label: 'Write', i: 0 },
+      ...(hasSum ? [{ label: 'Consolidate', i: 1 }] : []),
+      ...(hasReview ? [{ label: 'Review', i: 2 }] : []),
+      { label: 'Done', i: 3 },
+    ];
+    return raw.map((st) => ({
+      label: st.label,
+      state: idx > st.i || (st.i === 3 && idx === 3) ? 'done' : idx === st.i ? 'active' : 'pending',
+    }));
+  }
+
+  function openDocPath(path: string): void {
+    if (!path) return;
+    if (/\.md$/i.test(path)) void vault.open(path);
+    else void vault.openFile(path);
   }
 
   /** Everything the run will inject (template skills + okf on OKF vaults). */
@@ -551,6 +589,7 @@
         <label for="da-prompt">What should be documented?</label>
         <textarea dir="auto"
           id="da-prompt"
+          bind:this={promptEl}
           class="input da-prompt"
           bind:value={prompt}
           rows="4"
@@ -744,6 +783,15 @@
 
       {#if run.error}<div class="err" use:announceShown={{ text: run.error, assertive: true }}>{run.error}</div>{/if}
 
+      <ol class="pipeline-steps" aria-label="Run progress">
+        {#each pipelineSteps(run) as st (st.label)}
+          <li class="ps-item {st.state}">
+            <span class="ps-dot"></span>
+            <span>{st.label}</span>
+          </li>
+        {/each}
+      </ol>
+
       <div class="rows">
         {#each run.agents as agent (agent.index)}
           <div class="agent-card">
@@ -935,7 +983,11 @@
                               {#if finding.evidence.length > 0}
                                 <div class="evidence-list">
                                   {#each finding.evidence as evidence}
-                                    <span class="evidence">{evidenceLabel(evidence)}</span>
+                                    {#if evidence.doc_path}
+                                      <button type="button" class="evidence evidence-link" title={`Open ${evidence.doc_path}`} onclick={() => openDocPath(evidence.doc_path!)}>{evidenceLabel(evidence)}</button>
+                                    {:else}
+                                      <span class="evidence">{evidenceLabel(evidence)}</span>
+                                    {/if}
                                   {/each}
                                 </div>
                               {/if}
@@ -989,7 +1041,7 @@
                     {#if round.revision.changed_paths.length > 0}
                       <div class="changed-paths">
                         {#each round.revision.changed_paths as path (path)}
-                          <span>{path}</span>
+                          <button type="button" class="changed-link" title={`Open ${path}`} onclick={() => openDocPath(path)}>{path}</button>
                         {/each}
                       </div>
                     {/if}
@@ -1042,7 +1094,7 @@
               <span class="run-row-text">
                 {r.kind === 'refine' ? `${r.note_path} — ${r.prompt}` : r.prompt}
               </span>
-              <span class="run-row-when">{new Date(r.started_at).toLocaleString()}</span>
+              <span class="run-row-when" title={new Date(r.started_at).toLocaleString()}>{rel(r.started_at)}</span>
             </button>
             {#if !isActive(r)}
               <button
@@ -1068,32 +1120,17 @@
 {/if}
 
 <style>
-  .poll-err {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    padding: 8px 10px;
-    margin-block-end: 10px;
-    border: 1px solid var(--danger);
-    border-radius: var(--radius-m);
-    background: var(--danger-soft);
-    font-size: var(--fs-s);
-  }
+  .poll-err { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; margin-block-end: 10px; border: 1px solid var(--danger); border-radius: var(--radius-m); background: var(--danger-soft); font-size: var(--fs-s); }
   .poll-err > span { flex: 1 1 220px; min-width: 0; }
-  .docs-agents {
-    overflow-y: auto;
-    min-height: 0;
-  }
-  .inner {
-    max-width: 760px;
-    width: 100%;
-    margin: 0 auto;
-    padding: 18px 24px 60px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
+  .docs-agents { overflow-y: auto; min-height: 0; }
+  .inner { max-width: 760px; width: 100%; margin: 0 auto; padding: 18px 24px 60px; display: flex; flex-direction: column; gap: 14px; }
+  .pipeline-steps { display: flex; align-items: center; gap: 12px; list-style: none; margin: 0; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); font-size: var(--fs-xs); color: var(--text-dim); flex-wrap: wrap; }
+  .ps-item { display: inline-flex; align-items: center; gap: 6px; }
+  .ps-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--border-strong); }
+  .ps-item.done { color: var(--success); } .ps-item.done .ps-dot { background: var(--success); }
+  .ps-item.active { color: var(--accent-text); font-weight: 600; } .ps-item.active .ps-dot { background: var(--accent-solid); }
+  .evidence-link, .changed-link { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--accent-text); font-family: var(--font-mono); font-size: var(--fs-xs); padding: 2px 6px; cursor: pointer; }
+  .evidence-link:hover, .changed-link:hover { border-color: var(--accent-line); text-decoration: underline; }
   h2 {
     display: flex;
     align-items: center;
@@ -1673,119 +1710,31 @@
     letter-spacing: .06em;
     margin-bottom: 2px;
   }
-  .run-row-wrap {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    min-width: 0;
-  }
+  .run-row-wrap { display: flex; align-items: center; gap: 2px; min-width: 0; }
   .run-row-wrap .run-del {
-    display: inline-flex;
-    align-items: center;
-    background: none;
-    border: none;
-    color: var(--text-dim);
-    border-radius: var(--radius-s);
-    padding: 4px;
-    cursor: pointer;
-    opacity: 0;
-    transition: opacity var(--dur-fast);
-    flex-shrink: 0;
+    display: inline-flex; align-items: center; background: none; border: none; color: var(--text-dim);
+    border-radius: var(--radius-s); padding: 4px; cursor: pointer; opacity: 0; transition: opacity var(--dur-fast); flex-shrink: 0;
   }
-  /* Revealed on row hover / keyboard focus (opacity, not visibility, so it
-     stays in the tab order); always shown on a touch screen. */
-  .run-row-wrap:hover .run-del,
-  .run-row-wrap:focus-within .run-del,
-  .run-del:focus-visible {
-    opacity: 1;
-  }
-  @media (hover: none) {
-    .run-row-wrap .run-del {
-      opacity: 1;
-    }
-  }
-  .run-del:hover {
-    color: var(--danger);
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
-  }
-  .run-del:disabled {
-    opacity: var(--disabled-opacity);
-    cursor: default;
-  }
+  .run-row-wrap:hover .run-del, .run-row-wrap:focus-within .run-del, .run-del:focus-visible { opacity: 1; }
+  @media (hover: none) { .run-row-wrap .run-del { opacity: 1; } }
+  .run-del:hover { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+  .run-del:disabled { opacity: var(--disabled-opacity); cursor: default; }
   .run-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    background: none;
-    border: 1px solid transparent;
-    border-radius: var(--radius-s);
-    padding: 4px 8px;
-    cursor: pointer;
-    text-align: start;
-    min-width: 0;
-    color: var(--text);
-    font-size: var(--fs-s);
-    flex: 1;
+    display: flex; align-items: center; gap: 8px; background: none; border: 1px solid transparent; border-radius: var(--radius-s);
+    padding: 4px 8px; cursor: pointer; text-align: start; min-width: 0; color: var(--text); font-size: var(--fs-s); flex: 1;
   }
-  .run-row:hover {
-    background: var(--hover);
-  }
-  .run-row.selected {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-  }
-  .run-row-text {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text);
-  }
-  .run-row-when {
-    flex: none;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    white-space: nowrap;
-  }
-  .kind-chip {
-    flex: none;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    padding: 1px 6px;
-  }
-  .note-link {
-    background: none;
-    border: none;
-    padding: 0;
-    font-size: inherit;
-    color: var(--accent-text);
-    cursor: pointer;
-  }
-  .note-link:hover {
-    text-decoration: underline;
-  }
-
+  .run-row:hover { background: var(--hover); }
+  .run-row.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .run-row-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  .run-row-when { flex: none; font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
+  .kind-chip { flex: none; font-size: var(--fs-xs); font-weight: 600; letter-spacing: .06em; color: var(--text-dim); border: 1px solid var(--border); border-radius: 999px; padding: 1px 6px; }
+  .note-link { background: none; border: none; padding: 0; font-size: inherit; color: var(--accent-text); cursor: pointer; }
+  .note-link:hover { text-decoration: underline; }
   @media (max-width: 640px) {
-    .inner {
-      padding-inline: 14px;
-    }
-    .review-setting-title {
-      align-items: flex-start;
-      flex-direction: column;
-    }
-    .reviewer-main-fields {
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-    }
-    .review-method {
-      grid-column: 1 / 3;
-    }
-    .run-row-when {
-      display: none;
-    }
+    .inner { padding-inline: 14px; }
+    .review-setting-title { align-items: flex-start; flex-direction: column; }
+    .reviewer-main-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+    .review-method { grid-column: 1 / 3; }
+    .run-row-when { display: none; }
   }
 </style>

@@ -254,16 +254,31 @@ impl AuthRepo {
     pub async fn authenticate(&self, token: &str) -> Result<AuthContext> {
         let hash = token_hash(token);
 
-        // Cache fast-path: only populated for login/api tokens (never for share
-        // or impersonation). A hit means: the token was valid at insert-time,
-        // TTL has not elapsed, and no revoke has evicted this hash (every revoke
-        // path evicts process-wide before returning — S8-302). Safe to serve.
+        // Cache fast-path: populated for login/api/mcp and managed-session
+        // tokens (never for share or impersonation). A managed-session hit
+        // skips the `auth_sessions JOIN users` + JSON/timestamp decode and
+        // verifies only session liveness (`MANAGED_SESSION_EXISTS`).
         if let Some(cache) = &self.cache {
             if let Some(ctx) = cache.get(&hash) {
+                if let Some(sid) = &ctx.managed_session_id {
+                    let exists: bool = sqlx::query_scalar(MANAGED_SESSION_EXISTS)
+                        .bind(sid)
+                        .bind(&ctx.real_user.id)
+                        .bind(sid)
+                        .bind(&ctx.real_user.id)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(|e| Error::Internal(format!("managed token session: {e}")))?;
+                    if !exists {
+                        self.evict_hash(&hash);
+                        return Err(Error::Unauthorized);
+                    }
+                }
                 return Ok(ctx);
             }
         }
         let cache_generation = self.cache.as_ref().map(AuthCache::generation);
+        let rev_gen = revocation_generation();
         // Resolve the row's own fields (kind/expiry/target) plus the REAL user
         // (the token owner) in one shot. The target user (impersonation only) is
         // loaded separately below to keep the common path a single join.
@@ -521,12 +536,14 @@ impl AuthRepo {
             mcp_session_id,
         };
 
-        // Populate the cache so the next request for this token avoids the DB.
-        // We use the `user_id` column read from the join above (the `id` field
-        // of `real_user`, which is always the token-owner row's `user_id`).
-        if let Some(cache) = self.cache.as_ref().filter(|_| managed_session.is_none()) {
-            cache.insert_if_current(
+        // Populate the cache so the next request for this token avoids the
+        // `auth_sessions JOIN users` query. Managed-session entries are gated
+        // by `rev_gen` and still run the cheap `MANAGED_SESSION_EXISTS` check
+        // on hit so deleted sessions lose access immediately.
+        if let Some(cache) = self.cache.as_ref() {
+            cache.insert_if_current_with_rev(
                 cache_generation.unwrap_or_default(),
+                rev_gen,
                 hash,
                 ctx.real_user.id.clone(),
                 ctx.clone(),
@@ -839,6 +856,9 @@ impl AuthRepo {
         .map_err(|e| Error::Internal(format!("expire managed session tokens: {e}")))?;
         for hash in &hashes {
             self.evict_hash(hash);
+        }
+        if !hashes.is_empty() {
+            signal_revocation();
         }
         Ok(hashes.len() as u64)
     }

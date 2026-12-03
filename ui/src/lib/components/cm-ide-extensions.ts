@@ -379,16 +379,27 @@ export function createIdeGutterExtensions(opts: CreateIdeExtensionsOptions): Ext
     return true;
   };
 
+  const bulbCacheByView = new WeakMap<EditorView, { doc: EditorState['doc']; line: number; hasDet: boolean }>();
   const bpAndRunGutter = gutter({
     class: 'cm-ide-bp-gutter',
     markers(view) {
       const { map, muted, pausedLine, selectedLine, hoverLine } = view.state.field(bpField);
       const runMap = view.state.field(ideRunItemsField);
       const curLn = view.state.doc.lineAt(view.state.selection.main.head).number;
-      const hasBulbOnCur =
-        !view.state.readOnly &&
-        (getIdeQuickFixesAtLine(view.state, curLn).length > 0 ||
-          hasDeterministicQuickFixAtLine(view.state.doc, opts.filePath ?? '', opts.language, curLn));
+      let hasBulbOnCur = false;
+      if (!view.state.readOnly) {
+        if (getIdeQuickFixesAtLine(view.state, curLn).length > 0) {
+          hasBulbOnCur = true;
+        } else {
+          const cached = bulbCacheByView.get(view);
+          if (cached && cached.doc === view.state.doc && cached.line === curLn) {
+            hasBulbOnCur = cached.hasDet;
+          } else {
+            hasBulbOnCur = hasDeterministicQuickFixAtLine(view.state.doc, opts.filePath ?? '', opts.language, curLn);
+            bulbCacheByView.set(view, { doc: view.state.doc, line: curLn, hasDet: hasBulbOnCur });
+          }
+        }
+      }
       const frameLn = selectedFrameMark(pausedLine, selectedLine);
       const lines = new Set<number>([...map.keys(), ...runMap.keys()]);
       if (pausedLine != null) lines.add(pausedLine);

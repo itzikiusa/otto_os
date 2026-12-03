@@ -196,7 +196,7 @@ const METRICS_BUF_MAX: usize = 2_000;
 /// recent `/usage/metrics` reader, or usage recorded within this window.
 const SAMPLER_WANTED_FOR: Duration = Duration::from_secs(600);
 /// Idle-stop the ClickHouse server after this long with no request (R1d).
-const IDLE_STOP_AFTER: Duration = Duration::from_secs(15 * 60);
+const IDLE_STOP_AFTER: Duration = Duration::from_secs(300);
 /// How often the idle-stop check runs (a cheap lock + clock read).
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
 
@@ -314,6 +314,13 @@ pub struct UsageEngine {
     last_totals: std::sync::Mutex<TotalsMemo>,
     ingestion: tokio::sync::OnceCell<Arc<crate::ingestion::IngestionJournal>>,
     ingestion_delivery: tokio::sync::Mutex<()>,
+    /// Fast-path pending outbox counter: incremented whenever rows are queued
+    /// into the durable journal and CAS-cleared to 0 once `flush_ingestion_with`
+    /// drains the outbox, so reads skip the SQLite `SELECT count(*)` round-trip.
+    ingestion_pending: AtomicU64,
+    /// `false` until the first outbox check after startup drains to 0, ensuring
+    /// crash-recovered rows persisted in SQLite are always discovered on boot.
+    ingestion_checked: AtomicBool,
     /// When the oldest undelivered durable-journal batch began waiting (the
     /// `MAX_DEFER` clock for background timer flushes while ClickHouse is
     /// parked). Cleared once the journal drains to zero.
@@ -325,7 +332,14 @@ pub struct UsageEngine {
     /// on this `UsageEngine` instance (avoids global `Arc::as_ptr` address reuse).
     sidebar_totals_cache: std::sync::Mutex<SidebarTotalsMemo>,
     sidebar_totals_refreshing: std::sync::Mutex<std::collections::HashSet<u32>>,
+    /// Generation-keyed cache for `session_totals_for(session_id, None)`:
+    /// repeated UI polls for an unchanged session return in <1ms without
+    /// hitting ClickHouse. Bounded to `SESSION_USAGE_CACHE_MAX` entries.
+    session_usage_cache: std::sync::Mutex<SessionUsageMemo>,
 }
+
+type SessionUsageMemo = HashMap<String, (u64, Option<SessionTotals>)>;
+const SESSION_USAGE_CACHE_MAX: usize = 256;
 
 type SidebarTotalsMemo = HashMap<u32, (std::time::Instant, Arc<Vec<SessionTotals>>)>;
 const SIDEBAR_TOTALS_TTL: Duration = Duration::from_secs(60);
@@ -498,10 +512,13 @@ impl UsageEngine {
             last_totals: std::sync::Mutex::new(HashMap::new()),
             ingestion: tokio::sync::OnceCell::new(),
             ingestion_delivery: tokio::sync::Mutex::new(()),
+            ingestion_pending: AtomicU64::new(0),
+            ingestion_checked: AtomicBool::new(false),
             ingestion_pending_since: std::sync::Mutex::new(None),
             tailer_status: std::sync::Mutex::new(None),
             sidebar_totals_cache: std::sync::Mutex::new(HashMap::new()),
             sidebar_totals_refreshing: std::sync::Mutex::new(std::collections::HashSet::new()),
+            session_usage_cache: std::sync::Mutex::new(HashMap::new()),
         });
         let bg = Arc::clone(&engine);
         tokio::spawn(async move {
@@ -816,7 +833,9 @@ impl UsageEngine {
             tracing::warn!("usage: pending journal rows: {e}");
         }
         let ch = self.ch()?;
-        self.flush_sync.flush_and_wait(true, READ_FLUSH_WAIT).await;
+        if self.pending_legacy.load(Ordering::SeqCst) > 0 {
+            self.flush_sync.flush_and_wait(true, READ_FLUSH_WAIT).await;
+        }
         Some(ch)
     }
 
@@ -873,7 +892,13 @@ impl UsageEngine {
             .map_err(journal_error)
     }
 
+    pub(crate) fn has_pending_ingestion(&self) -> bool {
+        !self.ingestion_checked.load(Ordering::Acquire)
+            || self.ingestion_pending.load(Ordering::SeqCst) > 0
+    }
+
     pub(crate) fn mark_ingestion_pending(&self) {
+        self.ingestion_pending.fetch_add(1, Ordering::SeqCst);
         self.ingestion_pending_since
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -926,10 +951,24 @@ impl UsageEngine {
         if !self.config().enabled {
             return Ok(());
         }
+        if !self.has_pending_ingestion() {
+            return Ok(());
+        }
         let _delivery = self.ingestion_delivery.lock().await;
+        if !self.has_pending_ingestion() {
+            return Ok(());
+        }
+        let observed = self.ingestion_pending.load(Ordering::SeqCst);
         let journal = self.ingestion().await?;
         let mut remaining = journal.pending_count().await.map_err(journal_error)?;
         if remaining == 0 {
+            self.ingestion_checked.store(true, Ordering::Release);
+            let _ = self.ingestion_pending.compare_exchange(
+                observed,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
             *self
                 .ingestion_pending_since
                 .lock()
@@ -978,23 +1017,14 @@ impl UsageEngine {
                 }
             }
         };
-        loop {
-            if remaining == 0 {
-                break;
-            }
-            let rows = journal
-                .pending(remaining.min(FLUSH_BATCH as u64) as u32)
+        while remaining > 0 {
+            let Some((max_seq, count, payload)) = journal
+                .pending_raw(remaining.min(FLUSH_BATCH as u64) as u32)
                 .await
-                .map_err(journal_error)?;
-            if rows.is_empty() {
+                .map_err(journal_error)?
+            else {
                 break;
-            }
-            let payload = rows
-                .iter()
-                .map(serde_json::to_string)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| otto_core::Error::Internal(format!("usage outbox encode: {e}")))?
-                .join("\n");
+            };
             match ch
                 .insert_ndjson_background("usage_events_durable", &payload)
                 .await
@@ -1012,10 +1042,17 @@ impl UsageEngine {
                     return Err(e);
                 }
             }
-            journal.ack(&rows).await.map_err(journal_error)?;
-            remaining = remaining.saturating_sub(rows.len() as u64);
+            journal.ack_upto(max_seq).await.map_err(journal_error)?;
+            remaining = remaining.saturating_sub(count as u64);
             self.usage_gen.fetch_add(1, Ordering::SeqCst);
         }
+        self.ingestion_checked.store(true, Ordering::Release);
+        let _ = self.ingestion_pending.compare_exchange(
+            observed,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         *self
             .ingestion_pending_since
             .lock()
@@ -1451,6 +1488,10 @@ impl UsageEngine {
     async fn clear_query_caches(&self) {
         *self.version_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.summary_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.session_usage_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
@@ -2022,14 +2063,35 @@ impl UsageEngine {
         since: Option<chrono::DateTime<chrono::Utc>>,
         background: bool,
     ) -> Option<SessionTotals> {
+        let cacheable = !background && since.is_none();
+        if cacheable
+            && self.available()
+            && !self.has_pending_outbox()
+            && self.pending_legacy.load(Ordering::SeqCst) == 0
+        {
+            let gen = self.usage_generation();
+            if let Some((cached_gen, cached)) = self
+                .session_usage_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_id)
+                .cloned()
+            {
+                if cached_gen == gen {
+                    return cached;
+                }
+            }
+        }
         // session ids are ULIDs, but escape defensively for the embedded query.
         let sid = ch_string(session_id);
         // `ts` is a DateTime64(3); a `'YYYY-MM-DD HH:MM:SS.mmm'` literal compares
-        // correctly against it. The timestamp is our own (no escaping needed).
+        // correctly against it. Also emit a conservative `event_date` lower bound
+        // (-1 day for UTC/local offset) so ClickHouse prunes older monthly partitions.
         let since_clause = since
             .map(|t| {
+                let date = (t - chrono::Duration::days(1)).format("%Y-%m-%d");
                 format!(
-                    " AND ts >= toDateTime64('{}', 3, 'UTC')",
+                    " AND event_date >= toDate('{date}') AND ts >= toDateTime64('{}', 3, 'UTC')",
                     t.format("%Y-%m-%d %H:%M:%S%.3f")
                 )
             })
@@ -2048,9 +2110,37 @@ impl UsageEngine {
                  FROM usage_accounted
                  WHERE session_id = '{sid}'{since_clause}"
             );
+        if cacheable {
+            let ch = self.ch_read().await?;
+            let gen = self.usage_generation();
+            if let Some((cached_gen, cached)) = self
+                .session_usage_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_id)
+                .cloned()
+            {
+                if cached_gen == gen {
+                    return cached;
+                }
+            }
+            let rows: Vec<SessionTotals> = ch.query_typed(&sql).await.ok()?;
+            let result = rows.into_iter().find(|t| t.events > 0);
+            let mut cache = self
+                .session_usage_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if cache.len() >= SESSION_USAGE_CACHE_MAX && !cache.contains_key(session_id) {
+                cache.clear();
+            }
+            cache.insert(session_id.to_string(), (gen, result.clone()));
+            return result;
+        }
         let rows: Vec<SessionTotals> = if background {
             let ch = self.ch()?;
-            self.flush_sync.flush_and_wait(true, READ_FLUSH_WAIT).await;
+            if self.pending_legacy.load(Ordering::SeqCst) > 0 {
+                self.flush_sync.flush_and_wait(true, READ_FLUSH_WAIT).await;
+            }
             decode_rows(ch.query_rows_background(&sql, true).await.ok()??).ok()?
         } else {
             self.rows(&sql).await.ok()?
@@ -2101,13 +2191,8 @@ impl UsageEngine {
 
     /// Zero-IO check for whether either the legacy event writer or the durable
     /// ingestion outbox currently holds undelivered usage events.
-    fn has_pending_outbox(&self) -> bool {
-        self.pending_legacy.load(Ordering::SeqCst) > 0
-            || self
-                .ingestion_pending_since
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_some()
+    pub(crate) fn has_pending_outbox(&self) -> bool {
+        self.pending_legacy.load(Ordering::SeqCst) > 0 || self.has_pending_ingestion()
     }
 
     /// [`Self::summary`] narrowed to `scope`. A ClickHouse failure is an
@@ -2424,12 +2509,16 @@ impl UsageEngine {
     pub async fn metrics(&self, minutes: u32) -> Result<Vec<MetricPoint>> {
         self.last_metrics_read.store(unix_now(), Ordering::Relaxed);
         let minutes = minutes.max(1);
+        // Partition + primary-key pruning on `(metric_date, ts)`; +1 day covers
+        // UTC/local timezone boundaries.
+        let days_back = minutes.div_ceil(1440) + 1;
         let mut out: Vec<MetricPoint> = self
             .rows(&format!(
                 "SELECT toString(ts) AS ts, cpu_pct, mem_used_mb, mem_total_mb, mem_pct,
                     load_avg_1, process_rss_mb, process_cpu_pct, active_sessions
              FROM system_metrics
-             WHERE ts >= now() - INTERVAL {minutes} MINUTE
+             WHERE metric_date >= today() - {days_back}
+               AND ts >= now() - INTERVAL {minutes} MINUTE
              ORDER BY ts"
             ))
             .await?;
@@ -3920,10 +4009,13 @@ mod writer_policy_tests {
             last_totals: std::sync::Mutex::new(HashMap::new()),
             ingestion: tokio::sync::OnceCell::new(),
             ingestion_delivery: tokio::sync::Mutex::new(()),
+            ingestion_pending: AtomicU64::new(0),
+            ingestion_checked: AtomicBool::new(false),
             ingestion_pending_since: std::sync::Mutex::new(None),
             tailer_status: std::sync::Mutex::new(None),
             sidebar_totals_cache: std::sync::Mutex::new(HashMap::new()),
             sidebar_totals_refreshing: std::sync::Mutex::new(std::collections::HashSet::new()),
+            session_usage_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
 

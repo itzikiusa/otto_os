@@ -211,7 +211,12 @@
       if (e.key !== 'Escape') return;
       e.preventDefault();
       e.stopPropagation();
-      closePicker();
+      if (untrack(() => query)) {
+        query = '';
+        searchEl?.focus();
+      } else {
+        closePicker();
+      }
     };
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onWinKey, true);
@@ -257,7 +262,12 @@
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      closePicker();
+      if (query) {
+        query = '';
+        searchEl?.focus();
+      } else {
+        closePicker();
+      }
       return;
     }
     if ((e.metaKey || e.ctrlKey) && /^[1-4]$/.test(e.key)) {

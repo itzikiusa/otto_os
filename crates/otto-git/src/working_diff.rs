@@ -16,9 +16,13 @@ impl LocalGit {
         }
         let base = if self.verify_commit_ref("HEAD").await {
             "HEAD".to_string()
+        } else if crate::plumbing::is_sha1_repo(self.path().to_path_buf()).await {
+            // Standard SHA-1 repos always share the constant empty tree OID;
+            // avoids spawning `git hash-object -t tree --stdin`.
+            crate::plumbing::SHA1_EMPTY_TREE_OID.to_string()
         } else {
-            // No -w: compute the repository-format empty tree ID without
-            // creating objects or modifying its index (also supports SHA-256).
+            // SHA-256 or non-libgit2 repo fallback: compute the repository-format
+            // empty tree ID without creating objects or modifying its index.
             let bytes = self
                 .exec(
                     &GitCmd::read(&["hash-object", "-t", "tree", "--stdin"]),

@@ -341,7 +341,7 @@
   }
 
   onMount(() => {
-    measure();
+    schedule();
     const ro = new ResizeObserver((entries) => {
       gate.observe(entries);
       schedule();

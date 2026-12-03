@@ -14,12 +14,13 @@
   import { loadCmLang } from '../../lib/components/cm-langs';
   import { sqlDialectForKind } from '../../lib/sql-dialects';
   import ResultsGrid from './ResultsGrid.svelte';
-  import PlanView from './PlanView.svelte';
-  import VarsPrompt from './VarsPrompt.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  // "Run on…" is a dialog: off the workbench's first paint.
+  import { copyWithToast } from '../../lib/clipboard';
+  // Dialogs & on-demand panels: off the workbench's first paint.
   const MultiRunLazy = lazyComponent(() => import('./MultiRunDialog.svelte'));
+  const PlanViewLazy = lazyComponent(() => import('./PlanView.svelte'));
+  const VarsPromptLazy = lazyComponent(() => import('./VarsPrompt.svelte'));
   import { dbHandoff, prefillVarType } from './handoff.svelte';
   import { databaseAccessChild } from '../../lib/access-options';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
@@ -149,6 +150,7 @@
   // copies the selection per cursor move. CodeEditor re-announces it whenever
   // it switches documents (tab switch), so it never describes another tab.
   let editorSel: { readonly text: string; cursor: number } = { text: '', cursor: 0 };
+  let hasSelection = $state(false);
 
   // ── Buffer analysis (statement count, variables, mongosh-script) ─────────
   // Derived from a SETTLED copy of the buffer, not per keystroke: above
@@ -295,10 +297,13 @@
   }
   const savedStatementById = $derived(new Map(database.savedQueries.map((q) => [q.id, q.statement])));
   const isSavedDirty = (t: QueryTab): boolean => isSavedQueryDirty(t, savedStatementById);
+  /** Pending cell edits on a tab (live for active tab, parked for others). */
+  function pendingEditsFor(t: QueryTab): number {
+    return t === database.tab ? database.livePendingEdits : parkedEditCount(t.uid);
+  }
   /** Un-applied grid edits a closing tab would lose: live grid for active, parked for others. */
   function unappliedEdits(closing: QueryTab[]): number {
-    const active = database.tab;
-    return closing.reduce((n, t) => n + (t === active ? database.livePendingEdits : parkedEditCount(t.uid)), 0);
+    return closing.reduce((n, t) => n + pendingEditsFor(t), 0);
   }
   /** Ask before a close throws away un-applied cell edits or unsaved saved-query changes. */
   async function okToDiscard(closing: QueryTab[]): Promise<boolean> {
@@ -732,8 +737,18 @@
     e.preventDefault(); stopEditorResize?.();
     resizing = true;
     const startY = e.clientY, startH = editorH;
-    const onMove = (ev: PointerEvent): void => { editorH = Math.max(100, Math.min(maxEditorH(), startH + (ev.clientY - startY))); };
+    let raf = 0;
+    let pendingY = startY;
+    const onMove = (ev: PointerEvent): void => {
+      pendingY = ev.clientY;
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        editorH = Math.max(100, Math.min(maxEditorH(), startH + (pendingY - startY)));
+      });
+    };
     const onUp = (): void => {
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
       resizing = false; persistEditorH();
       window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); window.removeEventListener('pointercancel', onUp);
       if (stopEditorResize === onUp) stopEditorResize = null;
@@ -866,8 +881,9 @@
       items.push({
         label: 'Query plan (EXPLAIN)',
         icon: 'eye',
+        hint: '⌥⌘E',
         disabled: !hasStatement || tab.running,
-        title: 'Show the query plan (EXPLAIN) — a normalized tree with cost warnings',
+        title: 'Show the query plan (EXPLAIN) — a normalized tree with cost warnings (⌥⌘E)',
         action: () => void database.explainPlan(),
       });
     }
@@ -892,13 +908,28 @@
     );
     return [...lead, ...items.slice(0, -5), { separator: true }, ...edit, ...items.slice(-5)];
   }
+  const runLabel = $derived(
+    hasSelection ? 'Run selection' : isMongoshScript ? 'Run script' : stmtCount > 1 ? 'Run statement' : 'Run',
+  );
+  function copyRenderedSql(): void {
+    const base = editorSel.text.trim() ? editorSel.text : tab.statement;
+    const activeNames = queryVars.filter((n) => !tab.vars[n]?.skip);
+    const rendered = Object.fromEntries(activeNames.map((n) => [n, renderVar(tab.vars[n] ?? defaultVarSpec(), splitMode)]));
+    const finalSql = activeNames.length > 0 ? substituteVars(base, rendered, splitMode) : base;
+    void copyWithToast(finalSql, 'Rendered SQL');
+  }
+  function clearVars(): void {
+    for (const n of queryVars) database.setVar(n, { value: '' });
+  }
   // The workbench header carries Run (the one primary) and this ⋯: a plain
   // snapshot, re-published when it changes and withdrawn on unmount, so the
   // header never reads this component's state after it is gone.
   $effect(() => {
     const bar: EditorBar = {
       canRun: canQuery,
+      runLabel,
       runTitle: !canQuery ? noQueryReason
+        : hasSelection ? 'Run the selected text (⌘↵)'
         : isMongoshScript ? 'Run the WHOLE script through mongosh — a script is indivisible, so Run never sends a single ;-delimited fragment (⌘↵)'
         : 'Run the selection, else the statement under the cursor (⌘↵)',
       running: tab.running,
@@ -942,8 +973,10 @@
   // augmented chords don't collide with the plain-⌘ session actions (⌘T/⌘W/⌘F).
   // ⌃Tab stays the app-global session cycler; query-tab nav uses ⌥⌘→/←.
   const SHORTCUTS: { keys: string; label: string }[] = [
-    { keys: '⌘↵', label: 'Run' },
+    { keys: '⌘↵', label: 'Run selection / statement / script' },
     { keys: '⇧⌘↵', label: 'Run all statements' },
+    { keys: '⌥⌘E', label: 'Query plan (EXPLAIN)' },
+    { keys: '⇧⌘E', label: 'Expand / restore editor' },
     { keys: '⌘S', label: 'Save query' },
     { keys: '⇧⌘S', label: 'Save query as new…' },
     { keys: '⇧⌘F', label: 'Format' },
@@ -1006,6 +1039,12 @@
     if (cmd && e.shiftKey && !e.altKey && e.code === 'KeyE') {
       e.preventDefault();
       toggleMaxEditor();
+      return;
+    }
+    // ⌥⌘E — show query plan (EXPLAIN).
+    if (cmd && e.altKey && !e.shiftKey && e.code === 'KeyE') {
+      e.preventDefault();
+      if (database.capabilities?.explain !== false && hasStatement && !tab.running) void database.explainPlan();
       return;
     }
     // ⇧⌘V — cycle the results view Grid → Vertical → JSON (stored as the tab's
@@ -1128,6 +1167,7 @@
 <div class="query-editor" bind:this={rootEl}>
   <div class="qe-tabs scroll-thin" class:single={database.tabs.length === 1} role="tablist" aria-label="Query tabs"><!-- ui-guards: allow — closable/renamable document tabs (inline rename, pin, close per tab): <Tabs> has no per-tab slot -->
     {#each database.tabs as t, i (t.id)}
+      {@const pendingEdits = pendingEditsFor(t)}
       <!-- The tab and its ✕ are SIBLING buttons in a presentational wrapper (as
            in BrokersPage / TabBar), so the close control isn't nested inside an
            interactive role=tab. The wrapper keeps the click / right-click /
@@ -1137,10 +1177,17 @@
         class="qe-tab"
         class:active={i === database.activeTab}
         class:agent={!!t.agent}
-        class:dirty={isSavedDirty(t)}
+        class:dirty={isSavedDirty(t) || pendingEdits > 0}
         data-db-tab-id={t.id}
         role="presentation"
         onclick={() => database.switchTab(i)}
+        onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
+        onauxclick={(e) => {
+          if (e.button === 1 && database.tabs.length > 1 && !t.pinned) {
+            e.preventDefault();
+            void closeTabAt(i);
+          }
+        }}
         ondblclick={() => startRename(i, t)}
         oncontextmenu={(e) => tabMenu(e, i, t)}
       >
@@ -1203,6 +1250,9 @@
               </span>
             {/if}
             <span class="qe-tab-label">{tabLabel(t, i)}</span>
+            {#if pendingEdits > 0}
+              <span class="qe-tab-edits" title="{pendingEdits} pending cell {pendingEdits === 1 ? 'edit' : 'edits'}">{pendingEdits}</span>
+            {/if}
             {#if t.running}<span class="qe-tab-dot running" title="Running"></span>
             {:else if t.error}<span class="qe-tab-dot error" title="Error"></span>
             {:else if isSavedDirty(t)}<span class="qe-tab-dot dirty" title="Unsaved changes — ⌘S to update saved query" aria-label="Unsaved changes"></span>{/if}
@@ -1291,6 +1341,14 @@
           <label class="qe-var-esc" title="Not a variable: leave it in the query as written"><input type="checkbox" checked={!!spec.skip} onchange={(e) => database.setVar(name, { skip: (e.currentTarget as HTMLInputElement).checked })} />skip</label>
         </div>
       {/each}
+      <div class="qe-vars-actions">
+        <button type="button" class="btn small ghost" onclick={copyRenderedSql} title="Copy the query with variable values substituted">
+          <Icon name="copy" size={12} /> Copy rendered SQL
+        </button>
+        <button type="button" class="btn small ghost" onclick={clearVars} title="Clear all variable values">
+          Clear
+        </button>
+      </div>
     </div>
   {/if}
 
@@ -1379,7 +1437,7 @@
       autoTriggerGate={(s, pos) => !inInertNode(s, pos)}
       onchange={(v) => database.setStatement(v)}
       onsubmit={run}
-      onselect={(s) => (editorSel = s)}
+      onselect={(s) => { editorSel = s; hasSelection = s.text.trim().length > 0; }}
     />
   </div>
 
@@ -1407,7 +1465,7 @@
   <div class="qe-results" class:qe-collapsed={viewport.isPhone && !resultsOpen}>
     {#if database.planOpen && database.queryPlan}
       <div class="qe-plan" class:standalone={planOnly}>
-        <PlanView plan={database.queryPlan} onclose={() => database.closePlan()} />
+        <LazyMount lazy={PlanViewLazy} what="the query plan" variant="panel" props={{ plan: database.queryPlan, onclose: () => database.closePlan() }} />
       </div>
     {/if}
     <!-- `statement` is the one that PRODUCED what is on screen — the rows (ran_statement)
@@ -1439,16 +1497,22 @@
 {/if}
 
 {#if varsPrompt}
-  <VarsPrompt
-    names={varsPrompt.names}
-    vars={tab.vars}
-    onsubmit={(vals) => {
-      for (const [n, spec] of Object.entries(vals)) database.setVar(n, spec);
-      const base = varsPrompt!.base;
-      varsPrompt = null;
-      execBase(base);
+  <LazyMount
+    lazy={VarsPromptLazy}
+    what="the variables prompt"
+    quiet
+    onerror={() => (varsPrompt = null)}
+    props={{
+      names: varsPrompt.names,
+      vars: tab.vars,
+      onsubmit: (vals: Record<string, VarSpec>) => {
+        for (const [n, spec] of Object.entries(vals)) database.setVar(n, spec);
+        const base = varsPrompt!.base;
+        varsPrompt = null;
+        execBase(base);
+      },
+      oncancel: () => (varsPrompt = null),
     }}
-    oncancel={() => (varsPrompt = null)}
   />
 {/if}
 
@@ -1589,6 +1653,27 @@
   .qe-tabs.single { padding-block: 0; min-height: 24px; }
   .qe-tab-dot.error { background: var(--status-exited); }
   .qe-tab-dot.dirty { background: var(--status-warn); }
+  .qe-tab-edits {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 16px;
+    padding: 0 var(--sp-1);
+    border-radius: 999px;
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    line-height: 1.4;
+    font-variant-numeric: tabular-nums;
+    flex: 0 0 auto;
+  }
+  .qe-vars-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    margin-inline-start: auto;
+  }
   
   .qe-tab-close {
     display: inline-flex;

@@ -17,8 +17,12 @@
 
   function read(): void {
     const sel = typeof window === 'undefined' ? null : window.getSelection();
-    const text = sel?.toString().trim() ?? '';
-    if (!sel || !text || sel.rangeCount === 0 || !root) {
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !root) {
+      pick = null;
+      return;
+    }
+    const text = sel.toString().trim();
+    if (!text) {
       pick = null;
       return;
     }
@@ -39,20 +43,28 @@
     pick = { text, top: pos.top, inlineStart: pos.inlineStart };
   }
 
+  let frame = 0;
+  function scheduleRead(): void {
+    if (pick === null && window.getSelection()?.isCollapsed !== false) return;
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(read);
+  }
+
   $effect(() => {
-    let frame = 0;
-    const onChange = (): void => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(read);
-    };
-    document.addEventListener('selectionchange', onChange);
-    document.addEventListener('scroll', onChange, { capture: true, passive: true });
-    window.addEventListener('resize', onChange);
+    document.addEventListener('selectionchange', scheduleRead);
     return () => {
       cancelAnimationFrame(frame);
-      document.removeEventListener('selectionchange', onChange);
-      document.removeEventListener('scroll', onChange, { capture: true });
-      window.removeEventListener('resize', onChange);
+      document.removeEventListener('selectionchange', scheduleRead);
+    };
+  });
+
+  $effect(() => {
+    if (!pick) return;
+    document.addEventListener('scroll', scheduleRead, { capture: true, passive: true });
+    window.addEventListener('resize', scheduleRead);
+    return () => {
+      document.removeEventListener('scroll', scheduleRead, { capture: true });
+      window.removeEventListener('resize', scheduleRead);
     };
   });
 

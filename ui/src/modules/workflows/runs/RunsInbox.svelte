@@ -1,10 +1,4 @@
 <script lang="ts">
-  // The Runs inbox (ux.md §3), the Workflows module's landing tab: Needs you,
-  // Running and Recent in one reading column. Needs you and Running come from
-  // the active-runs store the page hands in (live from `workflow_run_updated`,
-  // held runs included, DR-101); Recent is the server's run history with
-  // search, a Failed chip and a workflow filter, refetched only when a run
-  // ENDS (debounced 5 s) — never on every event.
   import { onDestroy } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -14,27 +8,22 @@
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { liveQuery, type LiveEvent } from '../../../lib/live';
   import { loadErrorText } from '../../../lib/loadError';
-  import { now as clockNow } from '../../../lib/stores/now.svelte';
+  import { now as clockNow, nowMinute } from '../../../lib/stores/now.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import type { ActiveWorkflowRun, RunListPage } from '../../../lib/api/types';
   import RunRow from './RunRow.svelte';
-  import { matchesRunFilter, mergeRecentPage } from './inboxFilter';
+  import { matchesRunFilter, mergeRecentPage, type RunStatusFilter } from './inboxFilter';
   import { fromActive, fromHistory, inboxFold, inboxFolds, type InboxRun } from './runWords';
   import { markInboxSeen, seenRuns } from './seenRuns';
 
   interface Props {
     workspaceId: string;
-    /** The active runs (lib/stores/workflowRuns.svelte.ts). */
     active: readonly ActiveWorkflowRun[];
-    /** The workspace's workflows, for the filter (empty: no workflows yet). */
     workflows: readonly { id: string; name: string }[];
     onopen: (workflowId: string, runId: string) => void;
-    /** The row menu's actions; each is left out when absent. */
     menu?: (run: InboxRun) => MenuItem[];
-    /** The empty states' primaries. */
     onrun?: () => void;
     onnewworkflow?: () => void;
-    /** Only this workflow's runs (the page's ⋯ sets it on a phone). */
     workflowFilter?: string | null;
   }
   let { workspaceId, active, workflows, onopen, menu, onrun, onnewworkflow, workflowFilter = $bindable(null) }: Props = $props();
@@ -44,9 +33,17 @@
   const isUnread = (r: InboxRun) => unread(r.id, r.finishedAt);
   const openRow = (r: InboxRun) => onopen(r.workflowId, r.id);
 
+  const STATUS_CHIPS: { id: RunStatusFilter; label: string; apiStatus?: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'failed', label: 'Failed', apiStatus: 'error' },
+    { id: 'running', label: 'Running', apiStatus: 'running' },
+    { id: 'succeeded', label: 'Succeeded', apiStatus: 'success' },
+    { id: 'canceled', label: 'Canceled', apiStatus: 'canceled' },
+  ];
+
   let query = $state('');
   let q = $state('');
-  let onlyFailed = $state(false);
+  let statusFilter = $state<RunStatusFilter>('all');
   let recent = $state<InboxRun[]>([]);
   let next = $state<string | null>(null);
   let loading = $state(true);
@@ -54,6 +51,9 @@
   let loadingMore = $state(false);
   let loadedMore = $state(false);
   let reload = $state(0);
+  let searchEl = $state<HTMLInputElement | null>(null);
+  let focusedIdx = $state(-1);
+  let moreSeq = 0;
 
   $effect(() => {
     const v = query.trim();
@@ -65,7 +65,8 @@
     const p = new URLSearchParams({ limit: '30' });
     if (q) p.set('q', q);
     if (workflowFilter) p.set('workflow_id', workflowFilter);
-    if (onlyFailed) p.set('status', 'error');
+    const chip = STATUS_CHIPS.find((c) => c.id === statusFilter);
+    if (chip?.apiStatus) p.set('status', chip.apiStatus);
     if (cursor) p.set('cursor', cursor);
     return p.toString();
   }
@@ -75,13 +76,14 @@
     const wid = workspaceId;
     const key = params();
     void reload;
+    moreSeq++;
     loading = true;
     loadedMore = false;
+    loadingMore = false;
     error = null;
     let firstFetch = true;
     const poller = liveQuery({
       on: ['workflow_run_updated'],
-      // Only a run that ends changes Recent.
       match: (ev: LiveEvent) => ev.workspace_id === wid && typeof ev.status === 'string' && TERMINAL.has(ev.status),
       fallbackMs: 60_000,
       safetyMs: 120_000,
@@ -109,28 +111,49 @@
 
   async function more(): Promise<void> {
     if (!next || loadingMore) return;
+    const wid = workspaceId;
+    const filterKey = params();
+    const cursor = next;
+    const seq = ++moreSeq;
     loadingMore = true;
     try {
-      const page = await api.get<RunListPage>(`/workspaces/${workspaceId}/workflow-runs?${params(next)}`);
-      recent = [...recent, ...page.items.map(fromHistory).filter((i) => !recent.some((x) => x.id === i.id))];
+      const page = await api.get<RunListPage>(`/workspaces/${wid}/workflow-runs?${params(cursor)}`);
+      // Drop reply if workspace, filter, or cursor moved while in flight.
+      if (seq !== moreSeq || workspaceId !== wid || params() !== filterKey || next !== cursor) return;
+      const existingIds = new Set(recent.map((x) => x.id));
+      recent = [...recent, ...page.items.map(fromHistory).filter((i) => !existingIds.has(i.id))];
       next = page.next_cursor ?? null;
       loadedMore = true;
     } catch (e) {
-      error = loadErrorText(e);
+      if (seq === moreSeq) error = loadErrorText(e);
     } finally {
-      loadingMore = false;
+      if (seq === moreSeq) loadingMore = false;
     }
   }
 
-  const live = $derived(active.map(fromActive).filter((r) => matchesRunFilter(r, { q, onlyFailed, workflowFilter })));
+  const live = $derived(active.map(fromActive).filter((r) => matchesRunFilter(r, { q, statusFilter, workflowFilter })));
   const folds = $derived.by(() => {
     const ids = new Set(live.map((r) => r.id));
-    return inboxFolds([...live, ...recent.filter((r) => !ids.has(r.id) && inboxFold(r.state) === 'recent')], isUnread);
+    const filteredRecent = recent.filter((r) => !ids.has(r.id) && inboxFold(r.state) === 'recent' && matchesRunFilter(r, { q, statusFilter, workflowFilter }));
+    return inboxFolds([...live, ...filteredRecent], isUnread);
   });
-  const filtered = $derived(!!q || onlyFailed || !!workflowFilter);
+  const allRows = $derived([...folds.needs, ...folds.running, ...folds.recent]);
+  const focusedRunId = $derived(focusedIdx >= 0 && focusedIdx < allRows.length ? allRows[focusedIdx].id : null);
+  const filtered = $derived(!!q || statusFilter !== 'all' || !!workflowFilter);
   const filterName = $derived(workflows.find((w) => w.id === workflowFilter)?.name ?? 'All workflows');
   const nothing = $derived(!loading && !error && !filtered && folds.needs.length + folds.running.length + folds.recent.length === 0);
-  const now = $derived(clockNow());
+
+  // Perf: 1-minute tick for Needs you & Recent; 1 Hz tick ONLY for Running when >0 running.
+  const calmNow = $derived(nowMinute());
+  const liveNow = $derived(folds.running.length > 0 ? clockNow() : calmNow);
+
+  function clearFilters(): void {
+    query = '';
+    q = '';
+    statusFilter = 'all';
+    workflowFilter = null;
+    focusedIdx = -1;
+  }
 
   function pickWorkflow(e: MouseEvent): void {
     const el = e.currentTarget as HTMLElement;
@@ -140,24 +163,72 @@
       ...workflows.map((w) => ({ label: w.name, checked: w.id === workflowFilter, action: () => (workflowFilter = w.id) })),
     ], { filter: workflows.length > 8, filterPlaceholder: 'Find a workflow' });
   }
+
+  function onWindowKeydown(e: KeyboardEvent): void {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.key === '/') {
+      e.preventDefault();
+      searchEl?.focus();
+      searchEl?.select();
+    } else if (e.key === 'j' && allRows.length > 0) {
+      e.preventDefault();
+      focusedIdx = Math.min(allRows.length - 1, focusedIdx + 1);
+      document.querySelector(`[data-run-id="${CSS.escape(allRows[focusedIdx].id)}"]`)?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'k' && allRows.length > 0) {
+      e.preventDefault();
+      focusedIdx = Math.max(0, focusedIdx <= 0 ? 0 : focusedIdx - 1);
+      document.querySelector(`[data-run-id="${CSS.escape(allRows[focusedIdx].id)}"]`)?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter' && focusedIdx >= 0 && focusedIdx < allRows.length) {
+      e.preventDefault();
+      openRow(allRows[focusedIdx]);
+    } else if (e.key === 'Escape' && focusedIdx >= 0) {
+      focusedIdx = -1;
+    }
+  }
 </script>
 
-<!-- A calm heading shows its count only beside actions: these folds have none. -->
+<svelte:window onkeydown={onWindowKeydown} />
+
 {#snippet nothingMore()}{/snippet}
 
 {#snippet tools()}
-    <div class="tools">
-      <span class="search">
-        <Icon name="search" size={13} />
-        <input type="search" dir="auto" bind:value={query} placeholder="Search runs…" aria-label="Search runs" data-testid="wf-runs-search" />
-      </span>
-      <button type="button" class="chip wfchip" aria-pressed={onlyFailed} data-testid="wf-runs-filter-failed" onclick={() => (onlyFailed = !onlyFailed)}>Failed</button>
-      {#if !viewport.isPhone || workflowFilter}
-        <button type="button" class="chip wfchip" aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
-          <span class="ellipsis">{filterName}</span><Icon name="chevronDown" size={12} />
-        </button>
-      {/if}
+  <div class="tools">
+    <span class="search">
+      <Icon name="search" size={13} />
+      <input
+        bind:this={searchEl}
+        type="search"
+        dir="auto"
+        bind:value={query}
+        placeholder="Search runs… (/)"
+        aria-label="Search runs"
+        data-testid="wf-runs-search"
+        onkeydown={(e) => { if (e.key === 'Escape' && query) { e.preventDefault(); query = ''; q = ''; } }}
+      />
+    </span>
+    <div class="status-chips" role="group" aria-label="Filter by run status">
+      {#each STATUS_CHIPS as c (c.id)}
+        <button
+          type="button"
+          class="chip wfchip"
+          aria-pressed={statusFilter === c.id}
+          data-testid={c.id === 'failed' ? 'wf-runs-filter-failed' : `wf-runs-filter-${c.id}`}
+          onclick={() => (statusFilter = statusFilter === c.id && c.id !== 'all' ? 'all' : c.id)}
+        >{c.label}</button>
+      {/each}
     </div>
+    {#if !viewport.isPhone || workflowFilter}
+      <button type="button" class="chip wfchip" aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
+        <span class="ellipsis">{filterName}</span><Icon name="chevronDown" size={12} />
+      </button>
+    {/if}
+    {#if filtered}
+      <button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>
+    {/if}
+  </div>
 {/snippet}
 
 <div class="read-col runs-inbox">
@@ -171,14 +242,14 @@
     {#if folds.needs.length}
       <div data-testid="wf-runs-needs">
         <InboxFold label="Needs you" count={folds.needs.length} actions={nothingMore}>
-          {#each folds.needs as run (run.id)}<RunRow {run} unread={false} {now} onopen={openRow} {menu} />{/each}
+          {#each folds.needs as run (run.id)}<RunRow {run} unread={false} now={calmNow} focused={focusedRunId === run.id} onopen={openRow} {menu} />{/each}
         </InboxFold>
       </div>
     {/if}
     {#if folds.running.length}
       <div data-testid="wf-runs-running">
         <InboxFold label="Running" count={folds.running.length} actions={nothingMore}>
-          {#each folds.running as run (run.id)}<RunRow {run} unread={false} {now} onopen={openRow} {menu} />{/each}
+          {#each folds.running as run (run.id)}<RunRow {run} unread={false} now={liveNow} focused={focusedRunId === run.id} onopen={openRow} {menu} />{/each}
         </InboxFold>
       </div>
     {/if}
@@ -187,9 +258,12 @@
         {#if viewport.isPhone}{@render tools()}{/if}
         <LoadState what="runs" {loading} {error} empty={folds.recent.length === 0} onretry={() => reload++} rows={4}>
           {#snippet emptyView()}
-            <p class="none">{q ? `No runs match “${q}”.` : filtered ? 'No runs match these filters.' : 'No finished runs yet.'}</p>
+            <p class="none">
+              {q ? `No runs match “${q}”.` : filtered ? 'No runs match these filters.' : 'No finished runs yet.'}
+              {#if filtered}<button type="button" class="btn small ghost" onclick={clearFilters}>Clear filters</button>{/if}
+            </p>
           {/snippet}
-          {#each folds.recent as run (run.id)}<RunRow {run} unread={isUnread(run)} {now} onopen={openRow} {menu} />{/each}
+          {#each folds.recent as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} onopen={openRow} {menu} />{/each}
           {#if next}
             <div class="more"><button type="button" class="btn" disabled={loadingMore} onclick={more}>{loadingMore ? 'Loading more…' : 'Show more'}</button></div>
           {/if}
@@ -200,74 +274,21 @@
 </div>
 
 <style>
-  .runs-inbox {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-6);
-    padding-block: var(--sp-6);
-  }
-  .tools {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: var(--sp-3);
-    min-inline-size: 0;
-  }
+  .runs-inbox { display: flex; flex-direction: column; gap: var(--sp-6); padding-block: var(--sp-6); }
+  .tools { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-2); min-inline-size: 0; }
+  .status-chips { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
   .search {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    inline-size: 220px;
-    max-inline-size: 100%;
-    block-size: 28px;
-    padding-inline: var(--sp-4);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    color: var(--text-dim);
+    display: flex; align-items: center; gap: var(--sp-3); inline-size: 200px; max-inline-size: 100%; block-size: 28px;
+    padding-inline: var(--sp-4); border: 1px solid var(--border-strong); border-radius: var(--radius-m); background: var(--surface); color: var(--text-dim);
   }
-  .search:focus-within {
-    border-color: var(--accent-line);
-    box-shadow: 0 0 0 2px var(--accent-soft);
-  }
-  .search input {
-    flex: 1;
-    min-inline-size: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-m);
-    outline: none;
-  }
-  .wfchip {
-    max-inline-size: 180px;
-  }
-  .none {
-    margin: 0;
-    padding: var(--sp-5);
-    color: var(--text-dim);
-    font-size: var(--fs-m);
-  }
-  .more {
-    display: flex;
-    justify-content: center;
-    padding-block: var(--sp-4);
-  }
+  .search:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .search input { flex: 1; min-inline-size: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-m); outline: none; }
+  .wfchip { max-inline-size: 180px; }
+  .none { margin: 0; padding: var(--sp-5); color: var(--text-dim); font-size: var(--fs-m); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .more { display: flex; justify-content: center; padding-block: var(--sp-4); }
   @media (max-width: 640px) {
-    .runs-inbox {
-      padding-inline: var(--sp-4);
-    }
-    .tools {
-      justify-content: flex-start;
-      flex-wrap: nowrap;
-      padding-block-end: var(--sp-4);
-    }
-    .search {
-      flex: 1;
-      inline-size: auto;
-      block-size: 40px;
-    }
+    .runs-inbox { padding-inline: var(--sp-4); }
+    .tools { justify-content: flex-start; padding-block-end: var(--sp-4); }
+    .search { flex: 1; inline-size: auto; block-size: 40px; }
   }
 </style>

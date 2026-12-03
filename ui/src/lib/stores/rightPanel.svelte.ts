@@ -1,23 +1,36 @@
 // The Side panel's context, shared by the panel (shell/RightPanel.svelte), its
 // Git / Files tabs and the ⌘K commands:
-//   • where it is — inside an agent session (Agents page, agent focused) the
-//     Git and Files tabs follow the session's cwd, as they always did; on any
-//     other page they work in a workspace folder the user can change (one pick
-//     per workspace, persisted);
-//   • which tabs exist here — shell tabs minus the session-only ones outside a
-//     session (lib/rightTabs.ts), plus the tabs the current page contributes
-//     (`register`), so a page with its own details pane (the Vault) folds it
-//     into this one panel instead of showing a second, competing right panel.
+//   • where it is — inside an agent session or active thread, Git and Files
+//     follow its cwd/worktree; on any other page they work in a workspace
+//     folder the user can change (one pick per workspace, persisted);
+//   • which tabs exist here — shell tabs (including Workspace Info outside
+//     sessions, minus user-hidden tabs) + page-contributed tabs;
+//   • per-tab width memory + auto-hide rail preference (persisted per device).
 import type { Component } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import type { IconName } from '../components/Icon.svelte';
-import { contextFolder, parseFolderPicks, prunePicks, shownRightTab, visibleRightTabs, withFolderPick, type PageTabId, type RightTabDef } from '../rightTabs';
+import {
+  contextFolder,
+  defaultTabWidth,
+  parseFolderPicks,
+  parseHiddenTabs,
+  parseTabWidths,
+  prunePicks,
+  shownRightTab,
+  visibleRightTabs,
+  withFolderPick,
+  type PageTabId,
+  type RightTabDef,
+} from '../rightTabs';
 import { lsGet, lsSet } from '../storage';
 import { router } from '../router.svelte';
 import { ui } from './ui.svelte';
 import { ws } from './workspace.svelte';
 
 export const LS_PICKS = 'otto_right_folder';
+export const LS_TAB_WIDTHS = 'otto_right_tab_widths';
+export const LS_RAIL_AUTOHIDE = 'otto_right_rail_autohide';
+export const LS_HIDDEN_TABS = 'otto_right_hidden_tabs';
 
 export interface PageTab {
   id: PageTabId;
@@ -45,10 +58,14 @@ class RightPanelStore {
   pageTabs: PageTab[] = $state.raw([]);
   /** Folder picked per workspace for the panel outside sessions. */
   picks: Record<string, string> = $state(parseFolderPicks(lsGet(LS_PICKS)));
+  /** Per-tab remembered panel widths (px). */
+  tabWidths: Record<string, number> = $state(parseTabWidths(lsGet(LS_TAB_WIDTHS)));
+  /** When true, hide the right icon strip completely while collapsed (⌘J / status bar recovers it). */
+  railAutoHide = $state(lsGet(LS_RAIL_AUTOHIDE) === '1');
+  /** Shell tabs the user chose to hide from the rail. */
+  hiddenTabs: string[] = $state(parseHiddenTabs(lsGet(LS_HIDDEN_TABS)));
 
-  /** The folder of each chat pane on the Agents canvas, published by the pane
-   *  (AgentsThreadPane) — a thread is no row of `ws.sessions`, and its folder
-   *  (often its own worktree) lives in the Threads store, not here. */
+  /** The folder of each chat pane on the Agents canvas, published by the pane. */
   readonly paneFolders = new SvelteMap<string, string>();
 
   /** The Agents page (the bare route is Agents too) with an agent session focused. */
@@ -56,10 +73,18 @@ class RightPanelStore {
     (router.module === '' || router.module === 'agents') && ws.activeSession?.kind === 'agent',
   );
   readonly module = $derived(router.module === '' ? 'agents' : router.module);
-  /** A focused chat pane's folder: Git and Files follow it as they follow a terminal. */
-  readonly threadFolder = $derived(
-    this.module === 'agents' && !this.session && ws.activeSessionId ? (this.paneFolders.get(ws.activeSessionId) ?? null) : null,
-  );
+  /** Focused thread's folder/worktree — works on BOTH Agents chat panes and the Threads page. */
+  readonly threadFolder = $derived.by(() => {
+    if (this.module === 'agents' && !this.session && ws.activeSessionId) {
+      return this.paneFolders.get(ws.activeSessionId) ?? null;
+    }
+    if (this.module === 'threads') {
+      const tid = ws.activeThreadId ?? router.parts[1] ?? null;
+      if (!tid) return null;
+      return this.paneFolders.get(tid) ?? ws.getAnySession(tid)?.cwd ?? null;
+    }
+    return null;
+  });
 
   /** Folder the Git and Files tabs use. */
   readonly folder = $derived(
@@ -74,9 +99,23 @@ class RightPanelStore {
   /** The folder is a pick (not the workspace root): show "Use workspace folder". */
   readonly picked = $derived(!this.session && !this.threadFolder && !!ws.currentId && !!this.picks[ws.currentId]);
 
-  readonly shellTabs: RightTabDef[] = $derived(
-    visibleRightTabs({ module: this.module, session: this.session, browserVersion: ui.browserPanelVersion }),
+  /** All shell tabs eligible here (before applying user-hidden filter). */
+  readonly allShellTabs: RightTabDef[] = $derived(
+    visibleRightTabs({
+      module: this.module,
+      session: this.session,
+      browserVersion: ui.browserPanelVersion,
+      workspaceInfo: true,
+    }),
   );
+
+  readonly shellTabs: RightTabDef[] = $derived.by(() => {
+    if (!this.hiddenTabs.length) return this.allShellTabs;
+    const hidden = new Set(this.hiddenTabs);
+    const kept = this.allShellTabs.filter((t) => !hidden.has(t.id));
+    return kept.length > 0 ? kept : this.allShellTabs;
+  });
+
   /** Rail order: the page's own tabs first, then the shell's. */
   readonly tabs: RailTab[] = $derived([
     ...this.pageTabs.map((t) => ({ id: t.id, label: t.label, icon: t.icon, page: true })),
@@ -84,6 +123,50 @@ class RightPanelStore {
   ]);
   /** What the open panel shows (the chosen tab, or the first one available here). */
   readonly shown = $derived(shownRightTab(ui.rightTabNow, this.tabs.map((t) => t.id)));
+
+  /** Preferred width for `tabId`: saved per-tab width, else the tab's ergonomic default. */
+  widthFor(tabId: string | null): number {
+    if (tabId && typeof this.tabWidths[tabId] === 'number') return this.tabWidths[tabId];
+    return defaultTabWidth(tabId);
+  }
+
+  /** Record `tabId`'s width (`persist=false` during live drag). */
+  setTabWidth(tabId: string | null, px: number, persist = true): void {
+    if (!tabId) return;
+    const w = Math.round(px);
+    if (this.tabWidths[tabId] !== w) {
+      this.tabWidths = { ...this.tabWidths, [tabId]: w };
+    }
+    if (persist) lsSet(LS_TAB_WIDTHS, JSON.stringify(this.tabWidths));
+  }
+
+  /** Reset `tabId` back to its ergonomic default width. */
+  resetTabWidth(tabId: string | null): number {
+    if (tabId && tabId in this.tabWidths) {
+      const { [tabId]: _drop, ...rest } = this.tabWidths;
+      this.tabWidths = rest;
+      lsSet(LS_TAB_WIDTHS, JSON.stringify(this.tabWidths));
+    }
+    return defaultTabWidth(tabId);
+  }
+
+  setRailAutoHide(on: boolean): void {
+    this.railAutoHide = on;
+    lsSet(LS_RAIL_AUTOHIDE, on ? '1' : '0');
+  }
+
+  hideTab(id: string): void {
+    if (this.hiddenTabs.includes(id)) return;
+    if (this.shellTabs.length <= 1) return;
+    this.hiddenTabs = [...this.hiddenTabs, id];
+    lsSet(LS_HIDDEN_TABS, JSON.stringify(this.hiddenTabs));
+  }
+
+  showAllTabs(): void {
+    if (!this.hiddenTabs.length) return;
+    this.hiddenTabs = [];
+    lsSet(LS_HIDDEN_TABS, '[]');
+  }
 
   /** Contribute a tab while the page is mounted; returns the unregister. */
   register(tab: PageTab): () => void {
@@ -98,9 +181,7 @@ class RightPanelStore {
     return this.tabs.some((t) => t.id === id);
   }
 
-  /** Point the panel at `path` for the current workspace (`null`: its root).
-   *  Applied on top of what storage holds now, so another window's pick for
-   *  another workspace is never overwritten by this window's stale copy. */
+  /** Point the panel at `path` for the current workspace (`null`: its root). */
   pickFolder(path: string | null): void {
     const id = ws.currentId;
     if (!id) return;

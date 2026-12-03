@@ -26,6 +26,34 @@ use checks::merge_checks;
 
 const BASE: &str = "https://api.bitbucket.org/2.0";
 
+/// Process-wide cache of whether a Bitbucket credential `(base, username, token)`
+/// authenticates with Bearer rather than Basic, keyed by SHA-256 hash so
+/// Bearer tokens stop paying a 401/403 RTT penalty on every API call.
+fn bitbucket_auth_prefs() -> &'static std::sync::RwLock<std::collections::HashMap<String, bool>> {
+    static PREFS: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    PREFS.get_or_init(Default::default)
+}
+
+fn bitbucket_prefers_bearer(key: &str) -> bool {
+    bitbucket_auth_prefs()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)
+        .copied()
+        .unwrap_or(false)
+}
+
+fn set_bitbucket_prefers_bearer(key: String, prefers_bearer: bool) {
+    let mut map = bitbucket_auth_prefs()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= 512 && !map.contains_key(&key) {
+        map.clear();
+    }
+    map.insert(key, prefers_bearer);
+}
+
 /// Percent-encode characters that must be escaped inside Bitbucket query
 /// values (space, `"`, `:`, `/`, `?`, `&`, `#`).
 fn percent_encode_query(s: &str) -> String {
@@ -202,42 +230,93 @@ impl Bitbucket {
         rb
     }
 
-    /// Send with Basic auth, retrying once as Bearer on 401/403.
-    /// Returns a successful `Response` or an `Upstream` error.
+    fn auth_pref_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.base.as_bytes());
+        h.update(b"\0");
+        h.update(self.username.as_bytes());
+        h.update(b"\0");
+        h.update(self.token.as_bytes());
+        hex::encode(h.finalize())
+    }
+
+    /// Send with the remembered auth mode (Basic by default, Bearer once
+    /// learned), retrying once with the opposite mode on 401/403 and
+    /// remembering the winning mode process-wide so Bearer tokens don't pay
+    /// an extra 401/403 RTT on every API call.
     async fn send(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<reqwest::Response> {
+        let key = self.auth_pref_key();
+        let prefer_bearer = bitbucket_prefers_bearer(&key);
         let resp = self
             .http
-            .send_raw(self.build(method.clone(), path, false, body))
+            .send_raw(self.build(method.clone(), path, prefer_bearer, body))
             .await?;
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
+            let alt = !prefer_bearer;
             let resp2 = self
                 .http
-                .send_raw(self.build(method, path, true, body))
+                .send_raw(self.build(method, path, alt, body))
                 .await?;
+            if resp2.status().is_success() {
+                set_bitbucket_prefers_bearer(key, alt);
+            }
             return self.http.into_result(resp2).await;
         }
         self.http.into_result(resp).await
     }
 
     /// A read through the shared ETag/short-TTL cache (`Http::get_cached_json`),
-    /// with the same Basic → Bearer fallback as [`Self::send`]. The PR list and
-    /// detail are re-asked on every mount; a burst now costs one request.
+    /// using the remembered Basic/Bearer preference and falling back on 401/403.
     async fn get_json_cached(&self, path: &str) -> Result<serde_json::Value> {
+        let key = self.auth_pref_key();
+        let prefer_bearer = bitbucket_prefers_bearer(&key);
         match self
             .http
-            .get_cached_json(self.build(reqwest::Method::GET, path, false, None))
+            .get_cached_json(self.build(reqwest::Method::GET, path, prefer_bearer, None))
             .await
         {
             Err(Error::Forbidden(_)) => {
-                self.http
-                    .get_cached_json(self.build(reqwest::Method::GET, path, true, None))
-                    .await
+                let alt = !prefer_bearer;
+                let res = self
+                    .http
+                    .get_cached_json(self.build(reqwest::Method::GET, path, alt, None))
+                    .await;
+                if res.is_ok() {
+                    set_bitbucket_prefers_bearer(key, alt);
+                }
+                res
+            }
+            r => r,
+        }
+    }
+
+    /// Plain-text read through the shared ETag/short-TTL cache (`Http::get_cached`),
+    /// using the remembered Basic/Bearer preference and falling back on 401/403.
+    async fn get_text_cached(&self, path: &str) -> Result<String> {
+        let key = self.auth_pref_key();
+        let prefer_bearer = bitbucket_prefers_bearer(&key);
+        match self
+            .http
+            .get_cached(self.build(reqwest::Method::GET, path, prefer_bearer, None))
+            .await
+        {
+            Err(Error::Forbidden(_)) => {
+                let alt = !prefer_bearer;
+                let res = self
+                    .http
+                    .get_cached(self.build(reqwest::Method::GET, path, alt, None))
+                    .await;
+                if res.is_ok() {
+                    set_bitbucket_prefers_bearer(key, alt);
+                }
+                res
             }
             r => r,
         }
@@ -981,11 +1060,13 @@ impl super::GitProvider for Bitbucket {
 
     async fn get_pr_diff(&self, r: &RemoteRef, number: u64) -> Result<DiffResp> {
         // Returns a redirect to the raw unified diff; reqwest follows it.
+        // Routed through the ETag/TTL cache so repeated opens / review passes
+        // reuse the cached diff instead of re-downloading.
         let text = self
-            .send_text(
-                reqwest::Method::GET,
-                &Self::pr_path(r, &format!("/{number}/diff{}", self.ws_param('?'))),
-            )
+            .get_text_cached(&Self::pr_path(
+                r,
+                &format!("/{number}/diff{}", self.ws_param('?')),
+            ))
             .await?;
         crate::local::off_runtime(text.len(), move || crate::parse::parse_diff(&text)).await
     }

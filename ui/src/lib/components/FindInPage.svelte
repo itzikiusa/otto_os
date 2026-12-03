@@ -12,6 +12,7 @@
   import { announceShown } from '../announce.svelte';
   import { untrack } from 'svelte';
   import { findInPage } from '../findinpage.svelte';
+  import { dialogReturnTarget } from '../dialogFocus';
   import Icon from './Icon.svelte';
   import {
     activeFindProviders,
@@ -24,11 +25,14 @@
 
   // ---- state ----
   let query = $state('');
+  let matchCase = $state(false);
   let currentIdx = $state(0);
   let totalCount = $state(0);
   /** The walk stopped at MAX_MATCHES — the label reads "N+". */
   let truncated = $state(false);
   let inputEl: HTMLInputElement | null = $state(null);
+  let barEl: HTMLDivElement | null = $state(null);
+  let returnTarget: HTMLElement | null = null;
   let searching = $state(false);
   let searchError = $state('');
   let searchSequence = 0;
@@ -61,6 +65,10 @@
   let currentRange: AbstractRange | null = null;
 
   function dropRanges(): void {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
     navSeq++;
     searchSequence++;
     searchAbort?.abort();
@@ -76,8 +84,12 @@
   // ---- open / close reactions ----
   $effect(() => {
     if (findInPage.open) {
-      // Focus the input on next microtask so the bar is rendered first.
-      queueMicrotask(() => inputEl?.focus());
+      returnTarget = untrack(() => dialogReturnTarget());
+      // Focus and select existing query on next microtask so ⌘F replaces cleanly.
+      queueMicrotask(() => {
+        inputEl?.focus();
+        inputEl?.select();
+      });
       // Run search in case a previous query is still in state. Untracked: the
       // effect must not re-run (and search undebounced) on every keystroke.
       untrack(() => {
@@ -88,9 +100,26 @@
       const onScroll = (): void => {
         if (rowMatches.length > 0 && !paintFrame) paintFrame = requestAnimationFrame(repaint);
       };
+      // ⌘G / ⇧⌘G step through matches even when focus moved back into the page;
+      // ⌘F while open re-focuses & selects the existing query.
+      const onWinKey = (e: KeyboardEvent): void => {
+        if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+        const k = e.key.toLowerCase();
+        if (k === 'g') {
+          e.preventDefault();
+          if (e.shiftKey) prev();
+          else next();
+        } else if (k === 'f' && !e.shiftKey) {
+          e.preventDefault();
+          inputEl?.focus();
+          inputEl?.select();
+        }
+      };
       document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+      window.addEventListener('keydown', onWinKey, true);
       return () => {
         document.removeEventListener('scroll', onScroll, { capture: true });
+        window.removeEventListener('keydown', onWinKey, true);
         if (paintFrame) cancelAnimationFrame(paintFrame);
         paintFrame = 0;
       };
@@ -151,50 +180,59 @@
     return false;
   }
 
-  /** Walk `root`'s text, collecting ranges; `reject` subtrees are skipped, and
-   *  so are `findSkipped` ones when `skipMarked` (painting a provider root's
-   *  mounted text — only what its model counts may light up). */
+  /** Walk `root`'s text, collecting ranges; `reject` subtrees and hidden
+   *  elements are rejected at the element node so entire hidden subtrees are
+   *  skipped in O(1) instead of checking every descendant text node. */
   function walkText(
     root: Element,
-    lower: string,
+    needle: string,
     into: AbstractRange[],
     cap: number,
     reject: Set<Element>,
     checkHidden: boolean,
     skipMarked = false,
+    caseSensitive = false,
   ): boolean {
-    const bar = document.querySelector('.otto-find-bar');
+    const bar = barEl ?? document.querySelector('.otto-find-bar');
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (node.nodeType === Node.ELEMENT_NODE) {
-          // Whole subtrees skipped once at their root (was a closest() walk
-          // up from every text node).
           const el = node as Element;
           const tag = el.localName;
           if (el === bar || tag === 'script' || tag === 'style' || reject.has(el)) return NodeFilter.FILTER_REJECT;
           if (skipMarked && findSkipped(el)) return NodeFilter.FILTER_REJECT;
+          if (checkHidden && hiddenText(el)) return NodeFilter.FILTER_REJECT;
           return NodeFilter.FILTER_SKIP;
         }
-        const parent = node.parentElement;
-        if (!parent) return NodeFilter.FILTER_REJECT;
-        if (checkHidden && hiddenText(parent)) return NodeFilter.FILTER_REJECT;
-        return NodeFilter.FILTER_ACCEPT;
+        return node.parentElement ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
       },
     });
     let textNode: Text | null;
     while ((textNode = walker.nextNode() as Text | null)) {
       const content = textNode.data;
       // Cheap pre-check before lowercasing the node (most nodes don't match).
-      if (content.length < lower.length) continue;
-      const contentLower = content.toLowerCase();
+      if (content.length < needle.length) continue;
+      const hay = caseSensitive ? content : content.toLowerCase();
       let pos = 0;
-      while ((pos = contentLower.indexOf(lower, pos)) !== -1) {
-        into.push(makeRange(textNode, pos, pos + lower.length));
+      while ((pos = hay.indexOf(needle, pos)) !== -1) {
+        into.push(makeRange(textNode, pos, pos + needle.length));
         if (into.length >= cap) return true;
-        pos += lower.length;
+        pos += needle.length;
       }
     }
     return false;
+  }
+
+  function countCaseSensitive(text: string, needle: string, cap: number): number {
+    if (!needle || text.length < needle.length) return 0;
+    let hits = 0;
+    let pos = 0;
+    while ((pos = text.indexOf(needle, pos)) !== -1) {
+      hits++;
+      if (hits >= cap) return hits;
+      pos += needle.length;
+    }
+    return hits;
   }
 
   // ---- core search ----
@@ -218,12 +256,19 @@
       return;
     }
 
+    const caseSensitive = matchCase;
+    const needle = caseSensitive ? query : query.toLowerCase();
     const lower = query.toLowerCase();
-    searched = lower;
+    searched = needle;
 
     // 1) Windowed views: search their whole row models.
     const active = activeFindProviders();
-    const current = () => sequence === searchSequence && !controller.signal.aborted && query.toLowerCase() === lower && findInPage.open;
+    const current = () =>
+      sequence === searchSequence &&
+      !controller.signal.aborted &&
+      (caseSensitive ? query : query.toLowerCase()) === needle &&
+      matchCase === caseSensitive &&
+      findInPage.open;
     const sameProviders = () => {
       const now = activeFindProviders();
       return now.length === active.length && now.every((entry, i) => entry.provider === active[i].provider && entry.root === active[i].root);
@@ -244,7 +289,10 @@
         } else {
           const n = provider.count();
           for (let i = 0; i < n; i++) {
-            const hits = countOccurrences(provider.text(i), lower, MAX_MATCHES - rows.length, provider.lowered);
+            const hits =
+              caseSensitive && !provider.lowered
+                ? countCaseSensitive(provider.text(i), needle, MAX_MATCHES - rows.length)
+                : countOccurrences(provider.text(i), lower, MAX_MATCHES - rows.length, provider.lowered);
             for (let k = 0; k < hits; k++) rows.push({ p: provider, row: i, nth: k });
             if (rows.length >= MAX_MATCHES) { truncated = true; break outer; }
           }
@@ -265,7 +313,7 @@
     const reject = new Set(active.map((a) => a.root));
     if (!truncated) {
       for (const root of getContentRoots()) {
-        if (walkText(root, lower, found, MAX_MATCHES - rows.length, reject, true)) {
+        if (walkText(root, needle, found, MAX_MATCHES - rows.length, reject, true, false, caseSensitive)) {
           truncated = true;
           break;
         }
@@ -298,7 +346,7 @@
     if (rowMatches.length > 0 && searched) {
       const mounted: AbstractRange[] = [];
       for (const { root } of activeFindProviders()) {
-        if (walkText(root, searched, mounted, MAX_MATCHES, new Set(), false, true)) break;
+        if (walkText(root, searched, mounted, MAX_MATCHES, new Set(), false, true, matchCase)) break;
       }
       for (const r of mounted) all.add(r);
     }
@@ -382,18 +430,40 @@
   }
 
   function close(): void {
-    clearHighlights();
-    ranges = [];
-    rowMatches = [];
-    currentRange = null;
+    const target = returnTarget;
+    returnTarget = null;
+    dropRanges();
     totalCount = 0;
     currentIdx = 0;
     query = '';
     findInPage.hide();
+    if (target?.isConnected) {
+      queueMicrotask(() => {
+        const active = document.activeElement;
+        if (!active || active === document.body || barEl?.contains(active)) {
+          target.focus({ preventScroll: true });
+        }
+      });
+    }
+  }
+
+  function clearQuery(): void {
+    query = '';
+    dropRanges();
+    totalCount = 0;
+    currentIdx = 0;
+    inputEl?.focus();
+  }
+
+  function toggleMatchCase(): void {
+    matchCase = !matchCase;
+    if (query) void runSearch();
+    inputEl?.focus();
   }
 
   // ---- keyboard handling inside the bar ----
   function onKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       close();
@@ -405,6 +475,7 @@
   }
 
   // ---- display label ----
+  const noMatches = $derived(!searching && !searchError && Boolean(query) && totalCount === 0);
   const countLabel = $derived(
     searching ? 'Searching…' : searchError ? 'Search unavailable' : totalCount === 0
       ? query
@@ -415,44 +486,70 @@
 </script>
 
 {#if findInPage.open}
-  <div class="otto-find-bar" role="search" aria-label="Find in page">
-    <input dir="auto"
-      bind:this={inputEl}
-      class="find-input"
-      type="text"
-      placeholder="Find…"
-      value={query}
-      oninput={onQueryInput}
-      onkeydown={onKeyDown}
-      aria-label="Search query"
-      autocomplete="off"
-      spellcheck={false}
-    />
+  <div class="otto-find-bar" bind:this={barEl} role="search" aria-label="Find in page">
+    <div class="find-input-wrap">
+      <input dir="auto"
+        bind:this={inputEl}
+        class="find-input"
+        class:has-clear={Boolean(query)}
+        type="text"
+        placeholder="Find…"
+        value={query}
+        oninput={onQueryInput}
+        onkeydown={onKeyDown}
+        aria-label="Search query"
+        autocomplete="off"
+        spellcheck={false}
+      />
+      {#if query}
+        <button
+          type="button"
+          class="find-clear-btn"
+          onclick={clearQuery}
+          title="Clear search"
+          aria-label="Clear search"
+        >
+          <Icon name="x" size={12} />
+        </button>
+      {/if}
+    </div>
+
+    <button
+      type="button"
+      class="find-nav-btn find-case-btn"
+      class:active={matchCase}
+      aria-pressed={matchCase}
+      onclick={toggleMatchCase}
+      title="Match case"
+      aria-label="Match case"
+    >Aa</button>
 
     {#if query}
-      <span class="find-count" use:announceShown={countLabel} title={searchError || undefined}>{countLabel}</span>
-      {#if searchError}<button class="btn small" onclick={() => void runSearch()}>Retry</button>{/if}
+      <span class="find-count" class:no-match={noMatches} use:announceShown={countLabel} title={searchError || undefined}>{countLabel}</span>
+      {#if searchError}<button type="button" class="btn small" onclick={() => void runSearch()}>Retry</button>{/if}
     {/if}
 
     <button
+      type="button"
       class="find-nav-btn"
       onclick={prev}
       disabled={totalCount === 0}
-      title="Previous match (Shift+Enter)"
+      title="Previous match (⇧⌘G / Shift+Enter)"
       aria-label="Previous match"
     >
       <Icon name="chevronUp" size={12} />
     </button>
     <button
+      type="button"
       class="find-nav-btn"
       onclick={next}
       disabled={totalCount === 0}
-      title="Next match (Enter)"
+      title="Next match (⌘G / Enter)"
       aria-label="Next match"
     >
       <Icon name="chevronDown" size={12} />
     </button>
-    <button class="find-close-btn" onclick={close} title="Close find bar" aria-label="Close find bar" aria-keyshortcuts="Escape">
+    <button type="button" class="find-close-btn" onclick={close} title="Close find bar (Esc)" aria-label="Close find bar" aria-keyshortcuts="Escape">
       <Icon name="x" size={12} />
     </button>
   </div>
@@ -476,6 +573,12 @@
     box-shadow: var(--glass-shadow);
   }
 
+  .find-input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
   .find-input {
     width: 200px;
     height: 24px;
@@ -488,6 +591,39 @@
     font-family: var(--font-ui);
     outline: none;
     transition: border-color var(--dur-fast) ease-out, box-shadow var(--dur-fast) ease-out;
+  }
+  .find-input.has-clear {
+    padding-inline-end: 22px;
+  }
+  .find-clear-btn {
+    position: absolute;
+    inset-inline-end: 3px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+  }
+  .find-clear-btn:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .find-case-btn {
+    width: auto;
+    padding: 0 6px;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+  }
+  .find-case-btn.active {
+    border-color: var(--accent-text);
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   .find-input:focus {
     border-color: var(--accent-text);
@@ -503,6 +639,11 @@
     white-space: nowrap;
     min-width: 44px;
     text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .find-count.no-match {
+    color: var(--danger);
+    font-weight: 500;
   }
 
   .find-nav-btn {

@@ -649,16 +649,22 @@ async fn report(
         .ok_or_else(|| ApiError(Error::NotFound("no report for this run".into())))?;
     let root = ctx.data_dir.join("personal");
     let candidate = root.join(&rel);
-    // Path-traversal/symlink guard: canonicalize BOTH and confirm containment.
-    let canon_root = std::fs::canonicalize(&root)
-        .map_err(|e| ApiError(Error::Internal(format!("reports root: {e}"))))?;
-    let canon = std::fs::canonicalize(&candidate)
-        .map_err(|_| ApiError(Error::NotFound("report file missing".into())))?;
-    if !canon.starts_with(&canon_root) {
-        return Err(ApiError(Error::Forbidden(
-            "report path escapes the reports root".into(),
-        )));
-    }
+    // Path-traversal/symlink guard: canonicalize BOTH off the runtime worker.
+    let canon = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, Error> {
+        let canon_root = std::fs::canonicalize(&root)
+            .map_err(|e| Error::Internal(format!("reports root: {e}")))?;
+        let canon = std::fs::canonicalize(&candidate)
+            .map_err(|_| Error::NotFound("report file missing".into()))?;
+        if !canon.starts_with(&canon_root) {
+            return Err(Error::Forbidden(
+                "report path escapes the reports root".into(),
+            ));
+        }
+        Ok(canon)
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(format!("report canonicalize join: {e}"))))?
+    .map_err(ApiError)?;
     let body = tokio::fs::read_to_string(&canon)
         .await
         .map_err(|e| ApiError(Error::Internal(format!("read report: {e}"))))?;
@@ -892,9 +898,12 @@ async fn list_rooms(
 ) -> ApiResult<Json<Vec<Value>>> {
     require_ws_role(&ctx, &user, &ws_id, WorkspaceRole::Viewer).await?;
     let repo = rooms(&ctx);
-    let list = repo.list_by_workspace(&ws_id).await.map_err(ApiError)?;
-    let mut members = repo.members_by_workspace(&ws_id).await.map_err(ApiError)?;
-    let activity = repo.activity_by_workspace(&ws_id).await.map_err(ApiError)?;
+    let (list, mut members, activity) = tokio::try_join!(
+        repo.list_by_workspace(&ws_id),
+        repo.members_by_workspace(&ws_id),
+        repo.activity_by_workspace(&ws_id),
+    )
+    .map_err(ApiError)?;
     let out = list
         .into_iter()
         .map(|room| {
@@ -1143,9 +1152,20 @@ async fn post_message(
 /// listing seeds it ownerless, adopted by the first Editor who changes it.
 /// Other agents come from templates (`+ New agent`) or from the main agent.
 async fn seed_presets(ctx: &ServerCtx, ws_id: &str, user: &User) {
+    static SEEDED: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashSet<(u64, String)>>,
+    > = std::sync::OnceLock::new();
+    let cache = SEEDED.get_or_init(Default::default);
+    let key = (ctx.pool.id(), ws_id.to_owned());
+    if cache.read().is_ok_and(|g| g.contains(&key)) {
+        return;
+    }
     let settings = SettingsRepo::new(ctx.pool.clone());
     let marker = format!("personal_agents_seeded_{ws_id}");
     if matches!(settings.get(&marker).await, Ok(Some(_))) {
+        if let Ok(mut g) = cache.write() {
+            g.insert(key);
+        }
         return;
     }
     let repo = agents(ctx);
@@ -1153,6 +1173,9 @@ async fn seed_presets(ctx: &ServerCtx, ws_id: &str, user: &User) {
         Ok(existing) if existing.is_empty() => {}
         _ => {
             let _ = settings.put(&marker, &json!(true)).await;
+            if let Ok(mut g) = cache.write() {
+                g.insert(key);
+            }
             return;
         }
     }
@@ -1167,6 +1190,9 @@ async fn seed_presets(ctx: &ServerCtx, ws_id: &str, user: &User) {
         Err(e) => tracing::warn!("personal agents: seed main agent failed: {e}"),
     }
     let _ = settings.put(&marker, &json!(true)).await;
+    if let Ok(mut g) = cache.write() {
+        g.insert(key);
+    }
 }
 
 /// The seeded main agent; model empty = provider default.

@@ -547,7 +547,6 @@ html.otto-vibrant .sidebar-material {
 .chrome-material {
   background-color: var(--bg);
   background-image: linear-gradient(var(--glass-tint-bar), var(--glass-tint-bar)), var(--ambient-image);
-  background-attachment: fixed;
   background-size: cover;
   background-position: center;
 }
@@ -742,4 +741,22 @@ html[data-scheme='light']:not([data-theme='pro-dark']),
   --syn-rb-2: #319331;
   --syn-rb-3: #7b3814;
   --syn-rb-4: #af00db;
+}
+
+/* Pause infinite CSS pulse / shimmer / spinner animations while the window is
+   unfocused or hidden so an idle background WebView does zero compositor work.
+   Scoped to animated selectors instead of `*` so Cmd+Tab doesn't restyle every DOM node. */
+html.window-unfocused .spinner,
+html.window-unfocused .indeterminate::after,
+html.window-unfocused .nav-pending-bar::after,
+html.window-unfocused .skel,
+html.window-unfocused .skel-bar::after,
+html.window-unfocused .skeleton-row::after,
+html.window-unfocused .pulse,
+html.window-unfocused .live-dot,
+html.window-unfocused [data-agent-target],
+html.window-unfocused [data-agent-target]::after,
+html.window-unfocused .status-dot.pulse,
+html.window-unfocused [class*='working-dot'] {
+  animation-play-state: paused !important;
 }

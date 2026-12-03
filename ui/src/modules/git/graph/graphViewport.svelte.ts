@@ -13,6 +13,7 @@ import { LANE_W, MAX_GUTTER_W, layoutLanes, type LaneMemo, type LaneRow } from '
 export interface GraphViewportHost {
   readonly commits: CommitInfo[];
   readonly laneNames: Map<string, string>;
+  readonly headSha?: string | null;
   readonly loadingMore: boolean;
   readonly hasMore: boolean;
   loadMore(): void;
@@ -140,6 +141,19 @@ export function createGraphViewport(h: GraphViewportHost) {
   }
 
   const laneRows = $derived(graph.rows);
+  /** O(1) commit-sha → row-index lookup (avoids O(N) scans over 20k laneRows
+   *  for `wipCol` and `scrollToCommit`). */
+  const rowIndexBySha = $derived.by((): Map<string, number> => {
+    const m = new Map<string, number>();
+    for (let i = 0; i < laneRows.length; i++) m.set(laneRows[i].commit.sha, i);
+    return m;
+  });
+  function colOf(sha: string | null | undefined): number {
+    if (!sha) return 0;
+    const idx = rowIndexBySha.get(sha);
+    return idx !== undefined ? (laneRows[idx]?.col ?? 0) : 0;
+  }
+  const wipCol = $derived(colOf(h.headSha));
 
   /** The window of rows to render with the scroller at `top`: the shared
    *  arithmetic (lib/listWindow.svelte.ts) at the graph's fixed pitch, always
@@ -177,7 +191,7 @@ export function createGraphViewport(h: GraphViewportHost) {
   function scrollToCommit(sha: string): void {
     const el = panelEl;
     if (!el) return;
-    const idx = laneRows.findIndex((r) => r.commit.sha === sha);
+    const idx = rowIndexBySha.get(sha) ?? -1;
     if (idx < 0) return;
 
     // Offset of the rows region within the scroll content.
@@ -221,6 +235,8 @@ export function createGraphViewport(h: GraphViewportHost) {
     get rowH() { return rowH; },
     get laneRows() { return laneRows; },
     get visibleRows() { return visibleRows; },
+    get wipCol() { return wipCol; },
+    colOf,
     get padTop() { return rowWindow.top; },
     get padBottom() { return rowWindow.bottom; },
     get gutterWidth() { return gutterWidth; },

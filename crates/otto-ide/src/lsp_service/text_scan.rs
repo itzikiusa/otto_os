@@ -79,8 +79,20 @@ pub fn extract_identifier_at(content: &str, line: u32, column: u32) -> Option<St
 }
 
 pub(crate) fn code_mask_for_line(lang: &str, line: &str, in_block_comment: &mut bool) -> Vec<bool> {
+    let mut mask = Vec::new();
+    fill_code_mask_for_line(lang, line, in_block_comment, &mut mask);
+    mask
+}
+
+fn fill_code_mask_for_line(
+    lang: &str,
+    line: &str,
+    in_block_comment: &mut bool,
+    mask: &mut Vec<bool>,
+) {
     let bytes = line.as_bytes();
-    let mut mask = vec![false; bytes.len()];
+    mask.clear();
+    mask.resize(bytes.len(), false);
     let hash_comment = matches!(
         lang,
         "python" | "shell" | "yaml" | "toml" | "makefile" | "graphql"
@@ -135,7 +147,6 @@ pub(crate) fn code_mask_for_line(lang: &str, line: &str, in_block_comment: &mut 
         mask[i] = true;
         i += 1;
     }
-    mask
 }
 
 fn find_word_byte_ranges_on_line(line: &str, mask: &[bool], symbol: &str) -> Vec<(usize, usize)> {
@@ -172,13 +183,14 @@ pub fn find_symbol_occurrences_in_text(
     }
     let mut out = Vec::new();
     let mut in_block = false;
+    let mut mask = Vec::new();
     for (idx, raw_line) in content.lines().enumerate() {
         let line = crate::text_pos::strip_cr(raw_line);
         let has_sym = line.contains(symbol);
         if !in_block && !has_sym && !line.contains("/*") {
             continue;
         }
-        let mask = code_mask_for_line(lang, line, &mut in_block);
+        fill_code_mask_for_line(lang, line, &mut in_block, &mut mask);
         if !has_sym {
             continue;
         }
@@ -208,39 +220,51 @@ pub fn rename_identifier_in_text(
     let eol = crate::text_pos::detect_eol(content);
     let trailing_nl = content.ends_with('\n');
     let (mut in_block, mut occurrences) = (false, 0usize);
-    let (mut new_lines, mut preview_lines) = (Vec::new(), Vec::new());
+    let mut mask = Vec::new();
+    let mut updated = String::with_capacity(content.len());
+    let mut preview_lines = Vec::new();
+    let mut first_line = true;
     for (idx, raw_line) in content.lines().enumerate() {
+        if !first_line {
+            updated.push_str(eol);
+        }
+        first_line = false;
         let line = crate::text_pos::strip_cr(raw_line);
-        let mask = code_mask_for_line(lang, line, &mut in_block);
+        let has_sym = line.contains(symbol);
+        if !in_block && !has_sym && !line.contains("/*") {
+            updated.push_str(line);
+            continue;
+        }
+        fill_code_mask_for_line(lang, line, &mut in_block, &mut mask);
+        if !has_sym {
+            updated.push_str(line);
+            continue;
+        }
         let ranges = find_word_byte_ranges_on_line(line, &mask, symbol);
         if ranges.is_empty() {
-            new_lines.push(line.to_string());
+            updated.push_str(line);
             continue;
         }
         occurrences += ranges.len();
-        let (mut rebuilt, mut cur) = (
-            String::with_capacity(line.len() + ranges.len() * new_name.len()),
-            0,
-        );
+        let line_start_in_updated = updated.len();
+        let mut cur = 0;
         for (s, e) in ranges {
-            rebuilt.push_str(&line[cur..s]);
-            rebuilt.push_str(new_name);
+            updated.push_str(&line[cur..s]);
+            updated.push_str(new_name);
             cur = e;
         }
-        rebuilt.push_str(&line[cur..]);
+        updated.push_str(&line[cur..]);
         if preview_lines.len() < 25 {
             preview_lines.push(IdeRenameLinePreview {
                 line: (idx + 1) as u32,
                 before: line.to_string(),
-                after: rebuilt.clone(),
+                after: updated[line_start_in_updated..].to_string(),
             });
         }
-        new_lines.push(rebuilt);
     }
     if occurrences == 0 {
         return None;
     }
-    let mut updated = new_lines.join(eol);
     if trailing_nl {
         updated.push_str(eol);
     }

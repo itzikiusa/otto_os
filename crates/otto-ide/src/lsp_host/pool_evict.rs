@@ -278,10 +278,38 @@ impl LspPool {
     /// and git checkouts call this: the servers don't watch the disk themselves, so a
     /// closed file changed under them stays stale (gopls, pyright) until restart.
     /// [`Self::notify_watched_file`] for files a git operation rewrote: changed, or
-    /// deleted when gone.
+    /// deleted when gone. Coalesces changes into a single `workspace/didChangeWatchedFiles`
+    /// notification per affected LSP actor instead of sending one RPC per path.
     pub fn notify_watched_files(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let snapshot: Vec<(PathBuf, mpsc::UnboundedSender<Ctl>)> = self
+            .lock()
+            .iter()
+            .filter(|(k, _)| k.ssh.is_none())
+            .map(|(k, e)| (PathBuf::from(&k.root), e.ctl.clone()))
+            .collect();
+        if snapshot.is_empty() {
+            return;
+        }
+        let mut batches: Vec<Vec<(String, u8)>> = vec![Vec::new(); snapshot.len()];
         for p in paths {
-            self.notify_watched_file(p, if p.exists() { 2 } else { 3 });
+            let change_type = if p.exists() { 2 } else { 3 };
+            let mut uri_cache: Option<String> = None;
+            for (idx, (root, _)) in snapshot.iter().enumerate() {
+                if p.starts_with(root) {
+                    let uri = uri_cache
+                        .get_or_insert_with(|| otto_core::paths::path_to_file_uri(p))
+                        .clone();
+                    batches[idx].push((uri, change_type));
+                }
+            }
+        }
+        for ((_, ctl), changes) in snapshot.into_iter().zip(batches) {
+            if !changes.is_empty() {
+                let _ = ctl.send(Ctl::WatchedFiles(changes));
+            }
         }
     }
 

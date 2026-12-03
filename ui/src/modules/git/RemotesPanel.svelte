@@ -8,6 +8,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
   import { api } from '../../lib/api/client';
+  import { copyWithToast } from '../../lib/clipboard';
   import { git } from '../../lib/stores/git.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -126,6 +127,15 @@
                 <span class="mono rp-url" title={r.push_url}>push: {r.push_url}</span>
               {/if}
             </div>
+            <button
+              type="button"
+              class="icon-btn"
+              onclick={() => void copyWithToast(r.fetch_url, `${r.name} URL`)}
+              title="Copy URL ({r.fetch_url})"
+              aria-label="Copy {r.name} remote URL"
+            >
+              <Icon name="copy" size={13} />
+            </button>
             <button class="btn ghost small" disabled={busy === r.name} onclick={() => editUrl(r)}>
               Edit URL
             </button>

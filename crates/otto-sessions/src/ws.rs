@@ -83,6 +83,11 @@ const REAUTH_INTERVAL: Duration = Duration::from_secs(5);
 /// session row's `meta`/`connection_id` and never changes mid-connection).
 const REAUTH_INTERVAL_RESOURCE: Duration = Duration::from_secs(1);
 
+/// Full DB fallback cadence for [`reauth_loop_shared`]: intermediate ticks
+/// only perform a single atomic load of `otto_rbac::tokens::revocation_generation()`,
+/// hitting SQLite immediately when a revocation happens or once per fallback window.
+const REAUTH_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
+
 /// A re-check slower than this means the state pool is congested — exactly the
 /// condition that used to surface as a frozen terminal.
 const REAUTH_SLOW: Duration = Duration::from_millis(100);
@@ -1081,6 +1086,18 @@ async fn term_ws(
         })
 }
 
+/// Maximum bytes merged into a single WebSocket binary frame during burst coalescing.
+const COALESCE_MAX_BYTES: usize = 64 * 1024;
+/// Adaptive burst-coalescing window when output is actively streaming.
+const COALESCE_WINDOW: Duration = Duration::from_millis(4);
+/// Chunks at or below this size after an idle gap are treated as interactive
+/// keystroke echoes and flushed immediately with zero coalescing delay.
+const COALESCE_ECHO_BYTES: usize = 64;
+/// Minimum quiet gap before a small chunk is considered a fresh interactive echo.
+const COALESCE_IDLE_GAP: Duration = Duration::from_millis(20);
+/// DEC Mode 2026 synchronized-output end marker: flush immediately when seen.
+const SYNC_OUTPUT_END: &[u8] = b"\x1b[?2026l";
+
 /// Receive the next live output chunk, pending forever without a handle.
 /// Coalesce back-to-back broadcast chunks into one WS frame up to 64 KiB.
 /// A lone chunk (the common case) is returned as-is with zero copy.
@@ -1097,7 +1114,7 @@ pub fn coalesce_burst(
             buf.extend_from_slice(&first);
             buf.extend_from_slice(&more);
             // Cap at ~64 KiB to bound latency.
-            while buf.len() < 64 * 1024 {
+            while buf.len() < COALESCE_MAX_BYTES {
                 match rx.try_recv() {
                     Ok(more) => buf.extend_from_slice(&more),
                     Err(broadcast::error::TryRecvError::Lagged(n)) => return Err(n),
@@ -1114,6 +1131,64 @@ pub fn coalesce_burst(
             Ok(first)
         }
     }
+}
+
+/// Adaptive 4 ms output burst coalescing for `serve_terminal`: drains any
+/// immediately queued chunks first, flushes small single-keystroke echoes
+/// after idle and DEC 2026 sync-end frames immediately, and otherwise gathers
+/// rapid streaming bursts for up to 4 ms or 64 KiB into one WS binary frame.
+async fn coalesce_burst_adaptive(
+    first: Bytes,
+    rx: &mut broadcast::Receiver<Bytes>,
+    idle_before_chunk: bool,
+) -> std::result::Result<Bytes, u64> {
+    let drained = coalesce_burst(first, rx)?;
+    if drained.len() >= COALESCE_MAX_BYTES
+        || drained.ends_with(SYNC_OUTPUT_END)
+        || (idle_before_chunk && drained.len() <= COALESCE_ECHO_BYTES)
+    {
+        return Ok(drained);
+    }
+
+    let deadline = tokio::time::Instant::now() + COALESCE_WINDOW;
+    let mut buf: Option<bytes::BytesMut> = None;
+    loop {
+        let cur_len = buf.as_ref().map_or(drained.len(), |b| b.len());
+        if cur_len >= COALESCE_MAX_BYTES {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(more)) => {
+                let b = buf.get_or_insert_with(|| {
+                    let mut m = bytes::BytesMut::with_capacity(
+                        (drained.len() + more.len()).min(COALESCE_MAX_BYTES),
+                    );
+                    m.extend_from_slice(&drained);
+                    m
+                });
+                b.extend_from_slice(&more);
+                while b.len() < COALESCE_MAX_BYTES {
+                    match rx.try_recv() {
+                        Ok(extra) => b.extend_from_slice(&extra),
+                        Err(broadcast::error::TryRecvError::Lagged(n)) => return Err(n),
+                        Err(
+                            broadcast::error::TryRecvError::Empty
+                            | broadcast::error::TryRecvError::Closed,
+                        ) => break,
+                    }
+                }
+                if b.ends_with(SYNC_OUTPUT_END) {
+                    break;
+                }
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(n))) => return Err(n),
+            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+        }
+    }
+    Ok(match buf {
+        Some(b) => b.freeze(),
+        None => drained,
+    })
 }
 
 async fn next_output(
@@ -1227,7 +1302,17 @@ async fn reauth_loop(
     can_tx: watch::Sender<bool>,
     period: Duration,
 ) {
-    reauth_loop_shared(ctx, session_id, live_auth, can_tx, period, None).await;
+    let initial_generation = otto_rbac::tokens::revocation_generation();
+    reauth_loop_shared(
+        ctx,
+        session_id,
+        live_auth,
+        can_tx,
+        period,
+        None,
+        initial_generation,
+    )
+    .await;
 }
 
 /// Key of one shared re-auth pass: the verdict is a pure function of the
@@ -1259,6 +1344,7 @@ fn shared_reauth(
         dashmap::mapref::entry::Entry::Vacant(v) => {
             let (tx, rx) = watch::channel(true);
             let generation = GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let initial_generation = otto_rbac::tokens::revocation_generation();
             v.insert((generation, tx.clone()));
             tokio::spawn(reauth_loop_shared(
                 ctx.clone(),
@@ -1267,6 +1353,7 @@ fn shared_reauth(
                 tx,
                 period,
                 Some((key, generation)),
+                initial_generation,
             ));
             rx
         }
@@ -1300,10 +1387,12 @@ async fn reauth_loop_shared(
     can_tx: watch::Sender<bool>,
     period: Duration,
     shared: Option<(ReauthKey, u64)>,
+    mut seen_generation: u64,
 ) {
     let mut tick = tokio::time::interval(period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await; // consume the immediate first tick — attach just authorized
+    let mut last_check = std::time::Instant::now();
     loop {
         tokio::select! {
             _ = can_tx.closed() => {
@@ -1314,6 +1403,10 @@ async fn reauth_loop_shared(
                 continue;
             }
             _ = tick.tick() => {}
+        }
+        let generation = otto_rbac::tokens::revocation_generation();
+        if generation == seen_generation && last_check.elapsed() < REAUTH_FALLBACK_INTERVAL {
+            continue;
         }
         let started = std::time::Instant::now();
         let current = match ctx.manager().get(&session_id).await {
@@ -1341,6 +1434,8 @@ async fn reauth_loop_shared(
             // The raw verdict; each socket narrows its own capability with
             // it (capability only ever narrows for a live connection).
             Ok(allowed) => {
+                seen_generation = generation;
+                last_check = std::time::Instant::now();
                 can_tx.send_if_modified(|cur| {
                     let changed = allowed != *cur;
                     *cur = allowed;
@@ -2165,6 +2260,7 @@ async fn serve_terminal(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping.reset(); // skip the immediate first tick
     let mut last_inbound = std::time::Instant::now();
+    let mut last_output_sent: Option<std::time::Instant> = None;
     let mut revive_tick = tokio::time::interval(REVIVE_POLL);
     revive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -2284,14 +2380,16 @@ async fn serve_terminal(
             chunk = next_output(&mut conn.out_rx), if !conn.flow.is_paused() => {
                 match chunk {
                     Ok(first) => {
-                        // Attempt a non-blocking drain to merge back-to-back
-                        // chunks into one WS frame. Surface Lagged explicitly
-                        // so dropped TUI sequences still trigger a snapshot
-                        // resync instead of silently advancing past the gap.
+                        // Adaptive 4 ms burst coalesce: flushes interactive echoes
+                        // after idle and DEC 2026 sync-end frames immediately, and
+                        // merges streaming chunks up to 64 KiB into one WS frame.
+                        let idle_before = last_output_sent
+                            .is_none_or(|t| t.elapsed() >= COALESCE_IDLE_GAP);
                         let coalesced = match conn.out_rx.as_mut() {
-                            Some(rx) => coalesce_burst(first, rx),
+                            Some(rx) => coalesce_burst_adaptive(first, rx, idle_before).await,
                             None => Ok(first),
                         };
+                        last_output_sent = Some(std::time::Instant::now());
                         match coalesced {
                             Ok(out) => {
                                 // Credit mode: send only what the window allows (the

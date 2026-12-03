@@ -136,20 +136,39 @@ export default defineConfig({
   // budget walks each entry's static-import closure from it).
   build: {
     manifest: true,
-    // The shared side surfaces (lib/components/side: ListDetail, ListPane,
-    // DetailPane, SideRow…, plus PageHeader, Tabs, PaneDivider, PaneControls,
-    // the shell Drawer and rightTabs) are ONE chunk, loaded with every document
-    // instead of counted again in every page that uses them (rc6, measured in
-    // scripts/bundle-budget.mjs: entry + shell −13 KB gzip per document, every
-    // page smaller). Their dependencies come with them, so the chunk sits in
-    // the entry's closure.
+    cssCodeSplit: true,
+    minify: true,
+    modulePreload: { polyfill: false },
+    // Coalesce tiny fragmented boot/shell utility chunks cleanly while keeping
+    // heavy lazy dependencies (CodeMirror, xterm, D2, Mermaid, Three, PDF)
+    // strictly out of entry/shell (`tags: ['$initial']` only captures modules
+    // already statically imported by index.html).
+    // The shared side surfaces (`side`, rc6) stay ONE chunk in entry's closure.
     rolldownOptions: {
       output: {
         codeSplitting: {
           groups: [
             {
+              name: 'svelte',
+              priority: 20,
+              test: /node_modules[\\/]svelte[\\/]/,
+              tags: ['$initial'],
+            },
+            {
               name: 'side',
+              priority: 15,
               test: /src[\\/]lib[\\/]components[\\/](side[\\/]|PaneDivider|PaneControls|Tabs\.svelte|PageHeader)|src[\\/]shell[\\/]Drawer\.svelte|src[\\/]lib[\\/]rightTabs/,
+            },
+            {
+              name: 'entry-lib',
+              priority: 10,
+              test: /src[\\/]lib[\\/]/,
+              tags: ['$initial'],
+            },
+            {
+              name: 'shell-shared',
+              priority: 5,
+              test: /src[\\/]lib[\\/](components[\\/](Skeleton|LoadState|LazyMount)\.svelte|lazy-component\.svelte|toastError|labels|confirm\.svelte|contextmenu\.svelte)/,
             },
           ],
         },

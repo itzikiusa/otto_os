@@ -146,6 +146,13 @@ export function deviceClass(width: number, coarse: boolean): 'desktop' | 'phone'
   if (width <= 640) return 'phone';
   return coarse && width <= 1366 ? 'tablet' : 'desktop';
 }
+function startUnixNano(start: number): string {
+  const totalMs = performance.timeOrigin + start;
+  const wholeMs = Math.floor(totalMs);
+  const subNs = Math.round((totalMs - wholeMs) * 1_000_000);
+  return (BigInt(wholeMs) * 1_000_000n + BigInt(subNs)).toString();
+}
+
 export function startMeasurement(
   name: string,
   component: string,
@@ -177,7 +184,9 @@ export function startMeasurement(
       if (!Number.isFinite(duration) || duration < 0) return;
       queue.push({ trace_id: context.traceId, span_id: context.spanId, parent_span_id: parentId,
         name: rename && SAFE_NAME.test(rename) ? rename : name, component: telemetryComponent(component), kind,
-        start_unix_nano: Math.round((performance.timeOrigin + start) * 1e6),
+        // Exact u64 decimal string (accepted by Rust `deserialize_nano` in otto-telemetry/src/types.rs)
+        // to avoid float64 truncation above Number.MAX_SAFE_INTEGER (~8 bits lost).
+        start_unix_nano: startUnixNano(start) as unknown as number,
         duration_ms: Math.min(duration, 3600000), status: status === 'ok' ? 'ok' : 'error', attributes: safe });
       scheduleFullBatch();
     },

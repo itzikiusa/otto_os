@@ -416,25 +416,58 @@ pub fn validate_qid(q: &str) -> Result<()> {
 // Calls
 // ---------------------------------------------------------------------------
 
+async fn athena_read_call(
+    svc: &AwsService,
+    a: &AwsAccountRow,
+    region: Option<&str>,
+    op: &str,
+    input: &Value,
+    cli_args: &[&str],
+) -> Result<Value> {
+    if let Some(t) = svc.native_target(a, region).await? {
+        let r = crate::native::json_call(&t, "athena", "AmazonAthena", op, input).await;
+        if let Some(v) = crate::native::fallback(r)? {
+            return Ok(v);
+        }
+    }
+    svc.run_json(a, region, cli_args).await
+}
+
 pub async fn workgroups(
     svc: &AwsService,
     a: &AwsAccountRow,
     region: Option<&str>,
 ) -> Result<WorkgroupsResp> {
-    let v = svc
-        .run_json(a, region, &["athena", "list-work-groups"])
-        .await?;
+    let v = athena_read_call(
+        svc,
+        a,
+        region,
+        "ListWorkGroups",
+        &serde_json::json!({}),
+        &["athena", "list-work-groups"],
+    )
+    .await?;
     let mut wgs = normalize_workgroups(&v);
-    for wg in wgs.iter_mut().take(WORKGROUP_DETAIL_CAP) {
-        if let Ok(d) = svc
-            .run_json(
+    let detail_futs = wgs.iter().take(WORKGROUP_DETAIL_CAP).map(|wg| {
+        let name = wg.name.clone();
+        async move {
+            athena_read_call(
+                svc,
                 a,
                 region,
-                &["athena", "get-work-group", "--work-group", &wg.name],
+                "GetWorkGroup",
+                &serde_json::json!({ "WorkGroup": name }),
+                &["athena", "get-work-group", "--work-group", &name],
             )
             .await
-        {
-            wg.output_location = workgroup_output_location(&d);
+            .ok()
+            .and_then(|d| workgroup_output_location(&d))
+        }
+    });
+    let locations = futures_util::future::join_all(detail_futs).await;
+    for (wg, loc) in wgs.iter_mut().zip(locations) {
+        if loc.is_some() {
+            wg.output_location = loc;
         }
     }
     Ok(WorkgroupsResp { workgroups: wgs })
@@ -447,13 +480,15 @@ pub async fn databases(
 ) -> Result<DatabasesResp> {
     let catalog = q.catalog.clone().unwrap_or_else(|| "AwsDataCatalog".into());
     validate_ident("catalog", &catalog)?;
-    let v = svc
-        .run_json(
-            a,
-            q.region.as_deref(),
-            &["athena", "list-databases", "--catalog-name", &catalog],
-        )
-        .await?;
+    let v = athena_read_call(
+        svc,
+        a,
+        q.region.as_deref(),
+        "ListDatabases",
+        &serde_json::json!({ "CatalogName": catalog }),
+        &["athena", "list-databases", "--catalog-name", &catalog],
+    )
+    .await?;
     Ok(DatabasesResp {
         databases: normalize_databases(&v),
     })
@@ -467,38 +502,52 @@ pub async fn tables(svc: &AwsService, a: &AwsAccountRow, q: &CatalogQuery) -> Re
         .ok_or_else(|| Error::Invalid("database is required".into()))?;
     validate_ident("catalog", &catalog)?;
     validate_ident("database", &database)?;
-    let v = svc
-        .run_json(
-            a,
-            q.region.as_deref(),
-            &[
-                "athena",
-                "list-table-metadata",
-                "--catalog-name",
-                &catalog,
-                "--database-name",
-                &database,
-            ],
-        )
-        .await?;
+    let v = athena_read_call(
+        svc,
+        a,
+        q.region.as_deref(),
+        "ListTableMetadata",
+        &serde_json::json!({ "CatalogName": catalog, "DatabaseName": database }),
+        &[
+            "athena",
+            "list-table-metadata",
+            "--catalog-name",
+            &catalog,
+            "--database-name",
+            &database,
+        ],
+    )
+    .await?;
     Ok(TablesResp {
         tables: normalize_tables(&v),
     })
 }
 
 pub async fn history(svc: &AwsService, a: &AwsAccountRow, q: &HistoryQuery) -> Result<HistoryResp> {
-    let max = q.max.unwrap_or(50).clamp(1, HISTORY_BATCH).to_string();
+    let max_num = q.max.unwrap_or(50).clamp(1, HISTORY_BATCH);
+    let max = max_num.to_string();
     let mut args = vec![
         "athena",
         "list-query-executions",
         "--max-items",
         max.as_str(),
     ];
+    let mut input = serde_json::Map::new();
+    input.insert("MaxResults".into(), serde_json::json!(max_num));
     if let Some(w) = q.workgroup.as_deref().filter(|s| !s.is_empty()) {
         validate_ident("workgroup", w)?;
         args.extend(["--work-group", w]);
+        input.insert("WorkGroup".into(), w.into());
     }
-    let v = svc.run_json(a, q.region.as_deref(), &args).await?;
+    let v = athena_read_call(
+        svc,
+        a,
+        q.region.as_deref(),
+        "ListQueryExecutions",
+        &Value::Object(input),
+        &args,
+    )
+    .await?;
     let ids: Vec<String> = v
         .get("QueryExecutionIds")
         .and_then(|i| i.as_array())
@@ -511,13 +560,22 @@ pub async fn history(svc: &AwsService, a: &AwsAccountRow, q: &HistoryQuery) -> R
     if ids.is_empty() {
         return Ok(HistoryResp { executions: vec![] });
     }
+    let batch_ids: Vec<&str> = ids.iter().take(HISTORY_BATCH).map(String::as_str).collect();
     let mut args: Vec<&str> = vec![
         "athena",
         "batch-get-query-execution",
         "--query-execution-ids",
     ];
-    args.extend(ids.iter().take(HISTORY_BATCH).map(String::as_str));
-    let v = svc.run_json(a, q.region.as_deref(), &args).await?;
+    args.extend(batch_ids.iter().copied());
+    let v = athena_read_call(
+        svc,
+        a,
+        q.region.as_deref(),
+        "BatchGetQueryExecution",
+        &serde_json::json!({ "QueryExecutionIds": batch_ids }),
+        &args,
+    )
+    .await?;
     Ok(HistoryResp {
         executions: normalize_executions(&v),
     })
@@ -591,9 +649,15 @@ pub async fn start_query(
         // Athena refuses to start without a result location; give the hint
         // up front instead of surfacing the raw InvalidRequestException.
         let wg = workgroup.unwrap_or("primary");
-        let d = svc
-            .run_json(a, region, &["athena", "get-work-group", "--work-group", wg])
-            .await?;
+        let d = athena_read_call(
+            svc,
+            a,
+            region,
+            "GetWorkGroup",
+            &serde_json::json!({ "WorkGroup": wg }),
+            &["athena", "get-work-group", "--work-group", wg],
+        )
+        .await?;
         if workgroup_output_location(&d).is_none() {
             return Err(Error::Invalid(format!(
                 "workgroup '{wg}' has no query result location — pass output_location (s3://bucket/prefix/) or configure one on the workgroup"

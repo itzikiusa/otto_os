@@ -51,6 +51,8 @@
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
+  import { copyWithToast } from '../../lib/clipboard';
+  import Icon from '../../lib/components/Icon.svelte';
   import { plural } from '../../lib/plural';
   import { needResolution } from '../../lib/api/git';
   import { relativeAge, splitPatch, stashTitle } from './gitopsPlan';
@@ -66,6 +68,7 @@
   let { repoId, initialSha = null, onclose, onchanged }: Props = $props();
 
   let stashes = $state<StashInfo[]>([]);
+  let filter = $state('');
   let listLoading = $state(true);
   let listError = $state<string | null>(null);
   let selected = $state<string | null>(null);
@@ -79,8 +82,28 @@
   let phoneOpen = $state(!!initialSha);
   const phone = $derived(viewport.isPhone);
 
+  const filteredStashes = $derived.by(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return stashes;
+    return stashes.filter(
+      (s) =>
+        s.message.toLowerCase().includes(q) ||
+        s.ref.toLowerCase().includes(q) ||
+        (s.branch?.toLowerCase().includes(q) ?? false),
+    );
+  });
   const current = $derived(stashes.find((s) => s.sha === selected) ?? null);
   const fileDiffs = $derived(detail ? splitPatch(detail.patch) : []);
+  const visibleDiffs = $derived(
+    openFile === null ? fileDiffs : fileDiffs.filter((d) => d.path === openFile),
+  );
+
+  function copyPatch(): void {
+    if (!detail) return;
+    const text = openFile === null ? detail.patch : visibleDiffs.map((d) => d.text).join('\n');
+    if (!text) return;
+    void copyWithToast(text, openFile ? `patch for ${openFile}` : 'stash patch');
+  }
 
   async function loadList(keep?: string | null): Promise<void> {
     listLoading = true;
@@ -179,11 +202,23 @@
 <Modal title="Stashes" width={960} height={620} {onclose} dismissable={busy === ''}>
   <div class="browser" class:phone class:open={phoneOpen}>
     <div class="list" aria-label="Stashes" use:listNav>
+      {#if stashes.length > 8}
+        <div class="stash-filter-wrap">
+          <input
+            class="stash-filter"
+            dir="auto"
+            type="search"
+            placeholder="Filter stashes…"
+            aria-label="Filter stashes"
+            bind:value={filter}
+          />
+        </div>
+      {/if}
       <LoadState what="stashes" loading={listLoading && stashes.length === 0} error={listError} empty={!listLoading && !listError && stashes.length === 0} onretry={() => loadList()} variant="compact" rows={4}>
         {#snippet emptyView()}
           <EmptyState icon="stash" title="No stashes" body="Stash your working changes from the toolbar to set them aside." variant="panel" headingLevel={4} />
         {/snippet}
-        {#each stashes as s (s.sha)}
+        {#each filteredStashes as s (s.sha)}
           <SideRow
             title={stashTitle(s.message)}
             meta={[s.ref, s.branch, relativeAge(s.date), s.files != null ? plural(s.files, 'file') : ''].filter(Boolean).join(' · ')}
@@ -194,6 +229,8 @@
               if (s.sha !== selected) void select(s.sha);
             }}
           />
+        {:else}
+          <div class="dim pad">No stashes match “{filter}”.</div>
         {/each}
       </LoadState>
     </div>
@@ -216,6 +253,16 @@
             </div>
           </div>
           <div class="actions">
+            <button
+              type="button"
+              class="btn small ghost"
+              disabled={!detail || visibleDiffs.length === 0}
+              onclick={copyPatch}
+              title={openFile ? `Copy patch for ${openFile}` : 'Copy full stash patch'}
+              aria-label={openFile ? `Copy patch for ${openFile}` : 'Copy full stash patch'}
+            >
+              <Icon name="copy" size={12} /> Copy patch
+            </button>
             <button class="btn small" disabled={busy !== '' || !detail} onclick={() => run('apply')} title="Apply to the working tree and keep the stash">
               {busy === 'apply' ? 'Applying…' : 'Apply'}
             </button>
@@ -230,6 +277,19 @@
         <LoadState what="the stash" loading={detailLoading} error={detailError} onretry={() => select(current.sha)} variant="compact" rows={6}>
           {#if detail}
             <div class="files" aria-label="Files in this stash">
+              {#if detail.files.length > 1}
+                <button
+                  type="button"
+                  class="file all-files"
+                  class:sel={openFile === null}
+                  onclick={() => (openFile = null)}
+                  aria-pressed={openFile === null}
+                  title="Show changes for all files in this stash"
+                >
+                  <span class="st" aria-hidden="true">*</span>
+                  <span class="path">All files ({detail.files.length})</span>
+                </button>
+              {/if}
               {#each detail.files as f (f.path + f.status)}
                 <button type="button" class="file" class:sel={openFile === f.path} onclick={() => (openFile = openFile === f.path ? null : f.path)} aria-pressed={openFile === f.path} title={`${f.status} · ${f.path}`}>
                   <span class="st st-{f.status}" aria-label={f.status}>{statusIcon(f.status)}</span>
@@ -241,7 +301,7 @@
               {/each}
             </div>
             <div class="patch" aria-label="Changes">
-              {#each fileDiffs.filter((d) => openFile === null || d.path === openFile) as d (d.path)}
+              {#each visibleDiffs as d (d.path)}
                 <pre class="mono diff">{#each d.text.split('\n') as l, i (i)}<span class={lineClass(l)}>{l}</span>{'\n'}{/each}</pre>
               {:else}
                 <div class="dim pad">No textual changes to show.</div>
@@ -284,6 +344,27 @@
     max-height: 70vh;
     border-inline-end: 1px solid var(--separator);
     padding-inline-end: var(--sp-2);
+  }
+  .stash-filter-wrap {
+    padding-bottom: var(--sp-2);
+    position: sticky;
+    top: 0;
+    background: var(--surface);
+    z-index: 1;
+  }
+  .stash-filter {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 4px 8px;
+    font-size: var(--fs-xs);
+    color: var(--text);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+  }
+  .file.all-files {
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
   }
   .browser.phone .list {
     border-inline-end: 0;

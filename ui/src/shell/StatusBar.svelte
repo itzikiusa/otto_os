@@ -1,9 +1,16 @@
+<script module lang="ts">
+  // Singleton formatters — allocated once per window instead of per minute tick.
+  const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+  const DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+</script>
+
 <script lang="ts">
   // Status bar: working agents · event stream · current branch ·
-  // machine load · network listener · clock. While the events socket is down
-  // the live counts are stale: the working dot stops pulsing and the stream
-  // says "Reconnecting…" (patterns.md §1, "Stale is a state").
+  // machine load · network listener · clock · Side panel toggle.
   import Icon from '../lib/components/Icon.svelte';
+  import { copyText } from '../lib/clipboard';
+  import { ctxMenu, type MenuItem } from '../lib/contextmenu.svelte';
+  import { toasts } from '../lib/toast.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
   import { agentRunsWorking } from '../lib/stores/agentRunsWorking.svelte';
   import { auth } from '../lib/stores/auth.svelte';
@@ -12,6 +19,8 @@
   import { git } from '../lib/stores/git.svelte';
   import { router } from '../lib/router.svelte';
   import { nowMinute } from '../lib/stores/now.svelte';
+  import { ui } from '../lib/stores/ui.svelte';
+  import { viewport } from '../lib/stores/viewport.svelte';
   import { keepAwake, timeLeft } from '../lib/keepAwake.svelte';
   import { daemonStatus } from '../modules/settings/daemonStatus.svelte';
   import { listenerIndicator } from '../modules/settings/daemonIndicators';
@@ -20,12 +29,6 @@
 
   const live = $derived(events.state === 'connected');
 
-  // Root-only daemon facts, read once and never polled (daemonStatus): the
-  // secret store's mode, and what the network listener is BOUND to. The
-  // posture is read once the events socket says which daemon this is and again
-  // only when it restarts (a new boot id) — that clears "after restart"; a
-  // Daemon save re-reads it itself. Never on a /meta re-read: boot re-reads
-  // /meta up to 10 times while model catalogs settle.
   $effect(() => {
     daemonStatus.ensureSecrets(auth.me?.id, auth.isRoot);
   });
@@ -34,11 +37,56 @@
   });
   const listener = $derived(listenerIndicator(auth.meta?.network_listener, daemonStatus.posture));
 
-  // The shared clock's minute tick (skips while the window is hidden) — no
-  // interval of our own, and the label turns over on the minute.
-  const clock = $derived(
-    new Date(nowMinute()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  const agentsWorking = $derived(ws.workingCount + agentRunsWorking.count);
+  const threadsWorking = $derived(ws.threadsWorkingCount);
+  const wfWorking = $derived(
+    ws.activeWorkflowRuns.filter(
+      (r) =>
+        r.overview?.state !== 'paused' &&
+        !(r.overview ? ['needs_you', 'blocked', 'exhausted'].includes(r.overview.state) : r.waiting_approval),
+    ).length,
   );
+  const totalWorking = $derived(agentsWorking + threadsWorking + wfWorking);
+
+  function onWorkingClick(e: MouseEvent): void {
+    const active: { label: string; icon: string; count: number; route: string }[] = [];
+    if (agentsWorking > 0) active.push({ label: 'Agents', icon: 'terminal', count: agentsWorking, route: 'agents' });
+    if (threadsWorking > 0) active.push({ label: 'Threads', icon: 'threads', count: threadsWorking, route: 'threads' });
+    if (wfWorking > 0) active.push({ label: 'Workflows', icon: 'split', count: wfWorking, route: 'workflows' });
+    if (active.length <= 1) {
+      router.go(active[0]?.route ?? 'agents');
+      return;
+    }
+    const items: MenuItem[] = active.map((s) => ({
+      label: s.label,
+      icon: s.icon,
+      hint: `${s.count} working`,
+      action: () => router.go(s.route),
+    }));
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items);
+  }
+
+  function onBranchMenu(e: MouseEvent): void {
+    const branch = git.primaryStatus?.branch;
+    if (!branch) return;
+    ctxMenu.show(e, [
+      {
+        label: 'Copy branch',
+        icon: 'copy',
+        action: () => {
+          void copyText(branch).then((ok) => {
+            if (ok) toasts.info('Copied branch', branch);
+          });
+        },
+      },
+      { label: 'Open Git panel', icon: 'panel', action: () => ui.openRight('git') },
+      { label: 'Open Git', icon: 'branch', action: () => router.go('git') },
+    ]);
+  }
+
+  const nowDate = $derived(new Date(nowMinute()));
+  const clock = $derived(TIME_FMT.format(nowDate));
+  const fullDate = $derived(DATE_FMT.format(nowDate));
 </script>
 
 <!-- A page may trim the bar (Threads); a lost connection always shows it. -->
@@ -46,16 +94,14 @@
 <footer class="statusbar chrome-material">
   <div class="sb-group">
     <button
+      type="button"
       class="sb-item sb-btn"
-      onclick={() => router.go('agents')}
-      title={live ? 'Agents working — open Agents' : 'Agents working (last known — reconnecting) — open Agents'}
+      onclick={onWorkingClick}
+      title={live ? 'Working activity — click to jump' : 'Working activity (last known — reconnecting) — click to jump'}
     >
-      <span class="working-dot" class:on={ws.workingCount + agentRunsWorking.count > 0} class:stale={!live} aria-hidden="true"></span>
-      {ws.workingCount + agentRunsWorking.count} working
+      <span class="working-dot" class:on={totalWorking > 0} class:stale={!live} aria-hidden="true"></span>
+      {totalWorking} working
     </button>
-    <!-- What needs you shows once, in the Navigator's Now block (or the
-         collapsed strip): this persistent live region only announces that
-         same count (the working count churns). -->
     <span class="sr-only" role="status" aria-live="polite">
       {triage.items.length > 0 ? `${triage.items.length} ${triage.items.length === 1 ? 'needs' : 'need'} you` : ''}
     </span>
@@ -66,6 +112,7 @@
       </span>
     {:else}
       <button
+        type="button"
         class="sb-item sb-btn dim"
         onclick={() => events.reconnectNow()}
         title="Event stream: {events.state} — live status may be out of date. Click to reconnect now"
@@ -79,9 +126,11 @@
   <div class="sb-group">
     {#if git.primaryStatus}
       <button
+        type="button"
         class="sb-item sb-btn sb-branch"
         onclick={() => router.go('git')}
-        title={`Current branch: ${git.primaryStatus.branch} — open Git`}
+        oncontextmenu={onBranchMenu}
+        title={`Current branch: ${git.primaryStatus.branch} — click to open Git, right-click for actions`}
       >
         <Icon name="branch" size={12} />
         <span class="sb-branch-name">{git.primaryStatus.branch}</span>
@@ -92,6 +141,7 @@
     <MachineChip />
     {#if daemonStatus.secretsUnencrypted}
       <button
+        type="button"
         class="sb-item sb-btn sb-warn"
         onclick={() => router.go('settings/trust-safety')}
         title="Integration secrets are stored in a plaintext file. Open Trust & safety to encrypt them"
@@ -109,37 +159,52 @@
     {#if keepAwake.state.active}
       {@const left = timeLeft(keepAwake.state, nowMinute())}
       {@const what = `Keeping this Mac awake ${left ? `— ${left} left` : 'until turned off'}`}
-      <button class="sb-item sb-btn" onclick={() => void keepAwake.stop()} title="{what}. Click to turn off" aria-label="{what}. Turn off">
+      <button type="button" class="sb-item sb-btn" onclick={() => void keepAwake.stop()} title="{what}. Click to turn off" aria-label="{what}. Turn off">
         <Icon name="eye" size={12} />
         Awake{left ? ` · ${left}` : ''}
       </button>
     {/if}
-    <span class="sb-item dim">{clock}</span>
+    <span class="sb-item dim sb-clock" title={fullDate}>{clock}</span>
+    {#if !viewport.isPhone}
+      <button
+        type="button"
+        class="sb-item sb-btn sb-panel"
+        class:on={ui.rightOpenNow}
+        aria-pressed={ui.rightOpenNow}
+        aria-keyshortcuts="Meta+J"
+        aria-label={ui.rightOpenNow ? 'Hide Side panel' : 'Show Side panel'}
+        title={ui.rightOpenNow ? 'Hide Side panel (⌘J)' : 'Show Side panel (⌘J)'}
+        data-testid="statusbar-side-panel"
+        onclick={() => ui.toggleRight()}
+      >
+        <Icon name="panel" size={12} />
+      </button>
+    {/if}
   </div>
 </footer>
 {/if}
 
 <style>
   .statusbar {
-    height: 24px;
+    block-size: 24px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 0 12px;
-    /* Chrome: toolbar glass over the ambient (.chrome-material). */
-    border-top: 1px solid var(--separator);
+    padding-block: 0;
+    padding-inline: 12px;
+    border-block-start: 1px solid var(--separator);
     font-size: var(--fs-xs);
     color: var(--text);
     flex-shrink: 0;
-    min-width: 0;
+    min-inline-size: 0;
     overflow: hidden;
   }
   .sb-group {
     display: flex;
     align-items: center;
     gap: 14px;
-    min-width: 0;
+    min-inline-size: 0;
     overflow: hidden;
   }
   .sb-item {
@@ -155,26 +220,28 @@
     cursor: pointer;
     font-size: var(--fs-xs);
     color: var(--text);
-    padding: 1px 4px;
+    padding-block: 2px;
+    padding-inline: 4px;
     border-radius: var(--radius-s);
+    transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
   }
-  .sb-btn:hover {
-    background: var(--hover);
-  }
-  /* A long branch name (feature/…/…) ellipsizes instead of running into the
-     docked "Ask Otto" chip centred in this bar; the tooltip has it whole. */
-  .sb-branch {
-    min-width: 0;
-  }
+  .sb-btn:hover { background: var(--hover); }
+  .sb-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+  .sb-branch { min-inline-size: 0; }
   .sb-branch-name {
-    max-width: 220px;
+    max-inline-size: 220px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .sb-clock { font-variant-numeric: tabular-nums; }
+  .sb-panel { color: var(--text-dim); }
+  .sb-panel:hover,
+  .sb-panel.on { color: var(--text); }
+  .sb-panel.on { background: var(--hover); }
   .working-dot {
-    width: 7px;
-    height: 7px;
+    inline-size: 7px;
+    block-size: 7px;
     border-radius: 50%;
     background: var(--status-idle);
   }
@@ -182,42 +249,25 @@
     background: var(--status-working);
     animation: otto-pulse 1.6s ease-in-out infinite;
   }
-  /* Stale: last known count, not live — hollow ring, no pulse. */
   .working-dot.on.stale {
     background: transparent;
     box-shadow: inset 0 0 0 1.5px var(--status-working);
     animation: none;
   }
   @media (prefers-reduced-motion: reduce) {
-    .working-dot.on {
-      animation: none;
-    }
+    .working-dot.on { animation: none; }
   }
-  /* Root-only: the secret store is unencrypted (Trust & safety fixes it). */
-  .sb-warn {
-    color: var(--warning);
-    font-weight: 600;
-  }
-  /* A saved listener setting waiting on a daemon restart. */
-  .pending {
-    color: var(--warning);
-  }
-  /* Phone: the icon alone (the button keeps its aria-label + title). */
+  .sb-warn { color: var(--warning); font-weight: 600; }
+  .pending { color: var(--warning); }
   @media (max-width: 640px) {
-    .sb-warn-text {
-      display: none;
-    }
+    .sb-warn-text { display: none; }
   }
   .conn-dot {
-    width: 6px;
-    height: 6px;
+    inline-size: 6px;
+    block-size: 6px;
     border-radius: 50%;
     background: var(--status-exited);
   }
-  .conn-dot.connected {
-    background: var(--status-working);
-  }
-  .conn-dot.connecting {
-    background: var(--status-warn);
-  }
+  .conn-dot.connected { background: var(--status-working); }
+  .conn-dot.connecting { background: var(--status-warn); }
 </style>

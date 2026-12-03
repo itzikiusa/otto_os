@@ -228,7 +228,34 @@ impl ScheduledTasksRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("create scheduled task"))?;
-        self.get(&id).await
+        Ok(ScheduledTask {
+            id,
+            workspace_id: t.workspace_id,
+            name: t.name,
+            kind: t.kind,
+            prompt: t.prompt,
+            skill: t.skill,
+            provider: t.provider,
+            model: t.model,
+            cwd: t.cwd,
+            schedule: t.schedule,
+            destination: t.destination,
+            enabled: t.enabled,
+            timezone: t.timezone,
+            workflow_id: t.workflow_id,
+            sandbox: t.sandbox,
+            max_retries: t.max_retries,
+            notify_on_change: t.notify_on_change,
+            schedule_generation: 0,
+            admission_generation: 0,
+            last_run_at: None,
+            last_status: None,
+            next_run_at: None,
+            armed_at: Some(now.clone()),
+            created_by: t.created_by,
+            created_at: now.clone(),
+            updated_at: now,
+        })
     }
 
     pub async fn get(&self, id: &str) -> Result<ScheduledTask> {

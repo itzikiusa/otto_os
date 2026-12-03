@@ -109,37 +109,50 @@ pub async fn search(
                 .iter()
                 .any(|(f, level)| *f == feature && *level >= Capability::View)
     };
-    for source in otto_state::search::Source::ALL {
-        if !can(source.feature()) {
-            continue;
-        }
-        if let Ok(rows) = otto_state::search::search(&ctx.pool, source, &ws_id, &q, CAP).await {
-            for row in rows {
-                let actions: &[&str] = match source {
-                    otto_state::search::Source::Story => &["open", "send-to-agent", "copy-context"],
-                    otto_state::search::Source::Workflow => &["open", "rerun"],
-                    otto_state::search::Source::ApiRequest => &["open", "rerun", "send-to-agent"],
-                    otto_state::search::Source::Repo => &["open", "review"],
-                    otto_state::search::Source::Canvas => &["Open in Canvas"],
-                    _ => &["open", "send-to-agent"],
-                };
-                all.push(Scored {
-                    score: row.score,
-                    updated_at: row.updated_at,
-                    hit: SearchHit {
-                        kind: source.kind().into(),
-                        id: row.id,
-                        title: row.title,
-                        subtitle: row.subtitle,
-                        actions: actions.iter().map(|s| (*s).into()).collect(),
-                    },
-                });
-            }
-        }
-    }
+    let sql_fut = futures_util::future::join_all(
+        otto_state::search::Source::ALL
+            .into_iter()
+            .filter(|s| can(s.feature()))
+            .map(|source| {
+                let (pool, ws_id, q) = (ctx.pool.clone(), ws_id.clone(), q.clone());
+                async move {
+                    let rows = otto_state::search::search(&pool, source, &ws_id, &q, CAP)
+                        .await
+                        .unwrap_or_default();
+                    let actions: &[&str] = match source {
+                        otto_state::search::Source::Story => {
+                            &["open", "send-to-agent", "copy-context"]
+                        }
+                        otto_state::search::Source::Workflow => &["open", "rerun"],
+                        otto_state::search::Source::ApiRequest => {
+                            &["open", "rerun", "send-to-agent"]
+                        }
+                        otto_state::search::Source::Repo => &["open", "review"],
+                        otto_state::search::Source::Canvas => &["Open in Canvas"],
+                        _ => &["open", "send-to-agent"],
+                    };
+                    rows.into_iter()
+                        .map(|row| Scored {
+                            score: row.score,
+                            updated_at: row.updated_at,
+                            hit: SearchHit {
+                                kind: source.kind().into(),
+                                id: row.id,
+                                title: row.title,
+                                subtitle: row.subtitle,
+                                actions: actions.iter().map(|s| (*s).into()).collect(),
+                            },
+                        })
+                        .collect::<Vec<_>>()
+                }
+            }),
+    );
 
-    // --- 5. Vault memories ------------------------------------------------
-    if can(Feature::Product) {
+    let can_product = can(Feature::Product);
+    let mem_fut = async {
+        if !can_product {
+            return Vec::new();
+        }
         let repo = MemoriesRepo::new(ctx.pool.clone());
         let filter = otto_state::memory::SearchFilter {
             collection: None,
@@ -149,52 +162,51 @@ pub async fn search(
             viewer: (!user.is_root).then(|| user.id.clone()),
             ..Default::default()
         };
-        if let Ok(hits) = repo.search_keyword(ws_id.as_str(), &q, &filter).await {
-            for (mem, _score) in hits.into_iter().take(CAP) {
-                all.push(Scored {
-                    // Memory hits are always subtitle-level: their title is the key
-                    // but score 2 would let them stomp over more-specific story hits.
-                    score: if mem.title.to_lowercase().contains(&q) {
-                        2
-                    } else {
-                        1
-                    },
-                    updated_at: mem.created_at.clone(),
-                    hit: SearchHit {
-                        kind: "memory".into(),
-                        id: mem.id.clone(),
-                        title: mem.title.clone(),
-                        subtitle: Some(format!("{} / {}", mem.collection, mem.kind)),
-                        actions: vec!["open".into(), "copy-context".into()],
-                    },
-                });
-            }
-        }
-    }
+        repo.search_keyword(ws_id.as_str(), &q, &filter)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .take(CAP)
+            .map(|(mem, _)| Scored {
+                score: if mem.title.to_lowercase().contains(&q) {
+                    2
+                } else {
+                    1
+                },
+                updated_at: mem.created_at,
+                hit: SearchHit {
+                    kind: "memory".into(),
+                    id: mem.id,
+                    title: mem.title,
+                    subtitle: Some(format!("{} / {}", mem.collection, mem.kind)),
+                    actions: vec!["open".into(), "copy-context".into()],
+                },
+            })
+            .collect::<Vec<_>>()
+    };
 
-    // --- 5b. Vault notes (docs home) ---------------------------------------
-    // FTS over every registered vault; the hit id is `<vault_id>:<path>` so the
-    // UI can route to `#/vault` with the right vault + note selected.
-    if let Ok(vaults) = if can(Feature::Product) {
-        ctx.vault.list(ws_id.as_str()).await
-    } else {
-        Ok(vec![])
-    } {
-        let mut remaining = CAP;
-        for v in vaults {
-            if remaining == 0 {
-                break;
-            }
-            let req = otto_vault::types::SearchReq {
-                query: q.clone(),
-                limit: remaining,
-                ..Default::default()
-            };
-            if let Ok(hits) = ctx.vault.search(ws_id.as_str(), v.id, &req).await {
-                for h in hits.into_iter().take(remaining) {
-                    remaining -= 1;
-                    all.push(Scored {
-                        score: if h.title.to_lowercase().contains(&q) {
+    let vault_fut = async {
+        if !can_product {
+            return Vec::new();
+        }
+        let Ok(vaults) = ctx.vault.list(ws_id.as_str()).await else {
+            return Vec::new();
+        };
+        let per_vault = futures_util::future::join_all(vaults.into_iter().map(|v| {
+            let (vault, ws, q_str) = (ctx.vault.clone(), ws_id.clone(), q.clone());
+            async move {
+                let req = otto_vault::types::SearchReq {
+                    query: q_str.clone(),
+                    limit: CAP,
+                    ..Default::default()
+                };
+                vault
+                    .search(ws.as_str(), v.id, &req)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |h| Scored {
+                        score: if h.title.to_lowercase().contains(&q_str) {
                             2
                         } else {
                             1
@@ -207,11 +219,23 @@ pub async fn search(
                             subtitle: Some(h.path),
                             actions: vec!["open".into()],
                         },
-                    });
-                }
+                    })
             }
-        }
+        }))
+        .await;
+        per_vault
+            .into_iter()
+            .flatten()
+            .take(CAP)
+            .collect::<Vec<_>>()
+    };
+
+    let (sql_groups, mem_hits, vault_hits) = tokio::join!(sql_fut, mem_fut, vault_fut);
+    for group in sql_groups {
+        all.extend(group);
     }
+    all.extend(mem_hits);
+    all.extend(vault_hits);
 
     // --- Rank: title-match first, then recency (desc) ---------------------
     all.sort_by(|a, b| {

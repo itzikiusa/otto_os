@@ -19,6 +19,7 @@ import {
   WRITE_SLICE,
   WriteQueue,
   hasCursorOrErase,
+  inspectPasteSafety,
   withInOrderReset,
 } from '../src/lib/components/termFlow.ts';
 
@@ -262,14 +263,62 @@ test('credit: binary snapshots are offered only on request (perf 01 N3: never to
   assert.match(src, /case 'snapshot':\s*\/\/ Not live output — never credited, never painted as a PTY burst\.\s*onSnapshot\(f\.epoch, f\.bytes\);/);
 });
 
-test('resize-with-grid compact (perf 01 N6): a widened visible agent pane sends ONE grid-carrying scrollback', () => {
+test('container resize sends PTY resize only without forcing a 4000-line scrollback reset', () => {
   const src = readFileSync(new URL('../src/lib/components/Terminal.svelte', import.meta.url), 'utf8');
-  // The confirm step queues the compact WITH the grid instead of `resize`…
-  assert.match(src, /if \(d\.compact && preferDom && !readOnly && snapshotEpoch !== null && !compactPending && compactEligible\(\)\) \{\s*compactGrid = \{ cols: lastCols, rows: lastRows \};/);
-  // …the queued request carries it…
-  assert.match(src, /if \(compactGrid\) \{\s*req\.cols = compactGrid\.cols;\s*req\.rows = compactGrid\.rows;/);
-  // …and every way the compact does not run still delivers the size.
-  assert.equal((src.match(/flushCompactGrid\(\);/g) ?? []).length >= 4, true);
+  assert.match(src, /sendJson\(\{ type: 'resize', cols: lastCols, rows: lastRows \}\);/);
+  assert.doesNotMatch(src, /if \(d\.compact && preferDom && !readOnly && snapshotEpoch !== null && !compactPending && compactEligible\(\)\) \{\s*compactGrid = \{ cols: lastCols, rows: lastRows \};/);
+});
+
+test('WriteQueue coalesces consecutive queued chunks of the same stream up to WRITE_SLICE', () => {
+  const { q, inside, handed, parse } = queueHarness();
+  // Fill inflight so subsequent pushes queue up.
+  q.push(new Uint8Array(WRITE_INFLIGHT));
+  assert.equal(inside.length, 2);
+  const hooks: string[] = [];
+  q.push(enc('hello '), () => hooks.push('a'), 1);
+  q.push(enc('world'), () => hooks.push('b'), 1);
+  q.push(enc('!'), () => hooks.push('c'), 1);
+  // Different stream stays separate.
+  q.push(enc('sep'), () => hooks.push('d'), 2);
+  parse(); // frees 64 KB -> drains coalesced stream-1 chunk + stream-2 chunk
+  const text = (b: Uint8Array) => new TextDecoder().decode(b);
+  assert.equal(text(inside[1].bytes), 'hello world!');
+  assert.equal(text(inside[2].bytes), 'sep');
+  assert.ok(handed.every((n) => n <= WRITE_SLICE));
+  while (parse());
+  assert.deepEqual(hooks, ['a', 'b', 'c', 'd']);
+});
+
+test('WriteQueue microtask scheduler batches synchronous burst pushes into one write', async () => {
+  const flow = new TermFlow(() => {}, () => 0);
+  const writes: string[] = [];
+  const q = new WriteQueue(
+    (bytes, done) => {
+      writes.push(new TextDecoder().decode(bytes));
+      done();
+    },
+    flow,
+    () => true,
+    queueMicrotask,
+  );
+  q.push(enc('one-'));
+  q.push(enc('two-'));
+  q.push(enc('three'));
+  assert.equal(writes.length, 0);
+  await Promise.resolve();
+  assert.deepEqual(writes, ['one-two-three']);
+});
+
+test('inspectPasteSafety guards multiline and risky pastes while leaving single-line pastes alone', () => {
+  assert.equal(inspectPasteSafety('git status').needsConfirm, false);
+  assert.equal(inspectPasteSafety('line1\nline2').needsConfirm, false);
+  const multi = inspectPasteSafety('line1\nline2\nline3');
+  assert.equal(multi.needsConfirm, true);
+  assert.equal(multi.dangerous, false);
+  assert.equal(multi.lineCount, 3);
+  const risky = inspectPasteSafety('echo ok\nsudo rm -rf /tmp/foo');
+  assert.equal(risky.needsConfirm, true);
+  assert.equal(risky.dangerous, true);
 });
 
 test('credit: acks are cumulative, every CREDIT_ACK_STEP consumed, credited bytes only', () => {

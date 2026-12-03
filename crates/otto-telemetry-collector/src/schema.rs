@@ -95,7 +95,7 @@ pub(crate) fn self_times(c: &TelemetryConfig, names: &[&str]) -> Option<String> 
     }
     let in_list = quoted.join(",");
     let hours = c.analysis_window_hours;
-    Some(format!("SELECT p.SpanAttributes['otto.component'] component,p.SpanName name,sum(greatest(toFloat64(p.Duration)-toFloat64(k.child),0))/1e6 self_ms FROM otto_telemetry.otel_traces p LEFT JOIN (SELECT TraceId,ParentSpanId,sum(Duration) child FROM otto_telemetry.otel_traces WHERE Timestamp>=now()-INTERVAL {hours} HOUR AND ParentSpanId!='' GROUP BY TraceId,ParentSpanId) k ON k.TraceId=p.TraceId AND k.ParentSpanId=p.SpanId WHERE p.Timestamp>=now()-INTERVAL {hours} HOUR AND p.SpanName IN ({in_list}) GROUP BY component,name LIMIT 10000 SETTINGS max_execution_time=10,max_memory_usage=268435456,join_use_nulls=0"))
+    Some(format!("SELECT p.SpanAttributes['otto.component'] component,p.SpanName name,sum(greatest(toFloat64(p.Duration)-toFloat64(k.child),0))/1e6 self_ms,quantileExact(0.99)(toFloat64(p.Duration))/1e6 p99_ms FROM otto_telemetry.otel_traces p LEFT JOIN (SELECT TraceId,ParentSpanId,sum(Duration) child FROM otto_telemetry.otel_traces WHERE Timestamp>=now()-INTERVAL {hours} HOUR AND ParentSpanId!='' AND TraceId IN (SELECT DISTINCT TraceId FROM otto_telemetry.otel_traces WHERE Timestamp>=now()-INTERVAL {hours} HOUR AND SpanName IN ({in_list})) GROUP BY TraceId,ParentSpanId) k ON k.TraceId=p.TraceId AND k.ParentSpanId=p.SpanId WHERE p.Timestamp>=now()-INTERVAL {hours} HOUR AND p.SpanName IN ({in_list}) GROUP BY component,name LIMIT 10000 SETTINGS max_execution_time=10,max_memory_usage=268435456,join_use_nulls=0"))
 }
 
 /// Bound the raw-span scan with the exporter's TraceId → time-range lookup

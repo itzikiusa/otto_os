@@ -10,18 +10,17 @@
   import { streamingBlocksRenderer, type StreamingBlocksRenderer } from './streamingMd';
   import { assetUrls } from './assetUrls';
 
-  // Shared across every mounted block: a re-derived block with an unchanged
-  // string is a Map lookup, not marked + hljs + DOMParser (mdCache.ts).
-  // Code-block chrome is part of the cached string (codeBlocks.ts).
+  // Single shared LRU across plain and emoji-enabled renders (keyed `${emoji ? 1 : 0}\0${src}`)
+  // so prose isn't duplicated across two 4M-char caches.
   const CACHE_OPTS = {
-    // Room for the whole mounted window (≤300 turns, a few prose blocks each).
-    maxEntries: 1000,
-    maxChars: 4_000_000,
+    maxEntries: 600,
+    maxChars: 2_000_000,
     maxEntryChars: 512 * 1024,
   };
-  const cache = createMdCache((md) => renderChatMarkdown(md), CACHE_OPTS);
-  // Blocks that render `:shortcode:`s as emoji (agent text, setting on).
-  const emojiCache = createMdCache((md) => renderChatMarkdown(md, true), CACHE_OPTS);
+  const cache = createMdCache((key) => {
+    const withEmoji = key.charCodeAt(0) === 49; // '1'
+    return renderChatMarkdown(key.slice(2), withEmoji);
+  }, CACHE_OPTS);
   // Perf-spec probe (formerly e2e/desktop-conversation-perf.spec.ts): opt-in via a
   // `window.__ottoMdProbe` object installed before load; nothing otherwise.
   if (typeof window !== 'undefined') {
@@ -32,9 +31,37 @@
   // output is not cached, and the block re-renders once when hljs arrives
   // (this used to ride on the next live delta re-rendering everything).
   let hlLoaded = false;
-  // Drawn diagrams by kind + scheme + source: a re-created block (the open tail
-  // of a stream, a remount) shows its SVG at once instead of drawing again.
+  // Drawn diagrams by kind + scheme + source, bounded by both count and total SVG bytes (4 MiB).
+  const MAX_SVG_ENTRIES = 64;
+  const MAX_SVG_BYTES = 4 * 1024 * 1024;
   const svgs = new Map<string, string>();
+  let svgBytes = 0;
+  function getSvg(key: string): string | undefined {
+    const hit = svgs.get(key);
+    if (hit !== undefined) {
+      svgs.delete(key);
+      svgs.set(key, hit);
+    }
+    return hit;
+  }
+  function putSvg(key: string, svg: string): void {
+    const prev = svgs.get(key);
+    if (prev !== undefined) {
+      svgBytes -= prev.length * 2;
+      svgs.delete(key);
+    }
+    const cost = svg.length * 2;
+    if (cost > MAX_SVG_BYTES) return;
+    svgs.set(key, svg);
+    svgBytes += cost;
+    while (svgs.size > MAX_SVG_ENTRIES || (svgs.size > 1 && svgBytes > MAX_SVG_BYTES)) {
+      const oldest = svgs.keys().next().value;
+      if (oldest === undefined) break;
+      const dropped = svgs.get(oldest);
+      if (dropped !== undefined) svgBytes = Math.max(0, svgBytes - dropped.length * 2);
+      svgs.delete(oldest);
+    }
+  }
   const FENCE = /```|~~~/;
   let diagramSeq = 0;
 </script>
@@ -44,12 +71,13 @@
   import { authedBlobUrl } from '../../../lib/api/client';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { toasts } from '../../../lib/toast.svelte';
+  import { announce } from '../../../lib/announce.svelte';
   import { copyText } from '../../../lib/clipboard';
   import { openExternal } from '../../../lib/external';
   import { runCodeAction, type CodeActionHost } from './codeBlocks';
   import { splitLocation } from './chatMarkdown';
   import { resolvePath } from './format';
-  import { activatePathLink, showPathLinkMenu, PATH_LINK_CTX, type PathLinkTarget } from '../../../lib/pathLinks/open';
+  import { activatePathLink, resolvePathLinksBatch, showPathLinkMenu, PATH_LINK_CTX, type PathLinkTarget } from '../../../lib/pathLinks/open';
   import Lightbox from '../../../lib/components/Lightbox.svelte';
   import { CONV_CTX, type ConvContext } from './context';
   import { ui } from '../../../lib/stores/ui.svelte';
@@ -74,7 +102,14 @@
   const linkOpts = { openFile: ctx?.openPreview ? (path: string, line?: number) => ctx?.openPreview?.({ kind: 'file', path, line: line ?? null }) : undefined };
   const fileRef = (a: HTMLAnchorElement) => {
     const loc = a.dataset.anchor ? splitLocation(`x:${a.dataset.anchor}`) : null;
-    return { path: a.dataset.path ?? '', line: loc?.line ?? undefined, col: loc?.col ?? undefined };
+    return {
+      path: a.dataset.path ?? '',
+      resolvedPath: a.dataset.resolvedPath || undefined,
+      isDir: a.dataset.isDir === '1',
+      line: loc?.line ?? undefined,
+      endLine: loc?.endLine,
+      col: loc?.col ?? undefined,
+    };
   };
   /** Hosts without the conversation view's link handling still open links. */
   const openUrl = (url: string, inApp = false): void => {
@@ -107,7 +142,7 @@
       return streamRender(md);
     }
     // Read hlReady only when it matters, so fence-free blocks never re-render.
-    const whole = (withEmoji ? emojiCache : cache).get(md, cacheable);
+    const whole = cache.get(`${withEmoji ? 1 : 0}\0${md}`, cacheable);
     // The answer just finished: when its blocks put together are the very same
     // html, keep them, so its DOM (drawn diagrams, loaded images, an expanded
     // code block) stays as it streamed.
@@ -122,8 +157,8 @@
   let rootEl = $state<HTMLDivElement | null>(null);
   $effect(() => {
     const host = rootEl;
-    const scheme = ui.resolvedScheme;
     if (!host || !parts.some((p) => p.includes('diagram-block'))) return;
+    const scheme = ui.resolvedScheme;
     const dark = scheme === 'dark';
     for (const el of Array.from(host.querySelectorAll<HTMLElement>('div.diagram-block'))) {
       if (el.dataset.renderedScheme === scheme) continue;
@@ -133,7 +168,7 @@
       const src = el.dataset.diagramSrc;
       const kind = el.dataset.diagram;
       const svgKey = `${kind} ${scheme} ${src}`;
-      const drawn = svgs.get(svgKey);
+      const drawn = getSvg(svgKey);
       el.dataset.renderedScheme = scheme;
       if (drawn) {
         el.innerHTML = drawn;
@@ -148,10 +183,7 @@
         ? import('../../canvas/d2').then((m) => m.renderD2(id, src, { dark, isStale }))
         : import('../../../lib/render/mermaid').then((m) => m.renderMermaid(id, src, { dark, isStale }))
       ).then(({ svg, error, stale }: { svg?: string; error?: string; stale?: boolean }) => {
-        if (svg) {
-          svgs.set(svgKey, svg);
-          if (svgs.size > 64) svgs.delete(svgs.keys().next().value as string);
-        }
+        if (svg) putSvg(svgKey, svg);
         if (isStale() || stale) return;
         if (svg) {
           el.innerHTML = svg;
@@ -193,10 +225,46 @@
     }
   });
 
+  // Verify auto-detected file references in one batched `/fs/resolve` call once
+  // the block settles: stamp verified paths for 0ms clicks and demote misses
+  // so bogus prose tokens never lead to a broken "not found" page.
+  let verifyGen = 0;
+  $effect(() => {
+    const host = rootEl;
+    const isStreaming = streaming;
+    const hasAuto = parts.some((p) => p.includes('data-auto="1"'));
+    if (!host || isStreaming || !hasAuto) return;
+    const target = linkTarget();
+    const anchors = Array.from(host.querySelectorAll<HTMLAnchorElement>('a.file-ref[data-auto="1"][data-path]'));
+    if (anchors.length === 0) return;
+    const candidates = anchors.map((a) => a.dataset.path ?? '').filter(Boolean);
+    const gen = ++verifyGen;
+    void resolvePathLinksBatch(candidates, target).then((map) => {
+      if (gen !== verifyGen || !host.isConnected) return;
+      for (const a of anchors) {
+        if (!a.isConnected) continue;
+        const raw = a.dataset.path ?? '';
+        const res = map.get(raw);
+        if (res?.exists && res.path) {
+          a.dataset.resolvedPath = res.path;
+          a.dataset.isDir = res.is_dir ? '1' : '0';
+          a.classList.remove('file-ref-missing');
+          a.title = `${res.path}${a.dataset.anchor ? `:${a.dataset.anchor}` : ''}`;
+        } else {
+          a.classList.add('file-ref-missing');
+          a.removeAttribute('tabindex');
+          a.removeAttribute('role');
+          a.removeAttribute('title');
+        }
+      }
+    });
+  });
+
   const host: CodeActionHost = {
+    onCopied: () => announce('Copied code'),
     openCode: ({ text, lang, file }) =>
       ctx?.openPreview?.({ kind: 'code', title: file ?? (lang ? `${lang} snippet` : 'Snippet'), text, lang, file }),
-    openFile: (path) => ctx?.openPreview?.({ kind: 'file', path }),
+    openFile: (path) => void activatePathLink({ path }, linkTarget(), linkOpts),
   };
 
   /** Copy a path / link from a menu row. Through lib/clipboard so an origin
@@ -210,6 +278,7 @@
   /** A file reference, an issue chip or an external link — what it opens. */
   function activate(a: HTMLAnchorElement, alt: boolean): boolean {
     if (a.classList.contains('file-ref')) {
+      if (a.classList.contains('file-ref-missing')) return false;
       if (a.dataset.path) void activatePathLink(fileRef(a), linkTarget(), linkOpts);
       return true;
     }
@@ -259,6 +328,7 @@
     const a = e.target instanceof Element ? e.target.closest('a') : null;
     if (!a) return;
     if (a.classList.contains('file-ref')) {
+      if (a.classList.contains('file-ref-missing')) return;
       showPathLinkMenu(e, fileRef(a), linkTarget(), linkOpts, a);
       return;
     }
@@ -289,7 +359,7 @@
 <!-- Code-block buttons are real <button>s inside the html; one delegated
      handler drives them (keyboard activation bubbles as a click too). File
      references / issue chips are `a[tabindex][role=link]` (⏎ opens them). -->
-<div class="md md-body" class:small bind:this={rootEl} use:bindMdSurface>{#each parts as part}{@html part}{/each}</div>
+<div class="md md-body" class:small data-no-preview={!ctx?.openPreview ? '' : undefined} bind:this={rootEl} use:bindMdSurface>{#each parts as part, i (i)}{@html part}{/each}</div>
 {#if lightboxImg}
   <Lightbox src={lightboxImg.src} alt={lightboxImg.alt} path={lightboxImg.path} onclose={() => (lightboxImg = null)} />
 {/if}
@@ -480,6 +550,23 @@
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;
   }
+  .md[data-no-preview] :global([data-code-act='open']) {
+    display: none;
+  }
+  .md :global(.code-block:not(.expanded) .code-collapse) {
+    display: none;
+  }
+  .md :global(.code-block.expanded) {
+    overflow: visible;
+  }
+  .md :global(.code-block.expanded .code-head) {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--surface-2);
+    border-start-start-radius: var(--radius-m);
+    border-start-end-radius: var(--radius-m);
+  }
   /* ~18 lines + padding; the rest behind "Show all N lines". */
   .md :global(.code-block.capped:not(.expanded) pre) {
     max-height: calc(18 * 1.55em + 18px);
@@ -525,6 +612,19 @@
   .md :global(a.file-ref:hover),
   .md :global(a.file-ref:hover code) {
     text-decoration: underline;
+  }
+  .md :global(a.file-ref.file-ref-missing) {
+    color: inherit;
+    font-family: inherit;
+    font-size: inherit;
+    border-bottom: 0;
+    cursor: text;
+    pointer-events: none;
+  }
+  .md :global(a.file-ref.code.file-ref-missing code) {
+    color: inherit;
+    background: var(--surface-2);
+    border-color: var(--border);
   }
   /* PR / issue references as chips. */
   .md :global(a.ref-chip) {

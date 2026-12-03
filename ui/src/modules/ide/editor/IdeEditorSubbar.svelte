@@ -3,21 +3,24 @@
   // file — Go build tags when it has some, JSON tools for JSON, notices, the selection's
   // Agent / Edit / Wrap — and ONE ⋯ with the rest (ideEditorMoreMenu). Line/column,
   // problems, language and the language server live in the status strip under the dock.
+  import { api } from '../../../lib/api/client';
   import { copyWithToast } from '../../../lib/clipboard';
   import Badge from '../../../lib/components/Badge.svelte';
   import { exceedsIdeDraftLimit } from '../../../lib/components/cm-ide-drafts';
   import { IDE_LSP_LINK_EVENT, retryLspNow, type IdeLspLinkDetail } from '../../../lib/components/cm-ide-lsp-reconnect';
   import { IDE_PREFS_EVENT, readIdePreferences } from '../../../lib/components/cm-ide-prefs';
-  import Icon from '../../../lib/components/Icon.svelte';
+  import { downloadText } from '../../../lib/components/exporters';
+  import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { focusOnMount } from '../../../lib/focusOnMount';
   import { extractGoBuildTagsFromSource } from '../../../lib/goBuildTags';
+  import { canRevealInFinder, revealInFinder } from '../../../lib/pathLinks/open';
   import type { Session } from '../../../lib/api/types';
   import { ws as wsStore } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
-  import { ide, type IdeOpenTab, type IdeSymbolNode } from '../ideStore.svelte';
+  import { ide, type IdeFsEntry, type IdeFsTreeResp, type IdeOpenTab, type IdeSymbolNode } from '../ideStore.svelte';
   import { ideAgent } from '../store/ideAgentController.svelte';
   import { ideLayout } from '../shell/ideLayout.svelte';
   import { ideCollabNotices } from '../store/ideCollabNotices.svelte';
@@ -79,8 +82,44 @@
   const symbolChain = $derived(ideSymbolChainAt(effectiveSymbols, ide.cursorInfo.line).slice(-3));
   const isGoTab = $derived(activeTab.language === 'go' || activeTab.path.toLowerCase().endsWith('.go'));
   const repoGoTags = $derived(isGoTab ? ide.getRepoGoBuildTags(activeTab.path) : []);
-  const fileGoTags = $derived(isGoTab ? extractGoBuildTagsFromSource(activeTab.content) : []);
+  // Slice only the header before `package ` so body keystrokes never re-parse Go build tags.
+  const goTagHeader = $derived.by(() => {
+    if (!isGoTab) return '';
+    const src = activeTab.content;
+    const pkgIdx = src.search(/^[ \t]*package[ \t]+/m);
+    return pkgIdx >= 0 ? src.slice(0, pkgIdx) : src.slice(0, 2048);
+  });
+  const fileGoTags = $derived(isGoTab ? extractGoBuildTagsFromSource(goTagHeader) : []);
   const missingGoTags = $derived(fileGoTags.filter((t) => !repoGoTags.includes(t)));
+  const readOnlyReason = $derived.by(() => {
+    if (!activeTab.readOnly) return '';
+    if (ide.collabIsGuest && !ide.canEditCollab) return 'Read-only: viewer role in collaboration room';
+    if (activeTab.path.startsWith('jdt://') || activeTab.path.startsWith('jar:')) return 'Read-only: dependency archive or decompiled source';
+    return 'Read-only: file is not writable on disk or belongs to an external library';
+  });
+  const canOpenDefaultApp = $derived(ide.target.kind === 'local' && canRevealInFinder());
+
+  function symbolKindIcon(kind?: string): IconName {
+    const k = (kind ?? '').toLowerCase();
+    if (k.includes('class') || k.includes('struct') || k.includes('interface') || k.includes('enum') || k.includes('type')) return 'shapes';
+    if (k.includes('var') || k.includes('const') || k.includes('field') || k.includes('prop')) return 'tag';
+    if (k.includes('mod') || k.includes('pkg') || k.includes('namespace')) return 'folder';
+    return 'function';
+  }
+
+  async function openInDefaultApp(): Promise<void> {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('plugin:opener|open_path', { path: activeTab.path });
+    } catch {
+      await revealInFinder(activeTab.path);
+    }
+  }
+
+  function downloadActiveTab(): void {
+    downloadText(activeTab.content, activeTab.name || 'file.txt', 'application/octet-stream');
+    toasts.info(`Downloaded ${activeTab.name}`);
+  }
   // The language-server socket dropped (daemon restart, server evicted): a quiet note while
   // it reattaches, and a Retry once the attempts ran out, instead of features going silent.
   let lspLink = $state<IdeLspLinkDetail | null>(null);
@@ -164,14 +203,61 @@
     const siblings = ideSymbolSiblings(effectiveSymbols, full, levelIdx + offset);
     if (!siblings.length) { onopenstructure(); return; }
     const activeSym = full[levelIdx + offset];
-    const items: MenuItem[] = siblings.slice(0, 50).map((s) => ({
+    const capped = siblings.slice(0, 50);
+    const items: MenuItem[] = capped.map((s) => ({
       label: s.name,
-      icon: s.line === activeSym?.line ? 'check' : 'function',
+      icon: s.line === activeSym?.line ? 'check' : symbolKindIcon(s.kind),
       hint: `L${s.line}`,
       action: () => jumpTo(s),
     }));
-    items.push({ separator: true }, { label: 'Search file structure…', icon: 'search', hint: coarsePointer ? undefined : '⌘F12', action: onopenstructure });
-    ctxMenu.showAt(anchor, items, { align: 'start' });
+    if (siblings.length > 50) {
+      items.push({
+        label: `+${siblings.length - 50} more symbols — search file structure…`,
+        disabled: true,
+        pinned: true,
+      });
+    }
+    items.push(
+      { separator: true, pinned: true },
+      { label: 'Search file structure…', icon: 'search', hint: coarsePointer ? undefined : '⌘F12', pinned: true, action: onopenstructure },
+    );
+    ctxMenu.showAt(anchor, items, { align: 'start', filter: siblings.length > 8, filterPlaceholder: 'Filter symbols…' });
+  }
+
+  async function openFolderCrumbMenu(e: MouseEvent, crumbIndex: number): Promise<void> {
+    const anchor = e.currentTarget as HTMLElement | null;
+    const dirPath = ideCrumbAbsPath(activeTab.path, pathSegments.length, crumbIndex);
+    let entries: IdeFsEntry[] | undefined = ide.childrenByDir[dirPath];
+    if (!entries && ide.target.root) {
+      try {
+        const resp = await api.get<IdeFsTreeResp>(`/ide/fs/tree?${ide.targetQuery({ path: dirPath, show_hidden: ide.showHidden })}`);
+        entries = resp.entries ?? [];
+      } catch {
+        entries = [];
+      }
+    }
+    const sorted = [...(entries ?? [])].sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    const items: MenuItem[] = sorted.slice(0, 80).map((entry) => ({
+      label: entry.name,
+      icon: entry.kind === 'dir' ? 'folder' : entry.path === activeTab.path ? 'check' : 'file',
+      action: () => {
+        if (entry.kind === 'dir') void revealInIdeProjectTree(entry.path);
+        else void ide.openFile(entry.path, { preview: false });
+      },
+    }));
+    if (sorted.length > 80) {
+      items.push({ label: `+${sorted.length - 80} more items`, disabled: true, pinned: true });
+    }
+    if (items.length > 0) items.push({ separator: true, pinned: true });
+    items.push(
+      { label: 'Reveal in project tree', icon: 'folder', pinned: true, action: () => void revealInIdeProjectTree(dirPath) },
+      { label: 'Copy path', icon: 'copy', pinned: true, action: () => void copyWithToast(dirPath, 'folder path') },
+      { label: 'Copy relative path', icon: 'copy', pinned: true, action: () => void copyWithToast(ide.relativePath(dirPath), 'relative path') },
+    );
+    ctxMenu.showAt(anchor, items, { align: 'start', filter: sorted.length > 8, filterPlaceholder: 'Filter folder…' });
   }
 
   function openHiddenFoldersMenu(e: MouseEvent, hidden: { label: string; index: number }[]): void {
@@ -242,8 +328,12 @@
             type="button"
             class="crumb-btn"
             class:last={c.last}
-            onclick={() => void revealInIdeProjectTree(c.last ? activeTab.path : ideCrumbAbsPath(activeTab.path, pathSegments.length, c.index))}
-            title={c.last ? 'Reveal file in project tree' : 'Reveal folder in project tree'}
+            aria-haspopup={c.last ? undefined : 'menu'}
+            onclick={(e) => {
+              if (c.last) void revealInIdeProjectTree(activeTab.path);
+              else void openFolderCrumbMenu(e, c.index);
+            }}
+            title={c.last ? 'Reveal file in project tree' : 'Browse folder contents or reveal in tree'}
             data-testid={c.last ? 'ide-crumb-file' : undefined}
           >{c.label}</button>
         {/if}
@@ -251,7 +341,7 @@
       {#each symbolChain as sym, idx (`${sym.name}:${sym.line}`)}
         <span class="crumb-sep" aria-hidden="true"><Icon name="chevronRight" size={12} noflip /></span>
         <button type="button" class="crumb-sym-btn" onclick={(e) => openSiblingMenu(e, idx)} title={`Jump to symbol${kh('⌘F12')}`} data-testid="ide-crumb-symbol">
-          <Icon name="function" size={12} /><span>{sym.name}</span>
+          <Icon name={symbolKindIcon(sym.kind)} size={12} /><span>{sym.name}</span>
         </button>
       {/each}
       {#if activeJsonPath && activeJsonPath !== '$'}
@@ -260,9 +350,19 @@
       {/if}
     {/if}
     {#if sdkLabel}<Badge variant="outline" tone="info" label={sdkLabel} />{/if}
-    {#if activeTab.binary}<Badge variant="outline" tone="warn" label="Binary or not UTF-8 text" title="Otto shows UTF-8 text only. This file has bytes that aren’t UTF-8 text, so it is read-only and may look blank or garbled." testid="ide-binary-badge" />
-    {:else if activeTab.truncated}<Badge variant="outline" tone="warn" label="Truncated · first 4 MB" title="Only the first 4 MB of this file is shown, read-only. Open it in another editor to see or edit the rest." testid="ide-truncated-badge" />
-    {:else if activeTab.readOnly}<Badge variant="outline" tone="neutral" label="Read-only" />{/if}
+    {#if activeTab.binary}
+      <Badge variant="outline" tone="warn" label="Binary or not UTF-8 text" title="Otto shows UTF-8 text only. This file has bytes that aren’t UTF-8 text, so it is read-only and may look blank or garbled." testid="ide-binary-badge" />
+      {#if canOpenDefaultApp}
+        <button type="button" class="crumb-action-btn" onclick={() => void openInDefaultApp()} title="Open file in system default application"><Icon name="external" size={12} /><span>Open app</span></button>
+      {/if}
+      <button type="button" class="crumb-action-btn" onclick={downloadActiveTab} title="Download file copy"><Icon name="download" size={12} /><span>Download</span></button>
+    {:else if activeTab.truncated}
+      <Badge variant="outline" tone="warn" label="Truncated · first 4 MB" title="Only the first 4 MB of this file is shown, read-only. Open it in another editor to see or edit the rest." testid="ide-truncated-badge" />
+      {#if canOpenDefaultApp}
+        <button type="button" class="crumb-action-btn" onclick={() => void openInDefaultApp()} title="Open full file in system default application"><Icon name="external" size={12} /><span>Open app</span></button>
+      {/if}
+      <button type="button" class="crumb-action-btn" onclick={downloadActiveTab} title="Download loaded preview"><Icon name="download" size={12} /><span>Download</span></button>
+    {:else if activeTab.readOnly}<Badge variant="outline" tone="neutral" label="Read-only" title={readOnlyReason} />{/if}
   </div>
 
   <div class="ide-subbar-tools">
@@ -379,6 +479,12 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0;
   }
   .crumb-sym-btn:hover { background: var(--accent-soft); }
+  .crumb-action-btn {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px var(--sp-2);
+    border-radius: var(--radius-s); border: 1px solid var(--border); background: var(--surface-2);
+    color: var(--text-dim); font-size: var(--fs-xs); cursor: pointer; flex-shrink: 0; white-space: nowrap;
+  }
+  .crumb-action-btn:hover { background: var(--hover); color: var(--text); }
   .ide-subbar-tools { display: flex; align-items: center; gap: var(--sp-1); flex-wrap: nowrap; flex-shrink: 0; min-inline-size: 0; }
   .ide-subbar-tools :global(.btn.small) {
     block-size: 22px;

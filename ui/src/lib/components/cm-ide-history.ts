@@ -51,7 +51,7 @@ export function isBpTargetGutterElement(target: EventTarget | null): boolean {
 
 export const IDE_CLIPBOARD_HISTORY_KEY = 'otto.ide.clipboardHistory.v1';
 
-const MAX_SINGLETON_STATES = 24;
+const MAX_SINGLETON_STATES = 12;
 const MAX_CLIPBOARD_ITEMS = 30;
 const MAX_CLIPBOARD_ITEM_CHARS = 32_000;
 
@@ -95,6 +95,56 @@ export function evictSingletonIdeState(paths: Iterable<string> | 'all'): void {
 
 // ── Durable Undo/Redo Step Journal (`localStorage['otto.ide.undoJournal.v1']`) ──
 
+let memJournalMap: Record<string, IdeUndoJournalEntry> | null = null;
+let journalDirty = false;
+let journalFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let journalFlushIdle: number | null = null;
+const lastJournalSig = new Map<string, string>();
+
+function getRuntimeJournalMap(): Record<string, IdeUndoJournalEntry> {
+  if (!memJournalMap) memJournalMap = readJournalMap();
+  return memJournalMap;
+}
+
+function cancelScheduledJournalFlush(): void {
+  if (journalFlushTimer !== null) {
+    clearTimeout(journalFlushTimer);
+    journalFlushTimer = null;
+  }
+  if (journalFlushIdle !== null && typeof cancelIdleCallback === 'function') {
+    cancelIdleCallback(journalFlushIdle);
+    journalFlushIdle = null;
+  }
+}
+
+export function flushIdeUndoJournalNow(): void {
+  cancelScheduledJournalFlush();
+  if (!journalDirty || !memJournalMap) return;
+  journalDirty = false;
+  writeJournalMap(memJournalMap);
+}
+
+function scheduleJournalFlush(): void {
+  if (!journalDirty || journalFlushTimer !== null || journalFlushIdle !== null) return;
+  if (typeof requestIdleCallback === 'function') {
+    journalFlushIdle = requestIdleCallback(() => {
+      journalFlushIdle = null;
+      flushIdeUndoJournalNow();
+    }, { timeout: 500 });
+  } else {
+    journalFlushTimer = setTimeout(() => {
+      journalFlushTimer = null;
+      flushIdeUndoJournalNow();
+    }, 250);
+  }
+}
+
+function hasUndoRedoSteps(stateJson: { history?: unknown }): boolean {
+  const h = stateJson.history as { done?: unknown[]; undone?: unknown[] } | undefined;
+  if (!h || typeof h !== 'object') return false;
+  return (Array.isArray(h.done) && h.done.length > 1) || (Array.isArray(h.undone) && h.undone.length > 0);
+}
+
 export function persistIdeUndoJournal(
   filePath: string,
   state: EditorState,
@@ -105,11 +155,34 @@ export function persistIdeUndoJournal(
   if (!filePath || isSecretIdePath(filePath) || state.doc.length > MAX_JOURNAL_ENTRY_CHARS) return;
   try {
     const stateJson = state.toJSON({ history: historyField }) as { doc: string; history?: unknown };
-    const serialized = JSON.stringify(stateJson);
-    if (serialized.length > MAX_JOURNAL_ENTRY_CHARS) return;
     const docStr = stateJson.doc;
     const baseSavedContent = savedContent ?? docStr;
     const unsaved = savedContent != null ? docStr !== savedContent : false;
+    // Runtime fast-path: skip localStorage churn on clean untouched tab switches.
+    if (!storage) {
+      const map = getRuntimeJournalMap();
+      const hasHistory = hasUndoRedoSteps(stateJson);
+      if (!unsaved && !hasHistory && !(filePath in map)) return;
+      const serialized = JSON.stringify(stateJson);
+      if (serialized.length > MAX_JOURNAL_ENTRY_CHARS) return;
+      const sig = `${serialized.length}:${unsaved ? 1 : 0}:${Math.round(scrollTop)}:${serialized.slice(0, 64)}:${serialized.slice(-64)}`;
+      if (lastJournalSig.get(filePath) === sig && filePath in map) return;
+      lastJournalSig.set(filePath, sig);
+      map[filePath] = {
+        stateJson,
+        baseSavedContent,
+        savedContent: baseSavedContent,
+        ...(unsaved ? { draftContent: docStr } : {}),
+        unsaved,
+        scrollTop,
+        updatedAt: Date.now(),
+      };
+      journalDirty = true;
+      scheduleJournalFlush();
+      return;
+    }
+    const serialized = JSON.stringify(stateJson);
+    if (serialized.length > MAX_JOURNAL_ENTRY_CHARS) return;
     const map = readJournalMap(storage);
     map[filePath] = {
       stateJson,
@@ -143,7 +216,7 @@ export function restoreIdeStateFromJournal(
   storage?: Pick<Storage, 'getItem'> | null,
 ): { state: EditorState; scrollTop: number; restoredDraft: string | null } | null {
   if (!filePath) return null;
-  const entry = readJournalMap(storage)[filePath];
+  const entry = (storage ? readJournalMap(storage) : getRuntimeJournalMap())[filePath];
   if (!entry?.stateJson || typeof entry.stateJson.doc !== 'string') return null;
   try {
     const safeJson = sanitizeJournalStateJson(entry.stateJson);
@@ -174,11 +247,27 @@ export function forgetIdeUndoJournal(
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null,
 ): void {
   if (filePath === 'all') {
+    if (!storage) {
+      cancelScheduledJournalFlush();
+      memJournalMap = {};
+      journalDirty = false;
+      lastJournalSig.clear();
+    }
     const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
     try {
       if (store && 'removeItem' in store && typeof store.removeItem === 'function') store.removeItem(IDE_UNDO_JOURNAL_KEY);
       else writeJournalMap({}, storage);
     } catch { /* ignore */ }
+    return;
+  }
+  if (!storage) {
+    lastJournalSig.delete(filePath);
+    const map = getRuntimeJournalMap();
+    if (filePath in map) {
+      delete map[filePath];
+      journalDirty = true;
+      scheduleJournalFlush();
+    }
     return;
   }
   const map = readJournalMap(storage);
@@ -277,6 +366,12 @@ export function clearIdeSensitiveStorage(
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'> | null,
 ): void {
   evictSingletonIdeState('all');
+  if (!storage) {
+    cancelScheduledJournalFlush();
+    memJournalMap = null;
+    journalDirty = false;
+    lastJournalSig.clear();
+  }
   const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
   if (store) {
     forgetIdeUndoJournal('all', store);
@@ -298,7 +393,17 @@ if (typeof window !== 'undefined') {
   window.addEventListener('otto:auth-changed', checkAuthCleared);
   window.addEventListener('otto:ide-storage-cleared', () => {
     evictSingletonIdeState('all');
+    cancelScheduledJournalFlush();
+    memJournalMap = null;
+    journalDirty = false;
+    lastJournalSig.clear();
   });
+  window.addEventListener('pagehide', flushIdeUndoJournalNow);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushIdeUndoJournalNow();
+    });
+  }
   window.addEventListener('storage', (e) => {
     if (e.key === 'otto_token' && !e.newValue) checkAuthCleared();
   });

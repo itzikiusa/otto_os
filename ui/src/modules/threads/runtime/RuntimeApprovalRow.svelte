@@ -9,6 +9,7 @@
   // ComposerPendingApprovalActions.tsx (accept / decline as buttons, every
   // other offered decision under "More"). `inline`: folded into the tool's
   // own row (TimelineWorkEntryRow), which already says what it runs.
+  import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import type { ApprovalDecision, ApprovalOption, RequestKind } from '../../../lib/api/types';
@@ -40,7 +41,8 @@
     { decision: 'decline', label: 'Deny' },
     { decision: 'accept', label: 'Allow once' },
   ];
-  const word = approvalWord;
+  const word = (o: ApprovalOption): string =>
+    o.decision === 'accept_for_session' ? 'Allow for this thread' : approvalWord(o);
 
   let responding = $state(false);
   const options = $derived(approval.options.length > 0 ? approval.options : DEFAULT_OPTIONS);
@@ -77,9 +79,26 @@
   <div class="ra ra-docked" role="group" aria-label={LABELS[approval.kind]} data-testid="runtime-approval-dock-{approval.requestId}">
     {#if approval.folded}
       {#if approval.reason}<p class="ra-reason" dir="auto">{approval.reason}</p>{/if}
-      {#if approval.prompt}<details class="ra-more"><summary>Details</summary><code class="ra-detail" dir="auto">{approval.prompt}</code></details>{/if}
+      {#if approval.prompt}
+        <details class="ra-more">
+          <summary>Details</summary>
+          <div class="ra-detail-wrap">
+            <code class="ra-detail" dir="auto">{approval.prompt}</code>
+            <button type="button" class="icon-btn ra-copy" aria-label="Copy command" title="Copy command" onclick={() => void copyWithToast(approval.prompt ?? '', 'Copied command')}>
+              <Icon name="copy" size={12} />
+            </button>
+          </div>
+        </details>
+      {/if}
     {:else}
-      {#if approval.prompt}<code class="ra-detail" dir="auto" title={approval.prompt}>{approval.prompt}</code>{/if}
+      {#if approval.prompt}
+        <div class="ra-detail-wrap">
+          <code class="ra-detail" dir="auto" title={approval.prompt}>{approval.prompt}</code>
+          <button type="button" class="icon-btn ra-copy" aria-label="Copy command" title="Copy command" onclick={() => void copyWithToast(approval.prompt ?? '', 'Copied command')}>
+            <Icon name="copy" size={12} />
+          </button>
+        </div>
+      {/if}
       {#if approval.reason}<p class="ra-reason" dir="auto">{approval.reason}</p>{/if}
     {/if}
     <div class="ra-actions">
@@ -162,6 +181,19 @@
   }
   .ra-docked .ra-actions {
     flex: none;
+  }
+  .ra-detail-wrap {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+  .ra-copy {
+    flex: none;
+    opacity: 0.75;
+  }
+  .ra-copy:hover {
+    opacity: 1;
   }
   .ra-detail {
     flex: 1;

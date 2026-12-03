@@ -258,12 +258,15 @@
         return true;
       }
       if (k === 'w') {
+        e.preventDefault();
         if (threads.paneIds.length > 1 && threads.focusedSessionId) {
-          e.preventDefault();
           threads.closePane(threads.focusedSessionId);
-          return true;
+        } else if (threadsChrome.zoomedPaneId) {
+          threadsChrome.zoomedPaneId = null;
+        } else if (threads.newDraftMode && liveThreadIds.length > 0 && threads.paneIds.length > 0) {
+          threads.newDraftMode = false;
         }
-        return false;
+        return true;
       }
       if (k === 'd') {
         e.preventDefault();
@@ -500,7 +503,7 @@
         <span class="th-crumb-project ellipsis" dir="auto">{crumbProject}</span>
         <span class="th-crumb-sep" aria-hidden="true">/</span>
         {#if focused}
-          <button type="button" class="th-crumb-title th-crumb-btn ellipsis" dir="auto" title="{crumbTitle} — double-click to rename" ondblclick={() => void renameFocusedThread()} onkeydown={(e) => { if (e.key === 'F2') { e.preventDefault(); void renameFocusedThread(); } }}>{crumbTitle}</button>
+          <button type="button" class="th-crumb-title th-crumb-btn ellipsis" dir="auto" title="{crumbTitle} — click to rename (F2)" onclick={() => void renameFocusedThread()} onkeydown={(e) => { if (e.key === 'F2') { e.preventDefault(); void renameFocusedThread(); } }}>{crumbTitle}</button>
         {:else}
           <span class="th-crumb-title ellipsis" dir="auto">{crumbTitle}</span>
         {/if}
@@ -639,7 +642,7 @@
     color: var(--text-dim);
   }
   .th-crumb-title { color: var(--text); font-weight: 600; min-width: 0; }
-  .th-crumb-btn { border: 0; background: none; padding: 0 2px; border-radius: var(--radius-s); font: inherit; font-weight: 600; color: var(--text); cursor: default; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  .th-crumb-btn { border: 0; background: none; padding: 0 2px; border-radius: var(--radius-s); font: inherit; font-weight: 600; color: var(--text); cursor: pointer; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   @media (hover: hover) { .th-crumb-btn:hover { background: var(--hover); } } /* never a "selected" look on touch */
   @media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
     .th-crumbs > :global(.pb), .th-crumb-project, .th-crumb-sep { display: none; }

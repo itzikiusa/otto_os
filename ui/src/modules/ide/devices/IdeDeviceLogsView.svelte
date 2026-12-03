@@ -34,9 +34,10 @@
     fatal: 5,
   };
 
-  let rows = $state<LogRow[]>([]);
+  let rows = $state.raw<LogRow[]>([]);
   let minLevel = $state<'all' | 'info' | 'warn' | 'error'>('all');
   let filter = $state('');
+  let debouncedFilter = $state('');
   let paused = $state(false);
   let connState = $state<'connecting' | 'live' | 'error' | 'closed'>('connecting');
   let connError = $state<string | null>(null);
@@ -143,8 +144,20 @@
     return () => disconnect();
   });
 
+  $effect(() => {
+    const q = filter;
+    if (!q.trim()) {
+      debouncedFilter = '';
+      return;
+    }
+    const timer = setTimeout(() => {
+      debouncedFilter = q;
+    }, 80);
+    return () => clearTimeout(timer);
+  });
+
   const filteredRows = $derived.by(() => {
-    const q = filter.trim().toLowerCase();
+    const q = debouncedFilter.trim().toLowerCase();
     const minRank =
       minLevel === 'error' ? 4 : minLevel === 'warn' ? 3 : minLevel === 'info' ? 2 : 0;
     return rows.filter((r) => {

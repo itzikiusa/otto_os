@@ -45,7 +45,11 @@
   let stale = $state<string | null>(null);
   let rejected = $state(false);
   let applying = $state(false);
+  let recalculating = $state(false);
   let view = $state<'before' | 'after'>('after');
+  let selectedNodeId = $state<string | null>(null);
+  let focusRequest = $state<{ id: string; seq: number } | null>(null);
+  let focusSeq = 0;
   let notOfferedOpen = $state(false);
   /** Phone: the changes are the page; Preview pushes After + reads/writes. */
   let preview = $state(false);
@@ -77,24 +81,42 @@
     if (!base) return;
     if (key(ids) === key(initialSelection(base.changes))) {
       draft = base;
+      recalculating = false;
       return;
     }
+    recalculating = true;
     const t = setTimeout(() => {
       api.post<OptimizeDraft>(path, { change_ids: ids }).then(
-        (d) => { if (key(selected) === key(ids)) draft = d; },
-        (e) => toastError('Couldn’t check this selection', e),
+        (d) => {
+          if (key(selected) === key(ids)) {
+            draft = d;
+            recalculating = false;
+          }
+        },
+        (e) => {
+          if (key(selected) === key(ids)) recalculating = false;
+          toastError('Couldn’t check this selection', e);
+        },
       );
     }, 300);
     return () => clearTimeout(t);
   });
 
   const toggle = (id: string) => (selected = selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
+  const selectSafe = () => { if (first) selected = initialSelection(first.changes); };
+  const selectAll = () => { if (first) selected = first.changes.map((c) => c.id); };
+  const selectNone = () => { selected = []; };
+  function focusNodeChip(id: string): void {
+    selectedNodeId = id;
+    focusRequest = { id, seq: ++focusSeq };
+  }
   const next = $derived((draft?.base_version ?? wf?.version ?? 0) + 1);
   const names = $derived(new Map([...(wf?.graph.nodes ?? []), ...(draft?.draft_graph.nodes ?? [])].map((n) => [n.id, n.name || n.id])));
   const marks = $derived(wf && draft && first ? afterMarks(wf.graph, draft.draft_graph, first.changes, selected) : {});
   const est = $derived(draft ? estimateLines(draft.estimate) : null);
   const groups = $derived(first ? groupChanges(first.changes) : []);
   const renamed = $derived(new Map((draft?.checks.renumbered ?? []).map((r) => [r.node_id, r])));
+  const phoneNodes = $derived(draft ? draft.draft_graph.nodes.filter((x) => !x.kind.endsWith('_trigger')) : []);
 
   async function apply(): Promise<void> {
     if (!wf || !draft || !canApply(selected)) return;
@@ -151,6 +173,9 @@
               <p class="banner" use:announceShown={{ text: stale ?? 'A change no longer passes its checks.' }}>{stale ?? 'A change no longer passes its checks.'} <button type="button" class="btn small" onclick={() => void load()}>Check again</button></p>
             {/if}
             <section class="opt-card" data-testid="wf-opt-estimate">
+              {#if recalculating}
+                <p class="recalc"><span class="spinner" style="--spinner-size: 11px" aria-hidden="true"></span>Recalculating…</p>
+              {/if}
               {#if est?.none}<p class="dim">{est.none}</p>
               {:else if est}<p class="big">Expected: {est.typical}</p><p class="dim">{[est.slow, est.basis].filter(Boolean).join(' · ')}</p>{/if}
               {#if !est?.none && draft.estimate.note}<p class="dim">{draft.estimate.note}</p>{/if}
@@ -161,6 +186,12 @@
             </p>
             {#if !groups.length}
               <EmptyState variant="panel" icon="zap" title="No faster version found" body="Each step needs the one before it, and no step matches a pattern Otto can replace with a built-in step." />
+            {:else}
+              <div class="sel-bar" role="group" aria-label="Change selection">
+                <button type="button" class="btn small ghost" onclick={selectSafe}>Safe only</button>
+                <button type="button" class="btn small ghost" onclick={selectAll}>All</button>
+                <button type="button" class="btn small ghost" onclick={selectNone}>None</button>
+              </div>
             {/if}
           </div>
           {#each groups as g (g.effect)}
@@ -173,7 +204,13 @@
                     <span class="side-row-text">
                       <span class="side-row-title" dir="auto">{c.title}</span>
                       <span class="why" dir="auto">{c.why}</span>
-                      <span class="chips">{#each c.nodes as id (id)}<span class="chip">{names.get(id) ?? id}</span>{/each}</span>
+                      <span class="chips">
+                        {#each c.nodes as id (id)}
+                          <button type="button" class="chip chip-btn" class:active={selectedNodeId === id} onclick={(e) => { e.preventDefault(); e.stopPropagation(); focusNodeChip(id); }}>
+                            {names.get(id) ?? id}
+                          </button>
+                        {/each}
+                      </span>
                     </span>
                     {#if savingText(c.saving_ms)}<span class="side-row-trailing saving">{savingText(c.saving_ms)}</span>{/if}
                   </label>
@@ -196,7 +233,7 @@
         {#if phone}
           <h3>After</h3>
           <ol class="outline" data-testid="wf-opt-canvas" data-view="after">
-            {#each draft.draft_graph.nodes.filter((x) => !x.kind.endsWith('_trigger')) as n (n.id)}
+            {#each phoneNodes as n (n.id)}
               <li><span class="ellipsis" dir="auto">{n.name || n.id}</span>{#if marks[n.id]}<span class="mark">{marks[n.id]}</span>{/if}</li>
             {/each}
           </ol>
@@ -204,8 +241,8 @@
           <Tabs label="Before or after" tabs={[{ id: 'before', label: 'Before' }, { id: 'after', label: 'After' }]} value={view} onchange={(v) => (view = v)} idBase="wf-opt" />
           <div class="canvas" role="tabpanel" id="wf-opt-panel-{view}" aria-labelledby="wf-opt-tab-{view}" data-testid="wf-opt-canvas" data-view={view}>
             {#key view}
-              <EditorCanvas graph={view === 'after' ? draft.draft_graph : wf.graph} readOnly marks={view === 'after' ? marks : {}} selectedId={null} selectedEdgeId={null}
-                defaultProvider={defaultAgentProvider()} onselect={() => {}} onedgeselect={() => {}} onconnect={() => {}} ondeletenode={() => {}} ondeleteedge={() => {}} />
+              <EditorCanvas graph={view === 'after' ? draft.draft_graph : wf.graph} readOnly marks={view === 'after' ? marks : {}} selectedId={selectedNodeId} selectedEdgeId={null} {focusRequest}
+                defaultProvider={defaultAgentProvider()} onselect={(id) => (selectedNodeId = id)} onedgeselect={() => {}} onconnect={() => {}} ondeletenode={() => {}} ondeleteedge={() => {}} />
             {/key}
           </div>
         {/if}
@@ -354,6 +391,32 @@
     flex-wrap: wrap;
     gap: var(--sp-2);
     margin-block-start: var(--sp-2);
+  }
+  .chip-btn {
+    cursor: pointer;
+    font: inherit;
+  }
+  .chip-btn:hover {
+    border-color: var(--accent-line);
+    color: var(--accent-text);
+  }
+  .chip-btn.active {
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .sel-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-1);
+  }
+  .recalc {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin: 0 0 var(--sp-2);
+    font-size: var(--fs-xs);
+    color: var(--accent-text);
   }
   .mark {
     font-size: var(--fs-xs);

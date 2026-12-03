@@ -444,6 +444,7 @@ class ThreadsStore {
   closePane(id: string): void {
     const next = this.paneIds.filter((x) => x !== id);
     this.paneIds = next;
+    if (threadsChrome.zoomedPaneId === id || next.length <= 1) threadsChrome.zoomedPaneId = null;
     if (next.length === 0) {
       this.focusedSessionId = null;
       this.layoutMode = 'single';
@@ -454,6 +455,18 @@ class ThreadsStore {
       const nextFocus = this.focusedSessionId === id ? next[next.length - 1] : (this.focusedSessionId ?? next[0]);
       this.focusPane(nextFocus, true);
     }
+    this.save();
+  }
+
+  swapPanes(a: string, b: string): void {
+    if (a === b) return;
+    const i = this.paneIds.indexOf(a);
+    const j = this.paneIds.indexOf(b);
+    if (i < 0 || j < 0) return;
+    const next = [...this.paneIds];
+    next[i] = b;
+    next[j] = a;
+    this.paneIds = next;
     this.save();
   }
 

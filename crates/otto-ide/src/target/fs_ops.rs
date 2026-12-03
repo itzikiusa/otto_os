@@ -188,29 +188,48 @@ pub(super) fn list_local_dir_sync(
     restricted: bool,
 ) -> Result<Vec<IdeFsEntry>> {
     let rd = std::fs::read_dir(dir_path).map_err(|e| map_io_err("list directory", dir_path, e))?;
+    // Canonicalize the parent directory ONCE when restricted instead of calling
+    // `canonicalize()` on every non-symlink child entry.
+    let canon_dir = if restricted {
+        dir_path.canonicalize().ok()
+    } else {
+        None
+    };
     let mut dirs = Vec::new();
     let mut files = Vec::new();
 
     for item in rd.flatten() {
-        let name = item.file_name().to_string_lossy().into_owned();
+        let raw_name = item.file_name();
+        let name = raw_name.to_string_lossy().into_owned();
         if name == "." || name == ".." {
             continue;
         }
         if !show_hidden && is_hidden_tree_entry(&name) {
             continue;
         }
+        let Ok(ft) = item.file_type() else { continue };
         let entry_path = item.path();
         if restricted {
             if otto_core::secret_paths::is_denied_file(&entry_path) {
                 continue;
             }
-            if let Ok(canon) = entry_path.canonicalize() {
+            if ft.is_symlink() {
+                if let Ok(canon) = entry_path.canonicalize() {
+                    if enforce_non_root_path(&canon).is_err() {
+                        continue;
+                    }
+                }
+            } else if let Some(ref cdir) = canon_dir {
+                let canon_entry = cdir.join(&raw_name);
+                if enforce_non_root_path(&canon_entry).is_err() {
+                    continue;
+                }
+            } else if let Ok(canon) = entry_path.canonicalize() {
                 if enforce_non_root_path(&canon).is_err() {
                     continue;
                 }
             }
         }
-        let Ok(ft) = item.file_type() else { continue };
         let meta = if ft.is_symlink() {
             std::fs::metadata(&entry_path).ok()
         } else {

@@ -13,7 +13,7 @@ mod fs_loader;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use otto_core::{new_id, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -48,12 +48,102 @@ pub fn is_valid_slug(slug: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+struct CompiledLanguageEntry {
+    spec: PluginLanguageSpec,
+    dot_exts: Vec<String>,
+    exact_names: Vec<String>,
+}
+
+type PathStamp = Option<(u64, u128)>;
+
+#[derive(Default)]
+struct CompiledPluginIndex {
+    plugins: Vec<IdePluginInfo>,
+    active_languages: Vec<PluginLanguageSpec>,
+    compiled_languages: Vec<CompiledLanguageEntry>,
+    active_lsp_servers: Vec<PluginLspServerSpec>,
+    active_dap_adapters: Vec<PluginDapAdapterSpec>,
+    active_gutter_detectors: Vec<PluginGutterDetector>,
+    watched_stamps: Vec<(PathBuf, PathStamp)>,
+}
+
+#[allow(clippy::disallowed_methods)]
+fn path_stamp(path: &Path) -> PathStamp {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+impl CompiledPluginIndex {
+    fn from_plugins(
+        plugins: Vec<IdePluginInfo>,
+        watched_stamps: Vec<(PathBuf, PathStamp)>,
+    ) -> Self {
+        let mut active_languages = Vec::new();
+        let mut compiled_languages = Vec::new();
+        let mut active_lsp_servers = Vec::new();
+        let mut active_dap_adapters = Vec::new();
+        let mut active_gutter_detectors = Vec::new();
+
+        for p in &plugins {
+            if !p.enabled {
+                continue;
+            }
+            for lang in &p.contributions.languages {
+                active_languages.push(lang.clone());
+                let mut dot_exts = Vec::with_capacity(lang.extensions.len());
+                let mut exact_names = Vec::new();
+                for ext in &lang.extensions {
+                    let low = ext.to_ascii_lowercase();
+                    if low.starts_with('.') {
+                        dot_exts.push(low);
+                    } else {
+                        exact_names.push(low.clone());
+                        dot_exts.push(format!(".{low}"));
+                    }
+                }
+                compiled_languages.push(CompiledLanguageEntry {
+                    spec: lang.clone(),
+                    dot_exts,
+                    exact_names,
+                });
+            }
+            active_lsp_servers.extend(p.contributions.lsp_servers.iter().cloned());
+            active_dap_adapters.extend(p.contributions.dap_adapters.iter().cloned());
+            active_gutter_detectors.extend(p.contributions.gutter_detectors.iter().cloned());
+        }
+
+        Self {
+            plugins,
+            active_languages,
+            compiled_languages,
+            active_lsp_servers,
+            active_dap_adapters,
+            active_gutter_detectors,
+            watched_stamps,
+        }
+    }
+
+    fn is_fresh(&self) -> bool {
+        !self.watched_stamps.is_empty()
+            && self
+                .watched_stamps
+                .iter()
+                .all(|(p, stamp)| path_stamp(p) == *stamp)
+    }
+}
+
 /// Thread-safe runtime IDE plugin registry.
 #[derive(Clone)]
 pub struct IdePluginRegistry {
     plugins_dir: PathBuf,
     sidecar_plugins_dir: Option<PathBuf>,
-    cache: Arc<RwLock<Vec<IdePluginInfo>>>,
+    cache: Arc<RwLock<Arc<CompiledPluginIndex>>>,
 }
 
 impl Default for IdePluginRegistry {
@@ -75,10 +165,17 @@ impl IdePluginRegistry {
         let registry = Self {
             plugins_dir,
             sidecar_plugins_dir,
-            cache: Arc::new(RwLock::new(Vec::new())),
+            cache: Arc::new(RwLock::new(Arc::new(CompiledPluginIndex::default()))),
         };
         registry.reload();
         registry
+    }
+
+    fn snapshot_index(&self) -> Arc<CompiledPluginIndex> {
+        self.cache
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
     }
 
     // Bounded shallow scan of local plugin manifest folders (<data_dir>/ide-plugins, ~/otto-plugins).
@@ -86,14 +183,23 @@ impl IdePluginRegistry {
     pub fn reload(&self) -> Vec<IdePluginInfo> {
         let state = self.load_state();
         let mut by_slug: HashMap<String, IdePluginInfo> = HashMap::new();
+        let mut watched_stamps: Vec<(PathBuf, PathStamp)> = Vec::new();
+        let state_path = self.plugins_dir.join(STATE_FILE);
+        watched_stamps.push((self.plugins_dir.clone(), path_stamp(&self.plugins_dir)));
+        watched_stamps.push((state_path.clone(), path_stamp(&state_path)));
 
         if let Some(sidecar_root) = &self.sidecar_plugins_dir {
+            watched_stamps.push((sidecar_root.clone(), path_stamp(sidecar_root)));
             if let Ok(entries) = std::fs::read_dir(sidecar_root) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if !path.is_dir() {
                         continue;
                     }
+                    let mf = path.join(SIDECAR_MANIFEST_FILE);
+                    watched_stamps.push((mf.clone(), path_stamp(&mf)));
+                    let ide_mf = path.join(MANIFEST_FILE);
+                    watched_stamps.push((ide_mf.clone(), path_stamp(&ide_mf)));
                     if let Ok(Some(mut info)) = Self::load_from_dir(&path, "otto-plugin") {
                         info.enabled = *state.enabled.get(&info.slug).unwrap_or(&true);
                         by_slug.insert(info.slug.clone(), info);
@@ -109,6 +215,10 @@ impl IdePluginRegistry {
                 if name.to_string_lossy().starts_with('.') || !path.is_dir() {
                     continue;
                 }
+                let mf = path.join(MANIFEST_FILE);
+                watched_stamps.push((mf.clone(), path_stamp(&mf)));
+                let sidecar_mf = path.join(SIDECAR_MANIFEST_FILE);
+                watched_stamps.push((sidecar_mf.clone(), path_stamp(&sidecar_mf)));
                 if let Ok(Some(mut info)) = Self::load_from_dir(&path, "managed") {
                     // Unrecorded on-disk managed plugin directories default to `enabled = false`
                     // so restored archives or manually dropped folders never auto-execute
@@ -122,14 +232,23 @@ impl IdePluginRegistry {
 
         let mut list: Vec<IdePluginInfo> = by_slug.into_values().collect();
         list.sort_by(|a, b| a.slug.cmp(&b.slug));
+        let compiled = Arc::new(CompiledPluginIndex::from_plugins(
+            list.clone(),
+            watched_stamps,
+        ));
         if let Ok(mut guard) = self.cache.write() {
-            *guard = list.clone();
+            *guard = compiled;
         }
         list
     }
 
     pub fn list(&self) -> (Vec<IdePluginInfo>, Vec<IdePluginCatalogEntry>) {
-        let installed = self.reload();
+        let cached = self.snapshot_index();
+        let installed = if cached.is_fresh() {
+            cached.plugins.clone()
+        } else {
+            self.reload()
+        };
         let installed_slugs: std::collections::HashSet<&str> =
             installed.iter().map(|p| p.slug.as_str()).collect();
         let mut catalog = builtin_catalog_entries();
@@ -140,58 +259,43 @@ impl IdePluginRegistry {
     }
 
     pub fn cached_plugins(&self) -> Vec<IdePluginInfo> {
-        self.cache.read().map(|g| g.clone()).unwrap_or_default()
+        self.snapshot_index().plugins.clone()
     }
 
     pub fn active_languages(&self) -> Vec<PluginLanguageSpec> {
-        self.cached_plugins()
-            .into_iter()
-            .filter(|p| p.enabled)
-            .flat_map(|p| p.contributions.languages)
-            .collect()
+        self.snapshot_index().active_languages.clone()
     }
 
     pub fn detect_language_for_path(&self, path: &str) -> Option<PluginLanguageSpec> {
+        let index = self.snapshot_index();
+        if index.compiled_languages.is_empty() {
+            return None;
+        }
         let file_name = Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(path);
         let lower_name = file_name.to_ascii_lowercase();
-        self.active_languages().into_iter().find(|lang| {
-            lang.extensions.iter().any(|ext| {
-                if ext.starts_with('.') {
-                    lower_name.ends_with(&ext.to_ascii_lowercase())
-                } else {
-                    file_name == ext
-                        || lower_name == ext.to_ascii_lowercase()
-                        || lower_name.ends_with(&format!(".{}", ext.to_ascii_lowercase()))
-                }
-            })
+        index.compiled_languages.iter().find_map(|entry| {
+            let matched = entry.exact_names.contains(&lower_name)
+                || entry
+                    .dot_exts
+                    .iter()
+                    .any(|ext| lower_name.ends_with(ext.as_str()));
+            matched.then(|| entry.spec.clone())
         })
     }
 
     pub fn active_lsp_servers(&self) -> Vec<PluginLspServerSpec> {
-        self.cached_plugins()
-            .into_iter()
-            .filter(|p| p.enabled)
-            .flat_map(|p| p.contributions.lsp_servers)
-            .collect()
+        self.snapshot_index().active_lsp_servers.clone()
     }
 
     pub fn active_dap_adapters(&self) -> Vec<PluginDapAdapterSpec> {
-        self.cached_plugins()
-            .into_iter()
-            .filter(|p| p.enabled)
-            .flat_map(|p| p.contributions.dap_adapters)
-            .collect()
+        self.snapshot_index().active_dap_adapters.clone()
     }
 
     pub fn active_gutter_detectors(&self) -> Vec<PluginGutterDetector> {
-        self.cached_plugins()
-            .into_iter()
-            .filter(|p| p.enabled)
-            .flat_map(|p| p.contributions.gutter_detectors)
-            .collect()
+        self.snapshot_index().active_gutter_detectors.clone()
     }
 
     pub fn toggle(&self, slug: &str, enabled: bool) -> Result<IdePluginInfo> {

@@ -166,6 +166,11 @@ pub struct ExportSink<W: Write> {
     /// Column names, captured at header time, so JSON rows can be keyed even when
     /// the format emits no textual header.
     columns: Vec<String>,
+    /// Pre-serialized `"<col>":` JSON key prefixes, built once in `write_header`.
+    json_keys: Vec<Vec<u8>>,
+    /// Reusable per-row formatting buffer so streaming exports allocate zero
+    /// per-cell Strings or `serde_json::Map`s per row.
+    scratch: Vec<u8>,
     counts: ExportCounts,
     /// JSON-array state: whether the opening `[` has been written and whether a
     /// row has already been written (so the next needs a leading comma).
@@ -179,6 +184,8 @@ impl<W: Write> ExportSink<W> {
             out,
             format,
             columns: Vec::new(),
+            json_keys: Vec::new(),
+            scratch: Vec::with_capacity(1024),
             counts: ExportCounts::default(),
             json_started: false,
             json_any: false,
@@ -191,11 +198,31 @@ impl<W: Write> ExportSink<W> {
     /// lazily on the first row (or at `finish` for an empty result).
     pub fn write_header(&mut self, columns: &[Column]) -> std::io::Result<()> {
         self.columns = columns.iter().map(|c| c.name.clone()).collect();
+        self.json_keys = if matches!(self.format, ExportFormat::Json | ExportFormat::Ndjson) {
+            self.columns
+                .iter()
+                .map(|name| {
+                    let mut buf = serde_json::to_vec(name).unwrap_or_default();
+                    buf.push(b':');
+                    buf
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         if self.format.has_header() {
             if let Some(delim) = self.format.delimiter() {
-                let line =
-                    join_delimited(self.columns.iter().map(String::as_str), delim, self.format);
-                self.write_line(&line)?;
+                self.scratch.clear();
+                for (i, col) in self.columns.iter().enumerate() {
+                    if i > 0 {
+                        self.scratch.push(delim as u8);
+                    }
+                    write_escaped_str(&mut self.scratch, col, self.format);
+                }
+                self.scratch.push(b'\n');
+                let len = self.scratch.len();
+                self.out.write_all(&self.scratch)?;
+                self.counts.bytes += len as u64;
             }
         }
         Ok(())
@@ -209,34 +236,40 @@ impl<W: Write> ExportSink<W> {
             | ExportFormat::CsvWithNames
             | ExportFormat::Tsv
             | ExportFormat::TsvWithNames => {
-                let delim = self.format.delimiter().expect("delimited format");
-                let rendered: Vec<String> = row
-                    .iter()
-                    .map(|v| escape_field(&guard_formula(v), self.format))
-                    .collect();
-                let sep = delim.to_string();
-                self.write_line(&rendered.join(&sep))?;
+                let delim = self.format.delimiter().expect("delimited format") as u8;
+                self.scratch.clear();
+                for (i, v) in row.iter().enumerate() {
+                    if i > 0 {
+                        self.scratch.push(delim);
+                    }
+                    write_guarded_escaped_value(&mut self.scratch, v, self.format);
+                }
+                self.scratch.push(b'\n');
+                let len = self.scratch.len();
+                self.out.write_all(&self.scratch)?;
+                self.counts.bytes += len as u64;
             }
             ExportFormat::Ndjson => {
-                let obj = row_object(&self.columns, row);
-                let mut bytes = serde_json::to_vec(&Value::Object(obj)).unwrap_or_default();
-                bytes.push(b'\n');
-                self.write_bytes(&bytes)?;
+                self.scratch.clear();
+                write_json_row(&mut self.scratch, &self.json_keys, &self.columns, row);
+                self.scratch.push(b'\n');
+                let len = self.scratch.len();
+                self.out.write_all(&self.scratch)?;
+                self.counts.bytes += len as u64;
             }
             ExportFormat::Json => {
+                self.scratch.clear();
                 if !self.json_started {
-                    self.write_bytes(b"[")?;
+                    self.scratch.push(b'[');
                     self.json_started = true;
                 }
-                let mut bytes = Vec::new();
                 if self.json_any {
-                    bytes.push(b',');
+                    self.scratch.push(b',');
                 }
-                let obj = row_object(&self.columns, row);
-                bytes.extend_from_slice(
-                    &serde_json::to_vec(&Value::Object(obj)).unwrap_or_default(),
-                );
-                self.write_bytes(&bytes)?;
+                write_json_row(&mut self.scratch, &self.json_keys, &self.columns, row);
+                let len = self.scratch.len();
+                self.out.write_all(&self.scratch)?;
+                self.counts.bytes += len as u64;
                 self.json_any = true;
             }
             // No row formatter: only the database server renders these.
@@ -285,12 +318,6 @@ impl<W: Write> ExportSink<W> {
         Ok(())
     }
 
-    /// Write a text line plus a trailing `\n`, counting the bytes.
-    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
-        self.write_bytes(line.as_bytes())?;
-        self.write_bytes(b"\n")
-    }
-
     fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.out.write_all(bytes)?;
         self.counts.bytes += bytes.len() as u64;
@@ -298,73 +325,114 @@ impl<W: Write> ExportSink<W> {
     }
 }
 
-/// Render a JSON value as a plain-text cell for delimited formats: strings
-/// verbatim, null → empty, scalars as their JSON text, containers as compact
-/// JSON. (Quoting/escaping is applied separately by [`escape_field`].)
-fn cell_text(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// Render a cell for a delimited export with FORMULA-INJECTION hardening: a
-/// **string** cell leading with `=` or `@` gets a `'` prefix so a spreadsheet
-/// consumer treats it as text, not an executable formula. Deliberately narrow:
-/// only genuine strings (a Decimal/temporal cell rendered as a JSON string can't
-/// start with these), and not `+`/`-` — prefixing those would corrupt legitimate
-/// numeric-looking text far more often than it would stop an attack.
-fn guard_formula(v: &Value) -> String {
-    let text = cell_text(v);
-    if matches!(v, Value::String(_)) && (text.starts_with('=') || text.starts_with('@')) {
-        format!("'{text}")
-    } else {
-        text
-    }
-}
-
-/// Escape a field for the given delimited format. CSV: RFC-4180 — quote when the
-/// value contains the delimiter, a quote, or a newline, doubling embedded quotes.
-/// TSV: tabs/newlines/carriage-returns are replaced with spaces (TSV has no
-/// quoting), so a cell never breaks the column/row structure.
-fn escape_field(s: &str, format: ExportFormat) -> String {
+/// Write an already-guarded text cell into `out` with CSV/TSV escaping and zero
+/// intermediate `String` allocations.
+fn write_escaped_str(out: &mut Vec<u8>, s: &str, format: ExportFormat) {
     match format {
         ExportFormat::Csv | ExportFormat::CsvWithNames => {
-            if s.contains([',', '"', '\n', '\r']) {
-                format!("\"{}\"", s.replace('"', "\"\""))
+            let needs_quote = s
+                .as_bytes()
+                .iter()
+                .any(|&b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
+            if !needs_quote {
+                out.extend_from_slice(s.as_bytes());
             } else {
-                s.to_string()
+                out.push(b'"');
+                for &b in s.as_bytes() {
+                    if b == b'"' {
+                        out.extend_from_slice(b"\"\"");
+                    } else {
+                        out.push(b);
+                    }
+                }
+                out.push(b'"');
             }
         }
-        ExportFormat::Tsv | ExportFormat::TsvWithNames => s.replace(['\t', '\n', '\r'], " "),
-        // Not delimited — never called for these.
-        _ => s.to_string(),
+        ExportFormat::Tsv | ExportFormat::TsvWithNames => {
+            for &b in s.as_bytes() {
+                if matches!(b, b'\t' | b'\n' | b'\r') {
+                    out.push(b' ');
+                } else {
+                    out.push(b);
+                }
+            }
+        }
+        _ => out.extend_from_slice(s.as_bytes()),
     }
 }
 
-/// Join an iterator of *raw* cell strings into one delimited line, escaping each.
-fn join_delimited<'a, I>(cells: I, delim: char, format: ExportFormat) -> String
-where
-    I: Iterator<Item = &'a str>,
-{
-    let sep = delim.to_string();
-    cells
-        .map(|c| escape_field(c, format))
-        .collect::<Vec<_>>()
-        .join(&sep)
+/// Write a `Value` cell directly into `out` with formula-injection hardening
+/// (`=`/`@` string prefix -> `'`) and CSV/TSV escaping.
+fn write_guarded_escaped_value(out: &mut Vec<u8>, v: &Value, format: ExportFormat) {
+    match v {
+        Value::Null => {}
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Number(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Value::String(s) => {
+            let needs_formula_guard = s.starts_with('=') || s.starts_with('@');
+            if !needs_formula_guard {
+                write_escaped_str(out, s, format);
+                return;
+            }
+            match format {
+                ExportFormat::Csv | ExportFormat::CsvWithNames => {
+                    let needs_quote = s
+                        .as_bytes()
+                        .iter()
+                        .any(|&b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
+                    if !needs_quote {
+                        out.push(b'\'');
+                        out.extend_from_slice(s.as_bytes());
+                    } else {
+                        out.extend_from_slice(b"\"'");
+                        for &b in s.as_bytes() {
+                            if b == b'"' {
+                                out.extend_from_slice(b"\"\"");
+                            } else {
+                                out.push(b);
+                            }
+                        }
+                        out.push(b'"');
+                    }
+                }
+                ExportFormat::Tsv | ExportFormat::TsvWithNames => {
+                    out.push(b'\'');
+                    write_escaped_str(out, s, format);
+                }
+                _ => {
+                    out.push(b'\'');
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+        other => {
+            let rendered = other.to_string();
+            write_escaped_str(out, &rendered, format);
+        }
+    }
 }
 
-/// Build a JSON object from positional cells keyed by column name. Extra cells
-/// beyond the column list are dropped; missing cells are `null`.
-fn row_object(columns: &[String], row: &[Value]) -> serde_json::Map<String, Value> {
-    columns
-        .iter()
-        .enumerate()
-        .map(|(i, name)| (name.clone(), row.get(i).cloned().unwrap_or(Value::Null)))
-        .collect()
+/// Stream a JSON row object directly into `out` without allocating an
+/// intermediate `serde_json::Map` or cloning values.
+fn write_json_row(out: &mut Vec<u8>, json_keys: &[Vec<u8>], columns: &[String], row: &[Value]) {
+    out.push(b'{');
+    for (i, name) in columns.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        if let Some(key_bytes) = json_keys.get(i) {
+            out.extend_from_slice(key_bytes);
+        } else {
+            let _ = serde_json::to_writer(&mut *out, name);
+            out.push(b':');
+        }
+        let val = row.get(i).unwrap_or(&Value::Null);
+        let _ = serde_json::to_writer(&mut *out, val);
+    }
+    out.push(b'}');
 }
 
 /// Bytes an [`ExportWriter`] collects before it hands a chunk to its consumer.
@@ -476,11 +544,12 @@ pub async fn drain_to_file(
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || {
-        let mut file = std::fs::File::create(&dest)?;
+        let file = std::fs::File::create(&dest)?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
         while let Some(chunk) = rx.blocking_recv() {
-            file.write_all(&chunk)?;
+            writer.write_all(&chunk)?;
         }
-        file.flush()
+        writer.flush()
     })
     .await
     .map_err(std::io::Error::other)?

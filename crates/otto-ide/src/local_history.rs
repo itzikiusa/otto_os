@@ -43,6 +43,27 @@ pub const MAX_DELETED_DIR_FILES: usize = 200;
 /// Default entry count returned by `GET /ide/history/list`.
 const DEFAULT_LIST_LIMIT: usize = 100;
 
+/// Atomic temp-file write without per-blob `fsync` for batched directory delete
+/// snapshots (the batch commits with a single fsynced `write_index`).
+fn write_atomic_no_fsync(dest: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| Error::Invalid("path has no parent directory".into()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| Error::Internal(format!("create temp file in '{}': {e}", parent.display())))?;
+    tmp.write_all(bytes)
+        .map_err(|e| Error::Internal(format!("write temp file '{}': {e}", tmp.path().display())))?;
+    tmp.persist(dest).map_err(|e| {
+        Error::Internal(format!(
+            "commit atomic write '{}': {}",
+            dest.display(),
+            e.error
+        ))
+    })?;
+    Ok(())
+}
+
 /// Thread-safe, disk-backed Local History store with zero retained blob cache.
 #[derive(Clone)]
 pub struct LocalHistoryStore {
@@ -169,9 +190,11 @@ impl LocalHistoryStore {
             entry: entry.clone(),
         });
 
+        let before_len = idx.entries.len();
         prune_entries(&mut idx, ts, retention_days);
+        let pruned = idx.entries.len() < before_len;
         write_index(&root_dir, &idx)?;
-        if loaded.allow_gc {
+        if loaded.allow_gc && pruned {
             gc_unreferenced_blobs(&blobs_dir, &idx);
         }
         Ok(Some(entry))
@@ -262,6 +285,15 @@ impl LocalHistoryStore {
             })
             .build();
 
+        struct PendingDeletedFile {
+            root_str: String,
+            file_str: String,
+            rel_path: String,
+            sha: String,
+            bytes: Vec<u8>,
+        }
+
+        let mut batches: HashMap<String, (PathBuf, Vec<PendingDeletedFile>)> = HashMap::new();
         let mut recorded = 0usize;
         for item in walker.flatten() {
             if recorded >= MAX_DELETED_DIR_FILES {
@@ -271,6 +303,15 @@ impl LocalHistoryStore {
                 continue;
             }
             let p = item.path();
+            let Ok(sym_meta) = std::fs::symlink_metadata(p) else {
+                continue;
+            };
+            if sym_meta.file_type().is_symlink()
+                || !sym_meta.is_file()
+                || sym_meta.len() > MAX_HISTORY_FILE_BYTES as u64
+            {
+                continue;
+            }
             let Ok(canon_p) = std::fs::canonicalize(p) else {
                 continue;
             };
@@ -288,21 +329,93 @@ impl LocalHistoryStore {
             {
                 continue;
             }
-            if self
-                .record_existing_file_with_retention_sync(
-                    matched_root,
-                    &canon_p,
-                    "deleted",
-                    "Deleted",
-                    false,
-                    retention_days,
-                )
-                .is_some()
-            {
-                recorded += 1;
+            let Ok(bytes) = std::fs::read(&canon_p) else {
+                continue;
+            };
+            if bytes.len() > MAX_HISTORY_FILE_BYTES || is_binary_or_invalid_utf8(&bytes) {
+                continue;
+            }
+            let Ok(verified_file) = normalize_snapshot_target(matched_root, &canon_p) else {
+                continue;
+            };
+            if is_denied_secret_snapshot_path(&verified_file) {
+                continue;
+            }
+            let sha = sha256_hex(&bytes);
+            let root_str = matched_root.to_string_lossy().into_owned();
+            let file_str = verified_file.to_string_lossy().into_owned();
+            let rel_path = verified_file
+                .strip_prefix(matched_root)
+                .map(|rel| rel.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| file_str.clone());
+            let (bucket, root_dir) = self.bucket_dir(matched_root);
+            batches
+                .entry(bucket)
+                .or_insert_with(|| (root_dir, Vec::new()))
+                .1
+                .push(PendingDeletedFile {
+                    root_str,
+                    file_str,
+                    rel_path,
+                    sha,
+                    bytes,
+                });
+            recorded += 1;
+        }
+
+        let mut committed = 0usize;
+        for (bucket, (root_dir, files)) in batches {
+            let _guard = self.lock_bucket(&bucket);
+            let blobs_dir = root_dir.join("blobs");
+            if std::fs::create_dir_all(&blobs_dir).is_err() {
+                continue;
+            }
+            let loaded = read_index(&root_dir);
+            let mut idx = loaded.index;
+            let mut written_shas: HashSet<String> = HashSet::new();
+            let ts = now_ms();
+            let mut added_in_bucket = 0usize;
+
+            for f in files {
+                let blob_path = blobs_dir.join(format!("{}.blob", f.sha));
+                if !written_shas.contains(&f.sha) && !blob_path.is_file() {
+                    if write_atomic_no_fsync(&blob_path, &f.bytes).is_err() {
+                        continue;
+                    }
+                    written_shas.insert(f.sha.clone());
+                }
+                idx.next_seq = idx.next_seq.saturating_add(1);
+                let entry = IdeLocalHistoryEntry {
+                    id: format!("lh_{}", new_id()),
+                    root: f.root_str,
+                    path: f.file_str,
+                    rel_path: f.rel_path,
+                    event_kind: "deleted".to_string(),
+                    label: "Deleted".to_string(),
+                    timestamp_ms: ts,
+                    size_bytes: f.bytes.len() as u64,
+                    sha256: f.sha,
+                };
+                idx.entries.push(StoredEntry {
+                    seq: idx.next_seq,
+                    entry,
+                });
+                added_in_bucket += 1;
+            }
+            if added_in_bucket == 0 {
+                continue;
+            }
+            let before_len = idx.entries.len();
+            prune_entries(&mut idx, ts, retention_days);
+            let pruned = idx.entries.len() < before_len;
+            if write_index(&root_dir, &idx).is_ok() {
+                committed += added_in_bucket;
+                if loaded.allow_gc && pruned {
+                    gc_unreferenced_blobs(&blobs_dir, &idx);
+                }
             }
         }
-        recorded
+        committed
     }
 
     /// List Local History entries for a specific file or folder/root (skipping disjoint

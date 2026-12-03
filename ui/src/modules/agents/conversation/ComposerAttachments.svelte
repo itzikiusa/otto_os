@@ -2,6 +2,7 @@
   // Removable `@file` workspace mention items (inside the composer card) and
   // staged image upload thumbnails (below the composer card).
   import Icon from '../../../lib/components/Icon.svelte';
+  import Lightbox from '../../../lib/components/Lightbox.svelte';
 
   export interface ComposerAttachment {
     path: string;
@@ -22,6 +23,7 @@
     attachments = [],
     onremoveattachment,
   }: Props = $props();
+  let preview = $state<ComposerAttachment | null>(null);
 </script>
 
 {#if mentionedFiles.length > 0}
@@ -48,7 +50,9 @@
   <div class="thumbs" data-attachments={attachments.length}>
     {#each attachments as a (a.path)}
       <div class="thumb" title={a.path}>
-        <img src={a.url} alt={a.name} />
+        <button type="button" class="thumb-open" onclick={() => (preview = a)} aria-label="Preview {a.name}" title="Preview {a.name}">
+          <img src={a.url} alt={a.name} />
+        </button>
         <button
           type="button"
           class="thumb-x"
@@ -61,6 +65,9 @@
       </div>
     {/each}
   </div>
+{/if}
+{#if preview}
+  <Lightbox src={preview.url} alt={preview.name} path={preview.path} onclose={() => (preview = null)} />
 {/if}
 
 <style>
@@ -120,6 +127,15 @@
     border-radius: var(--radius-m);
     overflow: hidden;
     background: var(--surface-2);
+  }
+  .thumb-open {
+    display: block;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: zoom-in;
   }
   .thumb img {
     width: 100%;

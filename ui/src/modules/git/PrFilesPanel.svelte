@@ -11,10 +11,14 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { plural } from '../../lib/plural';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { router } from '../../lib/router.svelte';
+  import { git } from '../../lib/stores/git.svelte';
+  import { buildIdeRoute } from './gitQuickJump';
   import DiffFileTree from './DiffFileTree.svelte';
   import { buildNavTree, nextUnviewed as nextUnviewedOf, type NavDir } from './diff-pr';
   import { prFilesBridge, prFilesKey } from './prFilesBridge.svelte';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { prAgentBridge } from './pr-agent-bridge.svelte';
 
   interface Props {
@@ -35,17 +39,25 @@
     try { localStorage.setItem(HIDE_KEY, hideViewed ? '1' : '0'); } catch { /* not persisted */ }
   }
   let filter = $state('');
+  let commentedOnly = $state(false);
 
   const files = $derived(feed?.files ?? []);
+  const repoPath = $derived(
+    git.allRepos.find((r) => r.id === repoId)?.path ?? git.repos.find((r) => r.id === repoId)?.path ?? null,
+  );
+  const commentedCount = $derived(
+    feed ? files.reduce((n, f) => n + ((feed.commentCounts.get(f.path) ?? 0) > 0 ? 1 : 0), 0) : 0,
+  );
   const viewedCount = $derived(feed ? files.reduce((n, f) => n + (feed.viewed.has(f.path) ? 1 : 0), 0) : 0);
   const tree = $derived(buildNavTree(files));
-  /** Files left by the filter and "Hide viewed" (null = every file). The
+  /** Files left by the filter, "Commented only", and "Hide viewed" (null = every file). The
    *  current file stays while it is open, even once ticked. */
   const shown = $derived.by(() => {
     const q = filter.trim().toLowerCase();
-    if (!feed || (!q && !hideViewed)) return null;
+    if (!feed || (!q && !hideViewed && !commentedOnly)) return null;
     return new Set(files.filter((f) =>
       (!hideViewed || !feed.viewed.has(f.path) || f.path === feed.current)
+      && (!commentedOnly || (feed.commentCounts.get(f.path) ?? 0) > 0)
       && (!q || f.path.toLowerCase().includes(q))).map((f) => f.path));
   });
 
@@ -85,14 +97,39 @@
   }
   /** The ✦ button: the picked files, else the file the reader is on. */
   const explainTarget = $derived(picked.size > 0 ? [...picked] : feed?.current ? [feed.current] : []);
-  function fileMenu(e: MouseEvent, path: string): void {
+  function setAllViewed(viewed: boolean): void {
+    if (!feed) return;
+    if (feed.setAllViewed) {
+      feed.setAllViewed(viewed);
+      return;
+    }
+    for (const f of files) {
+      if (feed.viewed.has(f.path) !== viewed) feed.toggleViewed(f.path);
+    }
+  }
+  function headerMenu(e: MouseEvent): void {
+    if (!feed) return;
+    const allViewed = files.length > 0 && viewedCount === files.length;
     ctxMenu.show(e, [
+      { label: 'Mark all viewed', icon: 'check', disabled: files.length === 0 || allViewed, action: () => setAllViewed(true) },
+      { label: 'Reset viewed', icon: 'undo', disabled: viewedCount === 0, action: () => setAllViewed(false) },
+    ]);
+  }
+  function fileMenu(e: MouseEvent, path: string): void {
+    const isViewed = feed?.viewed.has(path) ?? false;
+    const ideRoute = buildIdeRoute(repoPath, path);
+    const items: MenuItem[] = [
+      { label: isViewed ? 'Mark as unviewed' : 'Mark as viewed', icon: 'check', action: () => feed?.toggleViewed(path) },
+      { label: 'Copy path', icon: 'copy', action: () => void copyWithToast(path, 'Path') },
+      ...(ideRoute ? [{ label: 'Open in IDE', icon: 'ide' as const, action: () => router.go(ideRoute) }] : []),
+      { separator: true },
       { label: 'Explain this file', icon: 'sparkle', hint: 'agent', action: () => explain([path]) },
       ...(picked.size > 0 ? [{ label: `Explain the ${plural(picked.size, 'selected file')}`, icon: 'sparkle' as const, hint: 'agent', action: () => explain([...picked]) }] : []),
       { separator: true },
       { label: picked.has(path) ? 'Unselect' : 'Select', hint: '⌘-click', action: () => togglePick(path) },
       ...(picked.size > 0 ? [{ label: 'Clear the selection', action: () => (picked = new Set()) }] : []),
-    ]);
+    ];
+    ctxMenu.show(e, items);
   }
 
 </script>
@@ -124,6 +161,9 @@
         title={hideViewed ? 'Show viewed files' : 'Hide viewed files'} onclick={toggleHideViewed}>
         <Icon name={hideViewed ? 'eyeOff' : 'eye'} size={13} />
       </button>
+      <button type="button" class="pfp-icon" aria-haspopup="menu" aria-label="Files actions" title="Mark all viewed / Reset viewed" onclick={headerMenu}>
+        <Icon name="more" size={13} />
+      </button>
     {/if}
   </div>
 
@@ -131,14 +171,30 @@
     {#if !feed}
       <LoadState what="the files" loading />
     {:else}
-      {#if files.length > 8}
+      {#if files.length > 8 || commentedCount > 0}
         <div class="pfp-filter">
-          <div class="side-search"><Icon name="search" size={14} /><input class="pfp-filter-input" type="search" dir="ltr" placeholder="Filter files" aria-label="Filter files" bind:value={filter} /></div>
+          {#if files.length > 8}
+            <div class="side-search"><Icon name="search" size={14} /><input class="pfp-filter-input" type="search" dir="ltr" placeholder="Filter files" aria-label="Filter files" bind:value={filter} /></div>
+          {/if}
+          {#if commentedCount > 0}
+            <div class="pfp-pills">
+              <button
+                type="button"
+                class="pfp-pill"
+                class:active={commentedOnly}
+                aria-pressed={commentedOnly}
+                onclick={() => (commentedOnly = !commentedOnly)}
+                title={commentedOnly ? 'Show all files' : 'Show only files with inline comments'}
+              >
+                <Icon name="comment" size={12} /> Commented only ({commentedCount})
+              </button>
+            </div>
+          {/if}
         </div>
       {/if}
       <div class="pfp-list">
         {#if shown?.size === 0}
-          <p class="pfp-note">{filter ? 'No file matches.' : 'Every file is viewed.'}</p>
+          <p class="pfp-note">{filter ? 'No file matches.' : commentedOnly ? 'No commented files match.' : 'Every file is viewed.'}</p>
         {:else}
           <DiffFileTree {tree} matchSet={shown} viewed={feed.viewed} commentCounts={feed.commentCounts} current={feed.current}
             showStatus onjump={open} ontoggleviewed={(p) => feed.toggleViewed(p)} {picked} onpick={togglePick} onfilemenu={fileMenu} />
@@ -212,7 +268,27 @@
   .pfp-icon:hover:not(:disabled) { background: var(--hover); color: var(--text); }
   .pfp-icon:disabled { opacity: var(--disabled-opacity); cursor: default; }
   .pfp-icon[aria-pressed='true'] { color: var(--accent-text); }
-  .pfp-filter { flex: none; padding: 0 8px 6px; }
+  .pfp-filter { flex: none; padding: 0 8px 6px; display: flex; flex-direction: column; gap: 6px; }
+  .pfp-pills { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .pfp-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .pfp-pill:hover { color: var(--text); }
+  .pfp-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+    color: var(--accent-text);
+    font-weight: 600;
+  }
   .pfp-list { flex: 1; min-height: 0; overflow-y: auto; padding-block-end: 6px; }
   .pfp-note { margin: 0; padding: 8px 12px; font-size: var(--fs-s); color: var(--text-dim); }
   @media (pointer: coarse) {

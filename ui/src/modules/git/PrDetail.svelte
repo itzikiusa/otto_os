@@ -49,7 +49,7 @@
   import { headMoved, headMovedLabel, newCommitCount } from './pr-head-follow';
   import { pickLabel, pickTarget, rememberReviewedHead, reviewedHead, sinceReviewItems, sinceReviewPick } from './pr-since-review';
   import { withComment } from './pr-comments';
-  import { isCompactPrHeaderTab, prCloseLabels, type PrTabId } from './gitUiHelpers';
+  import { handleEditKeydown, isCompactPrHeaderTab, prCloseLabels, type PrTabId } from './gitUiHelpers';
   import { createPrAiOverlay } from './prAiOverlay.svelte';
   import { NEXT_LABEL, prStatusLine, reviewPlacement } from './prStatus';
 
@@ -143,6 +143,8 @@
 
   const inlineComments = $derived.by(() => (pr?.comments ?? []).filter((c) => c.path !== null));
   const generalComments = $derived.by(() => (pr?.comments ?? []).filter((c) => c.path === null));
+  const visibleTabs = $derived(TABS.filter((t) => t.id !== 'review' || t.id === activeTab));
+  const jumpToCode = (path?: string | null): void => { if (path) void prFilesBridge.open(prFilesKey(repoId, number), path); else selectTab('code'); };
 
   // ── Loading ──────────────────────────────────────────────────────────────
   const reviewReconciler = createReviewReconciler();
@@ -168,10 +170,11 @@
     });
   });
   // Defer diff/commits fetches until the user opens the Code / Timeline tab.
+  // Also pre-load commits when opening Files so the commit picker is ready immediately.
   $effect(() => {
     const rid = repoId; const num = number; const tab = activeTab; const key = prKey(rid, num);
     if (tab === 'code' && diffFor !== key) { diffFor = key; untrack(() => void loadDiff(rid, num)); }
-    if (tab === 'timeline' && commitsFor !== key) { commitsFor = key; untrack(() => void loadCommits(rid, num)); }
+    if ((tab === 'timeline' || tab === 'code') && commitsFor !== key) { commitsFor = key; untrack(() => void loadCommits(rid, num)); }
   });
 
   async function load(rid: string, num: number, quiet = false, fresh = false): Promise<void> {
@@ -240,20 +243,29 @@
     }
   }
 
-  // CI checks: the status line + side column, loaded once per open (a failure
-  // is quiet). The list row's checks word comes from this SAME read, never the
-  // PR's separate ci_status, and says nothing until it loads (forRow).
-  let checksTried = false;
+  // CI checks: loaded per (PR, head_sha) so a pushed head refreshes checks automatically, with inline Retry.
+  let checksForKey = '';
+  let checksLoading = $state(false);
+  let checksError = $state<string | null>(null);
+  let checksSeq = 0;
   const forRow = (p: PrDetail): PrDetail => ({ ...p, ci_status: checks?.ci.state ?? null });
+  async function loadChecks(rid: string, num: number, fresh = false): Promise<void> {
+    const seq = ++checksSeq; checksLoading = true; checksError = null;
+    try {
+      const c = await api.get<PrChecksResp>(`/repos/${rid}/prs/${num}/checks${fresh ? '?fresh=true' : ''}`);
+      if (disposed || seq !== checksSeq || rid !== repoId || num !== number) return;
+      checks = c; checksError = null; if (pr) onloaded?.(forRow(pr));
+    } catch (e) {
+      if (!disposed && seq === checksSeq && rid === repoId && num === number) checksError = loadErrorText(e);
+    } finally { if (!disposed && seq === checksSeq) checksLoading = false; }
+  }
   $effect(() => {
-    if (activeTab !== 'summary' || checksTried || !pr) return;
-    checksTried = true;
-    const rid = repoId;
-    const num = number;
-    void api
-      .get<PrChecksResp>(`/repos/${rid}/prs/${num}/checks`)
-      .then((c) => { if (!disposed && rid === repoId && num === number) { checks = c; if (pr) onloaded?.(forRow(pr)); } })
-      .catch(() => {});
+    if (!pr) return;
+    const key = `${repoId}#${number}@${pr.head_sha ?? ''}`;
+    if (checksForKey === key) return;
+    checksForKey = key;
+    const rid = repoId; const num = number;
+    untrack(() => void loadChecks(rid, num));
   });
 
   // ── Background check for changes (never swaps content under the reader) ──
@@ -294,8 +306,9 @@
     if (!disposed && rid === repoId && num === number) headNote = headMovedLabel(newCommitCount(before, commits));
   }
   function refreshAll(): void {
-    checksTried = false; checks = null;
+    checksForKey = ''; checks = null; checksError = null;
     void applyPending(); // drops the cached detail + commits too
+    void loadChecks(repoId, number, true);
     toasts.info('Refreshing', `PR #${number}`);
   }
 
@@ -333,6 +346,10 @@
   });
 
   // ── Writes (each one confirms where / what / who first) ──────────────────
+  const onEditKey = (e: KeyboardEvent): void => handleEditKeydown(e, {
+    busy: busy === 'edit', canSave: editTitle.trim() !== '', onCancel: () => (editMode = false), onSave: () => void saveEdit(),
+  });
+
   function startEdit(): void {
     if (!pr) return;
     editTitle = pr.title;
@@ -466,7 +483,7 @@
     try {
       invalidatePr(repoId, number);
       await api.post(`/repos/${repoId}/prs/${number}/${kind}`);
-      if (approve) { rememberReviewedHead(repoId, number, diffHead); reviewReconciler.note(repoId, number, 'approved'); }
+      if (approve) { rememberReviewedHead(repoId, number, diffHead || pr?.head_sha || ''); reviewReconciler.note(repoId, number, 'approved'); }
       if (disposed) return;
       toasts.success(`PR ${approve ? 'approved' : closeCopy.toastDone}`, `#${number}`);
       if (pr) patchNow(approve ? withMyReview(pr, 'approved', isMe, myName) : { ...pr, state: 'declined' });
@@ -493,7 +510,7 @@
     try {
       invalidatePr(repoId, number);
       await api.post(`/repos/${repoId}/prs/${number}/request-changes`, { body: requestChangesBody.trim() || null });
-      rememberReviewedHead(repoId, number, diffHead); reviewReconciler.note(repoId, number, 'changes');
+      rememberReviewedHead(repoId, number, diffHead || pr?.head_sha || ''); reviewReconciler.note(repoId, number, 'changes');
       if (disposed) return;
       toasts.success('Changes requested', `PR #${number}`);
       showRequestChanges = false;
@@ -598,6 +615,8 @@
   }
 
   function commitMenu(e: MouseEvent): void {
+    const key = prKey(repoId, number);
+    if (commits === null && commitsFor !== key) { commitsFor = key; void loadCommits(repoId, number); }
     const items: MenuItem[] = [
       { label: 'All commits', checked: commitSha === null, pinned: true, action: () => void pickCommit(null) },
       ...sinceReviewItems(sincePick, commitSha, (sel) => void pickCommit(sel)),
@@ -629,7 +648,7 @@
 
 {#snippet sideCard()}
   {#if pr}
-    <PrSideColumn {pr} {checks} {commits} {providerName} {repoId} where={prWhere()} onreviewerschanged={() => { invalidatePr(repoId, number); void load(repoId, number, true); }}
+    <PrSideColumn {pr} {checks} {checksLoading} {checksError} onrefreshchecks={() => void loadChecks(repoId, number, true)} {commits} {providerName} {repoId} where={prWhere()} onreviewerschanged={() => { invalidatePr(repoId, number); void load(repoId, number, true); }}
       ontimeline={() => selectTab('timeline')} onreview={() => selectTab('review')}
       checkingOut={busy === 'checkout'} oncheckout={() => void checkoutBranch()} onpreview={previewUrls.length > 0 ? openPreview : undefined} />
   {/if}
@@ -681,7 +700,7 @@
       </div>
 
       {#if editMode}
-        <input dir="auto" class="input prd-title-input" aria-label="Pull request title" bind:value={editTitle} disabled={busy === 'edit'} use:focusFirstField />
+        <input dir="auto" class="input prd-title-input" aria-label="Pull request title" bind:value={editTitle} disabled={busy === 'edit'} onkeydown={onEditKey} use:focusFirstField />
       {:else if !compactHead}
         <h2 class="prd-title" dir="auto">{pr.title || `Pull request #${pr.number}`}</h2>
       {/if}
@@ -698,6 +717,7 @@
           <span class="mono dim prd-branch" title="{pr.source_branch} → {pr.target_branch}">
             {pr.target_branch} <span class="dir-arrow" aria-label="from">←</span> {pr.source_branch}
           </span>
+          <button type="button" class="icon-btn prd-copy-branch" aria-label="Copy source branch {pr.source_branch}" title="Copy source branch ({pr.source_branch})" onclick={() => void copyWithToast(pr?.source_branch ?? '', 'Branch name')}><Icon name="copy" size={12} /></button>
           <span class="grow"></span>
           {#if stats}
             <span class="prd-stats" title="Files changed, lines added and deleted">
@@ -711,7 +731,7 @@
 
       <div class="prd-row prd-tabs-row">
         <div class="segmented prd-tabs" role="tablist" aria-label="Pull request views" tabindex="-1" onkeydown={onTabKey}>
-          {#each TABS.filter((t) => t.id !== 'review' || t.id === activeTab) as t (t.id)}
+          {#each visibleTabs as t (t.id)}
             <button role="tab" aria-label={t.label} aria-selected={activeTab === t.id} tabindex={activeTab === t.id ? 0 : -1}
               class:active={activeTab === t.id} onclick={() => selectTab(t.id)}>
               {t.label}
@@ -737,11 +757,11 @@
         <div class="prd-main read-prose">
           <section class="prd-desc card">
             {#if editMode}
-              <textarea dir="auto" class="input" rows="10" bind:value={editDesc} aria-label="Pull request description" disabled={busy === 'edit'}></textarea>
+              <textarea dir="auto" class="input" rows="10" bind:value={editDesc} aria-label="Pull request description" disabled={busy === 'edit'} onkeydown={onEditKey}></textarea>
               <div class="row prd-compose-foot">
-                <span class="hint dim">Updates PR #{number} on {repoLabel} ({providerName}) · visible to the author and reviewers</span>
+                <span class="hint dim">Updates PR #{number} on {repoLabel} ({providerName}) · ⌘↵ save · Esc cancel</span>
                 <button class="btn small" disabled={busy === 'edit'} onclick={() => (editMode = false)}>Cancel</button>
-                <button class="btn small primary" disabled={busy === 'edit' || editTitle.trim() === ''} onclick={saveEdit}>
+                <button class="btn small primary" disabled={busy === 'edit' || editTitle.trim() === ''} title="Save to {providerName} (⌘↵)" onclick={saveEdit}>
                   {busy === 'edit' ? 'Saving…' : 'Save to ' + providerName}
                 </button>
               </div>
@@ -754,7 +774,7 @@
             {/if}
           </section>
 
-          <PrConversation comments={generalComments} {number} {repoLabel} {providerName} reactionsSupported={pr.reactions_supported}
+          <PrConversation comments={generalComments} {inlineComments} onjumpfile={jumpToCode} {number} {repoLabel} {providerName} reactionsSupported={pr.reactions_supported}
             bind:draft={newComment} posting={busy === 'comment'} onpost={addGeneralComment} onresolve={resolveThread}
             onreply={(parentId, body) => postComment(body, undefined, undefined, parentId)} />
         </div>
@@ -762,7 +782,7 @@
       </div>
 
       {#if activeTab === 'timeline'}
-        <PrTimelineView {pr} {commits} {commitsError} onopencode={() => selectTab('code')} onpickcommit={(sha) => { selectTab('code'); void pickCommit(sha); }} />
+        <PrTimelineView {pr} {commits} {commitsError} onopencode={(path) => jumpToCode(path)} onpickcommit={(sha) => { selectTab('code'); void pickCommit(sha); }} />
       {/if}
 
       {#if activeTab === 'code' || diff}
@@ -771,6 +791,7 @@
             {#if commitDiff}
               <DiffViewer
                 diff={commitDiff}
+                {repoId}
                 prMode={true}
                 loadFile={commitLoader}
                 toolbarLead={commitPicker}
@@ -784,27 +805,17 @@
           {:else if diffError || !diff}
             <LoadState what="the diff" loading={diffLoading || !diffError} error={diffError} empty onretry={() => void loadDiff(repoId, number)} />
           {:else}
-            <DiffViewer
-              {diff}
-              prMode={true} canIgnoreWs
-              comments={inlineComments}
+            <DiffViewer {diff} {repoId} prMode={true} canIgnoreWs comments={inlineComments}
               onAddComment={(path, line, body, anchor) => postComment(body, path, line, undefined, anchor)}
               onReplyComment={(parentId, body) => postComment(body, undefined, undefined, parentId)}
-              onResolveComment={resolveThread}
-              loadFile={loadPrFile}
-              toolbarLead={commitPicker}
-              stateKey={`${repoId}#${number}`}
-              viewedStorageKey={prFilesKey(repoId, number)}
-              aiOverlay={aiOverlay.data}
-            />
+              onResolveComment={resolveThread} loadFile={loadPrFile} toolbarLead={commitPicker}
+              stateKey={`${repoId}#${number}`} viewedStorageKey={prFilesKey(repoId, number)} aiOverlay={aiOverlay.data} />
           {/if}
         </section>
       {/if}
 
       {#if activeTab === 'review'}
-        <section class="prd-review">
-          <ReviewPanel repoId={repoId} prNumber={number} />
-        </section>
+        <section class="prd-review"><ReviewPanel repoId={repoId} prNumber={number} /></section>
       {/if}
     </div>
   {/if}
@@ -816,28 +827,11 @@
 {/if}
 
 {#if mergeOpen && pr}
-  <PrMergeModal
-    {repoId}
-    {number}
-    {pr}
-    initialStrategy={mergeStrategy}
-    reviewedHead={diffHead}
-    provider={prRepo?.provider ?? null}
+  <PrMergeModal {repoId} {number} {pr} initialStrategy={mergeStrategy} reviewedHead={diffHead} provider={prRepo?.provider ?? null}
     onreload={() => { mergeOpen = false; activeTab = savedTab(); refreshAll(); }}
-    onclose={() => {
-      mergeOpen = false;
-      activeTab = savedTab();
-    }}
-    onmerged={() => {
-      invalidatePr(repoId, number);
-      mergeOpen = false;
-      void load(repoId, number);
-    }}
-    onstale={() => {
-      invalidatePr(repoId, number);
-      void load(repoId, number, true);
-    }}
-  />
+    onclose={() => { mergeOpen = false; activeTab = savedTab(); }}
+    onmerged={() => { invalidatePr(repoId, number); mergeOpen = false; void load(repoId, number); }}
+    onstale={() => { invalidatePr(repoId, number); void load(repoId, number, true); }} />
 {/if}
 
 <style>
@@ -866,6 +860,7 @@
   .prd-meta .dim { white-space: nowrap; }
   .prd-branches { font-size: var(--fs-s); }
   .prd-branch { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prd-copy-branch { flex: none; color: var(--text-dim); }
   .prd-stats { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-dim); }
   .prd-stats-compact { font-size: var(--fs-xs); }
   .add { color: var(--success); }
@@ -874,33 +869,19 @@
   .prd-tabs { align-self: flex-start; margin-block: 6px 10px; }
   .prd-tab-count { margin-inline-start: 4px; font-size: var(--fs-xs); color: var(--text-dim); }
 
-  .prd-body {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 14px 16px 24px;
-  }
+  .prd-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; container-type: inline-size; }
   .prd-body.code { padding: 0; display: flex; flex-direction: column; }
   .prd-code { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .prd-code[hidden] { display: none; }
   .prd-code-bar { padding: 8px 12px; border-block-end: 1px solid var(--separator); }
   .prd-commit-pick { max-width: 340px; gap: 4px; font-weight: 550; }
   .prd-commit-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-  /* The reading column (760 px, reading type); the details card is the workspace's Detail pane. */
   .prd-summary { display: grid; grid-template-columns: minmax(0, var(--read-col)); justify-content: center; }
   .prd-summary[hidden] { display: none; }
-  .prd-body { container-type: inline-size; }
   .prd-main { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
   .prd-desc { position: relative; padding: 12px 16px; }
   .prd-desc textarea { width: 100%; }
-  .edit-btn { /* floats in the corner: the text wraps around it, never under it */
-    float: inline-end;
-    margin-block-start: -4px;
-    margin-inline: 8px -8px;
-    opacity: 0;
-    transition: opacity var(--dur-fast) ease-out;
-  }
+  .edit-btn { float: inline-end; margin-block-start: -4px; margin-inline: 8px -8px; opacity: 0; transition: opacity var(--dur-fast) ease-out; }
   .prd-desc:hover .edit-btn, .prd-desc:focus-within .edit-btn, .edit-btn:focus-visible { opacity: 1; }
   @media (hover: none) { .edit-btn { opacity: 1; } }
   .prd-compose-foot { justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }

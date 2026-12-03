@@ -37,7 +37,7 @@ pub enum Mode {
     Side,
     Primary,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bounds {
     x: f64,
@@ -73,6 +73,11 @@ struct Saved {
     maximized: bool,
     scale: f64,
 }
+#[derive(Clone, PartialEq)]
+enum AppliedLayout {
+    Attached { bounds: Bounds, visible: bool },
+    Detached { width: u32, height: u32 },
+}
 #[derive(Clone)]
 struct Pair {
     host: String,
@@ -82,6 +87,7 @@ struct Pair {
     visible: bool,
     saved: Option<Saved>,
     always_on_top: bool,
+    applied: Option<AppliedLayout>,
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -178,30 +184,64 @@ fn content_size(win: &Window) -> Result<PhysicalSize<u32>, String> {
         outer.height.saturating_sub(top + border).max(1),
     ))
 }
-fn layout_child(app: &AppHandle, pair: &Pair) -> Result<(), String> {
-    let child = child_view(app, pair)?;
-    child.set_auto_resize(false).map_err(err)?;
+fn layout_child(app: &AppHandle, pair: &mut Pair) -> Result<bool, String> {
     if pair.mode == Mode::Attached {
-        child
-            .set_position(LogicalPosition::new(pair.bounds.x, pair.bounds.y))
-            .map_err(err)?;
-        child
-            .set_size(LogicalSize::new(pair.bounds.width, pair.bounds.height))
-            .map_err(err)?;
-        if pair.visible {
-            child.show().map_err(err)?;
-        } else {
-            child.hide().map_err(err)?;
+        let desired = AppliedLayout::Attached {
+            bounds: pair.bounds.clone(),
+            visible: pair.visible,
+        };
+        if pair.applied.as_ref() == Some(&desired) {
+            return Ok(false);
         }
-    } else {
-        let win = child.window();
-        child
-            .set_position(LogicalPosition::new(0.0, 0.0))
-            .map_err(err)?;
-        child.set_size(content_size(&win)?).map_err(err)?;
-        child.show().map_err(err)?;
+        let child = child_view(app, pair)?;
+        let prev = pair.applied.as_ref();
+        if prev.is_none() || !matches!(prev, Some(AppliedLayout::Attached { .. })) {
+            child.set_auto_resize(false).map_err(err)?;
+        }
+        let bounds_changed = !matches!(
+            prev,
+            Some(AppliedLayout::Attached { bounds, .. }) if *bounds == pair.bounds
+        );
+        let vis_changed = !matches!(
+            prev,
+            Some(AppliedLayout::Attached { visible, .. }) if *visible == pair.visible
+        );
+        if bounds_changed {
+            child
+                .set_position(LogicalPosition::new(pair.bounds.x, pair.bounds.y))
+                .map_err(err)?;
+            child
+                .set_size(LogicalSize::new(pair.bounds.width, pair.bounds.height))
+                .map_err(err)?;
+        }
+        if vis_changed {
+            if pair.visible {
+                child.show().map_err(err)?;
+            } else {
+                child.hide().map_err(err)?;
+            }
+        }
+        pair.applied = Some(desired);
+        return Ok(true);
     }
-    Ok(())
+    let child = child_view(app, pair)?;
+    let win = child.window();
+    let size = content_size(&win)?;
+    let desired = AppliedLayout::Detached {
+        width: size.width,
+        height: size.height,
+    };
+    if pair.applied.as_ref() == Some(&desired) {
+        return Ok(false);
+    }
+    child.set_auto_resize(false).map_err(err)?;
+    child
+        .set_position(LogicalPosition::new(0.0, 0.0))
+        .map_err(err)?;
+    child.set_size(size).map_err(err)?;
+    child.show().map_err(err)?;
+    pair.applied = Some(desired);
+    Ok(true)
 }
 fn route_ok(route: &str) -> bool {
     crate::popout::route_ok(route)
@@ -238,6 +278,7 @@ pub async fn pane_open(
         visible: true,
         saved: None,
         always_on_top: false,
+        applied: None,
     };
     let init = format!(
         "window.__OTTO_NATIVE_PANE__={{host:{}}};window.__OTTO_WIN__={};",
@@ -285,10 +326,14 @@ pub async fn pane_layout(
     host_only(&webview, &pair)?;
     bounds.validate()?;
     let changed = pair.visible != visible;
+    if pair.bounds == bounds && !changed && (pair.mode != Mode::Attached || pair.applied.is_some())
+    {
+        return Ok(());
+    }
     pair.bounds = bounds;
     pair.visible = visible;
     if pair.mode == Mode::Attached {
-        layout_child(&app, &pair)?;
+        layout_child(&app, &mut pair)?;
     }
     put(&pair);
     if changed {
@@ -446,7 +491,9 @@ fn restore_host(app: &AppHandle, pair: &Pair) -> Result<(), String> {
 }
 fn return_pair(app: &AppHandle, pair: &mut Pair) -> Result<(), String> {
     if pair.mode == Mode::Attached {
-        let layout = layout_child(app, pair);
+        pair.applied = None;
+        let layout = layout_child(app, pair).map(|_| ());
+        put(pair);
         if let Some(empty) = app.get_window(&companion_label(pair)) {
             empty.destroy().map_err(err)?;
         }
@@ -467,8 +514,10 @@ fn return_pair(app: &AppHandle, pair: &mut Pair) -> Result<(), String> {
     pair.mode = Mode::Attached;
     pair.always_on_top = false;
     pair.saved = None;
+    pair.applied = None;
     put(pair);
-    let layout_result = layout_child(app, pair);
+    let layout_result = layout_child(app, pair).map(|_| ());
+    put(pair);
     let close_result = companion
         .map(|w| w.destroy().map_err(err))
         .unwrap_or(Ok(()));
@@ -503,6 +552,7 @@ pub async fn pane_detach(
     };
     pair.mode = pane;
     pair.saved = Some(saved.clone());
+    pair.applied = None;
     // Publish ownership before creation or any native mutation delivers close.
     put(&pair);
     let companion = match WindowBuilder::new(&app, companion_label(&pair))
@@ -551,7 +601,7 @@ pub async fn pane_detach(
                 saved.scale,
             )?;
         }
-        layout_child(&app, &pair)?;
+        layout_child(&app, &mut pair)?;
         companion.show().map_err(err)?;
         detached_window(&app, &pair)?.set_focus().map_err(err)?;
         Ok(())
@@ -726,8 +776,10 @@ pub fn resized(app: &AppHandle, label: &str) {
         tauri::async_runtime::spawn(async move {
             let _guard = ACTION.lock().await;
             let current = pairs().get(&pair.host).cloned();
-            if let Some(pair) = current {
-                let _ = layout_child(&app, &pair);
+            if let Some(mut pair) = current {
+                if matches!(layout_child(&app, &mut pair), Ok(true)) {
+                    put(&pair);
+                }
                 emit(&app, &pair);
             }
         });

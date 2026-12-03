@@ -612,7 +612,7 @@ class TranscriptStore {
   private evictInactive(): void {
     let bytes = [...this.inactive.values()].reduce((a, b) => a + b, 0);
     for (const [key, charge] of this.inactive) {
-      if (this.inactive.size <= 24 && bytes <= 32 * 1024 * 1024) break;
+      if (this.inactive.size <= 10 && bytes <= 16 * 1024 * 1024) break;
       const c = this.convs.get(key);
       if (c?.sessionId && this.sending(c.sessionId)) continue;
       c?.dispose();
@@ -642,6 +642,15 @@ class TranscriptStore {
     if (previous) this.reset();
   }
 
+  private revokeUrls(images: readonly { url: string }[] | undefined, keep?: ReadonlySet<string>): void {
+    if (!images || images.length === 0 || typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+    for (const img of images) {
+      if (img.url && img.url.startsWith('blob:') && !keep?.has(img.url)) {
+        try { URL.revokeObjectURL(img.url); } catch { /* already revoked */ }
+      }
+    }
+  }
+
   reset(): void {
     this.identityEpoch++;
     for (const retry of this.retries.values()) clearTimeout(retry);
@@ -650,6 +659,8 @@ class TranscriptStore {
     for (const c of this.convs.values()) c.dispose();
     this.convs.clear();
     this.inactive.clear();
+    for (const imgs of Object.values(this.draftImages)) this.revokeUrls(imgs);
+    this.draftImages = {};
   }
 
   peek(sessionId: string): Conversation | null {
@@ -661,6 +672,10 @@ class TranscriptStore {
     this.convs.get(k)?.dispose();
     this.convs.delete(k);
     this.inactive.delete(k);
+    if (src.sessionId in this.draftImages) {
+      this.revokeUrls(this.draftImages[src.sessionId]);
+      delete this.draftImages[src.sessionId];
+    }
   }
 
   setShowSystem(on: boolean): void {
@@ -748,7 +763,20 @@ class TranscriptStore {
     return this.draftImages[sessionId] ?? [];
   }
   setAttachments(sessionId: string, images: { path: string; name: string; url: string }[]): void {
-    this.draftImages[sessionId] = images;
+    const prev = this.draftImages[sessionId];
+    if (prev && prev.length > 0) {
+      const keep = new Set(images.map((i) => i.url));
+      this.revokeUrls(prev, keep);
+    }
+    if (images.length === 0) delete this.draftImages[sessionId];
+    else this.draftImages[sessionId] = images;
+  }
+  clearDraft(sessionId: string): void {
+    this.setDraft(sessionId, '');
+    if (sessionId in this.draftImages) {
+      this.revokeUrls(this.draftImages[sessionId]);
+      delete this.draftImages[sessionId];
+    }
   }
   private draftKey(sessionId: string): string {
     return winKey(LS_DRAFT_PREFIX + JSON.stringify([this.identity, sessionId]));

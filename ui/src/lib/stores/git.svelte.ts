@@ -14,58 +14,34 @@ import {
 import { gitApi, statusEq, type RefsRead } from '../api/git';
 import { readOverview, recentOverview } from '../api/gitOverview';
 import type {
-  CheckoutReq,
-  ConflictFile,
-  Id,
-  MergeBranchReq,
-  MergeConflictStatus,
-  MergePreview,
-  MergeResult,
-  PullMode,
-  PullReq,
-  PullResp,
-  PushReq,
-  Repo,
-  RepoStatusResp,
+  CheckoutReq, ConflictFile, Id, MergeBranchReq, MergeConflictStatus, MergePreview, MergeResult,
+  PullMode, PullReq, PullResp, PushReq, Repo, RepoStatusResp,
 } from '../api/types';
 
 /** Sub-tab inside an open repo: History ('graph'), Pull requests, Review. */
 export type GitSubTab = 'graph' | 'prs' | 'review';
+export interface ClosedRepoTab { repoId: string; index: number; sub: string; }
+interface GitOpenTabsState { openRepoIds: string[]; activeRepoId: string | null; sub: Record<string, string>; }
 
-/** Map a persisted/legacy sub-tab value onto the current tab set: Focus is a
- *  page-level view now, and Changes is History's WIP row (it lands there). */
 function normSubTab(sub: string | null | undefined): string {
   return sub == null || sub === 'history' || sub === 'focus' || sub === 'changes' ? DEFAULT_SUB : sub;
 }
 
-/** Shape of the global open-tabs persistence blob. */
-interface GitOpenTabsState {
-  openRepoIds: string[];
-  activeRepoId: string | null;
-  /** Per-repo active sub-tab. */
-  sub: Record<string, string>;
-}
-
-/** GLOBAL (workspace-independent) localStorage key for the Git page's open
- *  repo tabs. Survives Tauri restarts; deliberately NOT keyed by workspace so
- *  the Git page is decoupled from the active workspace. */
 const OPEN_TABS_KEY = 'otto_git_open_tabs';
-/** A fetch's own status answers a status read this soon after it. */
 const FETCH_STATUS_REUSE_MS = 2000;
-/** A status read younger than this is shared by a new caller (same burst). */
 const STATUS_SHARE_MS = 300;
 const DEFAULT_SUB: GitSubTab = 'graph';
 const INITIAL_AUTO_FETCH = readAutoFetchConfig();
 const isBroadRepo = (r: { path?: string | null }): boolean => Boolean(r.path) && isBroadNonProjectRootClient(r.path);
 
 class GitStore {
-  repos: Repo[] = $state([]);
+  repos: Repo[] = $state.raw([]);
   /** All repos across every workspace the caller may view — powers the
    *  workspace-INDEPENDENT Git page. Kept SEPARATE from `repos` so the always-
    *  mounted per-workspace `loadRepos` (right panel / status bar) can't clobber
    *  the Git page's global list when the active workspace changes. */
-  allRepos: Repo[] = $state([]);
-  primary: Repo | null = $state(null);
+  allRepos: Repo[] = $state.raw([]);
+  primary: Repo | null = $state.raw(null);
   primaryStatus: RepoStatusResp | null = $state.raw(null);
   loading = $state(false);
   /** True while detecting a repo from a session's cwd. */
@@ -90,7 +66,9 @@ class GitStore {
   // ── Git page top-level repo tabs (GitKraken-style, workspace-independent) ──
   // The set of repos the user has OPEN as tabs, the active one, and each repo's
   // last-used sub-tab. Persisted globally so it survives reloads/restarts.
-  openRepoIds: string[] = $state([]);
+  openRepoIds: string[] = $state.raw([]);
+  /** Most-recently-closed repo tabs (for Reopen closed tab in tab menu & ⌘K). */
+  closedRepoTabs: ClosedRepoTab[] = $state.raw([]);
   activeRepoId: string | null = $state(null);
   subTab: Record<string, string> = $state({});
   /** True once the page has loaded the global repo list at least once. */
@@ -202,7 +180,7 @@ class GitStore {
   }
 
   /** Open `repoId` as a tab (hydrating saved tabs first if bootstrap hasn't run). */
-  openRepoTab(repoId: string, sub?: string): void {
+  openRepoTab(repoId: string, sub?: string, atIndex?: number): void {
     if (!this.allReposLoaded && this.openRepoIds.length === 0) {
       const persisted = this.readOpenTabs();
       if (persisted) {
@@ -210,8 +188,17 @@ class GitStore {
         this.subTab = { ...persisted.sub };
       }
     }
+    if (this.closedRepoTabs.some((x) => x.repoId === repoId)) {
+      this.closedRepoTabs = this.closedRepoTabs.filter((x) => x.repoId !== repoId);
+    }
     if (!this.openRepoIds.includes(repoId)) {
-      this.openRepoIds = [...this.openRepoIds, repoId];
+      if (atIndex != null) {
+        const next = [...this.openRepoIds];
+        next.splice(Math.max(0, Math.min(atIndex, next.length)), 0, repoId);
+        this.openRepoIds = next;
+      } else {
+        this.openRepoIds = [...this.openRepoIds, repoId];
+      }
     }
     if (this.subTab[repoId] == null || sub) this.subTab = { ...this.subTab, [repoId]: normSubTab(sub) };
     this.arrive(repoId);
@@ -228,10 +215,15 @@ class GitStore {
     if (repo && this.primary?.id !== repoId) void this.selectPrimary(repo);
   }
 
-  /** Close a repo tab; pick a sensible neighbour as the new active tab. */
+  /** Close a repo tab; record it for reopen and pick a sensible neighbour as the new active tab. */
   closeRepoTab(repoId: string): void {
     const idx = this.openRepoIds.indexOf(repoId);
     if (idx === -1) return;
+    const prevSub = this.subTabFor(repoId);
+    this.closedRepoTabs = [
+      { repoId, index: idx, sub: prevSub },
+      ...this.closedRepoTabs.filter((x) => x.repoId !== repoId),
+    ].slice(0, 20);
     wipEnded(repoId);
     this.openRepoIds = this.openRepoIds.filter((id) => id !== repoId);
     const { [repoId]: _drop, ...rest } = this.subTab;
@@ -242,6 +234,24 @@ class GitStore {
         this.openRepoIds[Math.min(idx, this.openRepoIds.length - 1)] ?? null;
     }
     this.persistOpenTabs();
+  }
+
+  /** Most-recently-closed repo tab that still exists and is not currently open. */
+  get lastClosedRepoTab(): ClosedRepoTab | null {
+    for (const entry of this.closedRepoTabs) {
+      if (this.openRepoIds.includes(entry.repoId)) continue;
+      if (this.allRepos.some((r) => r.id === entry.repoId)) return entry;
+    }
+    return null;
+  }
+
+  /** Reopen the most recently closed repo tab at its previous position and sub-tab. */
+  reopenLastClosedRepoTab(): string | null {
+    const entry = this.lastClosedRepoTab;
+    if (!entry) return null;
+    this.closedRepoTabs = this.closedRepoTabs.filter((x) => x.repoId !== entry.repoId);
+    this.openRepoTab(entry.repoId, entry.sub, entry.index);
+    return entry.repoId;
   }
 
   /** Activate an already-open repo tab. */
@@ -703,39 +713,13 @@ class GitStore {
   }
 
   /** Merge `req.source` into `req.target`. Conflicts are a normal 200 result. */
-  mergeBranch(repoId: Id, req: MergeBranchReq): Promise<MergeResult> {
-    return api.post<MergeResult>(`/repos/${repoId}/merge`, req);
-  }
-
-  /** Dry-run a merge of `source` into `target` (no working-tree mutation). */
-  mergePreview(repoId: Id, source: string, target: string): Promise<MergePreview> {
-    return api.post<MergePreview>(`/repos/${repoId}/merge/preview`, { source, target });
-  }
-
-  /** Current merge state (whether a merge is in progress + conflicted files). */
-  getMergeStatus(repoId: Id): Promise<MergeConflictStatus> {
-    return api.get<MergeConflictStatus>(`/repos/${repoId}/merge/status`);
-  }
-
-  /** Load the segmented view of one conflicted file. */
-  getConflictFile(repoId: Id, path: string): Promise<ConflictFile> {
-    return api.get<ConflictFile>(`/repos/${repoId}/conflict?path=${encodeURIComponent(path)}`);
-  }
-
-  /** Write the resolved content for one file and stage it. */
-  resolveConflict(repoId: Id, path: string, content: string): Promise<RepoStatusResp> {
-    return api.post<RepoStatusResp>(`/repos/${repoId}/conflict/resolve`, { path, content });
-  }
-
-  /** Finish an in-progress merge by creating the merge commit. */
-  completeMerge(repoId: Id, message?: string): Promise<MergeResult> {
-    return api.post<MergeResult>(`/repos/${repoId}/merge/commit`, { message: message ?? null });
-  }
-
-  /** Abort an in-progress merge, restoring the pre-merge state. */
-  abortMerge(repoId: Id): Promise<RepoStatusResp> {
-    return api.post<RepoStatusResp>(`/repos/${repoId}/merge/abort`);
-  }
+  mergeBranch(repoId: Id, req: MergeBranchReq): Promise<MergeResult> { return api.post<MergeResult>(`/repos/${repoId}/merge`, req); }
+  mergePreview(repoId: Id, source: string, target: string): Promise<MergePreview> { return api.post<MergePreview>(`/repos/${repoId}/merge/preview`, { source, target }); }
+  getMergeStatus(repoId: Id): Promise<MergeConflictStatus> { return api.get<MergeConflictStatus>(`/repos/${repoId}/merge/status`); }
+  getConflictFile(repoId: Id, path: string): Promise<ConflictFile> { return api.get<ConflictFile>(`/repos/${repoId}/conflict?path=${encodeURIComponent(path)}`); }
+  resolveConflict(repoId: Id, path: string, content: string): Promise<RepoStatusResp> { return api.post<RepoStatusResp>(`/repos/${repoId}/conflict/resolve`, { path, content }); }
+  completeMerge(repoId: Id, message?: string): Promise<MergeResult> { return api.post<MergeResult>(`/repos/${repoId}/merge/commit`, { message: message ?? null }); }
+  abortMerge(repoId: Id): Promise<RepoStatusResp> { return api.post<RepoStatusResp>(`/repos/${repoId}/merge/abort`); }
 
   // ── Commit (lifted from WipPanel so an agent-driven commit — agent UI
   // control, lib/uiCommands/git.ts — takes the exact same path) ─────────────

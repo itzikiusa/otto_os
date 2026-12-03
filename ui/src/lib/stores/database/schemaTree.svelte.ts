@@ -162,16 +162,32 @@ export class DbSchemaTreeStore {
     await this.loadChildren(id, node.id);
     if (stale()) return;
 
-    const reloadExpanded = async (parentId: string): Promise<void> => {
-      const kids = this.db.childrenCache.get(parentId) ?? [];
-      for (const kid of kids) {
-        if (stale()) return;
-        if (kid.has_children && prevExpanded.has(kid.id)) {
-          this.db.expanded = new Set(this.db.expanded).add(kid.id);
-          await this.loadChildren(id, kid.id);
-          if (!stale()) await reloadExpanded(kid.id);
+    const runBounded = async <T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> => {
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (cursor < items.length) {
+          if (stale()) return;
+          const next = items[cursor++];
+          await fn(next);
         }
-      }
+      };
+      await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    };
+
+    const reloadExpanded = async (parentId: string): Promise<void> => {
+      if (stale()) return;
+      const kids = (this.db.childrenCache.get(parentId) ?? []).filter(
+        (kid) => kid.has_children && prevExpanded.has(kid.id),
+      );
+      if (kids.length === 0) return;
+      const nextExp = new Set(this.db.expanded);
+      for (const kid of kids) nextExp.add(kid.id);
+      this.db.expanded = nextExp;
+      await runBounded(kids, 4, async (kid) => {
+        if (stale()) return;
+        await this.loadChildren(id, kid.id);
+        if (!stale()) await reloadExpanded(kid.id);
+      });
     };
     await reloadExpanded(node.id);
   }

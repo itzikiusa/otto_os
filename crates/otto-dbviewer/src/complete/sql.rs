@@ -55,12 +55,17 @@ enum Tok {
 pub fn analyze(prefix: &str, suffix: &str) -> SqlCtx {
     let stmt_prefix = last_statement(prefix);
     let stmt_suffix = first_statement(suffix);
-    let full = format!("{stmt_prefix}{stmt_suffix}");
 
     let prefix_toks = tokenize(stmt_prefix);
-    let full_toks = tokenize(&full);
-
-    let tables = extract_tables(&full_toks);
+    let tables = if stmt_suffix.trim().is_empty() {
+        extract_tables(&prefix_toks)
+    } else {
+        let mut full = String::with_capacity(stmt_prefix.len() + stmt_suffix.len());
+        full.push_str(stmt_prefix);
+        full.push_str(stmt_suffix);
+        let full_toks = tokenize(&full);
+        extract_tables(&full_toks)
+    };
     let qualifier = trailing_qualifier(&prefix_toks);
     let base = clause_expectation(&prefix_toks);
 
@@ -201,9 +206,13 @@ fn push_columns(
         }
     }
 
-    // Fallback: nothing resolved → offer every column weakly (still useful).
+    // Fallback: nothing resolved → offer columns weakly, capped so large
+    // schemas (thousands of tables/columns) don't allocate/sort unboundedly on
+    // every keystroke.
+    const MAX_FALLBACK_COLUMNS: usize = 200;
     if !pushed_in_scope {
-        for obj in &snap.objects {
+        let mut added = 0usize;
+        'outer: for obj in &snap.objects {
             for f in &obj.fields {
                 let key = format!(
                     "{}\u{0}{}",
@@ -214,6 +223,10 @@ fn push_columns(
                     continue;
                 }
                 items.push(column_item(f, score::OUT_OF_SCOPE_COL));
+                added += 1;
+                if added >= MAX_FALLBACK_COLUMNS {
+                    break 'outer;
+                }
             }
         }
     }
@@ -263,18 +276,17 @@ enum Base {
 /// The expectation implied by the last clause keyword before the cursor.
 fn clause_expectation(toks: &[Tok]) -> Base {
     let mut current = Base::Any;
-    let mut last_kw = String::new();
+    let mut last_was_into = false;
     for t in toks {
         match t {
             Tok::Word(w) => {
-                let up = w.to_ascii_uppercase();
-                if let Some(b) = clause_of(&up) {
+                if let Some(b) = clause_of(w) {
                     current = b;
-                    last_kw = up;
+                    last_was_into = w.eq_ignore_ascii_case("INTO");
                 }
             }
             // `INSERT INTO t (col, …)` — the paren list is columns, not a table.
-            Tok::Punct('(') if last_kw == "INTO" && current == Base::Table => {
+            Tok::Punct('(') if last_was_into && current == Base::Table => {
                 current = Base::Column;
             }
             // `CALL proc(…)` / `CREATE PROCEDURE p(…)` — once past the routine
@@ -289,24 +301,49 @@ fn clause_expectation(toks: &[Tok]) -> Base {
     current
 }
 
-/// Map a clause-starting keyword to the expectation it introduces.
-fn clause_of(up: &str) -> Option<Base> {
-    Some(match up {
-        "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "DESCRIBE" | "DESC" => Base::Table,
-        // Routine-name slots: `CALL`/`SHOW CREATE PROCEDURE`/`DROP PROCEDURE` want
-        // procedures; `SHOW CREATE FUNCTION`/`DROP FUNCTION` want functions. (These
-        // sit after `SHOW CREATE`/`DROP`, which aren't themselves clause keywords,
-        // so PROCEDURE/FUNCTION is the last recognised keyword before the cursor.)
-        "CALL" | "PROCEDURE" => Base::Routine { functions: false },
-        "FUNCTION" => Base::Routine { functions: true },
-        "SELECT" | "WHERE" | "ON" | "AND" | "OR" | "HAVING" | "SET" | "BY" | "USING"
-        | "RETURNING" => Base::Column,
-        // Keywords that END a useful column/table slot. `GROUP`/`ORDER` are
-        // followed by `BY` (which flips back to Column), so until then they read
-        // as Any rather than suggesting columns mid-keyword.
-        "VALUES" | "LIMIT" | "OFFSET" | "INSERT" | "DELETE" | "GROUP" | "ORDER" => Base::Any,
-        _ => return None,
-    })
+/// Map a clause-starting keyword to the expectation it introduces (ASCII
+/// case-insensitive, zero heap allocations).
+fn clause_of(w: &str) -> Option<Base> {
+    if w.eq_ignore_ascii_case("FROM")
+        || w.eq_ignore_ascii_case("JOIN")
+        || w.eq_ignore_ascii_case("INTO")
+        || w.eq_ignore_ascii_case("UPDATE")
+        || w.eq_ignore_ascii_case("TABLE")
+        || w.eq_ignore_ascii_case("DESCRIBE")
+        || w.eq_ignore_ascii_case("DESC")
+    {
+        return Some(Base::Table);
+    }
+    if w.eq_ignore_ascii_case("CALL") || w.eq_ignore_ascii_case("PROCEDURE") {
+        return Some(Base::Routine { functions: false });
+    }
+    if w.eq_ignore_ascii_case("FUNCTION") {
+        return Some(Base::Routine { functions: true });
+    }
+    if w.eq_ignore_ascii_case("SELECT")
+        || w.eq_ignore_ascii_case("WHERE")
+        || w.eq_ignore_ascii_case("ON")
+        || w.eq_ignore_ascii_case("AND")
+        || w.eq_ignore_ascii_case("OR")
+        || w.eq_ignore_ascii_case("HAVING")
+        || w.eq_ignore_ascii_case("SET")
+        || w.eq_ignore_ascii_case("BY")
+        || w.eq_ignore_ascii_case("USING")
+        || w.eq_ignore_ascii_case("RETURNING")
+    {
+        return Some(Base::Column);
+    }
+    if w.eq_ignore_ascii_case("VALUES")
+        || w.eq_ignore_ascii_case("LIMIT")
+        || w.eq_ignore_ascii_case("OFFSET")
+        || w.eq_ignore_ascii_case("INSERT")
+        || w.eq_ignore_ascii_case("DELETE")
+        || w.eq_ignore_ascii_case("GROUP")
+        || w.eq_ignore_ascii_case("ORDER")
+    {
+        return Some(Base::Any);
+    }
+    None
 }
 
 /// The `alias.`/`table.` immediately before the cursor, if any.
@@ -329,12 +366,15 @@ fn extract_tables(toks: &[Tok]) -> Vec<TableRef> {
     let mut i = 0;
     while i < toks.len() {
         if let Tok::Word(w) = &toks[i] {
-            let up = w.to_ascii_uppercase();
-            let is_from_like = up == "FROM" || up == "JOIN" || up == "UPDATE" || up == "INTO";
+            let is_from = w.eq_ignore_ascii_case("FROM");
+            let is_from_like = is_from
+                || w.eq_ignore_ascii_case("JOIN")
+                || w.eq_ignore_ascii_case("UPDATE")
+                || w.eq_ignore_ascii_case("INTO");
             if is_from_like {
                 i += 1;
                 // FROM/UPDATE/INTO may list comma-separated tables; JOIN is one.
-                let multi = up == "FROM";
+                let multi = is_from;
                 loop {
                     // Skip a leading subquery `( … )` → derived table (no columns).
                     if matches!(toks.get(i), Some(Tok::Punct('('))) {
@@ -427,35 +467,35 @@ fn skip_parens(toks: &[Tok], mut i: usize) -> usize {
 
 /// Keywords that can't be a table/alias name (so we stop the FROM list there).
 fn is_reserved(w: &str) -> bool {
-    matches!(
-        w.to_ascii_uppercase().as_str(),
-        "FROM"
-            | "JOIN"
-            | "INNER"
-            | "LEFT"
-            | "RIGHT"
-            | "FULL"
-            | "CROSS"
-            | "OUTER"
-            | "ON"
-            | "USING"
-            | "WHERE"
-            | "GROUP"
-            | "ORDER"
-            | "BY"
-            | "HAVING"
-            | "LIMIT"
-            | "OFFSET"
-            | "UNION"
-            | "SET"
-            | "VALUES"
-            | "SELECT"
-            | "AS"
-            | "AND"
-            | "OR"
-            | "INTO"
-            | "STRAIGHT_JOIN"
-    )
+    const RESERVED: &[&str] = &[
+        "FROM",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "OUTER",
+        "ON",
+        "USING",
+        "WHERE",
+        "GROUP",
+        "ORDER",
+        "BY",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "UNION",
+        "SET",
+        "VALUES",
+        "SELECT",
+        "AS",
+        "AND",
+        "OR",
+        "INTO",
+        "STRAIGHT_JOIN",
+    ];
+    RESERVED.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }
 
 // --- tokenizer & statement scoping ------------------------------------------

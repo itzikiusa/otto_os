@@ -3348,8 +3348,25 @@ async fn sample_collection(
     coll: &Collection<Document>,
     sample_size: i64,
 ) -> Result<CollectionSample> {
+    let mut opts = mongodb::options::AggregateOptions::default();
+    opts.batch_size = Some(sample_size.max(1) as u32);
+    opts.max_time = Some(std::time::Duration::from_secs(5));
     let pipeline = vec![doc! { "$sample": { "size": sample_size } }];
-    let mut cursor = coll.aggregate(pipeline).await.map_err(types::upstream)?;
+    let mut cursor = match coll.aggregate(pipeline).with_options(opts).await {
+        Ok(c) => c,
+        Err(_) => {
+            // `$sample` falls back to a full collection scan + sort on views,
+            // capped collections, or small/unindexed namespaces — fall back to a
+            // fast `$limit` pushdown so schema inspection never stalls.
+            let mut fallback_opts = mongodb::options::AggregateOptions::default();
+            fallback_opts.batch_size = Some(sample_size.max(1) as u32);
+            fallback_opts.max_time = Some(std::time::Duration::from_secs(3));
+            coll.aggregate(vec![doc! { "$limit": sample_size }])
+                .with_options(fallback_opts)
+                .await
+                .map_err(types::upstream)?
+        }
+    };
     let mut acc = SampleAccumulator::default();
     while let Some(next) = cursor.next().await {
         let doc = match next {
@@ -3487,9 +3504,12 @@ fn graph_columns(rows: &[Document]) -> Vec<types::GraphColumn> {
 
 /// Run [`graph_sample_pipeline`] on one collection.
 async fn sample_field_types(coll: &Collection<Document>) -> Result<Vec<types::GraphColumn>> {
+    let mut opts = mongodb::options::AggregateOptions::default();
+    opts.batch_size = Some(MAX_DOC_COLUMNS as u32);
+    opts.max_time = Some(std::time::Duration::from_secs(5));
     let mut cursor = coll
         .aggregate(graph_sample_pipeline(SAMPLE_SIZE))
-        .batch_size(MAX_DOC_COLUMNS as u32)
+        .with_options(opts)
         .await
         .map_err(types::upstream)?;
     let mut rows = Vec::new();
@@ -3517,27 +3537,7 @@ fn apply_default_timeouts(opts: &mut ClientOptions, tunnelled: bool) {
     }
 }
 
-/// Append `{$limit: max_rows+1}` (the truncation probe) to a run-path
-/// aggregate so the server stops producing rows we'd discard — unless the
-/// pipeline ends in a write stage (`$out`/`$merge` must stay last, and they
-/// return no rows anyway).
-fn bound_pipeline(mut pipeline: Vec<Document>, max_rows: usize) -> Vec<Document> {
-    let ends_in_write = pipeline
-        .last()
-        .and_then(|stage| stage.keys().next())
-        .is_some_and(|k| k == "$out" || k == "$merge");
-    if !ends_in_write {
-        let probe = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
-        pipeline.push(doc! { "$limit": probe });
-    }
-    pipeline
-}
-
-/// Cursor batch size for a run-path aggregate: the whole capped page in one
-/// batch (the +1 probe included), clamped to what the server accepts.
-fn agg_batch_size(max_rows: usize) -> u32 {
-    u32::try_from(max_rows.saturating_add(1)).unwrap_or(u32::MAX)
-}
+use catalog::{agg_batch_size, bound_pipeline, index_name_for};
 
 /// Max nesting depth for sampled embedded field paths (`a.b.c` is depth 3).
 const MAX_FIELD_DEPTH: usize = 3;
@@ -3602,24 +3602,6 @@ async fn collection_validator(db: &mongodb::Database, coll_name: &str) -> Option
         .ok()?
         .get("validator")
         .cloned()
-}
-
-/// Drain a document cursor into a tabular [`QueryResult`]. Columns are the union
-/// of top-level keys (stable order, `_id` first). Sets `truncated` when capped.
-/// Mongo's default index name for a key spec, e.g. `{a:1,b:-1}` → `a_1_b_-1`.
-fn index_name_for(keys: &Document) -> String {
-    keys.iter()
-        .map(|(k, v)| {
-            let dir = v
-                .as_i32()
-                .map(|i| i.to_string())
-                .or_else(|| v.as_i64().map(|i| i.to_string()))
-                .or_else(|| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| "1".to_string());
-            format!("{k}_{dir}")
-        })
-        .collect::<Vec<_>>()
-        .join("_")
 }
 
 /// Run the server `explain` command (queryPlanner verbosity) for a find/aggregate

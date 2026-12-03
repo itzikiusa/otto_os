@@ -1029,13 +1029,11 @@ impl PtyHandle {
     /// it to a fresh xterm reproduces exactly what a user attached now would
     /// see — including a full-screen TUI's input box — in one frame, with no
     /// replay flicker and no clipped bottom. Used on every (re)attach.
+    ///
+    /// Clones the screen under a brief lock and formats off-lock so the PTY
+    /// reader thread is never stalled during formatting.
     pub fn screen_snapshot(&self) -> Vec<u8> {
-        let parser = lock_unpoisoned(&self.mirror.parser);
-        let screen = parser.screen();
-        // Reset + home, then the formatted contents (incl. cursor + attrs).
-        let mut out = b"\x1b[2J\x1b[H".to_vec();
-        out.extend_from_slice(screen.state_formatted().as_bytes());
-        out
+        self.capture().format(0)
     }
 
     /// Daemon-unique spawn counter for THIS process incarnation (see field doc).
@@ -1107,9 +1105,25 @@ impl PtyHandle {
     }
 
     fn format_snapshot(screen: &vt100::Screen, lines: usize) -> Vec<u8> {
+        // DEC Mode 2026 (Synchronized Output): xterm.js buffers the entire
+        // snapshot and paints it in ONE atomic frame instead of flickering
+        // mid-replay between history scroll, CSI 2J clear, and live redraw.
+        const SYNC_START: &[u8] = b"\x1b[?2026h";
+        const SYNC_END: &[u8] = b"\x1b[?2026l";
+
+        let (rows, cols) = grid_size(screen);
+        let screen_est = usize::from(rows)
+            .saturating_mul(usize::from(cols))
+            .saturating_mul(2)
+            .saturating_add(64);
+
         if lines == 0 {
-            let mut out = b"\x1b[2J\x1b[H".to_vec();
-            out.extend_from_slice(screen.state_formatted().as_bytes());
+            let state = screen.state_formatted();
+            let mut out = Vec::with_capacity(SYNC_START.len() + 7 + state.len() + SYNC_END.len());
+            out.extend_from_slice(SYNC_START);
+            out.extend_from_slice(b"\x1b[2J\x1b[H");
+            out.extend_from_slice(state.as_bytes());
+            out.extend_from_slice(SYNC_END);
             return out;
         }
 
@@ -1119,9 +1133,26 @@ impl PtyHandle {
         // reflow on later resizes, instead of inheriting hard breaks from
         // whatever width this emulator had when the row scrolled off. See the
         // OTTO PATCH notes in vendor/vt100.
-        let mut out = screen.scrollback_rows_formatted(lines).into_bytes();
+        let hist = screen.scrollback_rows_formatted(lines);
+        let state = screen.state_formatted();
+        let pad_bytes = if hist.is_empty() {
+            0
+        } else {
+            usize::from(rows.saturating_sub(1)) * 2
+        };
+        let mut out = Vec::with_capacity(
+            SYNC_START.len()
+                + hist.len()
+                + pad_bytes
+                + 7
+                + state.len()
+                + SYNC_END.len()
+                + screen_est.min(256),
+        );
+        out.extend_from_slice(SYNC_START);
+        out.extend_from_slice(hist.as_bytes());
 
-        if !out.is_empty() {
+        if !hist.is_empty() {
             // Scroll the tail of the replayed history off the client's grid
             // BEFORE clearing: xterm's `CSI 2J` erases in place, so without
             // this the last screenful of history (the rows still on the grid
@@ -1130,7 +1161,6 @@ impl PtyHandle {
             // the cursor is at most `rows - 1` lines above the bottom, so
             // `rows - 1` CRLFs push every remaining history row into the
             // client's scrollback and never push a blank one.
-            let (rows, _) = grid_size(screen);
             for _ in 1..rows {
                 out.extend_from_slice(b"\r\n");
             }
@@ -1138,7 +1168,8 @@ impl PtyHandle {
 
         // Then the coherent current-screen frame on a clean grid.
         out.extend_from_slice(b"\x1b[2J\x1b[H");
-        out.extend_from_slice(screen.state_formatted().as_bytes());
+        out.extend_from_slice(state.as_bytes());
+        out.extend_from_slice(SYNC_END);
         out
     }
 
@@ -1999,7 +2030,7 @@ mod tests {
             EMULATOR_SCROLLBACK_LINES,
         ))
         .into_owned();
-        assert!(snap.contains("line 00000000000100\x1b[0m\r\n"));
+        assert!(snap.contains("line 00000000000100\r\n"));
         assert!(snap.contains("line 00000000004099"));
     }
 

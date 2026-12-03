@@ -160,10 +160,11 @@ pub(super) fn load_or_build_java_project_index(
 
     let ws = scan_java_workspace(&norm_roots);
     let mut tracked_dirs: Vec<PathBuf> = Vec::new();
+    let mut tracked_dir_set: HashSet<PathBuf> = HashSet::new();
     let mut dirs_complete = true;
     let mut push_dir = |d: PathBuf| {
         if tracked_dirs.len() < MAX_TRACKED_DIRS {
-            if !tracked_dirs.contains(&d) {
+            if tracked_dir_set.insert(d.clone()) {
                 tracked_dirs.push(d);
             }
         } else {
@@ -196,10 +197,11 @@ pub(super) fn load_or_build_java_project_index(
     let ws_by_simple = index_workspace_simple_classes(&ws, &mut push_dir);
 
     let mut manifest_paths: Vec<PathBuf> = Vec::new();
+    let mut manifest_set: HashSet<PathBuf> = HashSet::new();
     for root in &norm_roots {
         for name in MANIFEST_NAMES {
             let p = root.join(name);
-            if !manifest_paths.contains(&p) {
+            if manifest_set.insert(p.clone()) {
                 manifest_paths.push(p);
             }
         }
@@ -207,7 +209,7 @@ pub(super) fn load_or_build_java_project_index(
     for module in &ws.modules {
         for name in MANIFEST_NAMES {
             let p = module.dir.join(name);
-            if !manifest_paths.contains(&p) {
+            if manifest_set.insert(p.clone()) {
                 manifest_paths.push(p);
             }
         }
@@ -413,6 +415,12 @@ fn collect_external_jar_symbols(
             .collect()
     };
 
+    let total_classes: usize = jar_results.iter().map(|(jc, _)| jc.len()).sum();
+    let total_packages: usize = jar_results.iter().map(|(_, jp)| jp.len()).sum();
+    classes.reserve(total_classes);
+    packages.reserve(total_packages);
+    by_simple.reserve(total_classes / 2);
+
     for (jc, jp) in jar_results {
         for fqn in jc.iter() {
             if let Some(simple) = fqn.rsplit('.').next() {
@@ -501,21 +509,30 @@ pub(crate) fn find_import_candidates_by_simple(
     ext_by_simple: &HashMap<String, Vec<String>>,
     jdk: &crate::java_workspace::JdkClassIndex,
 ) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(5);
     if let Some(ws_list) = ws_by_simple.get(simple) {
         for fqn in ws_list {
+            if out.len() >= 5 {
+                return out;
+            }
             if !out.contains(fqn) {
                 out.push(fqn.clone());
             }
         }
     }
     for &lombok_fqn in KNOWN_LOMBOK_CLASSES {
-        if lombok_fqn.rsplit('.').next() == Some(simple) && !out.contains(&lombok_fqn.to_string()) {
+        if out.len() >= 5 {
+            return out;
+        }
+        if lombok_fqn.rsplit('.').next() == Some(simple) && !out.iter().any(|s| s == lombok_fqn) {
             out.push(lombok_fqn.to_string());
         }
     }
     if let Some(jdk_list) = jdk.by_simple.get(simple) {
         for fqn in jdk_list {
+            if out.len() >= 5 {
+                return out;
+            }
             if !fqn.starts_with("java.lang.") && !out.contains(fqn) {
                 out.push(fqn.clone());
             }
@@ -523,12 +540,14 @@ pub(crate) fn find_import_candidates_by_simple(
     }
     if let Some(ext_list) = ext_by_simple.get(simple) {
         for fqn in ext_list {
+            if out.len() >= 5 {
+                return out;
+            }
             if !out.contains(fqn) {
                 out.push(fqn.clone());
             }
         }
     }
-    out.truncate(5);
     out
 }
 

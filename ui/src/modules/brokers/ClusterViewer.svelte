@@ -1,7 +1,10 @@
 <script lang="ts">
   import Badge from '../../lib/components/Badge.svelte';
-  import { CLUSTER_VIEWS, type ClusterView, type ReplayPrefill } from './types';
+  import { CLUSTER_VIEWS, type ClusterView, type ReplayPrefill, type TopicJumpTarget } from './types';
   import Tabs from '../../lib/components/Tabs.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { toastError } from '../../lib/toastError';
   // Embeddable Kafka cluster viewer: the header + per-cluster tab strip
   // (Overview / Topics / Consumer Groups / Schema Registry / Replay / Lag Alerts)
@@ -27,14 +30,19 @@
     cluster: BrokerCluster;
     onEdit: (c: BrokerCluster) => void;
     onRemove: (c: BrokerCluster) => void;
+    /** Embedded inside the unified workbench whose PageHeader already shows the cluster name. */
+    embedded?: boolean;
   }
-  let { cluster, onEdit, onRemove }: Props = $props();
+  let { cluster, onEdit, onRemove, embedded = false }: Props = $props();
 
   type Tab = ClusterView;
   let tab = $state<Tab>(untrack(() => brokers.tabFor(cluster.id)));
   let testing = $state(false);
+  let lastLatencyMs = $state<number | null>(null);
   let replayPrefill = $state<ReplayPrefill | null>(null);
   let replayPrefillSeq = 0;
+  let topicJump = $state<TopicJumpTarget | null>(null);
+  let topicJumpSeq = 0;
 
   function setTab(next: Tab): void {
     tab = next;
@@ -46,11 +54,18 @@
     setTab('replay');
   }
 
+  function jumpToTopic(target: Omit<TopicJumpTarget, 'seq'>) {
+    topicJump = { ...target, seq: ++topicJumpSeq };
+    setTab('topics');
+  }
+
   // Restore this cluster's last sub-tab whenever the shown cluster changes.
   $effect(() => {
     const id = cluster.id;
     tab = brokers.tabFor(id);
     replayPrefill = null;
+    topicJump = null;
+    lastLatencyMs = null;
   });
 
   // Warm the SSH tunnel (if any) in the background so the pill flips to "Tunnel"
@@ -66,7 +81,10 @@
     void api
       .post<TestClusterResp>(`/brokers/clusters/${id}/test`, {})
       .then((r) => {
-        if (warmingId === id) tunnelReady = r.ok;
+        if (warmingId === id) {
+          tunnelReady = r.ok;
+          if (r.ok && r.latency_ms != null) lastLatencyMs = r.latency_ms;
+        }
       })
       .catch(() => {
         // silent — the pill stays grey until a real op succeeds
@@ -77,34 +95,71 @@
     testing = true;
     try {
       const r = await api.post<TestClusterResp>(`/brokers/clusters/${cluster.id}/test`, {});
-      if (r.ok) toasts.success('Connected', `${r.message} · ${r.latency_ms}ms`);
-      else toasts.error('Couldn’t connect', r.message);
+      if (r.ok) {
+        lastLatencyMs = r.latency_ms;
+        toasts.success('Connected', `${r.message} · ${r.latency_ms}ms`);
+      } else {
+        lastLatencyMs = null;
+        toasts.error('Couldn’t connect', r.message);
+      }
     } catch (e) {
+      lastLatencyMs = null;
       toastError('Couldn’t test the connection', e);
     } finally {
       testing = false;
     }
   }
+
+  function openMoreMenu(e: MouseEvent) {
+    ctxMenu.show(e, [
+      { label: 'Copy bootstrap servers', icon: 'copy', action: () => void copyWithToast(cluster.bootstrap_servers, 'bootstrap servers') },
+      { label: 'Edit cluster…', icon: 'edit', action: () => onEdit(cluster) },
+      { separator: true },
+      { label: 'Remove cluster…', icon: 'trash', danger: true, action: () => onRemove(cluster) },
+    ]);
+  }
 </script>
 
 <div class="cv">
-  <header class="cv-head">
+  <header class="cv-head" class:embedded>
     <div class="cv-title">
-      <span class="dot" style="background: {cluster.color || 'var(--accent)'}"></span>
-      <span class="name ellipsis" title={cluster.name}>{cluster.name}</span>
+      {#if !embedded}
+        <span class="dot" style="background: {cluster.color || 'var(--accent)'}"></span>
+        <span class="name ellipsis" title={cluster.name}>{cluster.name}</span>
+      {/if}
       <EnvBadge env={cluster.environment} />
       {#if cluster.read_only}<Badge variant="outline" label="Read-only" />{/if}
       {#if cluster.ssh}
         <Badge tone={tunnelReady ? 'ok' : 'neutral'} dot live={!tunnelReady} title={tunnelReady ? 'SSH tunnel connected' : 'SSH tunnel warming…'} label={tunnelReady ? 'Tunnel' : 'Connecting…'} />
       {/if}
-      <span class="boot mono ellipsis" title={cluster.bootstrap_servers}>{cluster.bootstrap_servers}</span>
+      {#if lastLatencyMs !== null}
+        <Badge tone="ok" label={`${lastLatencyMs} ms`} title="Last successful connection test latency" />
+      {/if}
+      <button
+        type="button"
+        class="boot-btn mono ellipsis"
+        onclick={() => void copyWithToast(cluster.bootstrap_servers, 'bootstrap servers')}
+        title="Click to copy bootstrap servers: {cluster.bootstrap_servers}"
+        aria-label="Copy bootstrap servers"
+      >
+        <span class="ellipsis">{cluster.bootstrap_servers}</span>
+        <Icon name="copy" size={12} />
+      </button>
     </div>
     <div class="cv-actions">
-      <button class="btn small" onclick={testConn} disabled={testing}>
+      <button type="button" class="btn small" onclick={testConn} disabled={testing}>
         {testing ? 'Testing…' : 'Test'}
       </button>
-      <button class="btn small" onclick={() => onEdit(cluster)}>Edit</button>
-      <button class="btn small danger" onclick={() => onRemove(cluster)}>Remove</button>
+      <button type="button" class="btn small" onclick={() => onEdit(cluster)}>Edit</button>
+      <button
+        type="button"
+        class="icon-btn"
+        onclick={openMoreMenu}
+        aria-label="More cluster actions"
+        title="More actions"
+      >
+        <Icon name="more" size={14} />
+      </button>
     </div>
   </header>
 
@@ -113,11 +168,11 @@
   <div class="cv-body" role="tabpanel" id="kafka-cv-panel-{tab}" aria-labelledby="kafka-cv-tab-{tab}">
     {#key cluster.id}
       {#if tab === 'overview'}
-        <OverviewTab clusterId={cluster.id} />
+        <OverviewTab clusterId={cluster.id} onselecttab={setTab} />
       {:else if tab === 'topics'}
-        <TopicsTab {cluster} onreplayfrom={openReplayFrom} />
+        <TopicsTab {cluster} onreplayfrom={openReplayFrom} jumpTarget={topicJump} />
       {:else if tab === 'groups'}
-        <GroupsTab {cluster} />
+        <GroupsTab {cluster} onjumptopic={jumpToTopic} />
       {:else if tab === 'schema'}
         <SchemaTab {cluster} />
       {:else if tab === 'replay'}
@@ -145,6 +200,10 @@
     border-bottom: 1px solid var(--border);
     flex: 0 0 auto;
   }
+  .cv-head.embedded {
+    padding: 6px 12px;
+    background: var(--surface);
+  }
   .cv-title {
     display: flex;
     align-items: center;
@@ -162,13 +221,35 @@
     border-radius: 50%;
     flex: 0 0 auto;
   }
-  .boot {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
+  .boot-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     max-width: 380px;
+    min-width: 0;
+    padding: 2px 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .boot-btn:hover {
+    color: var(--text);
+    background: var(--hover);
+    border-color: var(--border);
+  }
+  .boot-btn > :global(svg) {
+    flex: none;
+    opacity: 0.6;
+  }
+  .boot-btn:hover > :global(svg) {
+    opacity: 1;
   }
   .cv-actions {
     display: flex;
+    align-items: center;
     gap: 6px;
     flex: 0 0 auto;
   }

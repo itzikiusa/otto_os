@@ -5,6 +5,7 @@
   // editor's own keys and "/" menu run the same ones). Buttons never take the editor's
   // focus, so the selection stays. On a phone the row scrolls inside itself with 44 px
   // targets; Editor · Split · Preview stays at the end of the tab strip.
+  import { EditorSelection } from '@codemirror/state';
   import { EditorView } from '@codemirror/view';
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import {
@@ -37,12 +38,50 @@
     return true;
   };
 
+  function clearHeading(v: EditorView): boolean {
+    const { state } = v;
+    const seen = new Set<number>();
+    const changes: { from: number; to: number; insert: string }[] = [];
+    for (const r of state.selection.ranges) {
+      const a = state.doc.lineAt(r.from).number;
+      const b = state.doc.lineAt(r.to).number;
+      for (let n = a; n <= b; n++) {
+        if (seen.has(n)) continue;
+        seen.add(n);
+        const l = state.doc.line(n);
+        const m = /^(#{1,6}) +/.exec(l.text);
+        if (m) changes.push({ from: l.from, to: l.from + m[0].length, insert: '' });
+      }
+    }
+    if (changes.length > 0) {
+      const set = state.changes(changes);
+      v.dispatch({ changes: set, selection: state.selection.map(set, 1), scrollIntoView: true, userEvent: 'input' });
+    }
+    return true;
+  }
+
+  function insertImage(v: EditorView): boolean {
+    const { state } = v;
+    const tr = state.changeByRange((r) => {
+      const alt = state.sliceDoc(r.from, r.to);
+      const insert = `![${alt || 'alt'}](url)`;
+      const sel = alt
+        ? EditorSelection.range(r.from + alt.length + 4, r.from + alt.length + 7)
+        : EditorSelection.range(r.from + 2, r.from + 5);
+      return { changes: { from: r.from, to: r.to, insert }, range: sel };
+    });
+    v.dispatch(state.update(tr, { scrollIntoView: true, userEvent: 'input' }));
+    return true;
+  }
+
   interface Btn { id: string; label: string; keys?: string; icon?: IconName; glyph?: string; cmd: (v: EditorView) => boolean }
   const BUTTONS: Btn[] = [
     { id: 'bold', label: 'Bold', keys: '⌘B', glyph: 'B', cmd: toggleWrap('**') },
     { id: 'italic', label: 'Italic', glyph: 'I', cmd: toggleWrap('*') },
+    { id: 'strike', label: 'Strikethrough', glyph: 'S', cmd: toggleWrap('~~') },
     { id: 'code', label: 'Code', icon: 'code', cmd: toggleWrap('`') },
     { id: 'link', label: 'Link', keys: 'paste a URL over text', icon: 'link', cmd: insertLink },
+    { id: 'image', label: 'Image', icon: 'image', cmd: insertImage },
     { id: 'bullet', label: 'Bulleted list', keys: 'Tab / ⇧Tab to indent', icon: 'listBullet', cmd: toggleLinePrefix('bullet') },
     { id: 'number', label: 'Numbered list', icon: 'listNumbered', cmd: toggleLinePrefix('number') },
     { id: 'check', label: 'Checklist', icon: 'listCheck', cmd: toggleLinePrefix('check') },
@@ -52,7 +91,11 @@
   const tip = (b: Btn): string => (b.keys ? `${b.label} (${b.keys})` : b.label);
 
   function headingMenu(e: MouseEvent): void {
-    const items: MenuItem[] = [1, 2, 3].map((n) => ({ label: `Heading ${n}`, hint: '#'.repeat(n), action: () => run(setHeading(n)) }));
+    const items: MenuItem[] = [
+      { label: 'Normal text', action: () => run(clearHeading) },
+      { separator: true },
+      ...[1, 2, 3, 4].map((n) => ({ label: `Heading ${n}`, hint: '#'.repeat(n), action: () => run(setHeading(n)) })),
+    ];
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'start' });
   }
   function moreMenu(e: MouseEvent): void {
@@ -79,7 +122,7 @@
   </button>
   {#each BUTTONS as b (b.id)}
     <button type="button" class="md-btn" title={tip(b)} aria-label={tip(b)} onmousedown={keepFocus} onclick={() => run(b.cmd)} data-testid={`ide-md-${b.id}`}>
-      {#if b.icon}<Icon name={b.icon} size={14} />{:else}<span class="md-glyph" class:i={b.id === 'italic'}>{b.glyph}</span>{/if}
+      {#if b.icon}<Icon name={b.icon} size={14} />{:else}<span class="md-glyph" class:i={b.id === 'italic'} class:s={b.id === 'strike'}>{b.glyph}</span>{/if}
     </button>
   {/each}
   <button type="button" class="md-btn" title="More blocks" aria-label="More blocks" aria-haspopup="menu" onmousedown={keepFocus} onclick={moreMenu} data-testid="ide-md-more">
@@ -133,6 +176,9 @@
   }
   .md-glyph.i {
     font-style: italic;
+  }
+  .md-glyph.s {
+    text-decoration: line-through;
   }
   @media (pointer: coarse) {
     .md-btn {

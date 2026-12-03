@@ -396,10 +396,7 @@ impl ForwardPool {
     /// A pool holding at most `cap` (≥ 1) forwards.
     pub fn with_cap(cap: usize) -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap_or_default(),
+            client: scrape_http_client().clone(),
             cap: cap.max(1),
             state: Default::default(),
             spawned: Default::default(),
@@ -789,16 +786,23 @@ async fn drain_stderr(child: &mut tokio::process::Child) -> String {
     out
 }
 
+fn scrape_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("k8s scrape reqwest client")
+    })
+}
+
 async fn fetch_forward(
     k: &Kubectl,
     target: &ScrapeTarget,
     probes: &[Probe],
 ) -> Result<Vec<Result<ProbeResult>>> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|e| Error::Internal(format!("http client: {e}")))?;
-    fetch_forward_with(&client, k, target, probes).await
+    fetch_forward_with(scrape_http_client(), k, target, probes).await
 }
 
 /// One-shot forward: spawn, GET every probe, kill.

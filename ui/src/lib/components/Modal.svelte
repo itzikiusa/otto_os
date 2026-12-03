@@ -8,6 +8,7 @@
   import Icon from './Icon.svelte';
   import { dialogFocusReturn } from '../dialogFocus';
   import { backCloses } from '../backCloses';
+  import { confirmer } from '../confirm.svelte';
 
   interface Props {
     title: string;
@@ -19,12 +20,53 @@
     footer?: Snippet;
     /** false blocks Esc / backdrop / ✕ close while the form is busy. */
     dismissable?: boolean;
+    /** When true (and no custom `onbeforeclose` is given), asks before discarding changes. */
+    dirty?: boolean;
+    /** Optional async/sync guard called before closing; return false to keep open. */
+    onbeforeclose?: () => boolean | Promise<boolean>;
     /** On a phone the sheet rises from the bottom edge, full width, with
      *  44 px actions — for one decision made with a thumb (an approval). */
     bottom?: boolean;
   }
-  let { title, width = 460, height, onclose, children, footer, dismissable = true, bottom = false }: Props = $props();
+  let {
+    title,
+    width = 460,
+    height,
+    onclose,
+    children,
+    footer,
+    dismissable = true,
+    dirty = false,
+    onbeforeclose,
+    bottom = false,
+  }: Props = $props();
   const titleId = $props.id();
+
+  let closingGuard = false;
+  async function requestClose(): Promise<void> {
+    if (!dismissable || closingGuard) return;
+    if (onbeforeclose) {
+      closingGuard = true;
+      try {
+        if (!(await onbeforeclose())) return;
+      } finally {
+        closingGuard = false;
+      }
+    } else if (dirty) {
+      closingGuard = true;
+      try {
+        const ok = await confirmer.ask('Changes in this dialog have not been saved.', {
+          title: 'Discard unsaved changes?',
+          confirmLabel: 'Discard',
+          danger: true,
+        });
+        if (!ok) return;
+      } finally {
+        closingGuard = false;
+      }
+    }
+    onclose();
+  }
 
   // A drag that starts inside the sheet (selecting text) and ends on the
   // backdrop fires `click` on the backdrop — only a press that BEGAN on the
@@ -34,38 +76,26 @@
   let sheetEl = $state<HTMLElement | null>(null);
   // Text-only confirmations need a keyboard stop for their scrolling body.
   // Keep ordinary short sheets out of the Tab order.
+  // Observe only the outer body and a single `.sheet-body-inner` wrapper via
+  // one ResizeObserver — no subtree MutationObserver({ characterData: true }).
   function scrollableBody(node: HTMLElement) {
     const update = () => {
       if (node.scrollHeight > node.clientHeight + 1) node.tabIndex = 0;
       else node.removeAttribute('tabindex');
     };
-    const resize = new ResizeObserver(update);
-    // Children are observed too: the body's own box is capped, so content
-    // growth shows up only as a child resize. Re-observe only when the child
-    // list actually changed, and at most once per frame — streaming content
-    // (logs, progress) mutates many times a frame.
-    let observed: Element[] = [];
-    const observeChildren = () => {
-      const kids = Array.from(node.children);
-      if (kids.length !== observed.length || kids.some((k, i) => k !== observed[i])) {
-        resize.disconnect();
-        resize.observe(node);
-        for (const child of kids) resize.observe(child);
-        observed = kids;
-      }
-      update();
-    };
     let raf = 0;
-    const content = new MutationObserver(() => {
-      if (!raf) raf = requestAnimationFrame(() => ((raf = 0), observeChildren()));
-    });
-    observeChildren();
-    content.observe(node, { childList: true, subtree: true, characterData: true });
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(() => ((raf = 0), update()));
+    };
+    const resize = new ResizeObserver(schedule);
+    resize.observe(node);
+    const inner = node.firstElementChild;
+    if (inner) resize.observe(inner);
+    update();
     return {
       destroy() {
         if (raf) cancelAnimationFrame(raf);
         resize.disconnect();
-        content.disconnect();
       },
     };
   }
@@ -125,9 +155,19 @@
   }));
 
   // A phone's Back closes the sheet like Escape (lib/backCloses.ts).
-  $effect(() => untrack(() => backCloses(() => { if (dismissable) onclose(); })));
+  $effect(() => untrack(() => backCloses(() => { void requestClose(); })));
+
+  // Keep focus inside busy sheets when all controls become disabled.
+  $effect(() => {
+    if (dismissable || !sheetEl) return;
+    if (focusables().length === 0 && !sheetEl.contains(document.activeElement)) {
+      sheetEl.focus({ preventScroll: true });
+    }
+  });
 
   function onKeydown(e: KeyboardEvent) {
+    // Fast-path: ignore ordinary typing before touching the DOM.
+    if (e.key !== 'Escape' && e.key !== 'Tab' && !(e.metaKey && e.key === '.')) return;
     // A key something inside already handled — CodeMirror closing its
     // completion popup or search panel on Escape, a nested picker — bubbles
     // here with defaultPrevented set. Closing the sheet on top of that throws
@@ -137,15 +177,19 @@
     // otherwise an underlying New Session modal steals focus on every Tab.
     const sheets = document.querySelectorAll<HTMLElement>('.sheet[role="dialog"][aria-modal="true"]');
     if (sheets[sheets.length - 1] !== sheetEl) return;
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' || (e.metaKey && e.key === '.')) {
+      if (e.metaKey && e.key === '.') e.preventDefault();
       e.stopPropagation();
-      if (dismissable) onclose();
+      if (!dismissable) return;
+      if (typeof requestClose === 'function') void requestClose();
+      else onclose();
     } else if (e.key === 'Tab') {
       // Trap Tab inside the sheet: wrap at the ends, and pull focus back in if
       // it somehow escaped (e.g. a click on the backdrop).
       const els = focusables();
       if (els.length === 0) {
         e.preventDefault();
+        sheetEl?.focus?.({ preventScroll: true });
         return;
       }
       const active = document.activeElement;
@@ -176,7 +220,7 @@
   onclick={(e) => {
     const closes = downOnBackdrop && e.target === e.currentTarget;
     downOnBackdrop = false;
-    if (closes && dismissable) onclose();
+    if (closes && dismissable) void requestClose();
   }}
 >
   <!-- Named twice on purpose: aria-labelledby ties the dialog to its visible
@@ -189,16 +233,19 @@
     aria-modal="true"
     aria-labelledby={titleId}
     aria-label={title}
+    tabindex="-1"
     style="width: min({width}px, calc(100vw - 24px))"
     style:height={height === undefined ? undefined : `${height}px`}
   >
     <header>
       <h2 id={titleId}>{title}</h2>
-      <button class="icon-btn sheet-close" onclick={onclose} disabled={!dismissable} aria-label="Close" title="Close" aria-keyshortcuts="Escape">
+      <button class="icon-btn sheet-close" onclick={() => void requestClose()} disabled={!dismissable} aria-label="Close" title="Close" aria-keyshortcuts="Escape">
         <Icon name="x" size={14} />
       </button>
     </header>
-    <div class="sheet-body" use:scrollableBody>{@render children()}</div>
+    <div class="sheet-body" use:scrollableBody>
+      <div class="sheet-body-inner">{@render children()}</div>
+    </div>
     {#if footer}
       <footer>{@render footer()}</footer>
     {/if}
@@ -262,6 +309,9 @@
     min-height: 0;
     /* Scrolling a field into view keeps its focus ring clear of the edges. */
     scroll-padding-block: 8px;
+  }
+  .sheet-body-inner {
+    min-width: 0;
   }
   /* Focus rings draw inside the control: the scrolling body would clip one drawn outside. */
   .sheet-body :global(:focus-visible) {

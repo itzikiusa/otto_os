@@ -238,14 +238,17 @@ pub fn build_router_with_assets(
 fn cors_layer() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, parts| {
-            let request_host = match host_guard::request_host_raw(&parts.headers, &parts.uri) {
-                Ok(v) => v.map(host_guard::host_of),
-                Err(()) => return false,
+            let Ok(o) = origin.to_str() else {
+                return false;
             };
-            origin
-                .to_str()
-                .map(|o| is_allowed_origin_for(o, request_host.as_deref()))
-                .unwrap_or(false)
+            if is_allowed_origin(o) {
+                return true;
+            }
+            let Ok(raw) = host_guard::request_host_raw(&parts.headers, &parts.uri) else {
+                return false;
+            };
+            let request_host = raw.map(host_guard::host_cow);
+            is_allowed_origin_for(o, request_host.as_deref())
         }))
         .allow_methods([
             Method::GET,
@@ -305,8 +308,9 @@ fn is_allowed_origin_for(origin: &str, request_host: Option<&str>) -> bool {
     else {
         return false;
     };
-    let host = host_guard::host_of(rest);
-    host == req_host && (is_private_lan_host(&host) || host_guard::tailscale_allowed(&host))
+    let host = host_guard::host_cow(rest);
+    host.as_ref() == req_host
+        && (is_private_lan_host(&host) || host_guard::tailscale_allowed(&host))
 }
 
 /// Origins trusted regardless of the request's `Host`: the Tauri webview

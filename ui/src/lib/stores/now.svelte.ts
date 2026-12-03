@@ -77,14 +77,13 @@ export interface RelOptions {
 export function rel(ts: number | string | Date, opts: RelOptions = {}): string {
   const t = toMs(ts);
   if (!t) return '';
-  // Subscribe only as finely as the label can change. Under an hour it flips
-  // at second/minute offsets of `t`, so it follows the 1 s tick; an "Nh ago",
-  // "Nd ago" or date label follows the minute tick instead (an hour flip shows
-  // at most 59 s late). History, Insights, run lists… are mostly hours-old
-  // rows: every one of them used to re-run its label every second.
+  // Subscribe only as finely as the label can change. Under a minute it flips
+  // every second ("now", "5s", …), so it follows the 1 s tick; at ≥ 1 minute
+  // ("3m ago", "2h ago", "4d ago", date) it follows the 60 s minute tick
+  // instead, eliminating ~95%+ of app-wide 1 Hz reactive churn.
   const cur = untrack(() => clock.ms);
   let nowMs: number;
-  if (Math.abs(cur - t) >= 3_600_000) {
+  if (Math.abs(cur - t) >= 60_000) {
     void clock.minuteMs;
     nowMs = cur;
   } else {

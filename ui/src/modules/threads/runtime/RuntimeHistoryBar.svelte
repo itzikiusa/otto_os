@@ -38,15 +38,22 @@
     rowCap = $bindable(INITIAL_ROW_CAP),
   }: Props = $props();
 
-  $effect(() => {
-    void sessionId;
-    rowCap = INITIAL_ROW_CAP;
-  });
-
   const hiddenLocalRows = $derived(Math.max(0, totalRows - rowCap));
+  const shownRows = $derived(Math.min(totalRows, rowCap));
   const olderError = $derived(runtimeViews.olderError[sessionId] ?? null);
   let barEl = $state<HTMLDivElement | null>(null);
   let busy = $state(false);
+
+  async function jumpToStart(): Promise<void> {
+    if (busy || loadingOlder) return;
+    onreleasebottom?.();
+    if (hiddenLocalRows > 0) {
+      rowCap = Math.max(rowCap, totalRows);
+      await tick();
+      onprepended?.();
+    }
+    if (scroller) scroller.scrollTop = 0;
+  }
 
   async function loadMore(): Promise<void> {
     if (busy || loadingOlder || (hiddenLocalRows === 0 && !hasOlder)) return;
@@ -147,6 +154,7 @@
         onretry={() => void loadMore()}
       />
     {:else}
+      <span class="rt-older-meta">Showing {shownRows} of {totalRows}{hasOlder && olderTurns > 0 ? ` (+${plural(olderTurns, 'earlier turn')})` : ''}</span>
       <button
         type="button"
         class="btn small ghost"
@@ -163,6 +171,16 @@
           Show earlier ({hiddenLocalRows > 0 ? hiddenLocalRows : 'more'})
         {/if}
       </button>
+      {#if hiddenLocalRows > 0}
+        <button
+          type="button"
+          class="btn small ghost"
+          title="Expand all loaded rows and jump to the start"
+          onclick={() => void jumpToStart()}
+        >
+          Jump to start
+        </button>
+      {/if}
     {/if}
   </div>
 {/if}
@@ -170,7 +188,15 @@
 <style>
   .rt-older {
     display: flex;
+    align-items: center;
     justify-content: center;
+    flex-wrap: wrap;
+    gap: 6px;
     padding-block-end: 12px;
+  }
+  .rt-older-meta {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
   }
 </style>

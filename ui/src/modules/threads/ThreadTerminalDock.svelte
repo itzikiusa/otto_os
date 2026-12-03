@@ -3,8 +3,13 @@
   // the thread's folder, as tabs, with New, Split (two side by side) and Kill.
   // Its shells are ordinary shell sessions tagged `meta.threads_terminal`, so
   // they stay out of the thread lists. Lazy: loads when first opened.
+  import { tick } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { startMouseDrag } from '../../lib/dragCursor';
+  import { focusOnMount } from '../../lib/focusOnMount';
+  import { paneResizer, RESIZE_TITLE } from '../../lib/paneResizer';
   import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
   import { toastError } from '../../lib/toastError';
   import { threadsChrome } from './threadsChrome.svelte';
@@ -23,6 +28,56 @@
   /** "Add to chat" goes to the focused thread's draft (a runtime thread only). */
   const chatId = $derived(threads.focusedSessionId && runtimeThreads.get(threads.focusedSessionId) ? threads.focusedSessionId : null);
   let tall = $state(false);
+  let customHeight = $state<number | null>(null);
+  let renamingId = $state<string | null>(null);
+  let renameDraft = $state('');
+  const effectiveHeight = $derived(customHeight ?? (tall ? 420 : 240));
+  const clampH = (px: number): number => Math.max(120, Math.min(560, Math.round(px)));
+
+  function startResize(e: MouseEvent): void {
+    if (e.button !== 0) return;
+    const startY = e.clientY;
+    const startH = effectiveHeight;
+    let raf = 0;
+    let next = startH;
+    startMouseDrag(e, {
+      cursor: 'row-resize',
+      onMove: (ev) => {
+        next = clampH(startH + (startY - ev.clientY));
+        if (!raf) {
+          raf = requestAnimationFrame(() => {
+            raf = 0;
+            customHeight = next;
+          });
+        }
+      },
+      onEnd: () => {
+        if (raf) cancelAnimationFrame(raf);
+        customHeight = next;
+      },
+    });
+  }
+
+  function beginRenameTab(t: { id: string; title: string }, i: number): void {
+    renamingId = t.id;
+    renameDraft = t.title.startsWith('Terminal · ') ? `Terminal ${i + 1}` : t.title;
+  }
+
+  async function commitRenameTab(t: { id: string; title: string }): Promise<void> {
+    if (renamingId !== t.id) return;
+    renamingId = null;
+    const next = renameDraft.trim();
+    if (!next || next === t.title) return;
+    try {
+      await ws.renameSession(t.id, next);
+    } catch (e) {
+      toastError('Couldn’t rename terminal', e);
+    }
+  }
+
+  function tabLabel(t: { title: string }, i: number): string {
+    return t.title && !t.title.startsWith('Terminal · ') ? t.title : `Terminal ${i + 1}`;
+  }
 
   const terms = $derived(
     threadsChrome.terminalIds
@@ -71,6 +126,14 @@
   }
 
   async function kill(id: string): Promise<void> {
+    const t = terms.find((x) => x.id === id);
+    const label = t ? tabLabel(t, terms.indexOf(t)) : 'this terminal';
+    const ok = await confirmer.ask(`Kill “${label}”? Any running shell process in it will terminate.`, {
+      title: 'Kill terminal',
+      confirmLabel: 'Kill',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await ws.killSession(id);
       threadsChrome.dropTerminal(id);
@@ -90,21 +153,61 @@
   });
 </script>
 
-<section class="ttd otto-force-dark" class:tall aria-label="Terminal" data-testid="threads-terminal-dock">
+<section
+  class="ttd otto-force-dark"
+  class:tall
+  style:block-size={customHeight !== null ? `${customHeight}px` : undefined}
+  aria-label="Terminal"
+  data-testid="threads-terminal-dock"
+>
+  <div
+    class="ttd-resize"
+    role="separator"
+    aria-orientation="horizontal"
+    aria-label="Resize terminal dock"
+    title={RESIZE_TITLE}
+    use:paneResizer={{
+      value: effectiveHeight,
+      min: 120,
+      max: 560,
+      step: 16,
+      bigStep: 48,
+      onChange: (v) => (customHeight = clampH(v)),
+      onReset: () => { customHeight = null; tall = false; },
+      onDragStart: startResize,
+      text: (v) => `${Math.round(v)}px`,
+    }}
+  ></div>
   <header class="ttd-bar">
     <div class="ttd-tabs" role="group" aria-label="Terminals">
       {#each terms as t, i (t.id)}
-        <button
-          type="button"
-          class="ttd-tab"
-          class:on={t.id === active?.id || t.id === second?.id}
-          aria-pressed={t.id === active?.id}
-          title={t.cwd ?? t.title}
-          onclick={() => (threadsChrome.terminalActive = t.id)}
-        >
-          <Icon name="terminal" size={12} />
-          <span>Terminal {i + 1}</span>
-        </button>
+        {#if renamingId === t.id}
+          <input
+            class="ttd-rename"
+            dir="auto"
+            aria-label="Terminal tab name"
+            bind:value={renameDraft}
+            use:focusOnMount
+            onblur={() => void commitRenameTab(t)}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') { e.preventDefault(); void commitRenameTab(t); }
+              else if (e.key === 'Escape') { e.preventDefault(); renamingId = null; void tick(); }
+            }}
+          />
+        {:else}
+          <button
+            type="button"
+            class="ttd-tab"
+            class:on={t.id === active?.id || t.id === second?.id}
+            aria-pressed={t.id === active?.id}
+            title="{t.cwd ?? t.title} — double-click to rename"
+            onclick={() => (threadsChrome.terminalActive = t.id)}
+            ondblclick={() => beginRenameTab(t, i)}
+          >
+            <Icon name="terminal" size={12} />
+            <span class="ellipsis">{tabLabel(t, i)}</span>
+          </button>
+        {/if}
       {/each}
     </div>
     <span class="ttd-grow"></span>
@@ -138,7 +241,7 @@
       class="icon-btn"
       aria-label={tall ? 'Restore terminal height' : 'Expand terminal height'}
       title={tall ? 'Restore height' : 'Expand height'}
-      onclick={() => (tall = !tall)}
+      onclick={() => { customHeight = null; tall = !tall; }}
     >
       <Icon name={tall ? 'minimize' : 'maximize'} size={12} />
     </button>
@@ -180,6 +283,36 @@
   }
   .ttd.tall {
     block-size: 420px;
+  }
+  .ttd-resize {
+    flex: none;
+    block-size: 6px;
+    margin-block-start: -2px;
+    cursor: row-resize;
+    touch-action: none;
+    position: relative;
+    z-index: var(--z-sticky);
+  }
+  .ttd-resize:hover,
+  .ttd-resize:focus-visible {
+    background: var(--accent-soft);
+    outline: none;
+  }
+  .ttd-rename {
+    inline-size: 120px;
+    block-size: 24px;
+    padding-inline: 6px;
+    border: 1px solid var(--accent-line-strong);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
+    outline: none;
+  }
+  .ttd-rename:focus {
+    border-color: var(--accent-line-strong);
+    box-shadow: 0 0 0 2px var(--accent-soft);
   }
   .ttd-bar {
     display: flex;

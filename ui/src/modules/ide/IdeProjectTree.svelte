@@ -93,10 +93,90 @@
   // The filter input updates at once; the (whole-tree) filtering runs ~80 ms after typing stops.
   let filterDraft = $state(ide.treeFilter);
   let filterTimer: ReturnType<typeof setTimeout> | null = null;
+  let renamingPath = $state<string | null>(null);
+  let renameDraft = $state('');
+  let renameBusy = $state(false);
   function onFilterInput(value: string): void {
     filterDraft = value;
     if (filterTimer) clearTimeout(filterTimer);
+    if (!value) {
+      filterTimer = null;
+      ide.treeFilter = '';
+      return;
+    }
     filterTimer = setTimeout(() => { filterTimer = null; ide.treeFilter = value; }, 80);
+  }
+  function clearTreeFilter(): void {
+    if (filterTimer) { clearTimeout(filterTimer); filterTimer = null; }
+    filterDraft = '';
+    ide.treeFilter = '';
+  }
+  function onFilterKeyDown(e: KeyboardEvent): void {
+    if (e.key === 'Escape') {
+      if (filterDraft || ide.treeFilter) {
+        e.preventDefault();
+        clearTreeFilter();
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'Enter') {
+      const idx = visibleNodes.findIndex((n) => !n.isProjectRoot && !n.loadError);
+      const targetIdx = idx >= 0 ? idx : visibleNodes.findIndex((n) => !n.loadError);
+      if (targetIdx >= 0) {
+        e.preventDefault();
+        void focusRow(targetIdx);
+      }
+    }
+  }
+  function selectRenameStem(el: HTMLInputElement): void {
+    queueMicrotask(() => {
+      el.focus();
+      const val = el.value;
+      const dot = val.lastIndexOf('.');
+      const end = dot > 0 ? dot : val.length;
+      el.setSelectionRange(0, end);
+    });
+  }
+  function startInlineRename(entry: IdeFsEntry): void {
+    renamingPath = entry.path;
+    renameDraft = entry.name;
+  }
+  function cancelInlineRename(restoreKey?: string): void {
+    renamingPath = null;
+    renameDraft = '';
+    if (restoreKey) {
+      const idx = visibleIndexByKey.get(restoreKey);
+      if (idx !== undefined) void focusRow(idx);
+    }
+  }
+  async function commitInlineRename(entry: IdeFsEntry): Promise<void> {
+    if (renameBusy) return;
+    const nextName = renameDraft.trim();
+    if (!nextName || nextName === entry.name || nextName.includes('/') || nextName.includes('..')) {
+      cancelInlineRename(entry.path);
+      return;
+    }
+    renameBusy = true;
+    const nextPath = `${parentDirOfPath(entry.path).replace(/\/+$/, '')}/${nextName}`;
+    try {
+      await ide.mutateFs('rename', entry.path, nextPath);
+    } finally {
+      renameBusy = false;
+      renamingPath = null;
+      renameDraft = '';
+      focusKey = nextPath;
+    }
+  }
+  const EMPTY_NEST = { parentOf: new Map<string, string>(), childrenOf: new Map<string, IdeFsEntry[]>() };
+  const nestCache = new WeakMap<readonly IdeFsEntry[], ReturnType<typeof nestSiblings>>();
+  function cachedNestSiblings(entries: IdeFsEntry[], enabled: boolean): ReturnType<typeof nestSiblings> {
+    if (!enabled || entries.length === 0) return EMPTY_NEST;
+    let cached = nestCache.get(entries);
+    if (!cached) {
+      cached = nestSiblings(entries, true);
+      nestCache.set(entries, cached);
+    }
+    return cached;
   }
   $effect(() => {
     const ext = ide.treeFilter;
@@ -259,7 +339,7 @@
     };
     const hidden = (entry: IdeFsEntry): boolean => /^__debug_bin\d*$/.test(entry.name) || (!ide.showHidden && entry.name.startsWith('.'));
     const walk = (entries: IdeFsEntry[], depth: number): void => {
-      const nest = nestSiblings(entries, ideDockPrefs.nestRelatedFiles);
+      const nest = cachedNestSiblings(entries, ideDockPrefs.nestRelatedFiles);
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
         if (nest.parentOf.has(entry.path) || hidden(entry)) continue;
@@ -313,15 +393,47 @@
     if (!ideDockPrefs.nestRelatedFiles) return;
     const dir = parentDirOfPath(path);
     const siblings = ide.childrenByDir[dir] ?? (normPath(dir) === normPath(ide.target.root) ? ide.treeRootEntries : []);
-    const parent = nestSiblings(siblings).parentOf.get(path);
+    const parent = cachedNestSiblings(siblings, true).parentOf.get(path);
     if (parent && !nestOpen[parent]) nestOpen = { ...nestOpen, [parent]: true };
   }
+  const visibleIndexByKey = $derived.by(() => {
+    const map = new Map<string, number>();
+    const nodes = visibleNodes;
+    for (let i = 0; i < nodes.length; i++) map.set(rowKey(nodes[i]), i);
+    return map;
+  });
+  const visibleIndexByPath = $derived.by(() => {
+    const map = new Map<string, number>();
+    const nodes = visibleNodes;
+    for (let i = 0; i < nodes.length; i++) {
+      if (!nodes[i].isProjectRoot) map.set(nodes[i].entry.path, i);
+    }
+    return map;
+  });
+  const filteredMatchCount = $derived.by(() => {
+    if (!ide.treeFilter.trim()) return 0;
+    let count = 0;
+    for (let i = 0; i < visibleNodes.length; i++) {
+      const n = visibleNodes[i];
+      if (!n.isProjectRoot && !n.loadError) count++;
+    }
+    return count;
+  });
+  const navRows = $derived.by(() =>
+    visibleNodes.map((n) => ({
+      depth: n.depth,
+      isDir: n.entry.kind === 'dir' || Boolean(n.nestKids),
+      expanded: rowExpanded(n),
+      loadError: n.loadError,
+    })),
+  );
   const tabStopKey = $derived.by((): string | null => {
     const nodes = visibleNodes;
-    if (focusKey && nodes.some((n) => rowKey(n) === focusKey)) return focusKey;
-    const active = ide.activePath ? nodes.find((n) => !n.isProjectRoot && n.entry.path === ide.activePath) : undefined;
+    if (focusKey && visibleIndexByKey.has(focusKey)) return focusKey;
+    const activeIdx = ide.activePath ? visibleIndexByPath.get(ide.activePath) : undefined;
+    if (activeIdx !== undefined) return rowKey(nodes[activeIdx]);
     const first = nodes.find((n) => !n.loadError);
-    return active ? rowKey(active) : first ? rowKey(first) : null;
+    return first ? rowKey(first) : null;
   });
 
   /** Move keyboard focus to row `index`: scroll it into the (virtualized) window first. */
@@ -340,11 +452,13 @@
     treeScrollEl?.querySelector<HTMLElement>(`[data-tree-key="${CSS.escape(key)}"]`)?.focus();
   }
 
-  function onTreeKeyDown(e: KeyboardEvent, node: FlatTreeNode): void {
+  function onTreeKeyDown(e: KeyboardEvent, node: FlatTreeNode, index: number): void {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
-    const index = visibleNodes.indexOf(node);
-    const rows = visibleNodes.map((n) => ({ depth: n.depth, isDir: n.entry.kind === 'dir' || Boolean(n.nestKids), expanded: rowExpanded(n), loadError: n.loadError }));
-    const act = treeNavAction(rows, index, e.key, e.shiftKey);
+    const isRtl = typeof document !== 'undefined' && (document.documentElement.dir === 'rtl' || getComputedStyle(treeScrollEl ?? document.documentElement).direction === 'rtl');
+    const mappedKey = isRtl
+      ? (e.key === 'ArrowLeft' ? 'ArrowRight' : e.key === 'ArrowRight' ? 'ArrowLeft' : e.key)
+      : e.key;
+    const act = treeNavAction(navRows, index, mappedKey, e.shiftKey);
     if (!act) return;
     e.preventDefault();
     e.stopPropagation();
@@ -362,12 +476,12 @@
 
   const treeWin = $derived.by(() => {
     const total = visibleNodes.length;
-    if (total <= VIRTUAL_MIN) return { virtual: false, items: visibleNodes, topPx: 0, bottomPx: 0 };
+    if (total <= VIRTUAL_MIN) return { virtual: false, items: visibleNodes, startIdx: 0, topPx: 0, bottomPx: 0 };
     const viewH = Math.max(clientHeight, 260);
     const top = Math.max(0, Math.min(scrollTop, Math.max(0, total * ROW_H - viewH)));
     const start = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
     const end = Math.min(total, Math.ceil((top + viewH) / ROW_H) + OVERSCAN);
-    return { virtual: true, items: visibleNodes.slice(start, end), topPx: start * ROW_H, bottomPx: Math.max(0, (total - end) * ROW_H) };
+    return { virtual: true, items: visibleNodes.slice(start, end), startIdx: start, topPx: start * ROW_H, bottomPx: Math.max(0, (total - end) * ROW_H) };
   });
 
   // What is on screen drives the listings: a folder open but not listed yet (it came back
@@ -395,7 +509,7 @@
   async function scrollRowIntoView(path: string): Promise<void> {
     await tick();
     const el = treeScrollEl;
-    const idx = visibleNodes.findIndex((n) => !n.isProjectRoot && n.entry.path === path);
+    const idx = visibleIndexByPath.get(path) ?? -1;
     if (idx < 0 || !el) return;
     const row = el.querySelector<HTMLElement>(`[data-tree-key="${CSS.escape(path)}"]`);
     const rowTop = row ? row.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop : idx * ROW_H;
@@ -433,7 +547,7 @@
     // (loading them) and sends a reveal request the effect above scrolls to.
     untrack(() => {
       openNestFor(p);
-      if (visibleNodes.some((n) => !n.isProjectRoot && n.entry.path === p)) void scrollRowIntoView(p);
+      if (visibleIndexByPath.has(p)) void scrollRowIntoView(p);
       else void ide.revealInProjectTree(p);
     });
   });
@@ -478,13 +592,16 @@
     void ide.openFile(node.entry.path, { preview: false });
   }
 
-  function onNodeKeyDown(e: KeyboardEvent, node: FlatTreeNode): void {
-    onTreeKeyDown(e, node);
+  function onNodeKeyDown(e: KeyboardEvent, node: FlatTreeNode, index: number): void {
+    onTreeKeyDown(e, node, index);
     if (e.defaultPrevented || node.isProjectRoot) return;
-    if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === 'F6') {
+    if (
+      (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === 'F2' && !e.shiftKey) ||
+      (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === 'F6')
+    ) {
       e.preventDefault();
       e.stopPropagation();
-      void import('./history/ideTreeNodeMenus').then((m) => m.promptRenameTreeEntry(node.entry));
+      startInlineRename(node.entry);
     } else if ((e.key === 'Delete' || (e.metaKey && e.key === 'Backspace')) && !e.shiftKey && !e.altKey) {
       e.preventDefault();
       e.stopPropagation();
@@ -547,80 +664,51 @@
 </script>
 
 {#snippet filesSearch()}
-  <input class="input tree-filter" type="search" dir="ltr" aria-label="Filter files" placeholder="Filter files…" value={filterDraft} oninput={(e) => onFilterInput(e.currentTarget.value)} data-testid="ide-tree-filter" />
+  <div class="tree-filter-wrap">
+    <input class="input tree-filter" type="search" dir="ltr" aria-label="Filter loaded files" placeholder="Filter loaded files…" value={filterDraft} oninput={(e) => onFilterInput(e.currentTarget.value)} onkeydown={onFilterKeyDown} data-testid="ide-tree-filter" />
+    {#if ide.treeFilter.trim()}<span class="tree-filter-count mono" title="Matching loaded files">{filteredMatchCount}</span>{/if}
+  </div>
 {/snippet}
 
-<ListPane
-  searchRow={activeTab === 'files' ? filesSearch : undefined}
-  secondary={activeTab === 'files' ? selectOpenedFile : undefined}
-  primary={activeTab === 'files' ? newFile : undefined}
-  menu={activeTab === 'files' ? explorerMenu : undefined}
-  footer={activeTab === 'files' ? footer : undefined}
-  testid="ide-project-tree"
->
+<ListPane searchRow={activeTab === 'files' ? filesSearch : undefined} secondary={activeTab === 'files' ? selectOpenedFile : undefined} primary={activeTab === 'files' ? newFile : undefined} menu={activeTab === 'files' ? explorerMenu : undefined} footer={activeTab === 'files' ? footer : undefined} testid="ide-project-tree">
   {#snippet views()}<Tabs size="s" label="Project explorer views" idBase="ide-explorer" tabs={explorerTabs} value={activeTab} onchange={(id) => (ideLayout.explorerView = id)} />{/snippet}
 
   {#if activeTab === 'files'}
     <div class="tree-panel" role="tabpanel" id="ide-explorer-panel-files" aria-labelledby="ide-explorer-tab-files">
-
       <div class="tree-scroll" bind:this={treeScrollEl} onscroll={(e) => { const el = e.currentTarget as HTMLDivElement; scrollTop = el.scrollTop; treeScroll.top = el.scrollTop; clientHeight = el.clientHeight || 720; }}>
         {#if ideProjectHealth.issue && ide.treeError}<IdeProjectMissingState issue={ideProjectHealth.issue} />{:else}
         <LoadState what="project files" variant="compact" loading={ide.treeLoading} error={ide.treeError} empty={visibleNodes.length === 0} onretry={() => void ide.loadTree()}>
           {#snippet emptyView()}
-            <EmptyState
-              headingLevel={2}
-              icon="folder"
-              title={ide.treeFilter.trim() ? 'No matching files' : onScratches() ? 'No scratches yet' : 'Folder is empty'}
-              body={ide.treeFilter.trim() ? 'Clear the filter or press ⇧⇧ to search across the project.' : onScratches() ? 'Jot down queries, notes, JSON or snippets — every workspace sees the same scratches.' : 'Create your first source file to start editing.'}
-              actionLabel={ide.treeFilter.trim() ? undefined : onScratches() ? 'New scratch file' : 'New file'}
-              actionKind="secondary"
-              onaction={ide.treeFilter.trim() ? undefined : () => (onScratches() ? void newScratchFile() : triggerNewTreeEntry(ide.target.root, 'create_file'))}
-            />
+            {#if ide.treeFilter.trim()}
+              <EmptyState headingLevel={2} icon="folder" title="No matching loaded files" body="Clear the filter or search the entire project for “{ide.treeFilter.trim()}”." actionLabel="Clear filter" actionKind="secondary" onaction={clearTreeFilter}>
+                <button type="button" class="btn small ghost" onclick={() => { const q = ide.treeFilter.trim(); ide.openSearchEverywhere('files'); window.dispatchEvent(new CustomEvent('otto:ide-search-seed', { detail: { query: q } })); }}>Search project for “{ide.treeFilter.trim()}”</button>
+              </EmptyState>
+            {:else}
+              <EmptyState headingLevel={2} icon="folder" title={onScratches() ? 'No scratches yet' : 'Folder is empty'} body={onScratches() ? 'Jot down queries, notes, JSON or snippets — every workspace sees the same scratches.' : 'Create your first source file to start editing.'} actionLabel={onScratches() ? 'New scratch file' : 'New file'} actionKind="secondary" onaction={() => (onScratches() ? void newScratchFile() : triggerNewTreeEntry(ide.target.root, 'create_file'))} />
+            {/if}
           {/snippet}
 
           <div class="tree-list" class:is-virtual={treeWin.virtual} role="tree" aria-label="Project files" style:--tree-row-h="{ROW_H}px">
             {#if treeWin.topPx > 0}<div style:block-size="{treeWin.topPx}px" aria-hidden="true"></div>{/if}
-            {#each treeWin.items as node (rowKey(node))}
+            {#each treeWin.items as node, localIdx (rowKey(node))}
+              {@const rowIndex = treeWin.startIdx + localIdx}
               {#if node.loadError}
                 <div class="tree-row tree-err-row" role="none" style:padding-inline-start="{8 + node.depth * 12}px" data-testid="ide-tree-dir-error">
                   <LoadState what={`“${ideBasename(node.errorDir ?? '')}”`} variant="compact" error={node.loadError} onretry={() => void ide.loadTree(node.errorDir)} />
+                </div>
+              {:else if !node.isProjectRoot && renamingPath === node.entry.path}
+                <div class="tree-row side-row tree-rename-row" role="none" style:--side-depth={node.depth - 1}>
+                  <span class="tree-chevron" aria-hidden="true"></span>
+                  <span class="tree-kind" class:is-dir={node.entry.kind === 'dir'}><Icon name={node.entry.kind === 'dir' ? 'folder' : 'file'} size={14} /></span>
+                  <input class="input tree-rename-input" type="text" dir="ltr" aria-label="Rename {node.entry.name}" bind:value={renameDraft} disabled={renameBusy} use:selectRenameStem onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void commitInlineRename(node.entry); } else if (e.key === 'Escape') { e.preventDefault(); cancelInlineRename(rowKey(node)); } }} onblur={() => void commitInlineRename(node.entry)} data-testid="ide-tree-inline-rename" />
                 </div>
               {:else}
               {@const isExpanded = rowExpanded(node)}
               {@const gitLetter = resolveGitLetter(node)}
               {@const dirtyDir = isDirtyFolder(node)}
-              <div
-                class="tree-row side-row"
-                class:active={!node.isProjectRoot && ide.activePath === node.entry.path}
-                class:selected={!node.isProjectRoot && ide.activePath === node.entry.path}
-                class:is-root={Boolean(node.isProjectRoot)}
-                role="none"
-                style:--side-depth={node.isProjectRoot ? 0 : node.depth - 1}
-                data-testid={node.isProjectRoot ? (node.isPrimaryRoot ? 'ide-tree-root-node' : 'ide-tree-attached-root') : undefined}
-              >
-                <button
-                  type="button"
-                  class="tree-item side-row-main"
-                  data-side-row
-                  dir="ltr"
-                  role="treeitem"
-                  aria-level={node.depth + 1}
-                  aria-selected={!node.isProjectRoot && ide.activePath === node.entry.path}
-                  tabindex={rowKey(node) === tabStopKey ? 0 : -1}
-                  data-tree-key={rowKey(node)}
-                  onfocus={() => (focusKey = rowKey(node))}
-                  aria-expanded={node.entry.kind === 'dir' || node.nestKids ? isExpanded : undefined}
-                  data-ignored={node.entry.ignored ? 'true' : undefined}
-                  aria-current={node.entry.kind !== 'dir' && ide.activePath === node.entry.path ? 'true' : undefined}
-                  onclick={(e) => onNodeClick(node, e)}
-                  ondblclick={() => node.entry.kind !== 'dir' && void ide.openFile(node.entry.path, { preview: false })}
-                  onkeydown={(e) => onNodeKeyDown(e, node)}
-                  oncontextmenu={(e) => openNodeMenu(e, node)}
-                  use:rowMenu
-                  title={node.isProjectRoot ? node.entry.path : `${ide.relativePath(node.entry.path)}${node.entry.ignored ? ' — ignored by .gitignore' : ''}`}
-                >
+              <div class="tree-row side-row" class:active={!node.isProjectRoot && ide.activePath === node.entry.path} class:selected={!node.isProjectRoot && ide.activePath === node.entry.path} class:is-root={Boolean(node.isProjectRoot)} role="none" style:--side-depth={node.isProjectRoot ? 0 : node.depth - 1} data-testid={node.isProjectRoot ? (node.isPrimaryRoot ? 'ide-tree-root-node' : 'ide-tree-attached-root') : undefined}>
+                <button type="button" class="tree-item side-row-main" data-side-row dir="ltr" role="treeitem" aria-level={node.depth + 1} aria-selected={!node.isProjectRoot && ide.activePath === node.entry.path} tabindex={rowKey(node) === tabStopKey ? 0 : -1} data-tree-key={rowKey(node)} onfocus={() => (focusKey = rowKey(node))} aria-expanded={node.entry.kind === 'dir' || node.nestKids ? isExpanded : undefined} data-ignored={node.entry.ignored ? 'true' : undefined} aria-current={node.entry.kind !== 'dir' && ide.activePath === node.entry.path ? 'true' : undefined} onclick={(e) => onNodeClick(node, e)} ondblclick={() => node.entry.kind !== 'dir' && void ide.openFile(node.entry.path, { preview: false })} onkeydown={(e) => onNodeKeyDown(e, node, rowIndex)} oncontextmenu={(e) => openNodeMenu(e, node)} use:rowMenu title={node.isProjectRoot ? node.entry.path : `${ide.relativePath(node.entry.path)}${node.entry.ignored ? ' — ignored by .gitignore' : ''}`}>
                   {#if node.isProjectRoot}
-                    <!-- A project root is the tree's section head (design.md §7.11: the project's name heads the list). -->
                     <span class="tree-name side-row-title is-root-name" data-git={gitLetter ?? undefined}>{node.entry.name}</span>
                     {#if dirtyDir}<span class="tree-dirty-dot" title="Contains uncommitted Git changes" aria-hidden="true"></span>{/if}
                     <span class="tree-chevron tree-root-chevron"><Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} noflip /></span>
@@ -632,18 +720,14 @@
                   {:else}
                     <span class="tree-chevron" aria-hidden="true"></span>
                   {/if}
-                  <span class="tree-kind" class:is-dir={node.entry.kind === 'dir'} class:is-ignored={Boolean(node.entry.ignored)}>
-                    <Icon name={node.entry.kind === 'dir' ? 'folder' : 'file'} size={14} />
-                  </span>
+                  <span class="tree-kind" class:is-dir={node.entry.kind === 'dir'} class:is-ignored={Boolean(node.entry.ignored)}><Icon name={node.entry.kind === 'dir' ? 'folder' : 'file'} size={14} /></span>
                   <span class="tree-name side-row-title" class:is-ignored={Boolean(node.entry.ignored)} data-git={gitLetter ?? undefined}>{node.entry.name}</span>
                   {#if node.entry.ignored}<span class="sr-only" data-testid="ide-tree-ignored-label">, ignored by .gitignore</span>{/if}
                   {#if dirtyDir}<span class="tree-dirty-dot" title="Contains uncommitted Git changes" aria-hidden="true"></span>{/if}
                   {#if gitLetter}<span class="tree-git-mark mono" data-git={gitLetter} data-testid="ide-tree-git-status">{gitLetter === 'U' ? '?' : gitLetter}</span>{/if}
                   {/if}
                 </button>
-                <button type="button" class="icon-btn side-row-more tree-more" tabindex="-1" aria-hidden="true" aria-label="Actions for {node.entry.name}" title="Actions for {node.entry.name} (⇧F10)" onclick={(e) => openNodeMenu(e, node)}>
-                  <Icon name="more" size={14} />
-                </button>
+                <button type="button" class="icon-btn side-row-more tree-more" tabindex="-1" aria-hidden="true" aria-label="Actions for {node.entry.name}" title="Actions for {node.entry.name} (⇧F10)" onclick={(e) => openNodeMenu(e, node)}><Icon name="more" size={14} /></button>
               </div>
               {/if}
             {/each}
@@ -659,29 +743,22 @@
 </ListPane>
 
 {#if addFolderPickerOpen}
-  <LazyMount
-    lazy={FolderPickerLazy}
-    what="folder picker"
-    quiet
-    props={{ title: 'Add folder to project', start: ide.target.kind === 'local' ? ide.target.root : '', onpick: (picked: string) => { addFolderPickerOpen = false; void ide.addProjectFolder(picked); }, onclose: () => (addFolderPickerOpen = false) }}
-    onerror={() => (addFolderPickerOpen = false)}
-  />
+  <LazyMount lazy={FolderPickerLazy} what="folder picker" quiet props={{ title: 'Add folder to project', start: ide.target.kind === 'local' ? ide.target.root : '', onpick: (picked: string) => { addFolderPickerOpen = false; void ide.addProjectFolder(picked); }, onclose: () => (addFolderPickerOpen = false) }} onerror={() => (addFolderPickerOpen = false)} />
 {/if}
 
 {#if manifestTreeModal}
   <Modal title={manifestTreeModal.title} width={720} onclose={() => (manifestTreeModal = null)}>
-    <pre
-      class="dep-tree-pre mono"
-      dir="ltr"
-      style:max-block-size="{typeof window !== 'undefined' ? Math.max(240, Math.floor(window.innerHeight * 0.6)) : 420}px"
-    >{manifestTreeModal.output}</pre>
+    <pre class="dep-tree-pre mono" dir="ltr" style:max-block-size="{typeof window !== 'undefined' ? Math.max(240, Math.floor(window.innerHeight * 0.6)) : 420}px">{manifestTreeModal.output}</pre>
   </Modal>
 {/if}
 
 <style>
-  /* The tree fills the pane's body and scrolls itself (it is virtualised). */
   .tree-panel { display: flex; flex-direction: column; block-size: 100%; min-block-size: 0; min-inline-size: 0; overflow: hidden; }
+  .tree-filter-wrap { position: relative; display: flex; align-items: center; inline-size: 100%; }
   .tree-filter { inline-size: 100%; }
+  .tree-filter-count { position: absolute; inset-inline-end: 24px; padding: 0 6px; border-radius: var(--radius-s); background: var(--accent-soft); color: var(--accent-text); font-size: var(--fs-xs); pointer-events: none; }
+  .tree-rename-row { align-items: center; gap: 6px; padding-inline-end: 6px; }
+  .tree-rename-input { flex: 1; min-inline-size: 0; block-size: 22px; padding-inline: 6px; font-size: var(--fs-xs); }
   .tree-scroll { flex: 1; min-block-size: 0; overflow-y: auto; overflow-x: hidden; }
   .tree-list { display: flex; flex-direction: column; }
   /* Rows are the shared side rows (app.css .side-row); the virtualiser's row height wins. */

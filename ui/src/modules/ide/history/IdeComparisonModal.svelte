@@ -86,6 +86,7 @@
 
   let detailLoading = $state(false);
   let detailError = $state<string | null>(null);
+  let loadedSelectionKey = $state<string | null>(null);
   let leftText = $state('');
   let rightText = $state('');
   // What the "Current" side read from disk: the precondition when it is written back.
@@ -266,6 +267,7 @@
           diskStateByPath.set(activeComparePath, { exists: rightExists, disk: rightDisk });
           const ts = new Date(res.entry.timestamp_ms).toLocaleTimeString();
           leftLabel = `Before · ${ts} (${res.entry.label || res.entry.event_kind})`;
+          loadedSelectionKey = `history:${entry.id}`;
           if (autoPicked) {
             autoPicked = false;
             const older = leftText === rightText ? filteredEntries.find((e) => e.timestamp_ms < res.entry.timestamp_ms && e.sha256 !== res.entry.sha256) : null;
@@ -295,6 +297,7 @@
           rightExists = res.rightExists;
           diskStateByPath.set(activeComparePath, { exists: rightExists, disk: rightDisk });
           leftLabel = curMode === 'git-branch' ? `Branch · ${ref}` : `Revision · ${ref.slice(0, 8)}`;
+          loadedSelectionKey = `${curMode}:${ref}`;
         })
         .catch((e: unknown) => {
           if (!ctl.signal.aborted && !isAbortError(e)) detailError = loadErrorText(e);
@@ -322,6 +325,7 @@
         rightExists = cur.exists;
         diskStateByPath.set(activeComparePath, { exists: rightExists, disk: rightDisk });
         leftLabel = curMode === 'file' && secondPath ? ideBasename(secondPath) : (sourceLabel ?? 'Clipboard');
+        loadedSelectionKey = `${curMode}:${targetPath}`;
       } catch (e) {
         if (!ctl.signal.aborted && !isAbortError(e)) detailError = loadErrorText(e);
       } finally {
@@ -331,7 +335,19 @@
     return () => ctl.abort();
   });
 
+  const expectedSelectionKey = $derived(
+    mode === 'local-history'
+      ? (selectedEntry ? `history:${selectedEntry.id}` : null)
+      : mode === 'git-revision' || mode === 'git-branch'
+        ? (selectedRef ? `${mode}:${selectedRef}` : null)
+        : `${mode}:${targetPath}`,
+  );
+  const selectionLoaded = $derived(
+    !detailLoading && !detailError && expectedSelectionKey !== null && loadedSelectionKey === expectedSelectionKey,
+  );
+
   async function applyToCurrent(nextText: string, reason: string, destPath?: string): Promise<void> {
+    if (!selectionLoaded) return;
     const dest = destPath || activeComparePath || targetPath;
     if (!dest) return;
     const isCurrentView = dest === (activeComparePath || targetPath);
@@ -352,7 +368,7 @@
 
   async function restoreSelectedWholeFile(): Promise<void> {
     const entry = selectedEntry;
-    if (!entry || restoring) return;
+    if (!entry || restoring || !selectionLoaded) return;
     const openTab = ide.tabs.find((t) => t.path === ide.resolvePath(entry.path));
     const live = openTab ? openTabBuffer(openTab.path) : null;
     if (openTab && live !== null && live !== openTab.savedContent) {
@@ -438,7 +454,7 @@
             <button
               type="button"
               class="btn primary icm-step-act"
-              disabled={!selectedEntry || restoring}
+              disabled={!selectedEntry || restoring || !selectionLoaded}
               onclick={() => void restoreSelectedWholeFile()}
               data-testid="ide-local-history-restore"
             >
@@ -463,7 +479,7 @@
             {leftText}
             {rightText}
             {rightExists}
-            canEditRight={Boolean(activeComparePath || !isDir)}
+            canEditRight={selectionLoaded && Boolean(activeComparePath || !isDir)}
             onApplyRight={applyToCurrent}
             unifiedOnly={layout.unifiedOnly}
           />
@@ -480,7 +496,7 @@
       <button
         type="button"
         class="btn primary"
-        disabled={!selectedEntry || restoring || detailLoading || (rightExists && leftText === rightText)}
+        disabled={!selectedEntry || restoring || !selectionLoaded || (rightExists && leftText === rightText)}
         title={rightExists && leftText === rightText ? 'This version matches the current file' : undefined}
         onclick={() => void restoreSelectedWholeFile()}
         data-testid="ide-local-history-restore"

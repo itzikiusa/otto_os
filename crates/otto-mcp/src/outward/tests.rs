@@ -741,6 +741,31 @@ fn route_for_maps_git_issues_swarm_memory_usage() {
         c.body.unwrap(),
         json!({"title":"T","description":"D","source_branch":"feat","target_branch":"main"})
     );
+    let u = route_for(
+        "update_pr",
+        &json!({"repo_id":"r1","number":7,"description":"Updated body"}),
+    )
+    .unwrap();
+    assert_eq!(u.method, Method::Patch);
+    assert_eq!(u.path, "/api/v1/repos/r1/prs/7");
+    assert_eq!(u.body.unwrap(), json!({"description":"Updated body"}));
+    let u2 = route_for(
+        "update_pr",
+        &json!({"repo_id":"r1","number":7,"title":"New Title","description":"New Desc"}),
+    )
+    .unwrap();
+    assert_eq!(
+        u2.body.unwrap(),
+        json!({"title":"New Title","description":"New Desc"})
+    );
+    assert!(route_for("update_pr", &json!({"repo_id":"r1","number":7})).is_err());
+    assert_eq!(
+        normalize_args(
+            "update_pr",
+            &json!({"repo_id":"r1","pr_number":"7","description":"x"})
+        ),
+        Some(json!({"repo_id":"r1","number":7,"description":"x"}))
+    );
     assert_eq!(
         route_for("list_prs", &json!({"repo_id":"r1","state":"open"}))
             .unwrap()

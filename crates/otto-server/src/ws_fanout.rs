@@ -23,8 +23,8 @@ use axum::extract::ws::Utf8Bytes;
 use otto_core::event::Event;
 use tokio::sync::broadcast;
 
-/// Same depth as the daemon bus (ottod `broadcast::channel::<Event>(1024)`).
-const FANOUT_CAPACITY: usize = 1024;
+/// Same depth as the daemon bus (ottod `broadcast::channel::<Event>(256)`).
+const FANOUT_CAPACITY: usize = 256;
 
 /// One bus event, shared by every socket.
 pub struct EventFrame {

@@ -26,7 +26,7 @@ use otto_core::domain::{User, WorkspaceRole};
 use otto_core::event::Event;
 use otto_core::{Error, Id};
 use serde::Deserialize;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::error::ApiError;
 use crate::state::ServerCtx;
@@ -189,6 +189,42 @@ async fn still_authorized(ctx: &ServerCtx, token: &str, user: &User) -> Option<b
     }
 }
 
+/// Shared revocation watch: one 1 s atomic observer feeds every open socket so
+/// N tabs don't run N per-second timers; retires when the last socket closes.
+fn subscribe_revocations() -> watch::Receiver<u64> {
+    static WATCH: std::sync::OnceLock<
+        std::sync::Mutex<Option<std::sync::Weak<watch::Sender<u64>>>>,
+    > = std::sync::OnceLock::new();
+    let lock = WATCH.get_or_init(|| std::sync::Mutex::new(None));
+    let mut slot = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(tx) = slot.as_ref().and_then(std::sync::Weak::upgrade) {
+        return tx.subscribe();
+    }
+    let (tx, rx) = watch::channel(otto_rbac::tokens::revocation_generation());
+    let tx = std::sync::Arc::new(tx);
+    *slot = Some(std::sync::Arc::downgrade(&tx));
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(REVOCATION_POLL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let g = otto_rbac::tokens::revocation_generation();
+            if *tx.borrow() != g {
+                let _ = tx.send(g);
+            }
+            if tx.is_closed() {
+                let mut slot = lock.lock().unwrap_or_else(|p| p.into_inner());
+                if tx.is_closed() {
+                    *slot = None;
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
 async fn handle_events(
     socket: WebSocket,
     ctx: ServerCtx,
@@ -197,13 +233,7 @@ async fn handle_events(
     token: String,
     authenticated_generation: u64,
 ) {
-    // Shared serialize-once fan-out (ws_fanout.rs): a recv is an Arc clone and
-    // the JSON text is built at most once per event across every socket.
     let mut events = crate::ws_fanout::subscribe(&ctx.events);
-    // Agent UI control: a human's socket is registered as a (not yet
-    // addressable) Otto document; its `hello` makes it a command target and
-    // `ui_frames` carries the per-connection frames (hello_ack, ui_command,
-    // ui_command_cancel) that never touch the broadcast bus.
     let (ui_conn, mut ui_frames) = if ui_capable {
         let (id, rx) = ctx.ui_bridge.register(&user.id);
         (Some(id), Some(rx))
@@ -212,43 +242,24 @@ async fn handle_events(
     };
     let (mut sink, mut stream) = socket.split();
     let mut ping = tokio::time::interval(PING_INTERVAL);
-    ping.tick().await; // consume the immediate first tick
+    ping.tick().await;
     let mut last_inbound = std::time::Instant::now();
-    // Optional per-connection topic filter (`subscribe` frame): a socket that
-    // only needs a few event types (the menu-bar tray) never pays for the
-    // rest — they are dropped before the authorization check and serializing.
     let mut topics: Option<std::collections::HashSet<String>> = None;
-
-    // Per-connection authorization caches (role / session owner / admin);
-    // see `AuthCaches` for their freshness + bounds.
     let mut caches = AuthCaches::new(std::time::Instant::now());
-    // Hands the worker back while a burst of big frames drains.
     let mut pacer = crate::ws_fanout::Pacer::new();
-    // Credential re-validation (S8-03): the token was checked once at upgrade;
-    // logout, "revoke all", a revoked API token or an expired impersonation
-    // must not leave this socket streaming (or a `ui_command` target) forever.
-    // A short beat polls the revocation generation (one atomic load); the
-    // authenticator is asked only when it moved or the full interval passed.
-    let mut beat = tokio::time::interval(REVOCATION_POLL);
-    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    beat.tick().await; // the upgrade just authenticated
+    let mut rev_rx = subscribe_revocations();
+    let mut reauth = tokio::time::interval(EVENTS_REAUTH_INTERVAL);
+    reauth.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    reauth.tick().await;
     let mut seen_generation = authenticated_generation;
-    let mut last_check = std::time::Instant::now();
+    let mut retry_reauth = otto_rbac::tokens::revocation_generation() != seen_generation;
 
     loop {
-        tokio::select! {
-            _ = beat.tick() => {
-                let generation = otto_rbac::tokens::revocation_generation();
-                if generation == seen_generation && last_check.elapsed() < EVENTS_REAUTH_INTERVAL {
-                    continue;
-                }
-                let Some(authorized) = still_authorized(&ctx, &token, &user).await else {
-                    // A failed lookup cannot acknowledge this revocation (or
-                    // periodic deadline); retry it on the next short beat.
-                    continue;
-                };
+        if retry_reauth {
+            let generation = otto_rbac::tokens::revocation_generation();
+            if let Some(authorized) = still_authorized(&ctx, &token, &user).await {
                 seen_generation = generation;
-                last_check = std::time::Instant::now();
+                retry_reauth = false;
                 if !authorized {
                     let _ = send_bounded(
                         &mut sink,
@@ -261,6 +272,17 @@ async fn handle_events(
                     break;
                 }
             }
+        }
+        tokio::select! {
+            changed = rev_rx.changed() => {
+                if changed.is_ok() && *rev_rx.borrow_and_update() != seen_generation {
+                    retry_reauth = true;
+                }
+            }
+            _ = reauth.tick() => {
+                retry_reauth = true;
+            }
+            _ = tokio::time::sleep(REVOCATION_POLL), if retry_reauth => {}
             event = events.recv() => match event {
                 Ok(crate::ws_fanout::FanItem::Event(frame)) => {
                     let event = &frame.event;
@@ -708,6 +730,13 @@ async fn allowed(
         } => (workspace_id, Some((session_id, owner))),
     };
 
+    // Root sees every workspace and session event (`Scope::Owner` was already
+    // enforced above): short-circuit before workspace-role and session-owner
+    // DB lookups.
+    if user.is_root {
+        return true;
+    }
+
     // Workspace membership (viewer+) gate — required for both workspace and
     // session events; cached per workspace for this connection's lifetime.
     if !workspace_viewer(ctx.roles.as_ref(), user, workspace_id, role_cache).await {
@@ -726,10 +755,10 @@ async fn allowed(
         None => match resolve_owner(ctx, session_id, owner_cache).await {
             Some(owner) => owner,
             // Session vanished / lookup failed: fail closed for non-root.
-            None => return user.is_root,
+            None => return false,
         },
     };
-    if user.is_root || owner == user.id {
+    if owner == user.id {
         return true;
     }
     if let Some(&admin) = admin_cache.get(workspace_id) {

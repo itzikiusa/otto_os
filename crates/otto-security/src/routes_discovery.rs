@@ -284,8 +284,9 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
     });
 
     let mut acc = acc.into_inner().unwrap_or_else(|e| e.into_inner());
-    let mut endpoints = Vec::new();
-    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut endpoints = Vec::with_capacity(acc.endpoints.len().min(MAX_ENDPOINTS));
+    let mut seen: HashMap<(String, String, String), usize> =
+        HashMap::with_capacity(acc.endpoints.len().min(MAX_ENDPOINTS));
     let mut truncated = truncated_atomic.load(Ordering::Relaxed);
 
     for ep in acc.endpoints {
@@ -486,7 +487,7 @@ pub fn discover_routes(
     let mut files_scanned = 0u32;
     let mut openapi_files = Vec::new();
     let mut endpoints = Vec::new();
-    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen: HashMap<(String, String, String), usize> = HashMap::new();
     let mut truncated = false;
 
     for res in per_root {
@@ -613,7 +614,7 @@ fn repo_name(root: &Path) -> String {
 
 fn push_unique(
     endpoints: &mut Vec<DiscoveredEndpoint>,
-    seen: &mut HashSet<(String, String, String)>,
+    seen: &mut HashMap<(String, String, String), usize>,
     ep: DiscoveredEndpoint,
     truncated: &mut bool,
 ) {
@@ -622,16 +623,21 @@ fn push_unique(
         return;
     }
     let key = (ep.root.clone(), ep.method.clone(), ep.path.clone());
-    if seen.insert(key) {
-        endpoints.push(ep);
-    } else if ep.auth_hint.is_some() {
-        // Upgrade an earlier duplicate's auth hint if a later registration had stronger auth metadata.
-        if let Some(existing) = endpoints
-            .iter_mut()
-            .find(|e| e.root == ep.root && e.method == ep.method && e.path == ep.path)
-        {
-            existing.auth_hint =
-                merge_auth_hints(existing.auth_hint.as_deref(), ep.auth_hint.as_deref());
+    match seen.entry(key) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(endpoints.len());
+            endpoints.push(ep);
+        }
+        std::collections::hash_map::Entry::Occupied(occ) => {
+            if ep.auth_hint.is_some() {
+                // Upgrade an earlier duplicate's auth hint in O(1) if a later
+                // registration had stronger auth metadata.
+                let idx = *occ.get();
+                if let Some(existing) = endpoints.get_mut(idx) {
+                    existing.auth_hint =
+                        merge_auth_hints(existing.auth_hint.as_deref(), ep.auth_hint.as_deref());
+                }
+            }
         }
     }
 }
@@ -1992,7 +1998,7 @@ fn extract_rust_routes(
             }
         }
 
-        // Axum `.route("/path", get(h).post(h2))` (may span 1–4 lines)
+        // Axum route registrations (may span 1–4 lines)
         if let Some(pos) = line.find(".route(") {
             let end_idx = (idx + 5).min(lines.len());
             let snippet = lines[idx..end_idx]
@@ -2253,7 +2259,7 @@ fn to_openapi_path(raw_path: &str) -> (String, Vec<String>) {
                 }
             } else if seg.starts_with('{') && seg.ends_with('}') && seg.len() > 2 {
                 let inner = seg[1..seg.len() - 1].split(':').next().unwrap_or("").trim();
-                if !inner.is_empty() && !params.contains(&inner.to_owned()) {
+                if !inner.is_empty() && !params.iter().any(|p| p == inner) {
                     params.push(inner.to_owned());
                 }
                 return format!("{{{inner}}}");

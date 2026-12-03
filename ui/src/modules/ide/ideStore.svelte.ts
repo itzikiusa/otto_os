@@ -57,8 +57,8 @@ class IdeStore {
   bulkRepoPickerMode = $state<'create' | 'attach' | null>(null);
   targetOs = $state('');
   targetArch = $state('');
-  treeRootEntries = $state<IdeFsEntry[]>([]);
-  childrenByDir = $state<Record<string, IdeFsEntry[]>>({});
+  treeRootEntries = $state.raw<IdeFsEntry[]>([]);
+  childrenByDir = $state.raw<Record<string, IdeFsEntry[]>>({});
   expandedDirs = $state<Record<string, boolean>>({});
   treeLoading = $state(false);
   treeError = $state<string | null>(null);
@@ -78,11 +78,11 @@ class IdeStore {
   cursorInfo = $state<{ line: number; col: number; cursors: number; selections: { anchor: number; head: number }[] }>({ line: 1, col: 1, cursors: 1, selections: [] });
   jumpRequest = $state<{ path: string; line: number; col: number; seq: number } | null>(null);
 
-  gutterByPath = $state<Record<string, IdeGutterItem[]>>({});
-  symbolsByPath = $state<Record<string, IdeSymbolNode[]>>({});
+  gutterByPath = $state.raw<Record<string, IdeGutterItem[]>>({});
+  symbolsByPath = $state.raw<Record<string, IdeSymbolNode[]>>({});
   symbolsLoading = $state(false);
-  problems = $state<IdeDiagnostic[]>([]);
-  usages = $state<IdeReferenceLocation[]>([]);
+  problems = $state.raw<IdeDiagnostic[]>([]);
+  usages = $state.raw<IdeReferenceLocation[]>([]);
   usagesSymbol = $state(''); usagesSource = $state<'lsp' | 'text'>('text');
   usagesLoading = $state(false);
   renameState = $state<{ open: boolean; path: string; line: number; column: number; symbol: string; newName: string; edits: IdeRenameEdit[]; source: 'lsp' | 'text'; previewedName: string; loading: boolean; error: string | null }>({
@@ -90,7 +90,7 @@ class IdeStore {
 
   searchScopePath = $state<string | null>(null);
   searchReplaceMode = $state(false);
-  searchResults = $state<IdeSearchItem[]>([]);
+  searchResults = $state.raw<IdeSearchItem[]>([]);
   searchTruncated = $state(false);
   searchLoading = $state(false);
   searchError = $state<string | null>(null);
@@ -184,7 +184,7 @@ class IdeStore {
   set formatOnSave(v: boolean) { idePreferences.update({ formatOnSave: Boolean(v) }); }
 
   readonly hasTarget = $derived(Boolean(this.target.root));
-  readonly buildToolKind = $derived(detectBuildToolFromState(this.detectedBuildToolOverride, this.treeRootEntries, this.childrenByDir, this.tabs, this.runConfigs));
+  readonly buildToolKind = $derived(detectBuildToolFromState(this.detectedBuildToolOverride, this.treeRootEntries, {}, this.tabs, this.runConfigs));
   readonly activeProject = $derived<IdeNamedProject | null>(
     this.activeProjectId ? (this.namedProjects.find((p) => p.id === this.activeProjectId) ?? null) : null,
   );
@@ -222,7 +222,31 @@ class IdeStore {
     }
   }
 
+  private lspTabsMod: typeof import('../../lib/components/cm-ide-lsp') | null = null;
+  private syncOpenTabsToLsp(): void {
+    const root = this.target.root;
+    const paths = this.tabs.map((t) => t.path);
+    if (this.lspTabsMod) {
+      this.lspTabsMod.setIdeOpenTabPaths(root, paths);
+    }
+  }
+  private preloadEditorChunksForFile(filePath: string): void {
+    if (typeof window === 'undefined' || !filePath) return;
+    void Promise.all([
+      import('../../lib/components/cm-langs'),
+      import('../../lib/components/langForPath'),
+    ]).then(([l, k]) => l.loadCmLang(k.langKeyFor(filePath))).catch(() => {});
+    void import('../../lib/components/cm-editor-ondemand').then((m) => m.preloadIdeLspChunks()).catch(() => {});
+    if (!this.lspTabsMod) {
+      void import('../../lib/components/cm-ide-lsp').then((m) => {
+        this.lspTabsMod = m;
+        this.syncOpenTabsToLsp();
+      }).catch(() => {});
+    }
+  }
+
   syncWorkspacePort(): void {
+    this.syncOpenTabsToLsp();
     ideWorkspacePort.publish({
       root: this.target.kind === 'local' && this.target.root ? this.target.root : null,
       additionalRoots: this.target.kind === 'local' ? this.additionalRoots : [],
@@ -311,9 +335,10 @@ class IdeStore {
     const savedTabs = !opts.skipAutoOpen && !this.collabIsGuest && !hasUrlOverride ? loadWorkspaceOpenTabs(clean) : null;
     if (savedTabs && savedTabs.paths.length > 0) {
       const activeSaved = savedTabs.activePath && savedTabs.paths.includes(savedTabs.activePath) ? savedTabs.activePath : savedTabs.paths[0];
-      void Promise.all([import('../../lib/components/cm-langs'), import('../../lib/components/langForPath')]).then(([l, k]) => l.loadCmLang(k.langKeyFor(activeSaved))).catch(() => {});
-      void import('../../lib/components/cm-ide-loader').then((m) => m.ensureIdeExtensionsMod()).catch(() => {});
+      this.preloadEditorChunksForFile(activeSaved);
       void restoreWorkspaceTabsOrInitial(this, { saved: savedTabs, waitForTree: treePromise });
+    } else if (typeof window !== 'undefined') {
+      void import('../../lib/components/cm-editor-ondemand').then((m) => m.preloadIdeLspChunks()).catch(() => {});
     }
     await treePromise;
     if (opts.skipAutoOpen) this.hasClosedAllTabs = false;
@@ -429,6 +454,9 @@ class IdeStore {
     }
   }
   async openFile(rawPath: string, opts: IdeOpenFileOpts = {}): Promise<void> {
+    if (!opts.defer && !opts.background) {
+      this.preloadEditorChunksForFile(this.resolvePath(rawPath));
+    }
     await performOpenFile(this, this.bufPerf, this.isNavigatingHistory, rawPath, opts);
     saveWorkspaceOpenTabs(this);
     this.syncWorkspacePort();
@@ -480,6 +508,9 @@ class IdeStore {
     if (this.jumpRequest && paths.includes(this.jumpRequest.path)) this.jumpRequest = null;
     this.closedTabPaths = [...paths, ...this.closedTabPaths.filter((p) => !paths.includes(p))].slice(0, 20);
     this.evictClosedMetadata(paths);
+    if (this.lspTabsMod) {
+      for (const p of paths) this.lspTabsMod.notifyIdeTabClosed(this.target.root, p);
+    }
     for (const p of paths) if (p.endsWith('.ipynb')) void api.post('/ide/notebooks/shutdown', { target: this.target, notebook_path: p }).catch(() => {});
   }
   closeOtherTabs(keepPath: string): void { performCloseTabBatch(this, this.bufPerf, (closing) => this.forgetClosedTabs(closing), keepPath); }

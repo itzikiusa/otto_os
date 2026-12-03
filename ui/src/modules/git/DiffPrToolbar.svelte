@@ -128,9 +128,19 @@
         placeholder="Search files & diff…"
         bind:value={rawSearch}
         aria-label="Search files and diff content"
+        onkeydown={(e) => { if (e.key === 'Escape' && rawSearch) { e.preventDefault(); rawSearch = ''; } }}
       />
       {#if searching}
         <span class="pt-match">{matchCount} match{matchCount === 1 ? '' : 'es'}</span>
+      {/if}
+      {#if rawSearch}
+        <button
+          type="button"
+          class="pt-search-clear"
+          aria-label="Clear search"
+          title="Clear search"
+          onclick={() => (rawSearch = '')}
+        ><Icon name="x" size={12} /></button>
       {/if}
     </div>
   {#if searching && searchDone !== null}
@@ -263,16 +273,36 @@
   .toolbar-search {
     font-size: var(--fs-xs);
     height: 26px;
-    padding: 0 8px;
+    padding-block: 0;
+    padding-inline: 8px 28px;
     width: 200px;
   }
   .pt-match {
     position: absolute;
-    inset-inline-end: 8px;
+    inset-inline-end: 24px;
     font-size: var(--fs-xs);
     color: var(--text-dim);
     pointer-events: none;
     white-space: nowrap;
+  }
+  .pt-search-clear {
+    position: absolute;
+    inset-inline-end: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border: none;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    padding: 0;
+  }
+  .pt-search-clear:hover {
+    background: var(--hover);
+    color: var(--text);
   }
   .pt-ai-toggle {
     border-radius: 999px;

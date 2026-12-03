@@ -5,122 +5,40 @@ use axum::{
     response::Response,
 };
 pub use otto_telemetry::context::measure;
+use otto_telemetry::http::RequestSpan;
+pub use otto_telemetry::http::{jsonrpc_calls_long_poll, long_poll_tool, parent, UntimedMark};
 use otto_telemetry::{SpanRecord, TelemetryService};
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
-/// Accept only version 00, nonzero trace/span IDs and valid trace flags.
-pub fn parent(value: &str) -> Option<(String, String)> {
-    let parts: Vec<_> = value.split('-').collect();
-    if parts.len() != 4
-        || parts[0] != "00"
-        || parts[3].len() != 2
-        || !parts[3]
-            .bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    {
-        return None;
-    }
-    let id = |s: &str, n: usize| {
-        s.len() == n
-            && s.bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-            && s.bytes().any(|c| c != b'0')
-    };
-    (id(parts[1], 32) && id(parts[2], 16)).then(|| (parts[1].into(), parts[2].into()))
-}
-
-/// Component labels come only from the router's static template, never a URL ID.
+#[cfg(test)]
 fn component(route: &str) -> &str {
-    let mut parts = route
-        .trim_start_matches("/api/v1/")
-        .trim_start_matches('/')
-        .split('/');
-    let first = parts.next().unwrap_or("server");
-    let name = if first == "workspaces" {
-        let _workspace_parameter = parts.next();
-        parts.next().unwrap_or(first)
-    } else {
-        first
-    };
-    match name {
-        "sessions" => "agents",
-        "runtime-sessions" => "threads",
-        "repos" => "git",
-        "connections" | "db" => "database",
-        "k8s" => "kubernetes",
-        "api-client" => "api",
-        "" => "server",
-        value if value.starts_with('{') => "server",
-        value => value,
-    }
+    otto_telemetry::route_component(route)
 }
 
-/// Routes whose wall time is not request latency (S9-06), so they are never
-/// timed as operations: telemetry's own reads and health probes; LONG-POLLS
-/// (`GET /sessions/{id}/wait` parks up to ~14 min for `wait_session` — it
-/// would dominate `total_ms`/p95, top the slow-operation suggestions, and past
-/// 1 h fail span validation as a silent drop); and WebSocket upgrades (the
-/// span would only time the 101, not the socket's life).
 fn untimed(route: &str, headers: &axum::http::HeaderMap) -> bool {
-    const LONG_POLLS: &[&str] = &[
-        "/api/v1/sessions/{id}/wait",
-        "/api/v1/runtime-sessions/{id}/peers/{peer}/reply",
-    ];
-    route.contains("/telemetry/")
-        || route.ends_with("/health")
-        || route == "/api/v1/ingest/claude"
-        || LONG_POLLS.contains(&route)
-        || route.contains("/ws/")
-        || headers
-            .get(axum::http::header::UPGRADE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+    let upgrade = headers
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok());
+    otto_telemetry::http::untimed_route(route, upgrade)
 }
 
-/// Request extension the middleware attaches to every timed request (S9-304).
-/// A handler whose wall time turns out NOT to be latency — an MCP
-/// `tools/call` of `wait_session`, the same 14-minute park as the LONG_POLLS
-/// route it self-calls — calls [`UntimedMark::mark`], and the span is
-/// discarded on completion AND on a client abort.
-#[derive(Clone, Default)]
-pub struct UntimedMark(Arc<AtomicBool>);
-
-impl UntimedMark {
-    pub fn mark(&self) {
-        self.0.store(true, Ordering::Relaxed);
+fn cached_route_header(route: &str) -> Option<axum::http::HeaderValue> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    type RouteHdrCache = HashMap<String, Option<axum::http::HeaderValue>>;
+    static HDRS: OnceLock<RwLock<RouteHdrCache>> = OnceLock::new();
+    let cache = HDRS.get_or_init(Default::default);
+    if let Some(hit) = cache.read().ok().and_then(|g| g.get(route).cloned()) {
+        return hit;
     }
-    fn marked(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+    let val = route.parse().ok();
+    if let Ok(mut g) = cache.write() {
+        if g.len() > 2048 {
+            g.clear();
+        }
+        g.insert(route.to_owned(), val.clone());
     }
-}
-
-/// Whether an `otto.*` tool parks like a LONG_POLLS route (its self-call is
-/// `GET /sessions/{id}/wait`).
-pub fn long_poll_tool(tool: &str) -> bool {
-    matches!(
-        tool.strip_prefix("otto.").unwrap_or(tool),
-        "wait_session" | "thread_read"
-    )
-}
-
-/// Whether a JSON-RPC body (one message or a batch) calls a long-poll tool.
-pub fn jsonrpc_calls_long_poll(body: &serde_json::Value) -> bool {
-    let calls = |m: &serde_json::Value| {
-        m.get("method").and_then(|v| v.as_str()) == Some("tools/call")
-            && m.pointer("/params/name")
-                .and_then(|v| v.as_str())
-                .is_some_and(long_poll_tool)
-    };
-    match body {
-        serde_json::Value::Array(batch) => batch.iter().any(calls),
-        one => calls(one),
-    }
+    val
 }
 
 pub async fn middleware(
@@ -131,59 +49,37 @@ pub async fn middleware(
     let Some(service) = service.as_ref().filter(|s| s.enabled()) else {
         return next.run(req).await;
     };
-    let Some(route) = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|p| p.as_str().to_owned())
-    else {
-        return next.run(req).await;
+    let (route, name, comp, route_hdr) = {
+        let Some(matched) = req.extensions().get::<MatchedPath>() else {
+            return next.run(req).await;
+        };
+        let r = matched.as_str();
+        if untimed(r, req.headers()) {
+            return next.run(req).await;
+        }
+        let (n, c) = otto_telemetry::http_route_meta(req.method().as_str(), r);
+        (r.to_owned(), n, c, cached_route_header(r))
     };
-    if untimed(&route, req.headers()) {
-        return next.run(req).await;
-    }
-    let component = component(&route);
-    let mut name = format!(
-        "http.{}.{}",
-        req.method().as_str().to_ascii_lowercase(),
-        route
-            .trim_start_matches("/api/v1/")
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                '.'
-            })
-            .collect::<String>()
-    );
-    if name.len() > 96 {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        name.hash(&mut hash);
-        name.truncate(78);
-        name.push_str(&format!(".{:016x}", hash.finish()));
-    }
     let mut span = if let Some((trace, parent)) = req
         .headers()
         .get("traceparent")
         .and_then(|v| v.to_str().ok())
         .and_then(parent)
     {
-        SpanRecord::child(name, component, trace, parent)
+        SpanRecord::child(name.as_ref(), comp.as_ref(), trace, parent)
     } else {
-        SpanRecord::new(name, component, 0.0)
+        SpanRecord::new(name.as_ref(), comp.as_ref(), 0.0)
     };
     span.kind = "server".into();
     span.attributes
         .insert("http.request.method".into(), req.method().as_str().into());
-    span.attributes
-        .insert("http.route".into(), route.clone().into());
+    span.attributes.insert("http.route".into(), route.into());
     let traceparent = format!("00-{}-{}-01", span.trace_id, span.span_id);
-    let trace_id = span.trace_id.clone();
-    let span_id = span.span_id.clone();
-    let span_component = span.component.clone();
-    // A client that disconnects drops this future mid-request; the guard
-    // still records the span (status `cancelled`, 499) so aborted slow
-    // requests are not invisible in the latency data.
+    let (trace_id, span_id, span_component) = (
+        span.trace_id.clone(),
+        span.span_id.clone(),
+        span.component.clone(),
+    );
     let untimed = UntimedMark::default();
     req.extensions_mut().insert(untimed.clone());
     let mut guard = RequestSpan {
@@ -200,9 +96,7 @@ pub async fn middleware(
     if let Ok(value) = traceparent.parse() {
         response.headers_mut().insert("traceparent", value);
     }
-    // Keep the static route template for compatible diagnostics clients.
-    // Browser spans use fixed names; linked server spans carry endpoint identity.
-    if let Ok(value) = route.parse() {
+    if let Some(value) = route_hdr {
         response.headers_mut().insert(ROUTE_HEADER, value);
     }
     response
@@ -210,42 +104,6 @@ pub async fn middleware(
 
 /// Response header carrying the matched route TEMPLATE (`/api/v1/repos/{id}/fetch`).
 pub const ROUTE_HEADER: &str = "x-otto-route";
-
-/// Records the request span exactly once: on completion with the response
-/// status, or on drop (client abort / cancelled future) as `cancelled`.
-struct RequestSpan {
-    service: Arc<TelemetryService>,
-    span: Option<SpanRecord>,
-    started: Instant,
-    untimed: UntimedMark,
-}
-impl RequestSpan {
-    fn finish(&mut self, status: u16) {
-        let Some(mut span) = self.span.take() else {
-            return;
-        };
-        if self.untimed.marked() {
-            return;
-        }
-        span.duration_ms = self.started.elapsed().as_secs_f64() * 1000.0;
-        span.status = match status {
-            499 => "cancelled",
-            500..=599 => "error",
-            s if s < 500 => "ok",
-            _ => "error",
-        }
-        .into();
-        span.attributes
-            .insert("http.response.status_code".into(), status.into());
-        self.service.record(span);
-    }
-}
-impl Drop for RequestSpan {
-    fn drop(&mut self) {
-        // 499: the de-facto "client closed request" code.
-        self.finish(499);
-    }
-}
 
 #[cfg(test)]
 mod tests {

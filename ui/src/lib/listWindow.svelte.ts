@@ -124,6 +124,7 @@ export class ListWindow {
   #raf = 0;
   #list: HTMLElement | null = null;
   #scroller: HTMLElement | null = null;
+  #needMeasure = true;
 
   /** `rowSel` picks a rendered row to measure the pitch from. */
   constructor(rowSel: string, opts: ListWindowOptions = {}) {
@@ -149,10 +150,12 @@ export class ListWindow {
   }
 
   /** Re-measure the row pitch from the first rendered row of `container`. */
-  measure(container: HTMLElement | undefined | null, selector = this.rowSel): void {
+  measure(container: HTMLElement | undefined | null, selector = this.rowSel): boolean {
     const row = container?.querySelector<HTMLElement>(selector);
-    const next = row ? nextPitch(row.getBoundingClientRect().height, this.rowH) : null;
+    if (!row) return false;
+    const next = nextPitch(row.getBoundingClientRect().height, this.rowH);
     if (next !== null) this.rowH = next;
+    return true;
   }
 
   /** Scroll handler for a self-scrolling list (rAF-coalesced). */
@@ -184,7 +187,10 @@ export class ListWindow {
       this.rel = -top;
       this.viewH = window.innerHeight;
     }
-    this.measure(list);
+    // Measure pitch once on attach / after ResizeObserver, not on every scroll frame.
+    if (this.#needMeasure && this.measure(list)) {
+      this.#needMeasure = false;
+    }
   };
 
   /** Re-read the geometry on the next frame — after content ABOVE the list
@@ -193,12 +199,18 @@ export class ListWindow {
     if (!this.#raf && this.#list) this.#raf = requestAnimationFrame(this.#sync);
   };
 
+  #onResize = (): void => {
+    this.#needMeasure = true;
+    this.refresh();
+  };
+
   /** `{@attach lw.attach}` on the list element: follows the nearest scrolling
    *  ancestor (rAF-coalesced) and its size. Only STATE is written from the
    *  observers — never DOM inside a ResizeObserver callback, so it can't feed
    *  a "ResizeObserver loop" back into itself. */
   attach = (list: HTMLElement): (() => void) => {
     this.#list = list;
+    this.#needMeasure = true;
     const scroller = findScroller(list);
     this.#scroller = scroller;
     const target: HTMLElement | Window = scroller ?? window;
@@ -206,7 +218,7 @@ export class ListWindow {
     // dependency here would tear the listeners down on every re-measure.
     untrack(this.#sync);
     target.addEventListener('scroll', this.refresh, { passive: true });
-    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(this.refresh) : null;
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(this.#onResize) : null;
     if (ro && scroller) ro.observe(scroller);
     return () => {
       target.removeEventListener('scroll', this.refresh);

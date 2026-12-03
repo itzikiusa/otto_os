@@ -211,6 +211,7 @@ pub const DANGEROUS: &[&str] = &[
     "cancel_workflow_run",
     "produce_broker_message",
     "create_pr",
+    "update_pr",
     "comment_pr",
     "start_pr_review",
     // Merging is outward-facing and irreversible.
@@ -634,6 +635,7 @@ pub const REPO_REF_TOOLS: &[&str] = &[
     "list_prs",
     "get_pr",
     "create_pr",
+    "update_pr",
     "comment_pr",
     "start_pr_review",
     "open_pr_draft",
@@ -680,6 +682,17 @@ pub fn otto_tool_specs_cached() -> &'static [Value] {
 /// Static catalog of the outward `otto.*` tools. Each entry carries a `category`
 /// so the control-plane UI can group the (now large) checklist. Adding a tool here
 /// surfaces it in the control plane automatically (`GET /mcp/otto-server`).
+fn update_pr_spec() -> Value {
+    json!({"name":"otto.update_pr","mutating":true,"category":"Git",
+        "description":"Update a pull request's title and/or description on the provider (GitHub, GitLab, Bitbucket). Provide at least one of `title` or `description` (Markdown). DANGEROUS: outward-facing — approval-gated.",
+        "inputSchema":{"type":"object","properties":{
+            "repo_id":{"type":"string","description":REPO_REF_DESC},
+            "number":{"type":"integer","description":PR_NUMBER_DESC},
+            "pr_number":{"type":"integer","description":"Alias of `number`."},
+            "title":{"type":"string","description":"New pull request title (omit to keep current)."},
+            "description":{"type":"string","description":"New pull request description / body in Markdown (omit to keep current)."}}}})
+}
+
 pub fn otto_tool_specs() -> Vec<Value> {
     let mut specs = vec![
         json!({"name":"otto.search_codebase","mutating":false,"category":"Code & Context",
@@ -806,6 +819,7 @@ pub fn otto_tool_specs() -> Vec<Value> {
                 "repo_id":{"type":"string","description":REPO_REF_DESC},"title":{"type":"string"},"description":{"type":"string"},
                 "source_branch":{"type":"string"},"target_branch":{"type":"string"},
                 "draft":{"type":"boolean"},"reviewers":{"type":"array","items":{"type":"string"}}}}}),
+        update_pr_spec(),
         json!({"name":"otto.comment_pr","mutating":true,"category":"Git",
             "description":"Post a comment on a pull request — general, inline when `path` (and optionally `line`) anchor it to a file in the diff, or a threaded reply when `in_reply_to` names an existing comment id. DANGEROUS: outward-facing — approval-gated.",
             "inputSchema":{"type":"object","required":["body"],"properties":{
@@ -2197,6 +2211,26 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
             args.get("source_branch").and_then(Value::as_str).unwrap_or("?"),
             args.get("target_branch").and_then(Value::as_str).unwrap_or("?")
         ),
+        "update_pr" => {
+            let mut fields = Vec::new();
+            if args.get("title").and_then(Value::as_str).is_some() {
+                fields.push("title");
+            }
+            if args.get("description").and_then(Value::as_str).is_some() {
+                fields.push("description");
+            }
+            let what = if fields.is_empty() {
+                "details".to_string()
+            } else {
+                fields.join(" & ")
+            };
+            format!(
+                "Update PR #{} ({}) of repo '{}'",
+                args.get("number").and_then(i64_lenient).unwrap_or(0),
+                what,
+                args.get("repo_id").and_then(Value::as_str).unwrap_or("?")
+            )
+        }
         "comment_pr" => format!(
             "Comment on PR #{} of repo '{}'",
             args.get("number").and_then(i64_lenient).unwrap_or(0),

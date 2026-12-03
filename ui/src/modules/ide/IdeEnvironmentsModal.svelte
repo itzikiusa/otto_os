@@ -11,6 +11,7 @@
   import Badge from '../../lib/components/Badge.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import { announceShown } from '../../lib/announce.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { joinArgs, splitArgs } from '../../lib/shellArgs';
@@ -293,7 +294,57 @@
     envRows = Array.from(byKey.values());
   }
 
+  const SENSITIVE_ENV_RE = /secret|token|pass|key|auth|pwd|cred/i;
+  let revealedEnvRows = $state<Record<string, boolean>>({});
+
   function removeEnvRow(rowId: string): void { envRows = envRows.filter((r) => r.rowId !== rowId); }
+
+  function duplicateEnvRow(idx: number): void {
+    const src = envRows[idx];
+    if (!src) return;
+    const copy: EditableEnvRow = {
+      rowId: `ev-dup-${Date.now()}-${idx}`,
+      key: `${src.key}_COPY`,
+      value: src.secret ? '' : src.value,
+      secret: src.secret,
+      has_secret: false,
+      replaceSecret: src.secret,
+    };
+    envRows = [...envRows.slice(0, idx + 1), copy, ...envRows.slice(idx + 1)];
+  }
+
+  function moveEnvRow(idx: number, delta: -1 | 1): void {
+    const next = idx + delta;
+    if (next < 0 || next >= envRows.length) return;
+    const list = [...envRows];
+    [list[idx], list[next]] = [list[next], list[idx]];
+    envRows = list;
+  }
+
+  function copyEnvRowsAsDotenv(): void {
+    const lines = envRows
+      .filter((r) => r.key.trim() && !r.secret)
+      .map((r) => `${r.key.trim()}=${/\s/.test(r.value) ? JSON.stringify(r.value) : r.value}`);
+    if (lines.length === 0) {
+      toasts.info('No plain environment variables to copy (Keychain secrets are omitted)');
+      return;
+    }
+    void copyWithToast(lines.join('\n'), '.env variables');
+  }
+
+  function openEnvRowMenu(e: MouseEvent, idx: number, rowId: string): void {
+    ctxMenu.showAt(
+      e.currentTarget as HTMLElement,
+      [
+        { label: 'Duplicate row', icon: 'copy', action: () => duplicateEnvRow(idx) },
+        { label: 'Move up', icon: 'arrowUp', disabled: idx === 0, action: () => moveEnvRow(idx, -1) },
+        { label: 'Move down', icon: 'arrowDown', disabled: idx === envRows.length - 1, action: () => moveEnvRow(idx, 1) },
+        { separator: true },
+        { label: 'Delete row', icon: 'trash', action: () => removeEnvRow(rowId) },
+      ],
+      { align: 'end' },
+    );
+  }
 
   function toggleRowSecret(idx: number, nextSecret: boolean): void {
     envRows = envRows.map((row, i) =>
@@ -384,7 +435,18 @@
     }
   }
 
-  function selectConfig(cfg: IdeRunConfig): void {
+  async function confirmDiscardConfigChanges(): Promise<boolean> {
+    if (!cfgDirty) return true;
+    return confirmer.ask('Discard unsaved changes to this run configuration?', {
+      title: 'Unsaved configuration changes',
+      confirmLabel: 'Discard changes',
+      danger: true,
+    });
+  }
+
+  async function selectConfig(cfg: IdeRunConfig): Promise<void> {
+    if (!isNewDraft && cfgDraft.id === cfg.id) return;
+    if (!(await confirmDiscardConfigChanges())) return;
     cfgValidationError = '';
     ide.selectedConfigId = cfg.id;
     isNewDraft = Boolean(cfg.auto_detected);
@@ -392,7 +454,8 @@
     baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
   }
 
-  function startNewConfig(): void {
+  async function startNewConfig(): Promise<void> {
+    if (!(await confirmDiscardConfigChanges())) return;
     cfgValidationError = '';
     isNewDraft = true;
     cfgDraft = emptyConfigDraft();
@@ -477,9 +540,10 @@
     });
     if (!confirmed) return;
     await ide.deleteRunConfig(cfgDraft.id);
+    baselineCfgSnap = '';
     const next = ide.runConfigs[0];
-    if (next) selectConfig(next);
-    else startNewConfig();
+    if (next) void selectConfig(next);
+    else void startNewConfig();
   }
 </script>
 
@@ -518,72 +582,49 @@
                 <div class="field">
                   <label for="env-go-root">Go SDK (GOROOT)</label>
                   <input id="env-go-root" class="input" type="text" dir="ltr" list="env-go-datalist" placeholder="System default go" bind:value={goRoot} />
-                  <datalist id="env-go-datalist">
-                    {#each sdkOptionsFor('go') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}
-                  </datalist>
+                  <datalist id="env-go-datalist">{#each sdkOptionsFor('go') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}</datalist>
                 </div>
-
                 <div class="field">
                   <label for="env-go-tags">Go build tags (-tags)</label>
                   <input id="env-go-tags" class="input" type="text" dir="ltr" placeholder="component, integration" bind:value={goBuildTagsText} data-testid="ide-env-go-build-tags" />
                 </div>
-
                 <div class="field">
                   <label for="env-java-home">Active JDK (JAVA_HOME)</label>
                   <input id="env-java-home" class="input" type="text" dir="ltr" list="env-java-datalist" placeholder="System default JDK" bind:value={javaHome} />
-                  <datalist id="env-java-datalist">
-                    {#each sdkOptionsFor('java') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}
-                  </datalist>
+                  <datalist id="env-java-datalist">{#each sdkOptionsFor('java') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}</datalist>
                 </div>
-
                 <div class="field">
                   <label for="env-kotlin-home">Kotlin SDK (KOTLIN_HOME)</label>
                   <input id="env-kotlin-home" class="input" type="text" dir="ltr" list="env-kotlin-datalist" placeholder="System default kotlinc" bind:value={kotlinHome} />
-                  <datalist id="env-kotlin-datalist">
-                    {#each sdkOptionsFor('kotlin') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}
-                  </datalist>
+                  <datalist id="env-kotlin-datalist">{#each sdkOptionsFor('kotlin') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}</datalist>
                 </div>
-
                 <div class="field">
                   <label for="env-rust-tc">Rust toolchain</label>
                   <input id="env-rust-tc" class="input" type="text" dir="ltr" list="env-rust-datalist" placeholder="stable" bind:value={rustToolchain} />
                   <datalist id="env-rust-datalist">
-                    <option value="stable">stable</option>
-                    <option value="nightly">nightly</option>
+                    <option value="stable">stable</option><option value="nightly">nightly</option>
                     {#each sdkOptionsFor('rust') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}
                   </datalist>
                 </div>
-
                 <div class="field">
                   <label for="env-zig-home">Zig SDK</label>
                   <input id="env-zig-home" class="input" type="text" dir="ltr" list="env-zig-datalist" placeholder="System default zig" bind:value={zigHome} />
-                  <datalist id="env-zig-datalist">
-                    {#each sdkOptionsFor('zig') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}
-                  </datalist>
+                  <datalist id="env-zig-datalist">{#each sdkOptionsFor('zig') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}</datalist>
                 </div>
-
                 <div class="field">
                   <label for="env-cpp-tc">C / C++ toolchain</label>
                   <input id="env-cpp-tc" class="input" type="text" dir="ltr" list="env-cpp-datalist" placeholder="System default clang / gcc" bind:value={cppToolchain} />
-                  <datalist id="env-cpp-datalist">
-                    {#each sdkOptionsFor('cpp') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}
-                  </datalist>
+                  <datalist id="env-cpp-datalist">{#each sdkOptionsFor('cpp') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}</datalist>
                 </div>
-
                 <div class="field">
                   <label for="env-dotnet-root">.NET SDK (DOTNET_ROOT)</label>
                   <input id="env-dotnet-root" class="input" type="text" dir="ltr" list="env-dotnet-datalist" placeholder="System default dotnet" bind:value={dotnetRoot} />
-                  <datalist id="env-dotnet-datalist">
-                    {#each sdkOptionsFor('dotnet') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}
-                  </datalist>
+                  <datalist id="env-dotnet-datalist">{#each sdkOptionsFor('dotnet') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}</datalist>
                 </div>
-
                 <div class="field">
                   <label for="env-node-home">Node.js runtime</label>
                   <input id="env-node-home" class="input" type="text" dir="ltr" list="env-node-datalist" placeholder="System default node" bind:value={nodeHome} />
-                  <datalist id="env-node-datalist">
-                    {#each sdkOptionsFor('node') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}
-                  </datalist>
+                  <datalist id="env-node-datalist">{#each sdkOptionsFor('node') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}</datalist>
                 </div>
               </div>
 
@@ -591,10 +632,7 @@
                 <label for="env-python-bin">Python interpreter / virtualenv</label>
                 <div class="env-inline-bar">
                   <input id="env-python-bin" class="input" type="text" dir="ltr" list="env-py-datalist" placeholder=".venv/bin/python or python3" bind:value={pythonInterpreter} />
-                  <button type="button" class="btn" disabled={creatingVenv} onclick={handleCreateVenv}>
-                    <Icon name="plus" size={12} />
-                    {creatingVenv ? 'Creating .venv…' : 'Create .venv'}
-                  </button>
+                  <button type="button" class="btn" disabled={creatingVenv} onclick={handleCreateVenv}><Icon name="plus" size={12} />{creatingVenv ? 'Creating .venv…' : 'Create .venv'}</button>
                 </div>
                 <datalist id="env-py-datalist">
                   {#each ide.pythonVenvs as v (v.path)}<option value={venvInterpreterValue(v)}>{v.kind} · {v.version} ({v.path})</option>{/each}
@@ -604,9 +642,7 @@
                   <div class="env-chip-row">
                     {#each ide.pythonVenvs as venv (venv.path)}
                       {@const val = venvInterpreterValue(venv)}
-                      <button type="button" class="chip" aria-pressed={pythonInterpreter === val} onclick={() => (pythonInterpreter = val)}>
-                        {venv.kind}: {venv.path} ({venv.version})
-                      </button>
+                      <button type="button" class="chip" aria-pressed={pythonInterpreter === val} onclick={() => (pythonInterpreter = val)}>{venv.kind}: {venv.path} ({venv.version})</button>
                     {/each}
                   </div>
                 {/if}
@@ -616,18 +652,11 @@
                 <div class="field">
                   <label for="env-dotenv-path">.env file</label>
                   <input id="env-dotenv-path" class="input" type="text" dir="ltr" list="env-dotenv-datalist" placeholder=".env" bind:value={dotenvPath} />
-                  <datalist id="env-dotenv-datalist">
-                    {#each ide.dotenvFiles as df (df)}<option value={df}>{df}</option>{/each}
-                  </datalist>
+                  <datalist id="env-dotenv-datalist">{#each ide.dotenvFiles as df (df)}<option value={df}>{df}</option>{/each}</datalist>
                   {#if ide.dotenvFiles.length > 0}
-                    <div class="env-chip-row">
-                      {#each ide.dotenvFiles as df (df)}
-                        <button type="button" class="chip" aria-pressed={dotenvPath === df} onclick={() => (dotenvPath = df)}>{df}</button>
-                      {/each}
-                    </div>
+                    <div class="env-chip-row">{#each ide.dotenvFiles as df (df)}<button type="button" class="chip" aria-pressed={dotenvPath === df} onclick={() => (dotenvPath = df)}>{df}</button>{/each}</div>
                   {/if}
                 </div>
-
                 <div class="field">
                   <label for="env-extra-path">Custom PATH entries</label>
                   <input id="env-extra-path" class="input" type="text" dir="ltr" placeholder="/opt/homebrew/bin:$HOME/go/bin" bind:value={extraPath} />
@@ -643,14 +672,11 @@
                     <p class="env-sec-sub">Secret values live in macOS Keychain and are injected into runs and debuggers without echoing plaintext.</p>
                   </div>
                   <div class="env-vars-btns">
-                    <button type="button" class="btn small" onclick={() => addEnvRow(false)}>
-                      <Icon name="plus" size={12} />
-                      Add variable
-                    </button>
-                    <button type="button" class="btn small" onclick={() => addEnvRow(true)}>
-                      <Icon name="lock" size={12} />
-                      Add Keychain secret
-                    </button>
+                    {#if envRows.some((r) => r.key.trim() && !r.secret)}
+                      <button type="button" class="btn small ghost" onclick={copyEnvRowsAsDotenv} title="Copy plain environment variables as .env"><Icon name="copy" size={12} />Copy as .env</button>
+                    {/if}
+                    <button type="button" class="btn small" onclick={() => addEnvRow(false)}><Icon name="plus" size={12} />Add variable</button>
+                    <button type="button" class="btn small" onclick={() => addEnvRow(true)}><Icon name="lock" size={12} />Add Keychain secret</button>
                   </div>
                 </div>
 
@@ -659,6 +685,8 @@
                 {:else}
                   <div class="env-var-list">
                     {#each envRows as row, idx (row.rowId)}
+                      {@const isSensitivePlain = !row.secret && SENSITIVE_ENV_RE.test(row.key)}
+                      {@const isRevealed = Boolean(revealedEnvRows[row.rowId])}
                       <div class="env-var-item">
                         <input class="input env-key-in" type="text" dir="ltr" aria-label="Environment variable name" placeholder="VARIABLE_NAME" bind:value={row.key} />
                         {#if row.secret && row.has_secret && !row.replaceSecret}
@@ -670,36 +698,25 @@
                         {:else if row.secret}
                           <input class="input env-val-in" type="password" dir="ltr" autocomplete="off" aria-label="Secret value for {row.key || 'variable'}" placeholder="Secret stored in macOS Keychain" bind:value={row.value} />
                         {:else}
-                          <input class="input env-val-in" type="text" dir="ltr" aria-label="Value for {row.key || 'variable'}" placeholder="Value" bind:value={row.value} />
+                          <input class="input env-val-in" type={isSensitivePlain && !isRevealed ? 'password' : 'text'} dir="ltr" autocomplete="off" aria-label="Value for {row.key || 'variable'}" placeholder="Value" bind:value={row.value} />
+                          {#if isSensitivePlain}
+                            <button type="button" class="icon-btn" aria-label={isRevealed ? 'Hide sensitive value' : 'Reveal sensitive value'} title={isRevealed ? 'Hide value' : 'Reveal value'} onclick={() => (revealedEnvRows = { ...revealedEnvRows, [row.rowId]: !isRevealed })}><Icon name={isRevealed ? 'eyeOff' : 'eye'} size={13} /></button>
+                          {/if}
                         {/if}
                         <div class="env-secret-toggle">
                           <Switch checked={row.secret} label="Store {row.key || 'variable'} in Keychain" onchange={(next) => toggleRowSecret(idx, next)} />
                           <span class="env-sec-tag">{row.secret ? 'Keychain' : 'Plain'}</span>
                         </div>
-                        <button type="button" class="icon-btn" aria-label="Remove environment variable" title="Remove environment variable" onclick={() => removeEnvRow(row.rowId)}>
-                          <Icon name="trash" size={13} />
-                        </button>
+                        <button type="button" class="icon-btn" aria-label="Row actions for {row.key || 'environment variable'}" title="Duplicate, move, or delete row" aria-haspopup="menu" onclick={(e) => openEnvRowMenu(e, idx, row.rowId)}><Icon name="more" size={13} /></button>
                       </div>
                     {/each}
                   </div>
                 {/if}
-
-                {#if envValidationError}
-                  <div class="env-err" use:announceShown={{ text: envValidationError, assertive: true }}>{envValidationError}</div>
-                {/if}
+                {#if envValidationError}<div class="env-err" use:announceShown={{ text: envValidationError, assertive: true }}>{envValidationError}</div>{/if}
               </section>
             </div>
           {:else}
-            <IdeRunConfigEditor
-              bind:cfgDraft
-              {isNewDraft}
-              {dotenvPath}
-              {cfgValidationError}
-              onselect={selectConfig}
-              onnew={startNewConfig}
-              onduplicate={duplicateConfig}
-              onopentoolchains={openToolchainsManager}
-            />
+            <IdeRunConfigEditor bind:cfgDraft {isNewDraft} {dotenvPath} {cfgValidationError} onselect={(cfg) => void selectConfig(cfg)} onnew={() => void startNewConfig()} onduplicate={duplicateConfig} onopentoolchains={openToolchainsManager} />
           {/if}
         </LoadState>
       {/if}
@@ -707,46 +724,21 @@
 
     {#snippet footer()}
       {#if activeTab === 'configs' && ide.hasTarget && ideLayout.stack}
-        <!-- Phone: one row — ⋯ (run, debug, duplicate, delete) + Save; the ✕ closes. -->
-        <button type="button" class="icon-btn env-foot-more" aria-label="More configuration actions" title="More configuration actions" data-testid="ide-cfg-more"
-          onclick={(e) => ctxMenu.showAt(e.currentTarget, runConfigFooterMenu({ busy: savingCfg || savingEnv, deletable: !isNewDraft && Boolean(cfgDraft.id) && !cfgDraft.autoDetected, canDuplicate: Boolean(cfgDraft.name), onSave: (a) => void saveCurrentConfig(a), onDuplicate: duplicateConfig, onDelete: () => void confirmDeleteConfig() }), { align: 'end' })}>
-          <Icon name="more" size={16} />
-        </button>
-        <button type="button" class="btn primary" disabled={savingCfg || savingEnv} onclick={() => void saveCurrentConfig('none')} data-testid="ide-cfg-save">
-          {savingCfg || savingEnv ? 'Saving…' : 'Save'}
-        </button>
+        <button type="button" class="icon-btn env-foot-more" aria-label="More configuration actions" title="More configuration actions" data-testid="ide-cfg-more" onclick={(e) => ctxMenu.showAt(e.currentTarget, runConfigFooterMenu({ busy: savingCfg || savingEnv, deletable: !isNewDraft && Boolean(cfgDraft.id) && !cfgDraft.autoDetected, canDuplicate: Boolean(cfgDraft.name), onSave: (a) => void saveCurrentConfig(a), onDuplicate: duplicateConfig, onDelete: () => void confirmDeleteConfig() }), { align: 'end' })}><Icon name="more" size={16} /></button>
+        <button type="button" class="btn primary" disabled={savingCfg || savingEnv} onclick={() => void saveCurrentConfig('none')} data-testid="ide-cfg-save">{savingCfg || savingEnv ? 'Saving…' : 'Save'}</button>
       {:else if activeTab === 'configs' && ide.hasTarget}
         <div class="env-footer-bar">
-          <div>
-            {#if !isNewDraft && cfgDraft.id && !cfgDraft.autoDetected}
-              <button type="button" class="btn danger" disabled={savingCfg} onclick={confirmDeleteConfig}>
-                <Icon name="trash" size={13} />
-                Delete…
-              </button>
-            {/if}
-          </div>
+          <div>{#if !isNewDraft && cfgDraft.id && !cfgDraft.autoDetected}<button type="button" class="btn danger" disabled={savingCfg} onclick={confirmDeleteConfig}><Icon name="trash" size={13} />Delete…</button>{/if}</div>
           <div class="env-footer-end">
             <button type="button" class="btn ghost" disabled={savingCfg} onclick={() => void requestClose()}>Cancel</button>
-            <button type="button" class="btn" disabled={savingCfg || savingEnv} onclick={() => void saveCurrentConfig('debug')} data-testid="ide-cfg-save-debug">
-              <Icon name="bug" size={12} />
-              Save &amp; debug
-            </button>
-            <button type="button" class="btn" disabled={savingCfg || savingEnv} onclick={() => void saveCurrentConfig('run')}>
-              <Icon name="play" size={12} />
-              Save &amp; run
-            </button>
-            <button type="button" class="btn primary" disabled={savingCfg || savingEnv} onclick={() => void saveCurrentConfig('none')}>
-              {savingCfg || savingEnv ? 'Saving…' : 'Save configuration'}
-            </button>
+            <button type="button" class="btn" disabled={savingCfg || savingEnv} onclick={() => void saveCurrentConfig('debug')} data-testid="ide-cfg-save-debug"><Icon name="bug" size={12} />Save &amp; debug</button>
+            <button type="button" class="btn" disabled={savingCfg || savingEnv} onclick={() => void saveCurrentConfig('run')}><Icon name="play" size={12} />Save &amp; run</button>
+            <button type="button" class="btn primary" disabled={savingCfg || savingEnv} onclick={() => void saveCurrentConfig('none')}>{savingCfg || savingEnv ? 'Saving…' : 'Save configuration'}</button>
           </div>
         </div>
       {:else}
         <button type="button" class="btn ghost" disabled={savingEnv} onclick={() => void requestClose()}>Cancel</button>
-        {#if ide.hasTarget}
-          <button type="button" class="btn primary" disabled={savingEnv} onclick={() => void handleSaveEnvironment()}>
-            {savingEnv ? 'Saving…' : 'Save environment'}
-          </button>
-        {/if}
+        {#if ide.hasTarget}<button type="button" class="btn primary" disabled={savingEnv} onclick={() => void handleSaveEnvironment()}>{savingEnv ? 'Saving…' : 'Save environment'}</button>{/if}
       {/if}
     {/snippet}
   </Modal>

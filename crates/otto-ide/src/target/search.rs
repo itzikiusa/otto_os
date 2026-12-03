@@ -20,7 +20,7 @@ use super::{enforce_non_root_path, MAX_SEARCH_FILE_BYTES};
 /// Bounded TTL fallback for cached per-root file lists. FS watcher events and
 /// local IDE file mutations invalidate immediately; this bounds staleness for
 /// unwatched roots.
-const FILE_INDEX_TTL: Duration = Duration::from_secs(15);
+const FILE_INDEX_TTL: Duration = Duration::from_secs(300);
 /// Hard cap on cached roots so long-lived daemons cannot grow memory unbounded.
 const FILE_INDEX_MAX_ROOTS: usize = 64;
 
@@ -531,6 +531,162 @@ fn is_word_boundary(orig: &[char], idx: usize) -> bool {
         || (prev.is_lowercase() && cur.is_uppercase())
 }
 
+#[inline]
+fn is_ascii_word_boundary(orig: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = orig[idx - 1];
+    let cur = orig[idx];
+    matches!(prev, b'/' | b'\\' | b'_' | b'-' | b'.' | b' ')
+        || (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+}
+
+#[inline]
+fn fuzzy_subsequence_score_ascii(qb: &[u8], cb: &[u8], case_sensitive: bool) -> Option<i32> {
+    let q_len = qb.len();
+    let c_len = cb.len();
+    if q_len == 0 || q_len > c_len {
+        return None;
+    }
+    // Zero-alloc O(n) subsequence pre-check.
+    let mut qi = 0usize;
+    if case_sensitive {
+        for &b in cb {
+            if b == qb[qi] {
+                qi += 1;
+                if qi == q_len {
+                    break;
+                }
+            }
+        }
+    } else {
+        let mut target = qb[0].to_ascii_lowercase();
+        for &b in cb {
+            if b.to_ascii_lowercase() == target {
+                qi += 1;
+                if qi == q_len {
+                    break;
+                }
+                target = qb[qi].to_ascii_lowercase();
+            }
+        }
+    }
+    if qi < q_len {
+        return None;
+    }
+
+    if q_len.saturating_mul(c_len) <= 16_384 {
+        const NEG_INF: i32 = i32::MIN / 4;
+        const STACK_CAP: usize = 256;
+        let mut stack_prev = [NEG_INF; STACK_CAP];
+        let mut stack_curr = [NEG_INF; STACK_CAP];
+        let mut heap_prev: Vec<i32> = Vec::new();
+        let mut heap_curr: Vec<i32> = Vec::new();
+        let (mut prev_row, mut curr_row): (&mut [i32], &mut [i32]) = if c_len <= STACK_CAP {
+            (&mut stack_prev[..c_len], &mut stack_curr[..c_len])
+        } else {
+            heap_prev.resize(c_len, NEG_INF);
+            heap_curr.resize(c_len, NEG_INF);
+            (&mut heap_prev[..], &mut heap_curr[..])
+        };
+
+        let q0_cmp = if case_sensitive {
+            qb[0]
+        } else {
+            qb[0].to_ascii_lowercase()
+        };
+        for j in 0..c_len {
+            let cj_cmp = if case_sensitive {
+                cb[j]
+            } else {
+                cb[j].to_ascii_lowercase()
+            };
+            if cj_cmp == q0_cmp {
+                let mut bonus = -(j as i32);
+                if is_ascii_word_boundary(cb, j) {
+                    bonus += 20;
+                }
+                if cb[j] == qb[0] {
+                    bonus += 2;
+                }
+                prev_row[j] = bonus;
+            }
+        }
+
+        for &qi_orig in &qb[1..q_len] {
+            curr_row.fill(NEG_INF);
+            let qi_cmp = if case_sensitive {
+                qi_orig
+            } else {
+                qi_orig.to_ascii_lowercase()
+            };
+            let mut best_before = NEG_INF;
+            for j in 0..c_len {
+                if j > 0 && prev_row[j - 1] > best_before {
+                    best_before = prev_row[j - 1];
+                }
+                let cj_cmp = if case_sensitive {
+                    cb[j]
+                } else {
+                    cb[j].to_ascii_lowercase()
+                };
+                if cj_cmp == qi_cmp && best_before > NEG_INF {
+                    let mut bonus = 0;
+                    if is_ascii_word_boundary(cb, j) {
+                        bonus += 20;
+                    }
+                    if cb[j] == qi_orig {
+                        bonus += 2;
+                    }
+                    let gap_score = best_before - 1 + bonus;
+                    let consec_score = if j > 0 && prev_row[j - 1] > NEG_INF {
+                        prev_row[j - 1] + 15 + bonus
+                    } else {
+                        NEG_INF
+                    };
+                    curr_row[j] = gap_score.max(consec_score);
+                }
+            }
+            std::mem::swap(&mut prev_row, &mut curr_row);
+        }
+
+        let best = prev_row.iter().copied().max().unwrap_or(NEG_INF);
+        if best <= NEG_INF / 2 {
+            return None;
+        }
+        return Some(best - (c_len as i32 / 2));
+    }
+
+    // Greedy fallback for very long ASCII strings.
+    let mut qi = 0usize;
+    let mut score = 0i32;
+    let mut last_match: Option<usize> = None;
+    for (ci, &b) in cb.iter().enumerate() {
+        let eq = if case_sensitive {
+            b == qb[qi]
+        } else {
+            b.eq_ignore_ascii_case(&qb[qi])
+        };
+        if eq {
+            if last_match == Some(ci.saturating_sub(1)) {
+                score += 15;
+            } else if last_match.is_some() {
+                score -= 1;
+            }
+            if is_ascii_word_boundary(cb, ci) {
+                score += 20;
+            }
+            last_match = Some(ci);
+            qi += 1;
+            if qi == q_len {
+                break;
+            }
+        }
+    }
+    Some(score - (c_len as i32 / 2))
+}
+
 /// Fuzzy subsequence match + alignment score. Rewards consecutive characters,
 /// word/CamelCase boundaries (so `ideed` → `IdeEditorArea.svelte` and `wfpage` →
 /// `WorkflowPage.svelte`), exact case matches, and shorter candidates.
@@ -541,6 +697,13 @@ pub(crate) fn fuzzy_subsequence_score(
 ) -> Option<i32> {
     if query.is_empty() || candidate.is_empty() {
         return None;
+    }
+    if query.is_ascii() && candidate.is_ascii() {
+        return fuzzy_subsequence_score_ascii(
+            query.as_bytes(),
+            candidate.as_bytes(),
+            case_sensitive,
+        );
     }
     let orig_q: Vec<char> = query.chars().collect();
     let orig_c: Vec<char> = candidate.chars().collect();

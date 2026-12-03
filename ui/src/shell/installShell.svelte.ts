@@ -4,9 +4,11 @@
 // one teardown for all of them (sign-out unmounts the shell).
 
 import { badgeWriter, tauriBadgeSink } from '../lib/dockBadge';
+import { tauriTrayStatusSink, trayStatusCounts, trayStatusWriter } from '../lib/trayStatus';
 import { isEmbedded } from '../lib/desktop';
 import { isTauri, ui } from '../lib/stores/ui.svelte';
 import { auth } from '../lib/stores/auth.svelte';
+import { notifications } from '../lib/stores/notifications.svelte';
 import { availableModules } from '../lib/sidebar';
 import { untrack } from 'svelte';
 import { router } from '../lib/router.svelte';
@@ -16,6 +18,7 @@ import { preloadRoute } from './pages.svelte';
 import { checkOpenTabs } from './openTabsCheck';
 import { LS_WS_RECENT, noteRecent, parseRecent } from './workspaceSwitch';
 import { ws } from '../lib/stores/workspace.svelte';
+import { triage } from './triage.svelte';
 import { installPaletteSources, type PaletteDeps } from './paletteSources.svelte';
 import { registerBrowserView } from '../lib/browserPort';
 import { registerSqlResults } from '../lib/sqlResultsPort';
@@ -48,6 +51,22 @@ export function installShell(deps: PaletteDeps): () => void {
     const badge = badgeWriter(tauriBadgeSink);
     $effect(() => badge.set(ws.needsYouCount));
     return () => badge.flush(0);
+  });
+  const stopTrayStatus = $effect.root(() => {
+    // Menu-bar glyph & tooltip: driven from the primary app window so the
+    // tray popover WebView stays unbuilt until first click. Unmount → (0, 0).
+    if (!isTauri || isEmbedded) return;
+    const status = trayStatusWriter(tauriTrayStatusSink);
+    $effect(() => {
+      if (auth.phase !== 'ready') return;
+      const counts = trayStatusCounts({
+        running: ws.workingCount + ws.threadsWorkingCount,
+        notices: notifications.notices,
+        approvalsCount: triage.approvals.length,
+      });
+      status.set(counts.running, counts.needsYou);
+    });
+    return () => status.flush(0, 0);
   });
   const stopKnown = $effect.root(() => {
     // A sidebar module counts as "known" only once this user can open it, so
@@ -98,6 +117,7 @@ export function installShell(deps: PaletteDeps): () => void {
     stopRecent();
     stopLight();
     stopKnown();
+    stopTrayStatus();
     stopBadge();
     stopPalette();
   };

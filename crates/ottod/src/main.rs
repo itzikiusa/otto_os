@@ -201,7 +201,24 @@ fn main() -> ExitCode {
 
     raise_nofile_limit();
 
-    let runtime = match tokio::runtime::Runtime::new() {
+    // Cap worker threads (4..=6 by default, overridable via OTTO_TOKIO_WORKERS)
+    // and blocking pool (64) so an idle daemon on high-core Macs doesn't hold
+    // dozens of idle thread stacks in RSS.
+    let workers = std::env::var("OTTO_TOKIO_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(4, 6))
+                .unwrap_or(4)
+        });
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(64)
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             tracing::error!("tokio runtime: {e}");
@@ -339,6 +356,8 @@ async fn run(cfg: Config) -> Result<(), String> {
         housekeeping::STDERR_LOG_MAX_BYTES,
         housekeeping::STDERR_LOG_CHECK_EVERY,
     );
+    #[cfg(target_os = "macos")]
+    spawn_malloc_pressure_relief();
     tokio::spawn(async move {
         signals.recv().await;
         let at = std::time::Instant::now();
@@ -576,6 +595,31 @@ async fn bind_alt_loopback(port: u16) -> Option<tokio::net::TcpListener> {
     }
 }
 
+/// Periodically ask macOS libmalloc to return freed heap pages to the OS so
+/// RSS drops back down after large diffs, searches, or transcripts.
+#[cfg(target_os = "macos")]
+fn spawn_malloc_pressure_relief() {
+    extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // skip immediate tick at boot
+        loop {
+            tick.tick().await;
+            let _ = tokio::task::spawn_blocking(|| {
+                // SAFETY: NULL zone tells libmalloc to relieve pressure across all
+                // zones; goal = 0 purges free pages opportunistically.
+                unsafe {
+                    malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+                }
+            })
+            .await;
+        }
+    });
+}
+
 /// The binary's own post-listen sweeps, run on the blocking pool by
 /// `boot::spawn_post_listen_work` once plugins are up.
 fn post_listen_housekeeping(data_dir: std::path::PathBuf) {
@@ -683,7 +727,9 @@ async fn serve_network_listener(
             return Ok(None);
         }
     };
-    let server = match axum_server::from_tcp_rustls(listener, tls) {
+    let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls)
+        .acceptor(axum_server::accept::NoDelayAcceptor::new());
+    let server = match axum_server::from_tcp(listener).map(|s| s.acceptor(acceptor)) {
         Ok(server) => server,
         Err(e) => {
             tracing::error!("network listener: {e}");
@@ -738,6 +784,10 @@ fn serve_alt_loopback(
     let router = router.clone();
     let mut rx = shutdown_rx.clone();
     tokio::spawn(async move {
+        use axum::serve::ListenerExt as _;
+        let listener = listener.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
         let shutdown = async move {
             let _ = rx.changed().await;
         };
@@ -760,6 +810,10 @@ async fn serve_loopback(
     router: axum::Router,
     shutdown_rx: &ShutdownRx,
 ) -> Result<(), String> {
+    use axum::serve::ListenerExt as _;
+    let loopback = loopback.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     let mut rx = shutdown_rx.clone();
     let shutdown = async move {
         let _ = rx.changed().await;

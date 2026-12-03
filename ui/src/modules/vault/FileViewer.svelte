@@ -9,6 +9,8 @@
   import { loadErrorText } from '../../lib/loadError';
   import Icon from '../../lib/components/Icon.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { formatBytes } from '../../lib/metric-format';
   import { formatHtml } from '../../lib/formatHtml';
   import { ensureHljs, highlightLine, langFromPath } from '../../lib/hl';
   import { ui } from '../../lib/stores/ui.svelte';
@@ -18,7 +20,8 @@
   import { RICH_TEXT_MAX, vault } from './vault.svelte';
 
   const path = $derived(vault.filePath ?? '');
-  const name = $derived(path.split('/').pop() ?? path);
+  const parts = $derived(path ? path.split('/') : []);
+  const name = $derived(parts[parts.length - 1] ?? path);
   const ext = $derived(name.includes('.') ? (name.split('.').pop()?.toLowerCase() ?? '') : '');
 
   const IMG = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif', 'bmp', 'ico']);
@@ -276,26 +279,32 @@
 <div class="file-view">
   <header>
     <nav class="crumbs" aria-label="File path">
-      {#each path.split('/') as part, i (i)}
-        {#if i < path.split('/').length - 1}
-          <span class="c dim">{part}</span><span class="sep">/</span>
+      {#each parts as part, i (i)}
+        {#if i < parts.length - 1}
+          <button type="button" class="c dim crumb-btn" title="Reveal folder in files" onclick={() => void vault.revealInTree(parts.slice(0, i + 1).join('/'))}>{part}</button><span class="sep">/</span>
         {:else}
-          <span class="c">{part}</span>
+          <button type="button" class="c crumb-btn" title="Reveal file in files" onclick={() => void vault.revealInTree(path)}>{part}</button>
         {/if}
       {/each}
     </nav>
-    {#if !isLarge && isHtml && !showRaw}
-      <label class="fv-toggle" title="Run scripts inside the sandboxed iframe">
-        <input type="checkbox" bind:checked={allowScripts} />
-        Enable interactivity
-      </label>
-    {/if}
-    {#if !isLarge && (openapi || (isD2 && d2Svg) || isHtml)}
-      <button class="mode-btn" onclick={() => (showRaw = !showRaw)}>
-        <Icon name={showRaw ? 'eye' : 'function'} size={13} />
-        {showRaw ? (openapi ? 'Spec view' : isHtml ? 'Preview' : 'Diagram') : 'Source'}
+    <div class="fv-acts">
+      {#if vault.fileSize > 0}<span class="fv-size">{formatBytes(vault.fileSize)}</span>{/if}
+      <button type="button" class="mode-btn" title={`Copy ![[${path}]]`} onclick={() => void copyWithToast(`![[${path}]]`, 'embed')}>
+        <Icon name="copy" size={12} /> Copy embed
       </button>
-    {/if}
+      {#if !isLarge && isHtml && !showRaw}
+        <label class="fv-toggle" title="Run scripts inside the sandboxed iframe">
+          <input type="checkbox" bind:checked={allowScripts} />
+          Enable interactivity
+        </label>
+      {/if}
+      {#if !isLarge && (openapi || (isD2 && d2Svg) || isHtml)}
+        <button type="button" class="mode-btn" onclick={() => (showRaw = !showRaw)}>
+          <Icon name={showRaw ? 'eye' : 'function'} size={13} />
+          {showRaw ? (openapi ? 'Spec view' : isHtml ? 'Preview' : 'Diagram') : 'Source'}
+        </button>
+      {/if}
+    </div>
   </header>
 
   {#if !isLarge && isHtml && !showRaw && allowScripts}
@@ -404,13 +413,11 @@
     padding: 8px 14px;
     border-bottom: 1px solid var(--border);
   }
-  .crumbs {
-    display: flex;
-    gap: 4px;
-    font-size: var(--fs-s);
-    overflow: hidden;
-    white-space: nowrap;
-  }
+  .crumbs { display: flex; align-items: center; gap: 4px; font-size: var(--fs-s); overflow: hidden; white-space: nowrap; min-width: 0; }
+  .crumb-btn { background: none; border: none; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: start; }
+  .crumb-btn:hover { color: var(--accent-text); text-decoration: underline; }
+  .fv-acts { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .fv-size { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
   .c.dim,
   .sep {
     color: var(--text-dim);

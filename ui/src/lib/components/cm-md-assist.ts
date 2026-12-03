@@ -10,7 +10,7 @@ import { insertNewlineContinueMarkupCommand, pasteURLAsLink } from '@codemirror/
 import { EditorSelection, EditorState, Prec, type ChangeSpec, type Extension } from '@codemirror/state';
 import { EditorView, keymap, type Command } from '@codemirror/view';
 
-const inIde = (view: EditorView): boolean => !!view.dom.closest('.is-ide');
+const inIde = (view: EditorView): boolean => !!view.dom.closest('.is-ide, .is-md-assist');
 const ide = (cmd: Command): Command => (view) => inIde(view) && cmd(view);
 
 // ── Inline formatting ─────────────────────────────────────────────────────

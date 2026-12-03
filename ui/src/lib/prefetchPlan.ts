@@ -8,8 +8,11 @@
 // (every byte crosses a real network there). Hover/focus prefetch still
 // covers anything else the moment the pointer heads for it.
 
-/** How many pages idle prefetch evaluates eagerly. */
+/** Default cap for `prefetchQueue` when no explicit `cap` is passed. */
 export const PREFETCH_CAP = 6;
+/** Conservative boot-time cap used by the main shell so startup doesn't
+ *  eagerly parse/evaluate megabytes of unused module graphs right after paint. */
+export const BOOT_PREFETCH_CAP = 2;
 
 /** Page keys to warm, in order: the user's Favorites, then the rest of the
  *  visible sidebar order, then Settings — each mapped to its page key through

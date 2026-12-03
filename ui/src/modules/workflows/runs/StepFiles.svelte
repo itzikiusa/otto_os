@@ -7,10 +7,17 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { authedBlobUrl } from '../../../lib/api/client';
   import { browseRunContext, readRunContext } from '../../../lib/api/workflows';
+  import { copyWithToast } from '../../../lib/clipboard';
   import { downloadBlobUrl } from '../../../lib/downloadBlob';
   import { loadErrorText } from '../../../lib/loadError';
+  import { formatBytes } from '../../../lib/metric-format';
   import { toastError } from '../../../lib/toastError';
   import type { FsEntry, FsRead } from '../../../lib/api/types';
+
+  const entrySize = (f: FsEntry): number | null => {
+    const sz = (f as FsEntry & { size?: unknown; size_bytes?: unknown }).size ?? (f as FsEntry & { size_bytes?: unknown }).size_bytes;
+    return typeof sz === 'number' && Number.isFinite(sz) ? sz : null;
+  };
 
   interface Props {
     runId: string;
@@ -83,25 +90,44 @@
   {#snippet emptyView()}<p class="none">{all ? 'This folder is empty.' : stepFile ? 'This step wrote no files.' : 'This run has no files.'}</p>{/snippet}
   <ul class="files">
     {#each files ?? [] as f (f.path)}
+      {@const sz = !f.is_dir ? entrySize(f) : null}
       <li>
         <button type="button" class="file" class:on={open?.path === f.path} onclick={() => (f.is_dir ? (dir = f.path) : show(f.path))}>
-          <Icon name={f.is_dir ? 'folder' : 'file'} size={13} /><span class="ellipsis" dir="auto">{f.name}</span>
+          <Icon name={f.is_dir ? 'folder' : 'file'} size={13} />
+          <span class="ellipsis fname" dir="auto">{f.name}</span>
+          {#if sz != null}<span class="fsize">{formatBytes(sz)}</span>{/if}
         </button>
       </li>
     {/each}
   </ul>
 </LoadState>
 {#if open}
-  {#if open.error}
-    {@const path = open.path}
-    <LoadState what="the file" variant="compact" error={open.error} empty onretry={() => void show(path)} />
-  {:else if open.read && open.read.content}
-    <pre class="content" dir="auto">{open.read.content}</pre>
-    {#if open.read.truncated}<p class="none">Showing the first 400 KB.</p>{/if}
-  {:else if open.read}
-    {@const path = open.path}
-    <p class="none">This file has no text preview. <button type="button" class="btn small" onclick={() => download(path)}><Icon name="download" size={12} />Download</button></p>
-  {/if}
+  {@const path = open.path}
+  <div class="preview">
+    <div class="prev-head">
+      <span class="prev-path ellipsis" dir="ltr" title={path}>{path}</span>
+      {#if open.read?.content}
+        <span class="fsize">{formatBytes(new TextEncoder().encode(open.read.content).length)}</span>
+        <button type="button" class="btn small" onclick={() => void copyWithToast(open!.read!.content, 'File preview')}>
+          <Icon name="copy" size={12} />Copy preview
+        </button>
+      {/if}
+      <button type="button" class="btn small" onclick={() => void download(path)}>
+        <Icon name="download" size={12} />Download full file
+      </button>
+      <button type="button" class="icon-btn" aria-label="Close preview" title="Close preview" onclick={() => (open = null)}>
+        <Icon name="x" size={12} />
+      </button>
+    </div>
+    <LoadState what="the file" variant="compact" loading={!open.read && !open.error} error={open.error} empty={!open.read} onretry={() => void show(path)}>
+      {#if open.read?.content}
+        <pre class="content" dir="auto">{open.read.content}</pre>
+        {#if open.read.truncated}<p class="none">Showing the first 400 KB. Download the full file for the rest.</p>{/if}
+      {:else if open.read}
+        <p class="none">This file has no text preview.</p>
+      {/if}
+    </LoadState>
+  </div>
 {/if}
 {#if stepFile && contextDir}
   <button type="button" class="btn small" aria-pressed={all} onclick={() => ((all = !all), (dir = ''))}>{all ? 'This step’s files' : 'All run files'}</button>
@@ -136,14 +162,48 @@
   .file.on {
     background: var(--accent-soft);
   }
-  .content {
-    margin: 0;
+  .fname {
+    flex: 1;
+    min-inline-size: 0;
+  }
+  .fsize {
+    flex: none;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  .preview {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
     margin-block-end: var(--sp-4);
-    padding: var(--sp-5);
-    max-block-size: 480px;
-    overflow: auto;
+    border: 1px solid var(--border);
     border-radius: var(--radius-m);
     background: var(--surface-2);
+    padding: var(--sp-3);
+  }
+  .prev-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+    padding-block-end: var(--sp-2);
+    border-block-end: 1px solid var(--border);
+  }
+  .prev-path {
+    flex: 1;
+    min-inline-size: 120px;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text);
+  }
+  .content {
+    margin: 0;
+    padding: var(--sp-3);
+    max-block-size: 480px;
+    overflow: auto;
+    border-radius: var(--radius-s);
+    background: var(--surface);
     font-family: var(--font-mono);
     font-size: var(--fs-s);
     white-space: pre-wrap;

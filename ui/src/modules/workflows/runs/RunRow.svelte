@@ -1,42 +1,46 @@
 <script lang="ts">
-  // One run in the Runs inbox (ux.md §3): the shared InboxRow, words only (no
-  // ring, DR-020) — line 1 "{workflow} · {repository} · {who started it}" …
-  // the run's word (else the time), line 2 the PR or ticket, line 3 the
-  // engine's headline. Right-click / long-press: the row's menu (with "Open
-  // in Slack" when the triggering message has a link).
   import InboxRow from '../../../lib/components/InboxRow.svelte';
+  import Icon, { asIcon } from '../../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { openExternal } from '../../../lib/external';
   import { inboxFold, originIds, originLink, runContext, runLine3, runTitle, runWord, ago, type InboxRun } from './runWords';
 
   interface Props {
     run: InboxRun;
-    /** Finished since the person last looked and never opened. */
     unread: boolean;
     now: number;
+    focused?: boolean;
     onopen: (run: InboxRun) => void;
-    /** The row menu's other actions (absent ones are left out). */
     menu?: (run: InboxRun) => MenuItem[];
   }
-  let { run, unread, now, onopen, menu }: Props = $props();
+  let { run, unread, now, focused = false, onopen, menu }: Props = $props();
 
   const w = $derived(run.overview ? runWord(run.overview, { startedAt: run.startedAt, now }) : runWord({ state: run.state, attention: [] }, { startedAt: run.startedAt, now, raw: run.status }));
-  // A finished run that was read shows when it finished instead of "Done".
   const word = $derived(run.state === 'succeeded' && !unread ? null : w.word);
   const time = $derived(run.finishedAt ? ago(now - Date.parse(run.finishedAt)) : '');
+  const link = $derived(originLink(run.origin));
+  const menuItems = $derived(menu?.(run) ?? []);
+  const primaryAction = $derived(
+    menuItems.find((m) => !m.separator && typeof m.label === 'string' && /stop run|run again/i.test(m.label)),
+  );
+  const isRunning = $derived(run.state === 'running' || run.state === 'waiting');
+  const progressPct = $derived.by(() => {
+    const ov = run.overview;
+    if (!isRunning || !ov || !ov.steps_total) return null;
+    return Math.max(4, Math.min(100, Math.round((ov.steps_done / ov.steps_total) * 100)));
+  });
 
   function openMenu(e: MouseEvent): void {
     e.preventDefault();
-    const link = originLink(run.origin);
     ctxMenu.show(e, [
       { label: 'Open', icon: 'external', action: () => onopen(run) },
       ...(link ? [{ label: link.label, icon: 'external' as const, action: () => void openExternal(link.url) }] : []),
-      ...(menu?.(run) ?? []),
+      ...menuItems,
     ]);
   }
 </script>
 
-<div class="run-row" data-testid="wf-run-row" data-run-id={run.id} data-state={run.state}>
+<div class="run-row" class:kbd-focus={focused} data-testid="wf-run-row" data-run-id={run.id} data-state={run.state}>
   <InboxRow
     title={runTitle(run)}
     {word}
@@ -49,12 +53,59 @@
     oncontextmenu={openMenu}
   >
     {#snippet context()}<span class="ctx ellipsis" dir="auto" title={originIds(run.origin) || undefined} data-testid="wf-run-row-context">{runContext(run)}</span>{/snippet}
-    {#snippet line3()}<span class="ellipsis" dir="auto">{runLine3(run, now)}</span>{/snippet}
+    {#snippet line3()}
+      <span class="l3-wrap">
+        <span class="ellipsis" dir="auto">{runLine3(run, now)}</span>
+        {#if progressPct !== null}
+          <span class="run-bar" title={`${run.overview?.steps_done ?? 0} of ${run.overview?.steps_total ?? 0} steps done`}>
+            <span class="run-bar-fill" style:inline-size={`${progressPct}%`}></span>
+          </span>
+        {/if}
+      </span>
+    {/snippet}
+    {#snippet actions()}
+      {#if link}
+        <button
+          type="button"
+          class="icon-btn reveal-on-hover"
+          aria-label={link.label}
+          title={link.label}
+          onclick={(e) => { e.stopPropagation(); void openExternal(link.url); }}
+        ><Icon name="slack" size={13} /></button>
+      {/if}
+      {#if primaryAction && primaryAction.action && primaryAction.label}
+        {@const act = primaryAction}
+        {@const actLabel = primaryAction.label}
+        <button
+          type="button"
+          class="icon-btn reveal-on-hover"
+          aria-label={actLabel}
+          title={actLabel}
+          onclick={(e) => { e.stopPropagation(); act.action?.(); }}
+        ><Icon name={asIcon(act.icon, /stop/i.test(actLabel) ? 'stop' : 'play')} size={13} /></button>
+      {/if}
+      <button
+        type="button"
+        class="icon-btn reveal-on-hover"
+        aria-label="Run actions"
+        title="Run actions"
+        onclick={(e) => { e.stopPropagation(); openMenu(e); }}
+      ><Icon name="more" size={14} /></button>
+    {/snippet}
   </InboxRow>
 </div>
 
 <style>
-  .ctx {
-    min-inline-size: 0;
+  .run-row.kbd-focus {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
+    border-radius: var(--radius-m);
   }
+  .ctx { min-inline-size: 0; }
+  .l3-wrap { display: flex; flex-direction: column; gap: 4px; min-inline-size: 0; width: 100%; }
+  .run-bar {
+    display: block; block-size: 2px; inline-size: 100%; max-inline-size: 180px;
+    background: var(--border); border-radius: 999px; overflow: hidden;
+  }
+  .run-bar-fill { display: block; block-size: 100%; background: var(--accent-solid); }
 </style>

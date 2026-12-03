@@ -6,6 +6,7 @@
   import { onMount, tick } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { placeAnchored, type AnchorPlacement } from '../../lib/anchorPlace';
+  import { ui } from '../../lib/stores/ui.svelte';
   import { threads } from './threadsStore.svelte';
   import { compactPath } from './threadsHelpers';
 
@@ -38,12 +39,16 @@
     if (panelEl) pos = placeAnchored(anchor, panelEl, { prefer: 'below', align: 'end' });
   }
   onMount(() => {
+    ui.pushModal();
     void tick().then(() => {
       place();
       searchEl?.focus();
     });
     window.addEventListener('resize', place);
-    return () => window.removeEventListener('resize', place);
+    return () => {
+      ui.popModal();
+      window.removeEventListener('resize', place);
+    };
   });
   $effect(() => {
     void shown.length;
@@ -54,9 +59,25 @@
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
+      if (query && document.activeElement === searchEl) {
+        query = '';
+        return;
+      }
       const back = anchor; // closing unmounts this popover and clears the prop
       onclose();
       back.focus();
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      const rows = [...(panelEl?.querySelectorAll<HTMLButtonElement>('.pf-row') ?? [])];
+      if (!rows.length) return;
+      e.preventDefault();
+      const cur = rows.indexOf(document.activeElement as HTMLButtonElement);
+      const next = cur < 0 ? (e.key === 'ArrowDown' ? 0 : rows.length - 1) : (cur + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length;
+      rows[next]?.focus();
+    } else if (e.key === 'Enter' && document.activeElement === searchEl && shown.length > 0) {
+      e.preventDefault();
+      threads.toggleProjectFilter(shown[0].key);
     }
   }
 </script>

@@ -6,8 +6,10 @@
 //!   * needs you — amber glyph + dot (an approval or question is waiting).
 //!
 //! The Rust side holds no bearer token, so it can't ask the daemon itself: the
-//! popover page (`#/tray`, loaded once in a hidden window at startup) polls
-//! the existing endpoints and reports counts through `tray_set_status`.
+//! primary app window reports live counts through `tray_set_status` (driving
+//! the glyph and tooltip without booting a hidden popover WebView). The
+//! popover page (`#/tray`) builds lazily on first click and disconnects its
+//! socket/pollers while hidden.
 //!
 //! Left click toggles a 360×520 popover anchored under the icon — a
 //! non-activating panel (panel.rs) with native popover vibrancy that hides
@@ -16,7 +18,7 @@
 //! handles; while keep awake is on, its time left is the item's title.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -61,7 +63,15 @@ impl Glyph {
     }
 }
 
-static CURRENT: Mutex<Option<Glyph>> = Mutex::new(None);
+struct TrayState {
+    glyph: Option<Glyph>,
+    tooltip: Option<String>,
+}
+
+static CURRENT: Mutex<TrayState> = Mutex::new(TrayState {
+    glyph: None,
+    tooltip: None,
+});
 static LAST_BLUR_HIDE_MS: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
@@ -139,8 +149,20 @@ pub fn render(glyph: Glyph) -> Vec<u8> {
     buf
 }
 
+fn cached_rgba(glyph: Glyph) -> &'static [u8] {
+    static IDLE: OnceLock<Vec<u8>> = OnceLock::new();
+    static RUNNING: OnceLock<Vec<u8>> = OnceLock::new();
+    static NEEDS_YOU: OnceLock<Vec<u8>> = OnceLock::new();
+    let slot = match glyph {
+        Glyph::Idle => &IDLE,
+        Glyph::Running => &RUNNING,
+        Glyph::NeedsYou => &NEEDS_YOU,
+    };
+    slot.get_or_init(|| render(glyph)).as_slice()
+}
+
 fn icon(glyph: Glyph) -> Image<'static> {
-    Image::new_owned(render(glyph), ICON_PX, ICON_PX)
+    Image::new(cached_rgba(glyph), ICON_PX, ICON_PX)
 }
 
 // ---- tray item -----------------------------------------------------------
@@ -148,9 +170,6 @@ fn icon(glyph: Glyph) -> Image<'static> {
 pub fn init(app: &AppHandle) {
     if let Err(e) = build_tray(app) {
         eprintln!("menu-bar item unavailable: {e}");
-    }
-    if let Err(e) = build_popover(app) {
-        eprintln!("menu-bar popover unavailable: {e}");
     }
 }
 
@@ -238,25 +257,32 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Glyph::Idle);
+    *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = TrayState {
+        glyph: Some(Glyph::Idle),
+        tooltip: Some("Otto".to_string()),
+    };
     Ok(())
 }
 
 fn set_glyph(app: &AppHandle, glyph: Glyph, tooltip: &str) {
+    let mut cur = CURRENT.lock().unwrap_or_else(|p| p.into_inner());
+    let glyph_changed = cur.glyph != Some(glyph);
+    let tooltip_changed = cur.tooltip.as_deref() != Some(tooltip);
+    if !glyph_changed && !tooltip_changed {
+        return;
+    }
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
-    let _ = tray.set_tooltip(Some(tooltip));
-    let mut cur = CURRENT.lock().unwrap_or_else(|p| p.into_inner());
-    if *cur == Some(glyph) {
-        return;
+    if tooltip_changed && tray.set_tooltip(Some(tooltip)).is_ok() {
+        cur.tooltip = Some(tooltip.to_string());
     }
-    // Atomic icon + template swap (no flicker between the two calls).
-    if tray
-        .set_icon_with_as_template(Some(icon(glyph)), glyph != Glyph::NeedsYou)
-        .is_ok()
+    if glyph_changed
+        && tray
+            .set_icon_with_as_template(Some(icon(glyph)), glyph != Glyph::NeedsYou)
+            .is_ok()
     {
-        *cur = Some(glyph);
+        cur.glyph = Some(glyph);
     }
 }
 
@@ -272,9 +298,16 @@ fn tooltip_for(running: u32, needs_you: u32) -> String {
     }
 }
 
-/// Counts from the popover page's poll → glyph + tooltip.
+/// Counts from the primary app window → glyph + tooltip.
+/// The menu-bar icon is app-global, so only the primary app window writes it
+/// (same single-writer rule as `set_badge_count`).
 #[tauri::command]
-pub fn tray_set_status(app: AppHandle, running: u32, needs_you: u32) {
+pub fn tray_set_status(app: AppHandle, webview: tauri::Webview, running: u32, needs_you: u32) {
+    let is_primary =
+        crate::windows::primary_window(&app).is_some_and(|w| w.label() == webview.label());
+    if !is_primary {
+        return;
+    }
     set_glyph(
         &app,
         Glyph::from_counts(running, needs_you),
@@ -308,9 +341,6 @@ fn build_popover(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     .focused(false)
     .accept_first_mouse(true)
     .disable_drag_drop_handler()
-    // Hidden most of its life, yet its socket/polls drive the menu-bar glyph
-    // (`tray_set_status`) — disabling throttling keeps status updates live.
-    .background_throttling(crate::NO_THROTTLE)
     .initialization_script(format!("window.__OTTO_WIN__='{POPOVER_LABEL}';"))
     .build()?;
     let for_main = win.clone();
@@ -425,6 +455,7 @@ pub fn hide_popover(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(POPOVER_LABEL) {
         if win.is_visible().unwrap_or(false) {
             let _ = win.hide();
+            let _ = app.emit_to(POPOVER_LABEL, "otto://tray-hidden", ());
         }
     }
 }

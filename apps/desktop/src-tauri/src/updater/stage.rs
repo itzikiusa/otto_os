@@ -36,6 +36,10 @@ pub fn staged_app(updates: &Path) -> PathBuf {
     updates.join("staging").join(BUNDLE)
 }
 
+/// Sibling staging directory used while unpacking and verifying a replacement
+/// bundle so a failed download/verify leaves an already-staged bundle intact.
+pub const STAGING_NEW: &str = "staging.new";
+
 /// Create `dir` (and parents) and make it 0700.
 pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new()
@@ -45,8 +49,10 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
-/// Unpack `archive` (gzip tar, one top-level [`BUNDLE`]) into a fresh
-/// staging dir and verify it. Leaves nothing behind on failure.
+/// Unpack `archive` (gzip tar, one top-level [`BUNDLE`]) into a private
+/// sibling dir (`staging.new`), verify it, and only then atomically replace
+/// `staging`. On failure, `staging.new` is removed and any previously staged
+/// bundle in `staging` stays untouched.
 pub fn stage(
     archive: &[u8],
     updates: &Path,
@@ -54,23 +60,36 @@ pub fn stage(
     signers: &[String],
 ) -> Result<PathBuf, String> {
     let root = updates.join("staging");
-    let _ = fs::remove_dir_all(&root);
+    let incoming = updates.join(STAGING_NEW);
+    let _ = fs::remove_dir_all(&incoming);
     private_dir(updates)
-        .and_then(|_| private_dir(&root))
-        .map_err(|e| format!("could not create {}: {e}", root.display()))?;
-    let app = staged_app(updates);
-    let res = extract(archive, &root).and_then(|_| {
+        .and_then(|_| private_dir(&incoming))
+        .map_err(|e| format!("could not create {}: {e}", incoming.display()))?;
+    let incoming_app = incoming.join(BUNDLE);
+    let res = extract(archive, &incoming).and_then(|_| {
         // Not `is_dir()`: that follows a top-level link.
-        if fs::symlink_metadata(&app).is_ok_and(|m| m.is_dir()) {
-            verify(&app, version, signers)
+        if fs::symlink_metadata(&incoming_app).is_ok_and(|m| m.is_dir()) {
+            verify(&incoming_app, version, signers)
         } else {
             Err(format!("the archive has no {BUNDLE} at its top"))
         }
     });
     match res {
-        Ok(()) => Ok(app),
+        Ok(()) => {
+            if root.exists() {
+                if let Err(e) = fs::remove_dir_all(&root) {
+                    let _ = fs::remove_dir_all(&incoming);
+                    return Err(format!("could not replace {}: {e}", root.display()));
+                }
+            }
+            if let Err(e) = fs::rename(&incoming, &root) {
+                let _ = fs::remove_dir_all(&incoming);
+                return Err(format!("could not move staged update into place: {e}"));
+            }
+            Ok(staged_app(updates))
+        }
         Err(e) => {
-            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&incoming);
             Err(e)
         }
     }
@@ -376,6 +395,10 @@ mod tests {
             let err = stage(&tar_gz(&entries), &dir, "1.0.0", &["x".into()]).unwrap_err();
             assert!(err.contains(want), "{tag}: {err}");
             assert!(!dir.join("staging").exists(), "{tag}: staging left behind");
+            assert!(
+                !dir.join(STAGING_NEW).exists(),
+                "{tag}: staging.new left behind"
+            );
             assert!(!std::env::temp_dir().join("evil").exists());
             let _ = fs::remove_dir_all(&dir);
         }
@@ -474,6 +497,46 @@ mod tests {
         assert!(stage(&kit.archive(&ok), &dir, "1.2.3", &[])
             .unwrap_err()
             .contains("no accepted signing identity"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_stage_preserves_an_already_staged_bundle() {
+        let kit = Kit::new("preserve");
+        let leaf = kit.identity("Otto Updater TEST Preserve");
+        let signers = vec![format!("certificate leaf = H\"{leaf}\"")];
+        let dir = tmp("preserve");
+
+        // Stage 0.7.2 first.
+        let v72 = kit.bundle("v072", "0.7.2", "Otto Updater TEST Preserve", false);
+        let app = stage(&kit.archive(&v72), &dir, "0.7.2", &signers).expect("stages 0.7.2");
+        assert_eq!(bundle_version(&app).unwrap(), "0.7.2");
+        assert!(!dir.join(STAGING_NEW).exists());
+
+        // Attempt to supersede with a tampered 0.7.3 bundle: fails verify,
+        // cleans up staging.new, and leaves 0.7.2 completely intact.
+        let bad73 = kit.bundle("bad073", "0.7.3", "Otto Updater TEST Preserve", false);
+        fs::write(bad73.join("Contents/Resources/tamper.txt"), b"x").unwrap();
+        assert!(stage(&kit.archive(&bad73), &dir, "0.7.3", &signers).is_err());
+        assert!(!dir.join(STAGING_NEW).exists(), "staging.new cleaned up");
+        assert_eq!(
+            bundle_version(&app).unwrap(),
+            "0.7.2",
+            "existing staged bundle must survive a failed supersede"
+        );
+
+        // Attempt with a hostile archive: also leaves 0.7.2 untouched.
+        let hostile = tar_gz(&[TarEntry::file("Evil.app/x", b"x")]);
+        assert!(stage(&hostile, &dir, "0.7.3", &signers).is_err());
+        assert!(!dir.join(STAGING_NEW).exists());
+        assert_eq!(bundle_version(&app).unwrap(), "0.7.2");
+
+        // Now supersede with a valid 0.7.3 bundle: replaces 0.7.2 cleanly.
+        let v73 = kit.bundle("v073", "0.7.3", "Otto Updater TEST Preserve", false);
+        let app2 = stage(&kit.archive(&v73), &dir, "0.7.3", &signers).expect("stages 0.7.3");
+        assert_eq!(app2, app);
+        assert_eq!(bundle_version(&app2).unwrap(), "0.7.3");
+        assert!(!dir.join(STAGING_NEW).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

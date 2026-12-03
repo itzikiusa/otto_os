@@ -1,6 +1,8 @@
 <script lang="ts">
   import { plural } from '../../lib/plural';
   import { api } from '../../lib/api/client';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { toastError } from '../../lib/toastError';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmProd } from '../../lib/confirmProd';
@@ -9,8 +11,9 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
+  import { buildKcatSnippet } from './cliSnippet';
   import TopicDetail from './TopicDetail.svelte';
-  import type { ReplayPrefill } from './types';
+  import type { ReplayPrefill, TopicJumpTarget } from './types';
   import { brokersTopicsPort } from '../../lib/uiCommands/brokers';
   import type {
     BrokerCluster,
@@ -24,8 +27,10 @@
     onreplayfrom?: (prefill: ReplayPrefill) => void;
     /** A topic opened / closed (the page moves its cluster actions to ⋯). */
     ontopic?: (open: boolean) => void;
+    /** Cross-tab jump from Consumer Groups to a specific topic/partition/offset. */
+    jumpTarget?: TopicJumpTarget | null;
   }
-  let { cluster, onreplayfrom, ontopic }: Props = $props();
+  let { cluster, onreplayfrom, ontopic, jumpTarget = null }: Props = $props();
 
   const PAGE_SIZE = 50;
   const STATS_CONCURRENCY = 4;
@@ -42,12 +47,42 @@
   let cleanupFilter = $state('');
   let page = $state(1);
   let selected = $state<string | null>(null);
+  let activeJump = $state<TopicJumpTarget | null>(null);
+  let lastJumpSeq = 0;
+
+  type SortCol = 'name' | 'partitions' | 'rf' | 'count' | 'rate';
+  let sortCol = $state<SortCol>('name');
+  let sortDir = $state<'asc' | 'desc'>('asc');
+
+  function toggleSort(col: SortCol) {
+    if (sortCol === col) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+    else {
+      sortCol = col;
+      sortDir = col === 'name' ? 'asc' : 'desc';
+    }
+    page = 1;
+  }
+
+  function ariaSort(col: SortCol): 'ascending' | 'descending' | 'none' {
+    if (sortCol !== col) return 'none';
+    return sortDir === 'asc' ? 'ascending' : 'descending';
+  }
+
   $effect(() => {
     ontopic?.(!!selected);
     return () => ontopic?.(false);
   });
   // Agent UI control (lib/uiCommands/brokers.ts) opens a topic here.
   $effect(() => brokersTopicsPort.bind({ clusterId: cluster.id, open: (name) => (selected = name) }));
+
+  // Handle cross-tab jump from Consumer Groups -> specific topic/partition/offset.
+  $effect(() => {
+    if (jumpTarget && jumpTarget.seq !== lastJumpSeq) {
+      lastJumpSeq = jumpTarget.seq;
+      selected = jumpTarget.topic;
+      activeJump = jumpTarget;
+    }
+  });
 
   let creating = $state(false);
   let newName = $state('');
@@ -57,17 +92,38 @@
 
   const guarded = $derived(cluster.read_only || cluster.environment === 'prod');
 
-  const filtered = $derived(
-    topics
+  function statCount(name: string): number {
+    const s = stats[name];
+    return s != null && s !== 'err' ? s.message_count : -1;
+  }
+
+  function statRate(name: string): number {
+    const s = stats[name];
+    return s != null && s !== 'err' && s.msg_per_sec != null ? s.msg_per_sec : -1;
+  }
+
+  const filtered = $derived.by(() => {
+    const q = query.toLowerCase();
+    const list = topics
       .filter((t) => showInternal || !t.internal)
-      .filter((t) => t.name.toLowerCase().includes(query.toLowerCase()))
+      .filter((t) => t.name.toLowerCase().includes(q))
       .filter((t) => {
         if (!cleanupFilter) return true;
         const s = stats[t.name];
         return s != null && s !== 'err' && s.cleanup_policy === cleanupFilter;
-      })
-      .sort((a, b) => a.name.localeCompare(b.name)),
-  );
+      });
+    const dir = sortDir === 'asc' ? 1 : -1;
+    list.sort((a, b) => {
+      let cmp = 0;
+      if (sortCol === 'name') cmp = a.name.localeCompare(b.name);
+      else if (sortCol === 'partitions') cmp = a.partitions - b.partitions;
+      else if (sortCol === 'rf') cmp = a.replication_factor - b.replication_factor;
+      else if (sortCol === 'count') cmp = statCount(a.name) - statCount(b.name);
+      else if (sortCol === 'rate') cmp = statRate(a.name) - statRate(b.name);
+      return cmp !== 0 ? cmp * dir : a.name.localeCompare(b.name);
+    });
+    return list;
+  });
   const pageCount = $derived(Math.max(1, Math.ceil(filtered.length / PAGE_SIZE)));
   const pageStart = $derived((Math.min(page, pageCount) - 1) * PAGE_SIZE);
   const visible = $derived(filtered.slice(pageStart, pageStart + PAGE_SIZE));
@@ -80,6 +136,24 @@
         .filter(Boolean)
     )] as string[],
   );
+
+  function openTopicMenu(e: MouseEvent, t: TopicSummary) {
+    ctxMenu.show(e, [
+      { label: 'Open topic', icon: 'layers', action: () => { activeJump = null; selected = t.name; } },
+      { label: 'Copy topic name', icon: 'copy', action: () => void copyWithToast(t.name, 'topic name') },
+      { label: 'Copy as kcat', icon: 'terminal', action: () => void copyWithToast(buildKcatSnippet(cluster, { topic: t.name, mode: 'consume' }), 'kcat command') },
+      ...(onreplayfrom ? [
+        { separator: true as const },
+        {
+          label: 'Replay from topic…',
+          icon: 'send' as const,
+          disabled: cluster.read_only,
+          title: cluster.read_only ? 'Read-only cluster — replaying is disabled' : undefined,
+          action: () => onreplayfrom({ sourceTopic: t.name, partition: 0, offset: 0 }),
+        },
+      ] : []),
+    ]);
+  }
 
   let loadSeq = 0;
   function load() {
@@ -283,7 +357,7 @@
 
 {#if selected}
   <div class="detail-wrap">
-    <button class="crumb" onclick={() => (selected = null)}>
+    <button class="crumb" onclick={() => { selected = null; activeJump = null; }}>
       <Icon name="chevronLeft" size={13} /> Topics
       <span class="sep">/</span>
       <span class="cur" title={selected}>{selected}</span>
@@ -293,8 +367,10 @@
         {cluster}
         topic={selected}
         {onreplayfrom}
+        jumpTarget={activeJump && activeJump.topic === selected ? activeJump : null}
         ondeleted={() => {
           selected = null;
+          activeJump = null;
           load();
         }}
       />
@@ -381,12 +457,31 @@
         <table class="grid">
           <thead>
             <tr>
-              <th class="tname">Topic</th>
-              <th class="num">Partitions</th>
-              <th class="num">RF</th>
-              <th class="num">Count</th>
-              <th class="num" title="Production rate (messages/second), from the high-watermark delta between polls">Msg/s</th>
-              <th class="num">Size</th>
+              <th class="tname" aria-sort={ariaSort('name')}>
+                <button type="button" class="th-sort" onclick={() => toggleSort('name')}>
+                  Topic {#if sortCol === 'name'}<span class="sort-ind" aria-hidden="true">{sortDir === 'asc' ? '▲' : '▼'}</span>{/if}
+                </button>
+              </th>
+              <th class="num" aria-sort={ariaSort('partitions')}>
+                <button type="button" class="th-sort num" onclick={() => toggleSort('partitions')}>
+                  Partitions {#if sortCol === 'partitions'}<span class="sort-ind" aria-hidden="true">{sortDir === 'asc' ? '▲' : '▼'}</span>{/if}
+                </button>
+              </th>
+              <th class="num" aria-sort={ariaSort('rf')}>
+                <button type="button" class="th-sort num" onclick={() => toggleSort('rf')}>
+                  RF {#if sortCol === 'rf'}<span class="sort-ind" aria-hidden="true">{sortDir === 'asc' ? '▲' : '▼'}</span>{/if}
+                </button>
+              </th>
+              <th class="num" aria-sort={ariaSort('count')}>
+                <button type="button" class="th-sort num" onclick={() => toggleSort('count')}>
+                  Count {#if sortCol === 'count'}<span class="sort-ind" aria-hidden="true">{sortDir === 'asc' ? '▲' : '▼'}</span>{/if}
+                </button>
+              </th>
+              <th class="num" aria-sort={ariaSort('rate')} title="Production rate (messages/second), from the high-watermark delta between polls">
+                <button type="button" class="th-sort num" onclick={() => toggleSort('rate')}>
+                  Msg/s {#if sortCol === 'rate'}<span class="sort-ind" aria-hidden="true">{sortDir === 'asc' ? '▲' : '▼'}</span>{/if}
+                </button>
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -394,8 +489,9 @@
               <tr
                 tabindex="0"
                 aria-label={`Open topic ${t.name}`}
-                onclick={() => (selected = t.name)}
-                onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); selected = t.name; } }}
+                onclick={() => { activeJump = null; selected = t.name; }}
+                oncontextmenu={(e) => openTopicMenu(e, t)}
+                onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); activeJump = null; selected = t.name; } }}
               >
                 <td class="tname" class:internal={t.internal} title={t.internal ? `${t.name} (internal)` : undefined}>{t.name}</td>
                 <td class="num">{t.partitions}</td>
@@ -406,7 +502,6 @@
                   title={stats[t.name] === 'err' ? 'Count unavailable — use Retry to try again' : undefined}
                 >{countText(t.name)}</td>
                 <td class="num" title="Production rate (msg/s) — high-watermark delta between polls">{rateText(t.name)}</td>
-                <td class="num muted" title="On-disk size isn’t exposed by this Kafka client">—</td>
               </tr>
             {/each}
           </tbody>
@@ -586,6 +681,29 @@
   table.grid th.num {
     text-align: end;
     width: 110px;
+  }
+  .th-sort {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-transform: inherit;
+    letter-spacing: inherit;
+    padding: 0;
+    cursor: pointer;
+  }
+  .th-sort.num {
+    justify-content: flex-end;
+    width: 100%;
+  }
+  .th-sort:hover {
+    color: var(--text);
+  }
+  .sort-ind {
+    color: var(--accent-text);
   }
   table.grid td {
     padding: 6px 14px;

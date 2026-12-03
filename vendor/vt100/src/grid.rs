@@ -351,10 +351,14 @@ impl Grid {
                         u16::try_from(col).unwrap_or(u16::MAX),
                     ));
                 }
-                seq.push(crate::row::Row::from_cells(
-                    cells[start..end].to_vec(),
-                    !last,
-                ));
+                let mut row_cells = cells[start..end].to_vec();
+                if !last && row_cells.len() < new_cols {
+                    // A wide char straddled the column boundary, leaving a
+                    // 1-cell spacer on this wrapped row. Keep wrapped rows
+                    // full width so later reflows preserve column alignment.
+                    row_cells.resize(new_cols, crate::Cell::new());
+                }
+                seq.push(crate::row::Row::from_cells(row_cells, !last));
                 if last {
                     break;
                 }
@@ -364,16 +368,11 @@ impl Grid {
 
         // 3. Bottom-anchor the viewport, keeping the cursor on screen, and
         //    spill everything above into scrollback (oldest dropped at cap).
-        // No zero-width rows may survive: a blank logical line re-splits to an
-        // empty cell run, and row formatters index `cells[start]`
-        // unconditionally — an empty row in scrollback panicked every later
-        // snapshot (seen as a reconnect loop: each replay killed the WS
-        // task). Pad everything to the new grid width (wider-than-grid rows
-        // are left alone).
-        for row in &mut seq {
-            row.pad_to(size.cols());
-        }
-
+        //    Only visible rows are padded to `size.cols()` below — historical
+        //    scrollback rows stay trimmed (`scrollback_row` ensures at least 1
+        //    cell so row formatters never index an empty slice), avoiding a
+        //    ~25 MiB transient padding allocation across 4000 history rows on
+        //    every width resize.
         let (cur_row_abs, cur_col_new) =
             cur_new.unwrap_or_else(|| (seq.len().saturating_sub(1), 0));
         let mut start = seq.len().saturating_sub(vis);
@@ -1261,10 +1260,14 @@ pub struct Pos {
 }
 
 // OTTO PATCH 5: a row entering scrollback sheds its trailing default blanks
-// (see `Row::trim_for_scrollback`) and becomes shared.
+// (see `Row::trim_for_scrollback`) and becomes shared. Ensure at least one
+// cell so formatters indexing `cells[start]` never panic on blank reflow rows.
 fn scrollback_row(
     mut row: crate::row::Row,
 ) -> alloc::sync::Arc<crate::row::Row> {
+    if row.cols() == 0 {
+        row.pad_to(1);
+    }
     row.trim_for_scrollback();
     alloc::sync::Arc::new(row)
 }

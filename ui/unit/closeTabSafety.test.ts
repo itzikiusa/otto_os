@@ -135,7 +135,7 @@ test('"Always delete": explicit Delete removes idle and working agents without a
     assert.deepEqual(posted, []);
     assert.deepEqual(asked, [], `${status}: no confirmation`);
     assert.deepEqual(ws.sessions, [], 'deleted session leaves the live list');
-    assert.deepEqual(ws.openTabs, [], 'deleted session tab closes');
+    assert.deepEqual([...ws.openTabs], [], 'deleted session tab closes');
   }
 });
 
@@ -194,7 +194,7 @@ test('explicit Delete without "Always delete" still asks before stopping a worki
     assert.match(asked[0], /working right now/);
     assert.deepEqual(deleted, [], 'cancel keeps the session');
     assert.deepEqual(posted, []);
-    assert.deepEqual(ws.openTabs, ['s1']);
+    assert.deepEqual([...ws.openTabs], ['s1']);
   }
 });
 
@@ -208,7 +208,7 @@ test('"Always delete": bulk close still confirms once and Cancel preserves every
   assert.match(asked[0], /deletes 2 sessions/);
   assert.deepEqual(deleted, []);
   assert.deepEqual(posted, []);
-  assert.deepEqual(ws.openTabs, ['s1', 's2']);
+  assert.deepEqual([...ws.openTabs], ['s1', 's2']);
 });
 
 // S13-301: every way back from the archive cancels the pending delete.

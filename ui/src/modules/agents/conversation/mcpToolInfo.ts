@@ -102,9 +102,6 @@ export function extractRichMcpCard(
   const norm = normalizeOttoMcpCall(block);
   if (!norm) return null;
   const { canonical, args } = norm;
-  const parsed = parseResultJson(resultText ?? block.result?.text);
-  const nestedSession = asRecord(parsed?.session);
-  const nestedStats = asRecord(parsed?.stats);
 
   // 1. Peer-session MCP tools
   if (
@@ -114,6 +111,8 @@ export function extractRichMcpCard(
     canonical === 'wait_session' ||
     canonical === 'get_session'
   ) {
+    const parsed = parseResultJson(resultText ?? block.result?.text);
+    const nestedSession = asRecord(parsed?.session);
     const op =
       canonical === 'open_session'
         ? 'open'
@@ -171,6 +170,8 @@ export function extractRichMcpCard(
     canonical === 'db_object' ||
     canonical === 'db_children'
   ) {
+    const parsed = parseResultJson(resultText ?? block.result?.text);
+    const nestedStats = asRecord(parsed?.stats);
     const op =
       canonical === 'db_schema'
         ? 'schema'

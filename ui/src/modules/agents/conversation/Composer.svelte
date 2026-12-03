@@ -180,12 +180,19 @@
     const chrome = composerEl.offsetHeight - ta.offsetHeight;
     return pane.clientHeight - fixed - chrome - MIN_CHAT;
   }
+  const supportsFieldSizing = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
   function autosize(): void {
     if (!ta) return;
-    ta.style.height = 'auto';
     const byWindow = Math.floor(window.innerHeight * 0.4);
     const byPane = paneH > 0 ? Math.floor(paneH * 0.5) : byWindow;
     const cap = Math.max(24, Math.min(byWindow, byPane, Math.floor(budget)));
+    if (supportsFieldSizing) {
+      ta.style.maxHeight = `${cap}px`;
+      return;
+    }
+    // Fallback without field-sizing: skip height='auto' sync reflow on short single-line typing.
+    if (!text.includes('\n') && text.length < 60 && ta.style.height === '') return;
+    ta.style.height = 'auto';
     ta.style.height = `${Math.min(cap, Math.max(ta.scrollHeight, 0))}px`;
   }
   let composerEl = $state<HTMLDivElement | null>(null);
@@ -264,6 +271,7 @@
   let caret = $state(0);
   let mentionDismissed = $state(false);
   let fileHits = $state<MentionEntry[]>([]);
+  let fileSearching = $state(false);
   let fileIdx = $state(0);
 
   function syncCaret(): void {
@@ -271,25 +279,31 @@
   }
 
   const activeMention = $derived(!cmdOpen && !mentionDismissed ? detectMentionAtCaret(text, caret) : null);
-  const mentionOpen = $derived(activeMention !== null && fileHits.length > 0);
+  const mentionOpen = $derived(activeMention !== null && (fileSearching || fileHits.length > 0 || activeMention.query.length > 0));
 
   $effect(() => {
     const m = activeMention;
     const root = workspaceRoot;
     if (!m || !root) {
       fileHits = [];
+      fileSearching = false;
       return;
     }
     const ctrl = new AbortController();
+    fileSearching = true;
     void searchWorkspaceFiles(root, m.query, ctrl.signal)
       .then((hits) => {
         if (!ctrl.signal.aborted) {
           fileHits = hits;
           fileIdx = 0;
+          fileSearching = false;
         }
       })
       .catch(() => {
-        if (!ctrl.signal.aborted) fileHits = [];
+        if (!ctrl.signal.aborted) {
+          fileHits = [];
+          fileSearching = false;
+        }
       });
     return () => ctrl.abort();
   });
@@ -455,12 +469,14 @@
       return;
     }
     if (mentionOpen) {
-      if (e.key === 'ArrowDown') { e.preventDefault(); fileIdx = (fileIdx + 1) % fileHits.length; return; }
-      if (e.key === 'ArrowUp') { e.preventDefault(); fileIdx = (fileIdx - 1 + fileHits.length) % fileHits.length; return; }
       if (e.key === 'Escape') { e.preventDefault(); mentionDismissed = true; return; }
-      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-        const pick = fileHits[fileIdx];
-        if (pick) { e.preventDefault(); acceptMention(pick); return; }
+      if (fileHits.length > 0) {
+        if (e.key === 'ArrowDown') { e.preventDefault(); fileIdx = (fileIdx + 1) % fileHits.length; return; }
+        if (e.key === 'ArrowUp') { e.preventDefault(); fileIdx = (fileIdx - 1 + fileHits.length) % fileHits.length; return; }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+          const pick = fileHits[fileIdx];
+          if (pick) { e.preventDefault(); acceptMention(pick); return; }
+        }
       }
     }
     if (cmdOpen) {
@@ -510,7 +526,15 @@
     void addImages(files);
   }
 
+  let dragDepth = $state(0);
+  function onDragEnter(e: DragEvent): void {
+    if (e.dataTransfer?.types?.includes('Files')) dragDepth += 1;
+  }
+  function onDragLeave(): void {
+    dragDepth = Math.max(0, dragDepth - 1);
+  }
   function onDrop(e: DragEvent): void {
+    dragDepth = 0;
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (!files.some((f) => f.type.startsWith('image/'))) return;
     e.preventDefault();
@@ -529,7 +553,7 @@
   );
 </script>
 
-<div class="composer" bind:this={composerEl} data-status={status} ondragover={(e) => e.preventDefault()} ondrop={onDrop} role="group" aria-label="Message composer">
+<div class="composer" bind:this={composerEl} data-status={status} ondragenter={onDragEnter} ondragleave={onDragLeave} ondragover={(e) => e.preventDefault()} ondrop={onDrop} role="group" aria-label="Message composer">
   {#if exited}
     <div class="exited">
       <span class="dim">{st.key === 'suspended' ? `${st.hint}.` : 'This session has ended.'}</span>
@@ -561,16 +585,18 @@
         attachmentCount={attachments.length}
         {mentionOpen}
         {fileHits}
+        {fileSearching}
         {fileIdx}
         onfilehover={(i) => (fileIdx = i)}
         onacceptmention={acceptMention}
         {cmdOpen}
+        {cmdPrefix}
         {suggestions}
         {cmdIdx}
         oncmdhover={(i) => (cmdIdx = i)}
         onacceptcmd={acceptCmd}
       />
-      <div class="box" class:busy class:needs-approval={needsApproval} class:plan-mode={threadCfg.interactionMode === 'plan'}>
+      <div class="box" class:busy class:drop-active={dragDepth > 0} class:needs-approval={needsApproval} class:plan-mode={threadCfg.interactionMode === 'plan'}>
         {#if needsApproval}
           <ComposerApprovalDock
             sessionId={ownerId}
@@ -589,7 +615,7 @@
           rows="1"
           placeholder={placeholderText}
           aria-label="Message {agentName}"
-          spellcheck="false"
+          spellcheck={cmdPrefix == null}
           {...{ autocorrect: 'off' }}
           autocapitalize="off"
           autocomplete="off"
@@ -699,35 +725,15 @@
   .box.needs-approval {
     border-color: color-mix(in srgb, var(--warning) 48%, var(--border));
   }
-  .box.plan-mode {
-    border-color: color-mix(in srgb, var(--warning) 42%, var(--border));
-  }
-  .box:focus-within {
-    border-color: var(--accent-line-strong);
-    box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-card);
-  }
+  .box.plan-mode { border-color: color-mix(in srgb, var(--warning) 42%, var(--border)); }
+  .box.drop-active { border-color: var(--accent-line-strong); background: var(--accent-faint); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .box:focus-within { border-color: var(--accent-line-strong); box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-card); }
   textarea {
-    min-width: 0;
-    resize: none;
-    border: 0;
-    outline: 0;
-    background: none;
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-m);
-    line-height: 1.5;
-    min-height: 40px;
-    max-height: 40vh;
-    flex: 0 1 auto;
-    padding-block: 2px;
-    padding-inline: 0 6px;
-    overflow-x: hidden;
-    overflow-y: auto;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    scrollbar-gutter: stable;
-    unicode-bidi: plaintext;
-    text-align: start;
+    min-width: 0; resize: none; border: 0; outline: 0; background: none; color: var(--text);
+    font: inherit; font-size: var(--fs-m); line-height: 1.5; min-height: 40px; max-height: 40vh;
+    field-sizing: content; flex: 0 1 auto; padding-block: 2px; padding-inline: 0 6px;
+    overflow-x: hidden; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+    scrollbar-gutter: stable; unicode-bidi: plaintext; text-align: start;
   }
   .tools {
     display: flex;

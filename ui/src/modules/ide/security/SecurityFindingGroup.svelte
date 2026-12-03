@@ -3,6 +3,7 @@
   import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import { copyWithToast } from '../../../lib/clipboard';
   import { loadErrorText } from '../../../lib/loadError';
   import type { SecurityFinding } from '../../../lib/api/types';
   import {
@@ -23,14 +24,33 @@
     existing: ReadonlySet<string>;
     baseline: ReadonlySet<string>;
     acting: boolean;
+    forceExpanded?: boolean | null;
+    forceExpandedSeq?: number;
+    selectedSet?: ReadonlySet<string>;
+    onToggleSelect?: (fingerprints: string[], checked: boolean) => void;
     onOpen: (finding: SecurityFinding) => void;
     onDraft: (finding: SecurityFinding) => void;
     onSuppress: (finding: SecurityFinding) => void;
   }
 
-  let { group, suppressions, existing, baseline, acting, onOpen, onDraft, onSuppress }: Props = $props();
+  let {
+    group,
+    suppressions,
+    existing,
+    baseline,
+    acting,
+    forceExpanded = null,
+    forceExpandedSeq = 0,
+    selectedSet,
+    onToggleSelect,
+    onOpen,
+    onDraft,
+    onSuppress,
+  }: Props = $props();
 
+  const OCC_PAGE_SIZE = 50;
   let expanded = $state(false);
+  let occLimit = $state(OCC_PAGE_SIZE);
   let showAllRefs = $state(false);
   let snippetOpen = new SvelteSet<string>();
   let snippetReveal = new SvelteSet<string>();
@@ -38,14 +58,66 @@
   let snippetErrors = new SvelteMap<string, string>();
   let snippets = new SvelteMap<string, ExtractedSnippet>();
 
+  $effect(() => {
+    void forceExpandedSeq;
+    if (forceExpanded !== null) {
+      expanded = forceExpanded;
+      if (!forceExpanded) occLimit = OCC_PAGE_SIZE;
+    }
+  });
+
+  $effect(() => {
+    void group.key;
+    occLimit = OCC_PAGE_SIZE;
+  });
+
   const single = $derived(group.findings.length === 1 ? group.findings[0] : null);
   const pkgLabel = $derived(formatPackageLabel(group.packageName, group.installedVersion, group.fixedVersion));
   const extraCves = $derived(group.cveIds.filter((id) => id !== group.title));
   const visibleRefs = $derived(showAllRefs ? group.references : group.references.slice(0, 3));
+  const visibleOccurrences = $derived(group.findings.slice(0, occLimit));
+  const remainingOccurrences = $derived(Math.max(0, group.findings.length - occLimit));
+  const groupFingerprints = $derived(group.findings.map((f) => f.fingerprint));
+  const allSelected = $derived(
+    Boolean(selectedSet) && groupFingerprints.length > 0 && groupFingerprints.every((fp) => selectedSet!.has(fp)),
+  );
+  const someSelected = $derived(
+    Boolean(selectedSet) && !allSelected && groupFingerprints.some((fp) => selectedSet!.has(fp)),
+  );
   const scannerSummary = $derived([
     group.engines.map(engineLabel).join(', '),
     group.checks.map(checkLabel).join(', '),
   ].filter(Boolean).join(' · '));
+
+  function copyFindingSummary(finding: SecurityFinding): void {
+    const loc = finding.check === 'dast' || finding.check === 'edge'
+      ? finding.path
+      : `${repoDisplayName(finding.root)}/${finding.path}${finding.line ? `:${finding.line}` : ''}`;
+    const lines = [
+      `[${severityLabel(finding.severity)}] ${finding.cve_ids?.[0] || finding.rule}${finding.title && finding.title !== finding.rule ? ` — ${finding.title}` : ''}`,
+      `Location: ${loc}`,
+      `Scanner: ${engineLabel(finding.engine)} (${checkLabel(finding.check)})`,
+    ];
+    if (finding.package_name) {
+      lines.push(`Package: ${formatPackageLabel(finding.package_name, finding.installed_version, finding.fixed_version)}`);
+    }
+    if (finding.fix) lines.push(`Fix: ${finding.fix}`);
+    void copyWithToast(lines.join('\n'), 'Finding summary');
+  }
+
+  function dastCurlUrl(finding: SecurityFinding): string | null {
+    if (finding.check !== 'dast' && finding.check !== 'edge') return null;
+    const raw = finding.path.trim();
+    if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
+    return null;
+  }
+
+  function copyDastCurl(finding: SecurityFinding): void {
+    const url = dastCurlUrl(finding);
+    if (!url) return;
+    const escaped = url.replace(/'/g, "'\\''");
+    void copyWithToast(`curl -i '${escaped}'`, 'curl command');
+  }
 
   async function fetchSnippet(finding: SecurityFinding, revealSecret: boolean): Promise<void> {
     const fp = finding.fingerprint;
@@ -143,9 +215,19 @@
   {@const pkgDiff = finding.package_name && finding.package_name !== group.packageName
     ? formatPackageLabel(finding.package_name, finding.installed_version, finding.fixed_version)
     : ''}
+  {@const curlTarget = dastCurlUrl(finding)}
   <div class="sec-occ" class:sec-occ-compact={compact}>
     <div class="sec-occ-head">
       <div class="sec-occ-loc">
+        {#if compact && onToggleSelect && selectedSet}
+          <input
+            type="checkbox"
+            class="sec-select-box"
+            aria-label={`Select finding ${finding.path}`}
+            checked={selectedSet.has(fp)}
+            onchange={(e) => onToggleSelect([fp], e.currentTarget.checked)}
+          />
+        {/if}
         {#if finding.check === 'dast' || finding.check === 'edge'}
           <span class="sec-dast-loc" dir="ltr">{finding.path}</span>
         {:else}
@@ -202,6 +284,16 @@
       <button type="button" class="btn small ghost" onclick={() => onDraft(finding)}>
         Ask an agent to fix
       </button>
+      <button type="button" class="btn small ghost" onclick={() => copyFindingSummary(finding)}>
+        <Icon name="copy" size={12} />
+        Copy summary
+      </button>
+      {#if curlTarget}
+        <button type="button" class="btn small ghost" onclick={() => copyDastCurl(finding)}>
+          <Icon name="terminal" size={12} />
+          Copy curl
+        </button>
+      {/if}
       <button type="button" class="btn small ghost" onclick={() => onSuppress(finding)} disabled={acting}>
         {reason ? 'Restore finding' : 'Suppress'}
       </button>
@@ -213,6 +305,16 @@
 <li class="sec-group" class:sec-group-mitigated={group.relevance === 'runtime_mitigated'} data-testid="security-finding-group">
   <div class="sec-group-head">
     <div class="sec-group-badges">
+      {#if onToggleSelect && selectedSet}
+        <input
+          type="checkbox"
+          class="sec-select-box"
+          aria-label={`Select ${group.title}`}
+          checked={allSelected}
+          indeterminate={someSelected}
+          onchange={(e) => onToggleSelect(groupFingerprints, e.currentTarget.checked)}
+        />
+      {/if}
       <Badge tone={severityTone(group.severity)} label={severityLabel(group.severity)} />
       {#if group.relevance === 'runtime_mitigated'}
         <Badge tone="info" label="Mitigated" />
@@ -284,7 +386,10 @@
         type="button"
         class="btn small ghost"
         aria-expanded={expanded}
-        onclick={() => { expanded = !expanded; }}
+        onclick={() => {
+          expanded = !expanded;
+          if (!expanded) occLimit = OCC_PAGE_SIZE;
+        }}
       >
         <Icon name={expanded ? 'chevronUp' : 'chevronDown'} size={12} />
         {expanded ? 'Hide locations' : 'Expand locations'}
@@ -292,9 +397,20 @@
     </div>
     {#if expanded}
       <div class="sec-occ-list">
-        {#each group.findings as finding (finding.fingerprint)}
+        {#each visibleOccurrences as finding (finding.fingerprint)}
           {@render occurrenceRow(finding, true)}
         {/each}
+        {#if remainingOccurrences > 0}
+          <div class="sec-occ-more">
+            <button
+              type="button"
+              class="btn small ghost"
+              onclick={() => { occLimit += OCC_PAGE_SIZE; }}
+            >
+              Show {Math.min(OCC_PAGE_SIZE, remainingOccurrences)} more ({remainingOccurrences} remaining)
+            </button>
+          </div>
+        {/if}
       </div>
     {/if}
   {/if}
@@ -406,6 +522,18 @@
     gap: var(--sp-4);
     padding-block-start: var(--sp-3);
     border-block-start: 1px solid var(--border);
+  }
+  .sec-occ-more {
+    display: flex;
+    justify-content: center;
+    padding-block-start: var(--sp-2);
+  }
+  .sec-select-box {
+    inline-size: 14px;
+    block-size: 14px;
+    accent-color: var(--accent-solid);
+    cursor: pointer;
+    flex-shrink: 0;
   }
   .sec-occ {
     display: grid;

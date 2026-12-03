@@ -17,7 +17,9 @@
 //! The caller (otto-sessions) spawns the rewritten command. On non-macOS this
 //! degrades to a no-op so the workspace still builds and lints cleanly.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Outbound network posture for a sandboxed process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -528,11 +530,7 @@ impl SandboxPolicy {
                 git_dir_filters(g).join(" ")
             ));
         }
-        let exec: Vec<String> = AGENT_DENY_EXEC
-            .iter()
-            .map(|p| filter("literal", Path::new(p)))
-            .collect();
-        trailing.push(format!("(deny process-exec {})", exec.join(" ")));
+        trailing.push(agent_deny_exec_rule().to_string());
         // Session holders' sockets (runtime `<data_dir>/runtime-holders`, PTY
         // `<data_dir>/pty-holders`, and their short-path fallbacks
         // `/tmp/otto-rth-<hash>` / `$TMPDIR/otto-ptyh-<hash>`): connecting to
@@ -889,43 +887,35 @@ impl SandboxPolicy {
 
     /// Render the macOS Seatbelt (SBPL) profile for this policy.
     pub fn to_sbpl(&self) -> String {
-        let mut p = String::new();
-        p.push_str("(version 1)\n");
-        p.push_str("(deny default)\n");
-        // Let the program (and the subprocesses agents spawn) actually run.
-        p.push_str("(allow process-exec)\n");
-        p.push_str("(allow process-fork)\n");
-        p.push_str("(allow signal (target self))\n");
-        p.push_str("(allow sysctl-read)\n");
+        let mut p = String::with_capacity(4096);
+        p.push_str(SBPL_HEADER);
         match &self.mach_services {
             None => p.push_str("(allow mach-lookup)\n"),
             Some(names) if names.is_empty() => {}
+            Some(names)
+                if names.len() == AGENT_MACH_SERVICES.len()
+                    && names.iter().zip(AGENT_MACH_SERVICES).all(|(a, b)| a == b) =>
+            {
+                p.push_str(agent_mach_rule());
+            }
             Some(names) => {
                 p.push_str("(allow mach-lookup");
                 for n in names {
-                    p.push_str(&format!(" (global-name \"{}\")", escape_str(n)));
+                    let _ = write!(p, " (global-name \"{}\")", escape_str(n));
                 }
                 p.push_str(")\n");
             }
         }
-        p.push_str("(allow ipc-posix-shm)\n");
-        p.push_str("(allow system-socket)\n");
-        // Read everywhere; the PTY + devices need ioctl + /dev writes.
-        p.push_str("(allow file-read*)\n");
-        p.push_str("(allow file-ioctl)\n");
-        p.push_str("(allow file-write* (subpath \"/dev\"))\n");
+        p.push_str(SBPL_BASE_FS);
 
         // Secret-read carveouts win because Seatbelt is last-match.
         for d in &self.deny_read {
-            p.push_str(&format!("(deny file-read* (subpath \"{}\"))\n", escape(d)));
+            let _ = writeln!(p, "(deny file-read* (subpath \"{}\"))", escape(d));
         }
 
         // Writable roots (everything else stays read-only).
         for r in &self.writable_roots {
-            p.push_str(&format!(
-                "(allow file-write* (subpath \"{}\"))\n",
-                escape(r)
-            ));
+            let _ = writeln!(p, "(allow file-write* (subpath \"{}\"))", escape(r));
         }
 
         // Network.
@@ -1101,6 +1091,47 @@ fn named_file_regex(root: &Path, name: &str) -> Option<String> {
     ))
 }
 
+const SBPL_HEADER: &str = "(version 1)\n\
+(deny default)\n\
+(allow process-exec)\n\
+(allow process-fork)\n\
+(allow signal (target self))\n\
+(allow sysctl-read)\n";
+
+const SBPL_BASE_FS: &str = "(allow ipc-posix-shm)\n\
+(allow system-socket)\n\
+(allow file-read*)\n\
+(allow file-ioctl)\n\
+(allow file-write* (subpath \"/dev\"))\n";
+
+fn agent_mach_rule() -> &'static str {
+    static RULE: OnceLock<String> = OnceLock::new();
+    RULE.get_or_init(|| {
+        let mut s = String::from("(allow mach-lookup");
+        for n in AGENT_MACH_SERVICES {
+            let _ = write!(s, " (global-name \"{}\")", escape_str(n));
+        }
+        s.push_str(")\n");
+        s
+    })
+}
+
+fn agent_deny_exec_rule() -> &'static str {
+    static RULE: OnceLock<String> = OnceLock::new();
+    RULE.get_or_init(|| {
+        let exec: Vec<String> = AGENT_DENY_EXEC
+            .iter()
+            .map(|p| filter("literal", Path::new(p)))
+            .collect();
+        format!("(deny process-exec {})", exec.join(" "))
+    })
+}
+
+fn script_ext_alt() -> &'static str {
+    static ALT: OnceLock<String> = OnceLock::new();
+    ALT.get_or_init(|| SCRIPT_EXTENSIONS.join("|"))
+}
+
 /// `(regex …)` matching a direct child of `root` with a [`SCRIPT_EXTENSIONS`]
 /// extension.
 fn script_regex(root: &Path) -> Option<String> {
@@ -1108,7 +1139,7 @@ fn script_regex(root: &Path) -> Option<String> {
     Some(format!(
         "(regex #\"^{}/[^/]+\\.({})$\")",
         regex_escape(d),
-        SCRIPT_EXTENSIONS.join("|")
+        script_ext_alt()
     ))
 }
 
@@ -1163,25 +1194,40 @@ fn escape(p: &Path) -> String {
     escape_str(&p.to_string_lossy())
 }
 
+fn scan_system_rules() -> &'static [String] {
+    static RULES: OnceLock<Vec<String>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let mut rules = vec![
+            "(deny file-read*)".into(),
+            "(import \"dyld-support.sb\")".into(),
+            "(allow file-read-metadata)".into(),
+            "(deny file-write* (subpath \"/dev\"))".into(),
+            "(allow file-read-data (literal \"/dev/null\" \"/dev/random\" \"/dev/urandom\"))"
+                .into(),
+            "(allow file-write-data (literal \"/dev/null\"))".into(),
+        ];
+        for p in [
+            Path::new("/System/Library"),
+            Path::new("/usr/lib"),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+            Path::new("/usr/share/zoneinfo"),
+        ] {
+            let p = canonicalize_lenient(p);
+            rules.push(format!(
+                "(allow file-read-data (subpath \"{}\"))",
+                escape(&p)
+            ));
+        }
+        rules
+    })
+}
+
 fn scan_base_rules(extra: &[&Path]) -> Vec<String> {
-    let mut rules = vec![
-        "(deny file-read*)".into(),
-        "(import \"dyld-support.sb\")".into(),
-        "(allow file-read-metadata)".into(),
-        "(deny file-write* (subpath \"/dev\"))".into(),
-        "(allow file-read-data (literal \"/dev/null\" \"/dev/random\" \"/dev/urandom\"))".into(),
-        "(allow file-write-data (literal \"/dev/null\"))".into(),
-    ];
-    for p in [
-        Path::new("/System/Library"),
-        Path::new("/usr/lib"),
-        Path::new("/usr/bin"),
-        Path::new("/bin"),
-        Path::new("/usr/share/zoneinfo"),
-    ]
-    .into_iter()
-    .chain(extra.iter().copied())
-    {
+    let base = scan_system_rules();
+    let mut rules = Vec::with_capacity(base.len() + extra.len());
+    rules.extend(base.iter().cloned());
+    for p in extra.iter().copied() {
         let p = canonicalize_lenient(p);
         rules.push(format!(
             "(allow file-read-data (subpath \"{}\"))",

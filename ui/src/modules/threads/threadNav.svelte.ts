@@ -17,6 +17,7 @@ import { isRuntimeWaiting, runtimeWaiting } from '../../lib/stores/runtimeAttent
 import { ui } from '../../lib/stores/ui.svelte';
 import { viewport } from '../../lib/stores/viewport.svelte';
 import { ws } from '../../lib/stores/workspace.svelte';
+import { toasts } from '../../lib/toast.svelte';
 import { initialThread, nextNeedsYou, stepThread, threadChord, urgency } from './threadAttention';
 import { asThreadSession, runtimeThreads } from './runtime/runtimeThreads.svelte';
 import { withBackgroundState } from './runtime/taskStop';
@@ -97,9 +98,12 @@ export function nextNeedsYouId(): string | null {
 }
 
 /** Open the next thread that needs you; false when none other does. */
-export function openNextNeedsYou(): boolean {
+export function openNextNeedsYou(opts?: { notify?: boolean }): boolean {
   const id = nextNeedsYouId();
-  if (!id) return false;
+  if (!id) {
+    if (opts?.notify) toasts.info('All caught up', 'No other threads need your attention right now.');
+    return false;
+  }
   open(id);
   return true;
 }
@@ -133,7 +137,7 @@ function onThreadKey(e: KeyboardEvent): void {
   const el = document.activeElement as HTMLElement | null;
   if (el?.closest?.('.xterm, .cm-editor')) return;
   e.preventDefault();
-  if (chord === 'needsYou') openNextNeedsYou();
+  if (chord === 'needsYou') openNextNeedsYou({ notify: true });
   else openAdjacentThread(chord === 'next' ? 1 : -1);
 }
 

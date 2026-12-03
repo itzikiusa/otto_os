@@ -107,6 +107,7 @@ function persistLastRoute(hash: string): void {
 // (`setResumeScope`), so a module never resumes onto another workspace's
 // repo, story or session. The embedded side pane keeps it in memory.
 const LS_LAST_BY_MODULE = 'otto_last_by_module';
+const MAX_STACK = 200;
 
 /** The sidebar nav id a hash belongs to (see `activeNavId`). */
 export function navIdForHash(hash: string): string {
@@ -206,6 +207,10 @@ class Router {
    *  before the window knows which workspace its points belong to. */
   private resumeScoped = false;
   private lastByModule = loadLastByModule('');
+  /** In-memory cache of the persisted `otto_last_by_module` map (avoids sync
+   *  JSON.parse + JSON.stringify on every navigation). */
+  private lastByModuleCache: Record<string, unknown> | null = null;
+  private lastByModuleFlushPending = false;
   /** The hash on screen when it came from memory (see {@link remembered}). */
   private resumed: string | null = null;
 
@@ -492,8 +497,10 @@ class Router {
       this.index = traversal;
       return;
     }
-    // A normal navigation: truncate any forward history and push.
-    this.stack = [...this.stack.slice(0, this.index + 1), h];
+    // A normal navigation: truncate any forward history, push, and bound depth.
+    const nextStack = [...this.stack.slice(0, this.index + 1), h];
+    if (nextStack.length > MAX_STACK) nextStack.splice(0, nextStack.length - MAX_STACK);
+    this.stack = nextStack;
     this.index = this.stack.length - 1;
     this.stamp();
   }
@@ -545,13 +552,23 @@ class Router {
     if (this.lastByModule.get(id) === h) return;
     this.lastByModule.set(id, h);
     if (isEmbedded || !this.resumeScoped) return;
-    let all: Record<string, unknown> = {};
-    try {
-      all = (JSON.parse(lsGet(winKey(LS_LAST_BY_MODULE)) ?? '{}') as Record<string, unknown>) ?? {};
-    } catch {
-      /* corrupt — rewrite */
+    if (!this.lastByModuleCache) {
+      try {
+        this.lastByModuleCache = (JSON.parse(lsGet(winKey(LS_LAST_BY_MODULE)) ?? '{}') as Record<string, unknown>) ?? {};
+      } catch {
+        this.lastByModuleCache = {};
+      }
     }
-    lsSet(winKey(LS_LAST_BY_MODULE), JSON.stringify({ ...all, [this.resumeScope]: Object.fromEntries(this.lastByModule) }));
+    this.lastByModuleCache[this.resumeScope] = Object.fromEntries(this.lastByModule);
+    if (!this.lastByModuleFlushPending) {
+      this.lastByModuleFlushPending = true;
+      queueMicrotask(() => {
+        this.lastByModuleFlushPending = false;
+        if (this.lastByModuleCache) {
+          lsSet(winKey(LS_LAST_BY_MODULE), JSON.stringify(this.lastByModuleCache));
+        }
+      });
+    }
   }
 
   /** The workspace the resume points belong to changed (installShell): use
@@ -564,7 +581,9 @@ class Router {
     const booting = !this.resumeScoped;
     this.resumeScoped = true;
     this.resumeScope = next;
-    this.lastByModule = loadLastByModule(next);
+    this.lastByModule = this.lastByModuleCache
+      ? parseResumePoints(JSON.stringify(this.lastByModuleCache), next)
+      : loadLastByModule(next);
     if (booting) this.rememberModule();
   }
 

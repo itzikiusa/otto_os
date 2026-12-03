@@ -14,7 +14,9 @@
   // schema can be huge, so the user picks which tables to show; the backend
   // caps how many it introspects. Engines without FK metadata (Redis/Mongo)
   // render table cards with a "no relationships" hint.
+  import { SvelteSet } from 'svelte/reactivity';
   import Icon from '../../lib/components/Icon.svelte';
+  import { escapeHtml } from '../../lib/html';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -48,9 +50,10 @@
   let graphError = $state<string | null>(null);
   let tableSearch = $state('');
   // Which table ids are shown on the canvas (the selected subset).
-  let shown = $state<Set<string>>(new Set());
-  // Per-table card positions in content coordinates, keyed by table id.
-  let positions = $state<Map<string, { x: number; y: number }>>(new Map());
+  const shown = new SvelteSet<string>();
+  // Per-table card positions in content coordinates, keyed by table id (`$state.raw` — replaced wholesale).
+  let positions = $state.raw<Map<string, { x: number; y: number }>>(new Map());
+  let hoveredTableId = $state<string | null>(null);
 
   // Pan/zoom of the whole canvas (a CSS transform on the content layer).
   let zoom = $state(1);
@@ -141,7 +144,8 @@
           if (pick.size >= DEFAULT_SHOWN) break;
           pick.add(t.id);
         }
-        shown = pick;
+        shown.clear();
+        for (const id of pick) shown.add(id);
         relayout();
         resetView();
       }
@@ -163,31 +167,29 @@
   });
 
   function toggleTable(id: string): void {
-    const next = new Set(shown);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    shown = next;
+    if (shown.has(id)) shown.delete(id);
+    else shown.add(id);
     relayout();
   }
 
   function showAll(): void {
-    shown = new Set((graph?.tables ?? []).map((t) => t.id));
+    shown.clear();
+    for (const t of graph?.tables ?? []) shown.add(t.id);
     relayout();
   }
   function showNone(): void {
-    shown = new Set();
+    shown.clear();
   }
   function showRelatedOnly(): void {
     if (!graph) return;
     const byKey = new Map(graph.tables.map((t) => [tableKey(t.schema, t.name), t.id]));
-    const related = new Set<string>();
+    shown.clear();
     for (const e of graph.edges) {
       const fromId = byKey.get(tableKey(graph.schema, e.from_table));
       const toId = byKey.get(tableKey(e.to_schema, e.to_table));
-      if (fromId) related.add(fromId);
-      if (toId) related.add(toId);
+      if (fromId) shown.add(fromId);
+      if (toId) shown.add(toId);
     }
-    shown = related;
     relayout();
   }
 
@@ -233,8 +235,18 @@
   });
 
   // ── Edge geometry (only edges between two shown cards) ─────────────────────
+  // Pre-built O(1) column-index lookup per table (replaces linear findIndex per edge).
+  const colIndexMap = $derived.by(() => {
+    const map = new Map<string, Map<string, number>>();
+    for (const t of graph?.tables ?? []) {
+      const cols = new Map<string, number>();
+      t.columns.forEach((c, idx) => cols.set(c.name, idx));
+      map.set(t.id, cols);
+    }
+    return map;
+  });
   function colIndex(t: DbGraphTable, col: string): number {
-    return Math.max(0, t.columns.findIndex((c) => c.name === col));
+    return colIndexMap.get(t.id)?.get(col) ?? 0;
   }
   function anchorY(t: DbGraphTable, p: { x: number; y: number }, col: string): number {
     return p.y + HEADER_H + BODY_PAD + colIndex(t, col) * ROW_H + ROW_H / 2;
@@ -283,7 +295,7 @@
   let pathMemo = new Map<string, { pa: object; pb: object; d: string }>();
   const edgePaths = $derived.by(() => {
     const next = new Map<string, { pa: object; pb: object; d: string }>();
-    const out: { id: string; d: string; label: string }[] = [];
+    const out: { id: string; fromId: string; toId: string; d: string; label: string }[] = [];
     for (const e of resolvedEdges) {
       if (!shown.has(e.from.id) || !shown.has(e.to.id)) continue;
       const pa = positions.get(e.from.id);
@@ -297,17 +309,103 @@
         hit = { pa, pb, d };
       }
       next.set(e.id, hit);
-      out.push({ id: e.id, d: hit.d, label: e.label });
+      out.push({ id: e.id, fromId: e.from.id, toId: e.to.id, d: hit.d, label: e.label });
     }
     pathMemo = next;
     return out;
   });
 
-  // ── Pan / zoom ──────────────────────────────────────────────────────────────
+  // ── Pan / zoom / fit / center / export SVG ────────────────────────────────
   function resetView(): void {
     zoom = 1;
     panX = 0;
     panY = 0;
+  }
+  function fitToScreen(): void {
+    if (!viewportEl || shownTables.length === 0) {
+      resetView();
+      return;
+    }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const t of shownTables) {
+      const p = positions.get(t.id);
+      if (!p) continue;
+      minX = Math.min(minX, p.x);
+      minY = Math.min(minY, p.y);
+      maxX = Math.max(maxX, p.x + CARD_W);
+      maxY = Math.max(maxY, p.y + cardHeight(t));
+    }
+    if (!Number.isFinite(minX)) return;
+    const pad = 28;
+    const vw = Math.max(100, viewportEl.clientWidth - pad * 2);
+    const vh = Math.max(100, viewportEl.clientHeight - pad * 2);
+    const bw = Math.max(1, maxX - minX);
+    const bh = Math.max(1, maxY - minY);
+    const nextZoom = Math.min(1.5, Math.max(0.25, +Math.min(vw / bw, vh / bh).toFixed(3)));
+    zoom = nextZoom;
+    panX = Math.round(pad + (vw - bw * nextZoom) / 2 - minX * nextZoom);
+    panY = Math.round(pad + (vh - bh * nextZoom) / 2 - minY * nextZoom);
+    viewportEl.scrollTo({ left: 0, top: 0 });
+  }
+  function centerOnTable(t: DbGraphTable): void {
+    if (!shown.has(t.id)) {
+      shown.add(t.id);
+      relayout();
+    }
+    const p = positions.get(t.id);
+    if (!p || !viewportEl) return;
+    const cx = p.x + CARD_W / 2;
+    const cy = p.y + cardHeight(t) / 2;
+    panX = Math.round(viewportEl.clientWidth / 2 - cx * zoom);
+    panY = Math.round(viewportEl.clientHeight / 2 - cy * zoom);
+    viewportEl.scrollTo({ left: 0, top: 0 });
+    hoveredTableId = t.id;
+  }
+  const escXml = (s: string): string => escapeHtml(s);
+  function exportSvg(): void {
+    if (!graph || shownTables.length === 0) return;
+    const cs = getComputedStyle(document.documentElement);
+    const cBg = cs.getPropertyValue('--bg').trim() || 'white';
+    const cSurf = cs.getPropertyValue('--surface').trim() || 'white';
+    const cSurf2 = cs.getPropertyValue('--surface-2').trim() || 'lightgray';
+    const cBorder = cs.getPropertyValue('--border').trim() || 'gray';
+    const cText = cs.getPropertyValue('--text').trim() || 'black';
+    const cDim = cs.getPropertyValue('--text-dim').trim() || 'gray';
+    const cAccent = cs.getPropertyValue('--accent').trim() || 'blue';
+    const lines: string[] = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${contentSize.w}" height="${contentSize.h}" viewBox="0 0 ${contentSize.w} ${contentSize.h}">`,
+      `<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="${escXml(cAccent)}"/></marker></defs>`,
+      `<rect width="100%" height="100%" fill="${escXml(cBg)}"/>`,
+    ];
+    for (const p of edgePaths) {
+      lines.push(`<path d="${p.d}" fill="none" stroke="${escXml(cAccent)}" stroke-width="1.6" opacity="0.8" marker-end="url(#arr)"/>`);
+    }
+    for (const t of shownTables) {
+      const pos = positions.get(t.id);
+      if (!pos) continue;
+      const ch = cardHeight(t);
+      lines.push(`<g transform="translate(${pos.x},${pos.y})">`);
+      lines.push(`<rect width="${CARD_W}" height="${ch}" rx="8" fill="${escXml(cSurf)}" stroke="${escXml(cBorder)}"/>`);
+      lines.push(`<rect width="${CARD_W}" height="${HEADER_H}" rx="8" fill="${escXml(cSurf2)}" stroke="${escXml(cBorder)}"/>`);
+      lines.push(`<text x="10" y="19" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600" fill="${escXml(cText)}">${escXml(t.name)}</text>`);
+      t.columns.forEach((col, i) => {
+        const y = HEADER_H + BODY_PAD + i * ROW_H + 15;
+        const tag = col.primary_key ? 'PK ' : col.foreign_key ? 'FK ' : '';
+        lines.push(`<text x="10" y="${y}" font-family="ui-monospace, monospace" font-size="11" fill="${escXml(col.foreign_key ? cAccent : cText)}">${escXml(tag + col.name)}</text>`);
+        lines.push(`<text x="${CARD_W - 10}" y="${y}" text-anchor="end" font-family="ui-monospace, monospace" font-size="10" fill="${escXml(cDim)}">${escXml(col.data_type)}</text>`);
+      });
+      lines.push(`</g>`);
+    }
+    lines.push('</svg>');
+    const blob = new Blob([lines.join('\n')], { type: 'image/svg+xml' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(schemaLabel || 'diagram').replace(/[^a-zA-Z0-9._-]/g, '_')}.svg`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
   function zoomBy(factor: number): void {
     zoom = Math.min(2, Math.max(0.25, +(zoom * factor).toFixed(3)));
@@ -400,8 +498,10 @@
         <button class="zb" onclick={() => zoomBy(0.9)} title="Zoom out" aria-label="Zoom out">−</button>
         <span class="zlvl mono">{Math.round(zoom * 100)}%</span>
         <button class="zb" onclick={() => zoomBy(1.1)} title="Zoom in" aria-label="Zoom in">+</button>
-        <button class="zb" onclick={resetView} title="Reset view" aria-label="Reset view"><Icon name="maximize" size={12} /></button>
+        <button class="zb" onclick={fitToScreen} title="Fit diagram to screen" aria-label="Fit to screen"><Icon name="maximize" size={12} /></button>
+        <button class="zb" onclick={resetView} title="Reset 100% zoom" aria-label="Reset zoom"><Icon name="refresh" size={12} /></button>
         <button class="zb" onclick={relayout} title="Re-layout cards" aria-label="Re-layout"><Icon name="grid" size={12} /></button>
+        <button class="zb" onclick={exportSvg} disabled={shownTables.length === 0} title="Export SVG" aria-label="Export SVG"><Icon name="download" size={12} /></button>
       </div>
       <span class="grow"></span>
       <button class="btn small ghost" aria-pressed={pickerOpen} onclick={() => (pickerOpen = !pickerOpen)} title="Pick the tables shown (⌥⌘B)" data-testid="erd-tables-toggle"><Icon name="grid" size={12} /> Tables</button>
@@ -456,19 +556,39 @@
               </marker>
             </defs>
             {#each edgePaths as p (p.id)}
-              <path class="edge" d={p.d} marker-end="url(#erd-arrow)"><title>{p.label}</title></path>
+              {@const connected = hoveredTableId !== null && (p.fromId === hoveredTableId || p.toId === hoveredTableId)}
+              {@const dimmed = hoveredTableId !== null && !connected}
+              <path class="edge" class:connected class:dimmed d={p.d} marker-end="url(#erd-arrow)"><title>{p.label}</title></path>
             {/each}
           </svg>
 
           {#each shownTables as t (t.id)}
             {@const p = positions.get(t.id)}
             {#if p}
-              <div class="node" style="left:{p.x}px; top:{p.y}px; width:{CARD_W}px">
-                <!-- Pointer-only move handle; a table's Structure also opens from the schema tree. -->
+              <div
+                role="group"
+                aria-label="Table {t.name}"
+                class="node"
+                class:hovered={hoveredTableId === t.id}
+                style="left:{p.x}px; top:{p.y}px; width:{CARD_W}px"
+                onpointerenter={() => (hoveredTableId = t.id)}
+                onpointerleave={() => { if (hoveredTableId === t.id) hoveredTableId = null; }}
+              >
+                <!-- Pointer-only move handle; Structure button is keyboard-reachable too. -->
                 <div class="node-head" role="presentation" onpointerdown={(e) => startCardDrag(e, t.id)} ondblclick={() => openStructure(t)} title="Drag to move · double-click for Structure">
                   <Icon name={t.kind === 'view' ? 'eye' : 'grid'} size={12} />
                   <span class="node-title" title={t.name}>{t.name}</span>
                   {#if t.kind === 'view'}<span class="kind-tag">view</span>{/if}
+                  <button
+                    type="button"
+                    class="node-open"
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onclick={() => openStructure(t)}
+                    aria-label="Open Structure for {t.name}"
+                    title="Open Structure"
+                  >
+                    <Icon name="external" size={12} />
+                  </button>
                 </div>
                 <div class="node-body">
                   {#each t.columns as c (c.name)}
@@ -510,12 +630,19 @@
         </div>
         <div class="tlist">
           {#each filteredTables as t (t.id)}
-            <label class="side-row trow" class:on={shown.has(t.id)}>
-              <input type="checkbox" checked={shown.has(t.id)} onchange={() => toggleTable(t.id)} />
-              <Icon name={t.kind === 'view' ? 'eye' : 'grid'} size={12} />
-              <span class="tname" title={t.name}>{t.name}</span>
-              <span class="tmeta">{t.columns.length}</span>
-            </label>
+            <div class="side-row trow" class:on={shown.has(t.id)}>
+              <input type="checkbox" aria-label="Show {t.name}" checked={shown.has(t.id)} onchange={() => toggleTable(t.id)} />
+              <button
+                type="button"
+                class="tfocus"
+                onclick={() => centerOnTable(t)}
+                title="Center on {t.name}"
+              >
+                <Icon name={t.kind === 'view' ? 'eye' : 'grid'} size={12} />
+                <span class="tname">{t.name}</span>
+                <span class="tmeta">{t.columns.length}</span>
+              </button>
+            </div>
           {/each}
           {#if !filteredTables.length}
             <p class="muted small">No tables match.</p>
@@ -714,12 +841,51 @@
     fill: none;
     stroke: var(--accent);
     stroke-width: 1.6;
-    opacity: 0.8;
+    opacity: 0.75;
     pointer-events: stroke;
+    transition: opacity var(--dur-fast) ease-out, stroke-width var(--dur-fast) ease-out;
   }
+  .edge.connected,
   .edge:hover {
     stroke-width: 2.6;
     opacity: 1;
+  }
+  .edge.dimmed {
+    opacity: 0.16;
+  }
+  .node.hovered {
+    border-color: var(--accent-line-strong);
+  }
+  .node-open {
+    display: grid;
+    place-items: center;
+    inline-size: 20px;
+    block-size: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .node-open:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .tfocus {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
   }
 
   .node {

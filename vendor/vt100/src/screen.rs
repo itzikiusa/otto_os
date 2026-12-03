@@ -325,7 +325,12 @@ impl Screen {
     /// [`input_mode_formatted`](Self::input_mode_formatted).
     #[must_use]
     pub fn state_formatted(&self) -> String {
-        let mut contents = String::new();
+        let (rows, cols) = self.size();
+        let cap = usize::from(rows.get())
+            .saturating_mul(usize::from(cols.get()))
+            .saturating_mul(2)
+            .saturating_add(64);
+        let mut contents = String::with_capacity(cap);
         self.write_contents_formatted(&mut contents);
         self.write_input_mode_formatted(&mut contents);
         contents
@@ -350,7 +355,12 @@ impl Screen {
     /// terminal parser, and will result in the same visual output.
     #[must_use]
     pub fn contents_formatted(&self) -> String {
-        let mut contents = String::new();
+        let (rows, cols) = self.size();
+        let cap = usize::from(rows.get())
+            .saturating_mul(usize::from(cols.get()))
+            .saturating_mul(2)
+            .saturating_add(32);
+        let mut contents = String::with_capacity(cap);
         self.write_contents_formatted(&mut contents);
         contents
     }
@@ -503,8 +513,13 @@ impl Screen {
             // cell and reflow pads, but any other source would panic
             // `write_contents_formatted`'s `cells[start]` index): emit just
             // the line break.
+            let default_attrs = crate::attrs::Attrs::default();
             if row.cols() == 0 {
-                contents.push_str("\x1b[0m\r\n");
+                if join_attrs.is_some_and(|a| a != default_attrs) {
+                    contents.push_str("\x1b[0m\r\n");
+                } else {
+                    contents.push_str("\r\n");
+                }
                 wrapping = false;
                 join_attrs = None;
                 continue;
@@ -526,12 +541,22 @@ impl Screen {
             if wrapping {
                 join_attrs = Some(attrs);
             } else {
-                contents.push_str("\x1b[0m\r\n");
+                if attrs != default_attrs {
+                    contents.push_str("\x1b[0m\r\n");
+                } else {
+                    contents.push_str("\r\n");
+                }
                 join_attrs = None;
             }
         }
         if wrapping {
-            contents.push_str("\x1b[0m\r\n");
+            if join_attrs
+                .is_some_and(|a| a != crate::attrs::Attrs::default())
+            {
+                contents.push_str("\x1b[0m\r\n");
+            } else {
+                contents.push_str("\r\n");
+            }
         }
         contents
     }

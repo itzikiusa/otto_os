@@ -11,8 +11,10 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { announceShown } from '../../lib/announce.svelte';
-  import TableDesigner from './TableDesigner.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import JsonTree from '../../lib/components/JsonTree.svelte';
+  const TableDesignerLazy = lazyComponent(() => import('./TableDesigner.svelte'));
   import { database } from '../../lib/stores/database.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import type { DbForeignKey, DbIndexDef, SchemaNode } from '../../lib/api/types';
@@ -56,6 +58,29 @@
   );
   let ddlOpen = $state(false);
   let designerOpen = $state(false);
+  let colQuery = $state('');
+
+  const fkByCol = $derived.by(() => {
+    const map = new Map<string, DbForeignKey>();
+    for (const fk of detail?.foreign_keys ?? []) {
+      for (const col of fk.columns) {
+        if (!map.has(col)) map.set(col, fk);
+      }
+    }
+    return map;
+  });
+  const pkSet = $derived(new Set(detail?.primary_key ?? []));
+  const shownColumns = $derived.by(() => {
+    const cols = detail?.columns ?? [];
+    const qy = colQuery.trim().toLowerCase();
+    if (!qy) return cols;
+    return cols.filter(
+      (c) =>
+        c.name.toLowerCase().includes(qy) ||
+        c.data_type.toLowerCase().includes(qy) ||
+        (c.comment ?? '').toLowerCase().includes(qy),
+    );
+  });
 
   // Auto-expand the DDL for objects whose DDL is the primary content — stored
   // procedures/functions (and any object that has a DDL but no columns) — so the
@@ -65,9 +90,33 @@
     const d = detail;
     ddlOpen = !!d?.ddl && (d.kind === 'procedure' || d.kind === 'function' || d.columns.length === 0);
     openIdxDef = null;
+    colQuery = '';
     // A half-filled index builder belongs to the object it was opened on.
     resetIdxBuilder();
   });
+
+  function openQuickSelect(): void {
+    if (!detail) return;
+    if (isSql) {
+      const ref = qualifiedObj();
+      void database.openInNewTab(`SELECT * FROM ${ref} LIMIT ${database.rowLimit};`, { run: true, name: detail.name });
+    } else if (detail.kind === 'collection') {
+      void database.openInNewTab(`db.${detail.name}.find({}).limit(${database.rowLimit})`, { run: true, name: detail.name });
+    }
+  }
+  function openQuickCount(): void {
+    if (!detail) return;
+    if (isSql) {
+      const ref = qualifiedObj();
+      void database.openInNewTab(`SELECT COUNT(*) AS row_count FROM ${ref};`, { run: true, name: `COUNT ${detail.name}` });
+    } else if (detail.kind === 'collection') {
+      void database.openInNewTab(`db.${detail.name}.countDocuments({})`, { run: true, name: `COUNT ${detail.name}` });
+    }
+  }
+  function openDdlInEditor(): void {
+    if (!detail?.ddl) return;
+    void database.openInNewTab(detail.ddl, { run: false, name: `DDL ${detail.name}` });
+  }
 
   function prettyExtra(extra: unknown): string {
     try {
@@ -220,9 +269,11 @@
   // already-selected field the sampler didn't surface (a Mongo index can name a
   // path absent from the sampled documents — without this the user would edit
   // it blind).
+  const idxColSet = $derived(new Set(idxCols));
+  const indexFieldSet = $derived(new Set(indexFields));
   const idxAllFields = $derived([
     ...indexFields,
-    ...idxCols.filter((c) => !indexFields.includes(c)),
+    ...idxCols.filter((c) => !indexFieldSet.has(c)),
   ]);
   // The picker is a real list, not a tag cloud: a collection with 60+ sampled
   // paths turns chips into an unscannable wall. Selected fields pin to the top
@@ -232,7 +283,7 @@
   const idxRestFields = $derived.by(() => {
     const qy = idxFieldQuery.trim().toLowerCase();
     return idxAllFields.filter(
-      (f) => !idxCols.includes(f) && (qy === '' || f.toLowerCase().includes(qy)),
+      (f) => !idxColSet.has(f) && (qy === '' || f.toLowerCase().includes(qy)),
     );
   });
   const suggestedIdxName = $derived(
@@ -669,6 +720,14 @@
         {/if}
       </div>
       <div class="st-head-actions">
+        {#if (isSql && (detail.kind === 'table' || detail.kind === 'view')) || detail.kind === 'collection'}
+          <button class="btn small ghost" onclick={openQuickSelect} title={isSql ? 'Run SELECT * in a new query tab' : 'Run find({}) in a new query tab'}>
+            <Icon name="play" size={12} />{isSql ? 'SELECT' : 'Find'}
+          </button>
+          <button class="btn small ghost" onclick={openQuickCount} title={isSql ? 'Run SELECT COUNT(*) in a new query tab' : 'Run countDocuments({}) in a new query tab'}>
+            <Icon name="sigma" size={12} />{isSql ? 'COUNT(*)' : 'Count'}
+          </button>
+        {/if}
         {#if isSql && detail.kind === 'table'}
           <button class="btn small ghost" disabled={!canSchema} onclick={() => (designerOpen = true)} title="Edit columns → generates ALTER TABLE for review">
             <Icon name="edit" size={12} />Design
@@ -680,18 +739,42 @@
 
     {#if detail.columns.length > 0}
       <div class="block">
-        <div class="block-title">{isRoutine ? 'Parameters' : 'Columns'} <span class="count">{detail.columns.length}</span></div>
+        <div class="block-title">
+          {isRoutine ? 'Parameters' : 'Columns'}
+          <span class="count">{colQuery.trim() ? `${shownColumns.length} / ${detail.columns.length}` : detail.columns.length}</span>
+          <span class="grow"></span>
+          {#if detail.columns.length > 5}
+            <input
+              dir="auto"
+              aria-label="Filter columns"
+              class="ib-search"
+              type="search"
+              bind:value={colQuery}
+              placeholder="Filter columns…"
+              spellcheck="false"
+            />
+          {/if}
+        </div>
         <div class="tbl-wrap">
           <table class="tbl mono">
             <thead>
               <tr><th>Name</th><th>Type</th><th>Null</th><th>Key</th><th>Default</th><th>Extra</th></tr>
             </thead>
             <tbody>
-              {#each detail.columns as c, i (i)}
+              {#each shownColumns as c (c.name)}
+                {@const fk = fkByCol.get(c.name)}
                 <tr>
                   <td class="cn">
                     {c.name}
-                    {#if detail.primary_key.includes(c.name)}<span class="pk" title="Primary key">PK</span>{/if}
+                    {#if pkSet.has(c.name)}<span class="pk" title="Primary key">PK</span>{/if}
+                    {#if fk}
+                      <button
+                        type="button"
+                        class="fk-chip"
+                        onclick={() => navigateToFkTable(fk)}
+                        title="Foreign key → {fk.ref_schema ? `${fk.ref_schema}.` : ''}{fk.ref_table}({fk.ref_columns.join(', ')}) — click to open"
+                      >FK</button>
+                    {/if}
                   </td>
                   <td class="ty">{c.data_type}</td>
                   <td class="nullable">{c.nullable ? 'YES' : 'NO'}</td>
@@ -703,6 +786,9 @@
                   <tr class="comment-row"><td></td><td colspan="5" class="comment">{c.comment}</td></tr>
                 {/if}
               {/each}
+              {#if shownColumns.length === 0}
+                <tr><td colspan="6" class="dim">No column matches “{colQuery.trim()}”.</td></tr>
+              {/if}
             </tbody>
           </table>
         </div>
@@ -1087,11 +1173,12 @@
             DDL
           </button>
           <span class="grow"></span>
-          {#if ddlOpen}
-            <button class="copy-ddl" onclick={copyDdl}>
-              <Icon name="file" size={12} />Copy
-            </button>
-          {/if}
+          <button class="copy-ddl" onclick={openDdlInEditor} title="Open DDL in a new query editor tab">
+            <Icon name="send" size={12} />Open in Editor
+          </button>
+          <button class="copy-ddl" onclick={copyDdl} title="Copy DDL">
+            <Icon name="file" size={12} />Copy DDL
+          </button>
         </div>
         {#if ddlOpen}
           <pre class="ddl mono">{detail.ddl}</pre>
@@ -1113,10 +1200,12 @@
 </div>
 
 {#if designerOpen && detail && detail.kind === 'table'}
-  <TableDesigner
-    table={detail.name}
-    columns={detail.columns}
-    onclose={() => (designerOpen = false)}
+  <LazyMount
+    lazy={TableDesignerLazy}
+    what="the table designer"
+    quiet
+    onerror={() => (designerOpen = false)}
+    props={{ table: detail.name, columns: detail.columns, onclose: () => (designerOpen = false) }}
   />
 {/if}
 
@@ -1571,6 +1660,22 @@
     padding: 0 4px;
     border-radius: var(--radius-s);
     vertical-align: middle;
+  }
+  .fk-chip {
+    margin-inline-start: 4px;
+    border: 0;
+    font-family: inherit;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    color: var(--info);
+    background: var(--info-soft);
+    padding: 0 4px;
+    border-radius: var(--radius-s);
+    vertical-align: middle;
+    cursor: pointer;
+  }
+  .fk-chip:hover {
+    text-decoration: underline;
   }
   .comment-row td {
     border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);

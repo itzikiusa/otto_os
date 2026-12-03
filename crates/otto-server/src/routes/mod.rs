@@ -465,6 +465,7 @@ fn telemetry_notifications_and_fs_routes() -> Router<ServerCtx> {
         .route("/fs/read", get(fs::read_file))
         .route("/fs/raw", get(fs::raw_file))
         .route("/fs/stat", get(fs::stat))
+        .route("/fs/resolve", post(fs::resolve))
         .route("/logs/daemon", get(logs::daemon_logs))
         // UI last-resort error report (self-heal hook in ui/src/main.ts).
         .route("/client/errors", post(logs::client_error))

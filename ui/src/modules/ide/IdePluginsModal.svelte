@@ -30,7 +30,19 @@
 
   const isOpen = $derived(open === undefined ? ide.pluginsOpen : open);
 
+  type PluginCategory = 'all' | 'languages' | 'lsp' | 'dap' | 'gutter' | 'keymap';
+  const PLUGIN_CATEGORIES: readonly { id: PluginCategory; label: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'languages', label: 'Languages' },
+    { id: 'lsp', label: 'LSP' },
+    { id: 'dap', label: 'Debugger' },
+    { id: 'gutter', label: 'Gutter' },
+    { id: 'keymap', label: 'Keymap' },
+  ];
+
   let activeTab = $state<PluginTab>('installed');
+  let pluginQuery = $state('');
+  let pluginCategory = $state<PluginCategory>('all');
   let customSource = $state('');
   let sourceError = $state('');
   let installingSlug = $state<string | null>(null);
@@ -50,6 +62,55 @@
 
   const installedList = $derived<IdePluginInfo[]>(ide.plugins);
   const catalogList = $derived<IdePluginCatalogEntry[]>(ide.pluginCatalog);
+
+  function matchesPluginCategory(p: IdePluginInfo, cat: PluginCategory): boolean {
+    if (cat === 'all') return true;
+    const c = p.contributions;
+    if (cat === 'languages') return (c?.languages?.length ?? 0) > 0;
+    if (cat === 'lsp') return (c?.lsp_servers?.length ?? 0) > 0;
+    if (cat === 'dap') return (c?.dap_adapters?.length ?? 0) > 0;
+    if (cat === 'gutter') return (c?.gutter_detectors?.length ?? 0) > 0;
+    if (cat === 'keymap') return (c?.keymaps?.length ?? 0) > 0;
+    return true;
+  }
+
+  function matchesCatalogCategory(entry: IdePluginCatalogEntry, cat: PluginCategory): boolean {
+    if (cat === 'all') return true;
+    const hay = `${entry.name} ${entry.slug} ${entry.description ?? ''} ${(entry.tags ?? []).join(' ')}`.toLowerCase();
+    if (cat === 'languages') return /lang|syntax|grammar|kotlin|docker|graphql|proto/.test(hay);
+    if (cat === 'lsp') return /lsp|language server/.test(hay);
+    if (cat === 'dap') return /dap|debug/.test(hay);
+    if (cat === 'gutter') return /gutter|test|run/.test(hay);
+    if (cat === 'keymap') return /keymap|shortcut/.test(hay);
+    return true;
+  }
+
+  const filteredInstalled = $derived.by(() => {
+    const q = pluginQuery.trim().toLowerCase();
+    return installedList.filter((p) => {
+      if (!matchesPluginCategory(p, pluginCategory)) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.slug.toLowerCase().includes(q) ||
+        (p.description ?? '').toLowerCase().includes(q)
+      );
+    });
+  });
+
+  const filteredCatalog = $derived.by(() => {
+    const q = pluginQuery.trim().toLowerCase();
+    return catalogList.filter((e) => {
+      if (!matchesCatalogCategory(e, pluginCategory)) return false;
+      if (!q) return true;
+      return (
+        e.name.toLowerCase().includes(q) ||
+        e.slug.toLowerCase().includes(q) ||
+        (e.description ?? '').toLowerCase().includes(q) ||
+        (e.tags ?? []).some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  });
 
   const pluginTabs = $derived<readonly TabItem<PluginTab>[]>([
     {
@@ -203,6 +264,33 @@
         idBase="ide-plugins"
       />
 
+      {#if activeTab !== 'source'}
+        <div class="pl-filter-bar">
+          <div class="input-group pl-search">
+            <Icon name="search" size={12} />
+            <input
+              type="search"
+              dir="ltr"
+              aria-label="Search plugins"
+              placeholder="Search extensions by name, slug, or tag…"
+              bind:value={pluginQuery}
+              onkeydown={(e) => { if (e.key === 'Escape' && pluginQuery) { e.preventDefault(); pluginQuery = ''; } }}
+              data-testid="ide-plugins-search"
+            />
+          </div>
+          <div class="pl-cat-chips" role="group" aria-label="Filter extensions by category">
+            {#each PLUGIN_CATEGORIES as cat (cat.id)}
+              <button
+                type="button"
+                class="chip"
+                aria-pressed={pluginCategory === cat.id}
+                onclick={() => (pluginCategory = cat.id)}
+              >{cat.label}</button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
       <LoadState
         what="IDE extensions"
         loading={ide.pluginsLoading}
@@ -226,9 +314,18 @@
                 actionKind="secondary"
                 onaction={() => (activeTab = 'catalog')}
               />
+            {:else if filteredInstalled.length === 0}
+              <EmptyState
+                icon="filter"
+                title="No matching installed extensions"
+                body="Clear the search query or category filter to view all installed packs."
+                actionLabel="Reset filters"
+                actionKind="secondary"
+                onaction={() => { pluginQuery = ''; pluginCategory = 'all'; }}
+              />
             {:else}
               <div class="pl-list">
-                {#each installedList as plugin (plugin.slug)}
+                {#each filteredInstalled as plugin (plugin.slug)}
                   {@const langs = languageLabels(plugin)}
                   {@const lsps = lspLabels(plugin)}
                   {@const daps = dapLabels(plugin)}
@@ -316,9 +413,18 @@
                 actionKind="secondary"
                 onaction={() => ide.loadPlugins()}
               />
+            {:else if filteredCatalog.length === 0}
+              <EmptyState
+                icon="filter"
+                title="No matching catalog extensions"
+                body="Clear the search query or category filter to browse all catalog packs."
+                actionLabel="Reset filters"
+                actionKind="secondary"
+                onaction={() => { pluginQuery = ''; pluginCategory = 'all'; }}
+              />
             {:else}
               <div class="pl-catalog-grid">
-                {#each catalogList as entry (entry.slug)}
+                {#each filteredCatalog as entry (entry.slug)}
                   {@const installed = Boolean(entry.installed) || isSlugInstalled(entry.slug)}
                   {@const tags = entry.tags ?? []}
                   <article class="pl-item">
@@ -486,6 +592,26 @@
     gap: 10px;
     padding-block-start: 4px;
     min-inline-size: 0;
+  }
+
+  .pl-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .pl-search {
+    flex: 1;
+    min-inline-size: 180px;
+    block-size: 28px;
+  }
+
+  .pl-cat-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
   }
 
   .pl-list {

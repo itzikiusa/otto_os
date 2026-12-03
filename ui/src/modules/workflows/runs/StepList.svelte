@@ -28,6 +28,7 @@
   import {
     childNoun,
     doneFold,
+    entrySteps,
     groupLoopRounds,
     isWaitingOnSubagents,
     loopPositionLine,
@@ -44,6 +45,7 @@
     type StepItem,
     type WaitingThreadRef,
   } from './stepOrder';
+  import StepTimelineView from './StepTimelineView.svelte';
 
   interface Props {
     entries: readonly StepEntry[];
@@ -81,6 +83,7 @@
   }: Props = $props();
 
   let foldOpen = $state(false);
+  let viewMode = $state<'list' | 'timeline'>('list');
   let openDone = $state<Record<string, boolean>>({});
   let openQueued = $state<Record<string, boolean>>({});
   let openRounds = $state<Record<string, boolean>>({});
@@ -92,6 +95,22 @@
   const shown = $derived(fold ? entries.slice(fold.entries) : entries);
   const bar = (s: StepItem) => timeBar(s, clock);
   const graphById = $derived(new Map((graph?.nodes ?? []).map((n) => [n.id, n] as const)));
+  const flatSteps = $derived(entries.flatMap(entrySteps));
+  const jumpTarget = $derived.by(() => {
+    const failed = flatSteps.find((s) => s.node.status === 'error');
+    if (failed) return { id: failed.id, label: 'Jump to failed step', tone: 'danger' as const };
+    const running = flatSteps.find((s) => s.node.status === 'running');
+    if (running) return { id: running.id, label: 'Jump to current step', tone: '' as const };
+    return null;
+  });
+
+  function jumpToStep(id: string): void {
+    foldOpen = true;
+    onselect(id, null);
+    requestAnimationFrame(() => {
+      listEl?.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
+    });
+  }
 
   // Scroll the live (or selected) row into view once when a run opens.
   $effect(() => {
@@ -191,7 +210,7 @@
   isLive = false,
   summWaiting?: readonly WaitingThreadRef[],
 )}
-  {@const w = childWord(c, now)}
+  {@const w = childWord(c, c.status === 'running' ? now : 0)}
   {@const active = selected.node === stepId && (selected.child === c.id || (!!c.thread_id && selected.child === c.thread_id))}
   <li class="kid-item" style:--depth={depth}>
     <button
@@ -276,7 +295,7 @@
   {@const isLive = s.node.status === 'running' && r.current && (rs.status === 'running' || rs.status === 'needs_you')}
   {@const hasRunningNested = !singleDirect && rs.allChildren.some((c) => c.status === 'running' || c.status === 'needs_you')}
   {@const rowLive = isLive && !hasRunningNested}
-  {@const word = singleChild ? childWord(singleChild, now) : { word: rs.summary || (rs.status === 'running' ? 'Working' : rs.status === 'success' ? 'Done' : rs.status === 'error' ? 'Failed' : rs.status === 'needs_you' ? 'Needs you' : rs.status === 'skipped' ? 'Skipped' : ''), tone: rs.status === 'error' ? 'danger' : rs.status === 'needs_you' ? 'warning' : '' }}
+  {@const word = singleChild ? childWord(singleChild, singleChild.status === 'running' ? now : 0) : { word: rs.summary || (rs.status === 'running' ? 'Working' : rs.status === 'success' ? 'Done' : rs.status === 'error' ? 'Failed' : rs.status === 'needs_you' ? 'Needs you' : rs.status === 'skipped' ? 'Skipped' : ''), tone: rs.status === 'error' ? 'danger' : rs.status === 'needs_you' ? 'warning' : '' }}
   <li class="rstep-item" data-testid="wf-round-step" data-round={r.iteration} data-step-kind={rs.kind} data-status={rs.status}>
     <button
       type="button"
@@ -343,7 +362,7 @@
 {/snippet}
 
 {#snippet stepRow(s: StepItem)}
-  {@const w = stepWord(s.node, { now, run: runState, kind: s.kind })}
+  {@const w = stepWord(s.node, { now: s.node.status === 'running' ? now : 0, run: runState, kind: s.kind })}
   {@const rounds = s.kind === 'loop' ? groupLoopRounds(s, { graphNode: graphById.get(s.id), checkpoints, goal, limits: limits?.loops[s.id] ?? null }) : null}
   {@const posLine = rounds ? loopPositionLine(s, rounds) : ''}
   {@const rawLine = stepLine2(s.node)}
@@ -388,7 +407,21 @@
   {/if}
 {/snippet}
 
-<div class="head"><span>Steps</span><span>Time</span></div>
+<div class="head">
+  <span>Steps</span>
+  <div class="head-right">
+    {#if jumpTarget && selected.node !== jumpTarget.id}
+      <button type="button" class="jump-pill {jumpTarget.tone}" onclick={() => jumpToStep(jumpTarget.id)}>{jumpTarget.label}</button>
+    {/if}
+    <div class="vtoggle" role="group" aria-label="Step view">
+      <button type="button" class="vt" class:on={viewMode === 'list'} aria-pressed={viewMode === 'list'} onclick={() => (viewMode = 'list')}>List</button>
+      <button type="button" class="vt" class:on={viewMode === 'timeline'} aria-pressed={viewMode === 'timeline'} onclick={() => (viewMode = 'timeline')}>Timeline</button>
+    </div>
+  </div>
+</div>
+{#if viewMode === 'timeline'}
+  <StepTimelineView {entries} {clock} {now} {selected} {onselect} />
+{:else}
 <ol class="steps" bind:this={listEl}>
   {#if result}
     <li>
@@ -417,39 +450,46 @@
     {/if}
   {/each}
 </ol>
+{/if}
 
 <style>
   .head {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
     display: flex;
+    align-items: center;
     justify-content: space-between;
-    padding-block: var(--sp-4);
+    gap: var(--sp-2);
+    padding-block: var(--sp-3);
     padding-inline: var(--sp-2);
+    background: var(--bg);
     font-size: var(--fs-m);
     font-weight: 600;
     color: var(--text-dim);
   }
-  ol {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-  .steps {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1);
-  }
-  .group {
-    margin-inline-start: var(--sp-3);
-    padding-inline-start: var(--sp-4);
-    border-inline-start: 2px solid var(--border-strong);
-  }
-  .glabel {
-    display: block;
-    padding-block: var(--sp-2);
-    padding-inline: var(--sp-4);
+  .head-right { display: flex; align-items: center; gap: var(--sp-2); }
+  .jump-pill {
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--accent-text);
+    font: inherit;
     font-size: var(--fs-xs);
-    color: var(--text-dim);
+    font-weight: 500;
+    cursor: pointer;
   }
+  .jump-pill:hover { background: var(--hover); }
+  .jump-pill.danger { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+  .vtoggle { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
+  .vt { padding: 2px 8px; border: 0; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-xs); font-weight: 500; cursor: pointer; }
+  .vt:hover { background: var(--hover); color: var(--text); }
+  .vt.on { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+  ol { margin: 0; padding: 0; list-style: none; }
+  .steps { display: flex; flex-direction: column; gap: var(--sp-1); }
+  .group { margin-inline-start: var(--sp-3); padding-inline-start: var(--sp-4); border-inline-start: 2px solid var(--border-strong); }
+  .glabel { display: block; padding-block: var(--sp-2); padding-inline: var(--sp-4); font-size: var(--fs-xs); color: var(--text-dim); }
   .step,
   .child,
   .kfold,

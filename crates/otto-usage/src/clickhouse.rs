@@ -247,6 +247,7 @@ impl ClickHouse {
         // per request costs well under a millisecond.
         let http = reqwest::Client::builder()
             .pool_max_idle_per_host(0)
+            .pool_idle_timeout(Duration::from_secs(2))
             .build()
             .map_err(|e| Error::Internal(format!("http client: {e}")))?;
 
@@ -742,14 +743,51 @@ impl ClickHouse {
     }
 }
 
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
+#[cfg(unix)]
+fn send_signal(pid: u32, sig: i32) -> std::io::Result<()> {
+    let Ok(pid) = i32::try_from(pid) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pid out of range",
+        ));
+    };
+    // Guard against signalling PID 0 (process group), 1 (init/launchd), or negative.
+    if pid <= 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to signal pid <= 1",
+        ));
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: `pid > 1` is validated above and `sig` is a standard POSIX signal (0/SIGTERM/SIGKILL).
+    let rc = unsafe { kill(pid, sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    match send_signal(pid, 0) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
 /// SIGTERM (clean flush of in-flight inserts + merges), bounded wait, SIGKILL.
 async fn stop_child(mut child: Child) {
+    #[cfg(unix)]
     if let Some(pid) = child.id() {
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(pid.to_string())
-            .output()
-            .await;
+        let _ = send_signal(pid, SIGTERM);
     }
     match tokio::time::timeout(Duration::from_secs(6), child.wait()).await {
         Ok(_) => {}
@@ -792,6 +830,9 @@ async fn spawn_server(
             // restarting a crashed server): the engine's self-heal already
             // restarts a dead child, and the child we hold IS the server.
             .env("CLICKHOUSE_WATCHDOG_ENABLE", "0")
+            // Promptly return freed jemalloc dirty/muzzy pages to the OS so idle
+            // RSS settles fast after query/merge bursts.
+            .env("MALLOC_CONF", "dirty_decay_ms:5000,muzzy_decay_ms:5000")
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
@@ -1048,10 +1089,10 @@ fn write_server_config(data_dir: &Path, port: u16) -> Result<PathBuf> {
          <disable_internal_dns_cache>1</disable_internal_dns_cache>\n\
          <path>{path}</path>\n\
          <tmp_path>{tmp}</tmp_path>\n\
-         <mark_cache_size>67108864</mark_cache_size>\n\
-         <uncompressed_cache_size>0</uncompressed_cache_size>\n\
+         <mark_cache_size>8388608</mark_cache_size>\n\
+         <uncompressed_cache_size>8388608</uncompressed_cache_size>\n\
          <max_server_memory_usage_to_ram_ratio>0.3</max_server_memory_usage_to_ram_ratio>\n\
-         <max_server_memory_usage>1073741824</max_server_memory_usage>\n\
+         <max_server_memory_usage>536870912</max_server_memory_usage>\n\
          <max_thread_pool_free_size>4</max_thread_pool_free_size>\n\
          <background_schedule_pool_size>4</background_schedule_pool_size>\n\
          <background_common_pool_size>2</background_common_pool_size>\n\
@@ -1074,14 +1115,14 @@ fn write_server_config(data_dir: &Path, port: u16) -> Result<PathBuf> {
 <number_of_free_entries_in_pool_to_lower_max_size_of_merge>2</number_of_free_entries_in_pool_to_lower_max_size_of_merge>\
 <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>2</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>\
 </merge_tree>\n\
-         <compiled_expression_cache_size>16777216</compiled_expression_cache_size>\n\
+         <compiled_expression_cache_size>1048576</compiled_expression_cache_size>\n\
          <background_message_broker_schedule_pool_size>2</background_message_broker_schedule_pool_size>\n\
          <background_distributed_schedule_pool_size>2</background_distributed_schedule_pool_size>\n\
          <background_buffer_flush_schedule_pool_size>2</background_buffer_flush_schedule_pool_size>\n\
          <asynchronous_metrics_update_period_s>60</asynchronous_metrics_update_period_s>\n\
          <users><default><password/><networks><ip>127.0.0.1</ip></networks>\
          <profile>default</profile><quota>default</quota></default></users>\n\
-         <profiles><default/></profiles><quotas><default/></quotas>\n\
+         <profiles><default><compile_expressions>0</compile_expressions><max_threads>2</max_threads></default></profiles><quotas><default/></quotas>\n\
          </clickhouse>\n"
     );
     let cfg = server_dir.join("config.xml");
@@ -1166,31 +1207,19 @@ async fn reclaim_dir(data_dir: &Path) {
         return; // stale status file / PID reused by an unrelated process
     }
     tracing::warn!("usage: reclaiming clickhouse data dir from stale server pid {pid}");
-    let _ = Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .output()
-        .await;
-    // Wait up to 5s for it to exit, then SIGKILL.
-    for _ in 0..50 {
-        let alive = Command::new("kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .output()
-            .await
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !alive {
-            return;
+    #[cfg(unix)]
+    {
+        let _ = send_signal(pid, SIGTERM);
+        // Wait up to 5s for it to exit, then SIGKILL.
+        for _ in 0..50 {
+            if !pid_is_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = send_signal(pid, SIGKILL);
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let _ = Command::new("kill")
-        .arg("-9")
-        .arg(pid.to_string())
-        .output()
-        .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
 /// Verify that a `ps -o command=` line belongs to a ClickHouse server targeting
@@ -1402,8 +1431,12 @@ mod tests {
         // No 5 s self-hostname DNS stall at boot / shutdown.
         assert!(xml.contains("<disable_internal_dns_cache>1</disable_internal_dns_cache>"));
         assert!(xml.contains("max_server_memory_usage_to_ram_ratio"));
-        assert!(xml.contains("<max_server_memory_usage>1073741824</max_server_memory_usage>"));
-        // S12-304: the 1 GiB cap tracks the server's OWN RSS, not its cgroup's.
+        assert!(xml.contains("<max_server_memory_usage>536870912</max_server_memory_usage>"));
+        assert!(xml.contains("<mark_cache_size>8388608</mark_cache_size>"));
+        assert!(xml.contains("<uncompressed_cache_size>8388608</uncompressed_cache_size>"));
+        assert!(xml.contains("<compile_expressions>0</compile_expressions>"));
+        assert!(xml.contains("<max_threads>2</max_threads>"));
+        // S12-304: the 256 MiB cap tracks the server's OWN RSS, not its cgroup's.
         assert!(xml.contains("<memory_worker_use_cgroup>0</memory_worker_use_cgroup>"));
         assert!(xml.contains("<background_schedule_pool_size>4</background_schedule_pool_size>"));
         // The merge pool is lowered ONLY with every MergeTree free-entry

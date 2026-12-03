@@ -4,11 +4,13 @@
   // Workspace & current-file Diagnostics panel: grouped by file, filterable by
   // Error / Warning / Info and search text, click-to-jump to line:col, and
   // Quick Fix… (⌥⏎) anchored menu powered by LSP / code-actions.
+  import { tick } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import { scrollBehavior } from '../../lib/motion';
   import { toasts } from '../../lib/toast.svelte';
   import {
     ide,
@@ -28,10 +30,36 @@
   let severityFilter = $state<SeverityFilter>('all');
   let currentFileOnly = $state(false);
   let query = $state('');
+  let debouncedQuery = $state('');
   let collapsedFiles = $state<Record<string, boolean>>({});
   let showAllGroups = $state<Record<string, boolean>>({});
   let fixingKey = $state<string | null>(null);
   let navProblemIdx = $state(-1);
+  let bodyEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    const raw = query.trim().toLowerCase();
+    if (!raw) {
+      debouncedQuery = '';
+      return;
+    }
+    const t = setTimeout(() => { debouncedQuery = raw; }, 80);
+    return () => clearTimeout(t);
+  });
+
+  $effect(() => {
+    void [severityFilter, currentFileOnly, debouncedQuery];
+    navProblemIdx = -1;
+  });
+
+  $effect(() => {
+    const onStep = (e: Event): void => {
+      const delta = (e as CustomEvent<{ delta?: -1 | 1 }>).detail?.delta ?? 1;
+      stepProblem(delta);
+    };
+    window.addEventListener('otto:ide-step-problem', onStep);
+    return () => window.removeEventListener('otto:ide-step-problem', onStep);
+  });
 
   const scopedProblems = $derived(
     currentFileOnly && ide.activePath
@@ -39,34 +67,48 @@
       : allProblems,
   );
 
-  const errorCount = $derived(scopedProblems.filter((d) => d.severity === 'error').length);
-  const warnCount = $derived(scopedProblems.filter((d) => d.severity === 'warning').length);
-  const infoCount = $derived(
-    scopedProblems.filter((d) => d.severity === 'info' || d.severity === 'hint').length,
-  );
+  const severityCounts = $derived.by(() => {
+    let errors = 0;
+    let warnings = 0;
+    let infos = 0;
+    for (let i = 0; i < scopedProblems.length; i++) {
+      const sev = scopedProblems[i].severity;
+      if (sev === 'error') errors++;
+      else if (sev === 'warning') warnings++;
+      else if (sev === 'info' || sev === 'hint') infos++;
+    }
+    return { errors, warnings, infos };
+  });
+  const errorCount = $derived(severityCounts.errors);
+  const warnCount = $derived(severityCounts.warnings);
+  const infoCount = $derived(severityCounts.infos);
 
   const filteredProblems = $derived.by((): IdeDiagnostic[] => {
-    const q = query.trim().toLowerCase();
-    return scopedProblems.filter((d) => {
-      if (severityFilter === 'error' && d.severity !== 'error') return false;
-      if (severityFilter === 'warning' && d.severity !== 'warning') return false;
-      if (severityFilter === 'info' && d.severity !== 'info' && d.severity !== 'hint') {
-        return false;
+    const q = debouncedQuery;
+    const out: IdeDiagnostic[] = [];
+    for (let i = 0; i < scopedProblems.length; i++) {
+      const d = scopedProblems[i];
+      if (severityFilter === 'error' && d.severity !== 'error') continue;
+      if (severityFilter === 'warning' && d.severity !== 'warning') continue;
+      if (severityFilter === 'info' && d.severity !== 'info' && d.severity !== 'hint') continue;
+      if (
+        q &&
+        !d.message.toLowerCase().includes(q) &&
+        !d.path.toLowerCase().includes(q) &&
+        !(d.source ?? '').toLowerCase().includes(q) &&
+        !(d.code ?? '').toLowerCase().includes(q)
+      ) {
+        continue;
       }
-      if (!q) return true;
-      return (
-        d.message.toLowerCase().includes(q) ||
-        d.path.toLowerCase().includes(q) ||
-        (d.source ?? '').toLowerCase().includes(q) ||
-        (d.code ?? '').toLowerCase().includes(q)
-      );
-    });
+      out.push(d);
+    }
+    return out;
   });
 
   interface ProblemGroup {
     path: string;
     relPath: string;
-    items: IdeDiagnostic[];
+    items: Array<{ diag: IdeDiagnostic; flatIdx: number }>;
     errors: number;
     warnings: number;
   }
@@ -79,18 +121,48 @@
       else map.set(d.path, [d]);
     }
     const groups: ProblemGroup[] = [];
+    let flatIdx = 0;
     for (const [path, items] of map.entries()) {
       const sorted = [...items].sort((a, b) => a.line - b.line || (a.column ?? 1) - (b.column ?? 1));
+      let errors = 0;
+      let warnings = 0;
+      const wrapped: Array<{ diag: IdeDiagnostic; flatIdx: number }> = [];
+      for (let i = 0; i < sorted.length; i++) {
+        const x = sorted[i];
+        if (x.severity === 'error') errors++;
+        else if (x.severity === 'warning') warnings++;
+        wrapped.push({ diag: x, flatIdx: flatIdx++ });
+      }
       groups.push({
         path,
         relPath: ide.relativePath(path) || ideBasename(path),
-        items: sorted,
-        errors: sorted.filter((x) => x.severity === 'error').length,
-        warnings: sorted.filter((x) => x.severity === 'warning').length,
+        items: wrapped,
+        errors,
+        warnings,
       });
     }
     return groups;
   });
+
+  const flatOrderedProblems = $derived.by(() => {
+    const out: IdeDiagnostic[] = [];
+    for (const g of fileGroups) {
+      for (const entry of g.items) out.push(entry.diag);
+    }
+    return out;
+  });
+
+  const allCollapsed = $derived(fileGroups.length > 0 && fileGroups.every((g) => Boolean(collapsedFiles[g.path])));
+
+  function toggleCollapseAll(): void {
+    if (allCollapsed) {
+      collapsedFiles = {};
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const g of fileGroups) next[g.path] = true;
+      collapsedFiles = next;
+    }
+  }
 
   function diagKey(d: IdeDiagnostic, idx: number): string {
     return `${d.path}:${d.line}:${d.column ?? 1}:${d.severity}:${idx}`;
@@ -100,21 +172,39 @@
     collapsedFiles = { ...collapsedFiles, [path]: !collapsedFiles[path] };
   }
 
-  function jumpToProblem(d: IdeDiagnostic): void {
+  function jumpToProblem(d: IdeDiagnostic, flatIdx?: number): void {
+    if (flatIdx !== undefined) navProblemIdx = flatIdx;
     if (ide.activePath) pushIdeNavLocation(ide.activePath, ide.cursorInfo.line, ide.cursorInfo.col);
     void ide.openFile(d.path, { line: d.line, col: d.column ?? 1, preview: false });
   }
 
-  function stepProblem(delta: -1 | 1): void {
-    if (filteredProblems.length === 0) return;
-    navProblemIdx = (navProblemIdx + delta + filteredProblems.length) % filteredProblems.length;
-    jumpToProblem(filteredProblems[navProblemIdx]);
+  async function stepProblem(delta: -1 | 1): Promise<void> {
+    const total = flatOrderedProblems.length;
+    if (total === 0) return;
+    navProblemIdx = navProblemIdx < 0
+      ? (delta > 0 ? 0 : total - 1)
+      : (navProblemIdx + delta + total) % total;
+    const target = flatOrderedProblems[navProblemIdx];
+    if (!target) return;
+    if (collapsedFiles[target.path]) {
+      const next = { ...collapsedFiles };
+      delete next[target.path];
+      collapsedFiles = next;
+    }
+    jumpToProblem(target, navProblemIdx);
+    await tick();
+    bodyEl?.querySelector<HTMLElement>(`[data-prob-idx="${navProblemIdx}"]`)?.scrollIntoView({
+      block: 'nearest',
+      behavior: scrollBehavior(),
+    });
   }
 
   function resetFilters(): void {
     severityFilter = 'all';
     currentFileOnly = false;
     query = '';
+    debouncedQuery = '';
+    navProblemIdx = -1;
   }
 
   function hasConcreteEdit(act: IdeCodeAction | IdeQuickFix): boolean {
@@ -273,16 +363,20 @@
         aria-label="Filter problems"
         placeholder="Filter problems…"
         bind:value={query}
+        onkeydown={(e) => { if (e.key === 'Escape' && query) { e.preventDefault(); query = ''; debouncedQuery = ''; } }}
       />
     </div>
 
+    {#if flatOrderedProblems.length > 0 && navProblemIdx >= 0}
+      <span class="prob-step-counter mono dim">{navProblemIdx + 1} / {flatOrderedProblems.length}</span>
+    {/if}
     <button
       type="button"
       class="icon-btn"
       aria-label="Previous problem"
-      title="Previous problem"
-      disabled={filteredProblems.length === 0}
-      onclick={() => stepProblem(-1)}
+      title="Previous problem (⌥⇧F8)"
+      disabled={flatOrderedProblems.length === 0}
+      onclick={() => void stepProblem(-1)}
     >
       <Icon name="arrowUp" size={13} />
     </button>
@@ -290,11 +384,21 @@
       type="button"
       class="icon-btn"
       aria-label="Next problem"
-      title="Next problem"
-      disabled={filteredProblems.length === 0}
-      onclick={() => stepProblem(1)}
+      title="Next problem (⌥F8)"
+      disabled={flatOrderedProblems.length === 0}
+      onclick={() => void stepProblem(1)}
     >
       <Icon name="arrowDown" size={13} />
+    </button>
+    <button
+      type="button"
+      class="icon-btn"
+      aria-label={allCollapsed ? 'Expand all file groups' : 'Collapse all file groups'}
+      title={allCollapsed ? 'Expand all file groups' : 'Collapse all file groups'}
+      disabled={fileGroups.length === 0}
+      onclick={toggleCollapseAll}
+    >
+      <Icon name={allCollapsed ? 'unfold' : 'fold'} size={13} />
     </button>
     <button
       type="button"
@@ -308,7 +412,7 @@
     </button>
   </header>
 
-  <div class="prob-body">
+  <div class="prob-body" bind:this={bodyEl}>
     {#if allProblems.length === 0}
       <EmptyState
         icon="check"
@@ -350,10 +454,10 @@
 
           {#if !collapsed}
             {@const groupItems = !showAllGroups[group.path] && group.items.length > GROUP_ITEM_CAP ? group.items.slice(0, GROUP_ITEM_CAP) : group.items}
-            {#each groupItems as d, idx (diagKey(d, idx))}
+            {#each groupItems as { diag: d, flatIdx }, idx (diagKey(d, idx))}
               {@const k = diagKey(d, idx)}
-              <div class="prob-row reveal-host">
-                <button type="button" class="prob-jump" onclick={() => jumpToProblem(d)} onkeydown={(e) => onProblemKeydown(e, d, k)}>
+              <div class="prob-row reveal-host" class:is-active={flatIdx === navProblemIdx} data-prob-idx={flatIdx}>
+                <button type="button" class="prob-jump" onclick={() => jumpToProblem(d, flatIdx)} onkeydown={(e) => onProblemKeydown(e, d, k)}>
                   {#if d.severity === 'error'}
                     <span class="prob-sev is-err" aria-hidden="true"><Icon name="x" size={12} /></span>
                     <span class="sr-only">Error:</span>
@@ -498,6 +602,15 @@
   }
   .prob-row:hover {
     background: var(--hover);
+  }
+  .prob-row.is-active {
+    background: var(--accent-soft);
+    box-shadow: inset 2px 0 0 var(--accent-solid);
+  }
+  .prob-step-counter {
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .prob-jump {
     flex: 1;

@@ -45,7 +45,9 @@
   import { reviewBus } from '../../lib/events.svelte';
   import { appLive } from '../../lib/live';
   import { snippetLinesFor } from './reviewSnippetIndex';
-  import { repoReviewConfigBadge, shouldCollapseReviewInputs } from './gitUiHelpers';
+  import { handleEditKeydown, repoReviewConfigBadge, shouldCollapseReviewInputs } from './gitUiHelpers';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { prFilesBridge, prFilesKey } from './prFilesBridge.svelte';
   import { renderPrMarkdown } from './prMarkdown';
 
   interface Props {
@@ -670,6 +672,13 @@
     editingBody = next;
   }
 
+  const onEditKey = (e: KeyboardEvent, c: ReviewComment): void =>
+    handleEditKeydown(e, { busy: !!actionBusy[c.id], onCancel: () => stopEditing(c.id), onSave: () => void saveEdit(c) });
+  function openLoc(e: MouseEvent, path: string, line: number | null): void {
+    if (e.shiftKey) { void copyWithToast(line !== null ? `${path}:${line}` : path, 'Location'); return; }
+    void prFilesBridge.open(prFilesKey(repoId, prNumber), path);
+  }
+
   async function saveEdit(c: ReviewComment): Promise<void> {
     const body = (editingBody[c.id] ?? '').trim();
     if (body === '') {
@@ -952,7 +961,7 @@
               <AgentChip title={draftedBy ? `Drafted by ${draftedBy.provider}${draftedBy.model ? ` · ${draftedBy.model}` : ''}` : 'Drafted by review agent'} />
               <span class="rp-comment-time dim" title={new Date(review.created_at).toLocaleString()}>{timeAgo(review.created_at)}</span>
               {#if c.path !== null}
-                <span class="mono rp-loc" dir="ltr" title={c.path}>{c.path}{c.line !== null ? `:${c.line}` : ''}</span>
+                <button type="button" class="mono rp-loc rp-loc-btn" dir="ltr" title="Open {c.path}{c.line !== null ? `:${c.line}` : ''} in Files tab (Shift-click to copy)" onclick={(e) => openLoc(e, c.path!, c.line)}>{c.path}{c.line !== null ? `:${c.line}` : ''}</button>
               {/if}
               <ReviewCommentTriage comment={c} triage={triageIx.get(c.id)} />
               <span class="grow"></span>
@@ -1020,13 +1029,14 @@
                 rows={5}
                 aria-label="Comment text"
                 data-testid="rp-edit-body"
+                onkeydown={(e) => onEditKey(e, c)}
                 bind:value={editingBody[c.id]}
               ></textarea>
               <div class="rp-edit-actions">
-                <button class="btn small" disabled={!!actionBusy[c.id]} onclick={() => void saveEdit(c)}>
+                <button class="btn small" disabled={!!actionBusy[c.id]} title="Save edit (⌘↵)" onclick={() => void saveEdit(c)}>
                   {actionBusy[c.id] === 'edit' ? 'Saving…' : 'Save'}
                 </button>
-                <button class="btn small ghost" disabled={!!actionBusy[c.id]} onclick={() => stopEditing(c.id)}>
+                <button class="btn small ghost" disabled={!!actionBusy[c.id]} title="Cancel edit (Esc)" onclick={() => stopEditing(c.id)}>
                   Cancel
                 </button>
               </div>
@@ -1113,7 +1123,7 @@
                           <AgentChip title="Drafted by review agent" />
                           <span class="rp-comment-time dim" title={new Date(run.created_at).toLocaleString()}>{timeAgo(run.created_at)}</span>
                           {#if c.path !== null}
-                            <span class="mono rp-loc" dir="ltr" title={c.path}>{c.path}{c.line !== null ? `:${c.line}` : ''}</span>
+                            <button type="button" class="mono rp-loc rp-loc-btn" dir="ltr" title="Open {c.path}{c.line !== null ? `:${c.line}` : ''} in Files tab (Shift-click to copy)" onclick={(e) => openLoc(e, c.path!, c.line)}>{c.path}{c.line !== null ? `:${c.line}` : ''}</button>
                           {/if}
                           <span class="grow"></span>
                           {#if c.state === 'approved' && c.posted}
@@ -1307,40 +1317,13 @@
   .rp-comment-body :global(ul),
   .rp-comment-body :global(ol) { margin-block: 4px; padding-inline-start: 18px; }
   .rp-comment-body :global(img) { max-width: 100%; height: auto; }
-  .rp-loc {
-    overflow-wrap: anywhere;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: normal;
-    max-width: 100%;
-  }
-  .rp-badge {
-    font-size: var(--fs-xs);
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-
-  /* Severity chips */
-  .severity-chip {
-    display: inline-block;
-    padding: 2px 6px;
-    border-radius: var(--radius-s);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: .06em;
-    text-transform: uppercase;
-  }
-  .sev-info {
-    background: var(--info-soft);
-    color: var(--info);
-  }
-  .sev-warn {
-    background: var(--warning-soft);
-    color: var(--warning);
-  }
+  .rp-loc { overflow-wrap: anywhere; font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: normal; max-width: 100%; }
+  .rp-loc-btn { border: none; background: none; padding: 0; color: var(--accent-text); cursor: pointer; text-align: start; }
+  .rp-loc-btn:hover { text-decoration: underline; }
+  .rp-badge { font-size: var(--fs-xs); display: inline-flex; align-items: center; gap: 2px; }
+  .severity-chip { display: inline-block; padding: 2px 6px; border-radius: var(--radius-s); font-size: var(--fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+  .sev-info { background: var(--info-soft); color: var(--info); }
+  .sev-warn { background: var(--warning-soft); color: var(--warning); }
   .sev-bug {
     background: var(--danger-soft);
     color: var(--danger);

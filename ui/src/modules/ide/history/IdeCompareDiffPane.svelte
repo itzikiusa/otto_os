@@ -3,6 +3,7 @@
   // word-diff marks, `↑`/`↓` hunk navigation, clickable per-hunk `>>` (`Revert ⌃⌘→`)
   // buttons, live editable `Current` right pane, and `ℹ Contents are identical` banner.
   import { onDestroy, untrack } from 'svelte';
+  import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
   import { ensureHljs, escapeHtml, highlightLines, langFromPath } from '../../../lib/hl';
   import { scrollBehavior } from '../../../lib/motion';
@@ -49,13 +50,26 @@
   let activeHunkIdx = $state(0);
   let editingRight = $state(false);
   let editDraft = $state('');
+  let debouncedEditDraft = $state('');
+  let swapped = $state(false);
   let dismissedIdentical = $state(false);
   let hlReady = $state(false);
   let scrollEl = $state<HTMLDivElement | undefined>(undefined);
+  let unifiedWrapEl = $state<HTMLDivElement | undefined>(undefined);
   const editDebouncer = new CompareEditDebouncer((text, reason, destPath) => {
     void onApplyRight?.(text, reason, destPath);
   });
   let lastFilePath = untrack(() => filePath);
+
+  $effect(() => {
+    if (!editingRight) {
+      debouncedEditDraft = editDraft;
+      return;
+    }
+    const next = editDraft;
+    const t = setTimeout(() => { debouncedEditDraft = next; }, 160);
+    return () => clearTimeout(t);
+  });
 
   $effect(() => {
     void ensureHljs().then(() => {
@@ -93,24 +107,31 @@
     editDebouncer.flush();
   });
 
-  const effectiveRight = $derived(editingRight ? editDraft : rightText);
-  const cmp = $derived(computeSideBySideComparison(leftText, effectiveRight));
+  const effectiveRight = $derived(editingRight ? debouncedEditDraft : rightText);
+  const shownLeftText = $derived(swapped ? effectiveRight : leftText);
+  const shownRightText = $derived(swapped ? leftText : effectiveRight);
+  const shownLeftLabel = $derived(swapped ? rightLabel : leftLabel);
+  const shownRightLabel = $derived(swapped ? leftLabel : rightLabel);
+  const canWriteRight = $derived(canEditRight && !swapped);
+  const cmp = $derived(computeSideBySideComparison(shownLeftText, shownRightText));
   const lang = $derived.by(() => {
     void hlReady;
     return langFromPath(filePath);
   });
   const leftHl = $derived.by(() => {
     void hlReady;
-    return highlightLines(leftText.replace(/\r\n/g, '\n'), lang);
+    if (editingRight || viewMode !== 'split') return [];
+    return highlightLines(shownLeftText.replace(/\r\n/g, '\n'), lang);
   });
   const rightHl = $derived.by(() => {
     void hlReady;
-    return highlightLines(effectiveRight.replace(/\r\n/g, '\n'), lang);
+    if (editingRight || viewMode !== 'split') return [];
+    return highlightLines(shownRightText.replace(/\r\n/g, '\n'), lang);
   });
 
   const unifiedDiff = $derived.by(() => {
     if (viewMode !== 'unified') return null;
-    return buildLocalHistoryDiff(filePath, effectiveRight, leftText, true);
+    return buildLocalHistoryDiff(filePath, shownRightText, shownLeftText, true);
   });
 
   $effect(() => {
@@ -123,23 +144,37 @@
     if (cmp.hunks.length === 0) return;
     const clamped = ((idx % cmp.hunks.length) + cmp.hunks.length) % cmp.hunks.length;
     activeHunkIdx = clamped;
+    if (viewMode === 'unified') {
+      const headers = unifiedWrapEl?.querySelectorAll<HTMLElement>('.hunk-header');
+      const target = headers?.[clamped] ?? headers?.[0];
+      target?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+      return;
+    }
     const el = scrollEl?.querySelector<HTMLElement>(`[data-hunk-start="${clamped}"]`);
     el?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
   }
 
   function revertHunk(idx: number): void {
-    if (!canEditRight || !onApplyRight) return;
+    if (!canWriteRight || !onApplyRight) return;
     editDebouncer.cancel();
-    const next = applyLeftHunkToRight(leftText, effectiveRight, idx);
-    if (editingRight) editDraft = next;
+    const curRight = editingRight ? editDraft : rightText;
+    const pre = editingRight && editDraft !== debouncedEditDraft ? undefined : cmp;
+    const next = applyLeftHunkToRight(leftText, curRight, idx, pre);
+    if (editingRight) {
+      editDraft = next;
+      debouncedEditDraft = next;
+    }
     void onApplyRight(next, `Applied hunk ${idx + 1}`, filePath);
   }
 
   function revertAllHunks(): void {
-    if (!canEditRight || !onApplyRight) return;
+    if (!canWriteRight || !onApplyRight) return;
     editDebouncer.cancel();
     const next = leftText.replace(/\r\n/g, '\n');
-    if (editingRight) editDraft = next;
+    if (editingRight) {
+      editDraft = next;
+      debouncedEditDraft = next;
+    }
     void onApplyRight(next, 'Applied all differences', filePath);
   }
 
@@ -201,7 +236,7 @@
       {cmp.hunks.length === 0 ? 'No differences' : plural(cmp.hunks.length, 'difference')}
     </span>
 
-    {#if canEditRight && cmp.hunks.length > 0}
+    {#if canWriteRight && cmp.hunks.length > 0}
       <button
         type="button"
         class="btn small ghost cmp-bar-btn"
@@ -216,7 +251,33 @@
 
     <span class="grow"></span>
 
-    {#if canEditRight && viewMode === 'split'}
+    <button
+      type="button"
+      class="cmp-icon-btn"
+      aria-label="Copy left pane content"
+      title={`Copy ${shownLeftLabel}`}
+      onclick={() => void copyWithToast(shownLeftText, shownLeftLabel)}
+      data-testid="ide-compare-copy-left"
+    >
+      <Icon name="copy" size={12} />
+    </button>
+    <button
+      type="button"
+      class="cmp-icon-btn"
+      class:is-on={swapped}
+      aria-pressed={swapped}
+      aria-label="Swap left and right sides"
+      title={swapped ? 'Restore original left/right order' : 'Swap left and right sides'}
+      onclick={() => {
+        if (!swapped && editingRight) toggleEditRight();
+        swapped = !swapped;
+      }}
+      data-testid="ide-compare-swap"
+    >
+      <Icon name="swap" size={12} />
+    </button>
+
+    {#if canWriteRight && viewMode === 'split'}
       <button
         type="button"
         class="btn small ghost cmp-bar-btn"
@@ -269,22 +330,22 @@
   {/if}
 
   {#if viewMode === 'unified' && unifiedDiff}
-    <div class="cmp-unified-wrap">
-      <DiffViewer diff={unifiedDiff} stateKey={`cmp-u:${filePath}:${cmp.hunks.length}`} />
+    <div class="cmp-unified-wrap" bind:this={unifiedWrapEl}>
+      <DiffViewer diff={unifiedDiff} stateKey={`cmp-u:${filePath}:${cmp.hunks.length}:${swapped ? 's' : 'n'}`} />
     </div>
   {:else}
     <div class="cmp-col-heads" dir="ltr">
-      <div class="cmp-col-head ellipsis" title={leftLabel}>
+      <div class="cmp-col-head ellipsis" title={shownLeftLabel}>
         <Icon name="clock" size={12} />
-        <span class="mono ellipsis">{leftLabel}</span>
+        <span class="mono ellipsis">{shownLeftLabel}</span>
       </div>
       <div class="cmp-mid-head" aria-hidden="true"></div>
-      <div class="cmp-col-head ellipsis" title={rightLabel}>
+      <div class="cmp-col-head ellipsis" title={shownRightLabel}>
         <Icon name="file" size={12} />
-        <span class="mono ellipsis">{rightLabel}</span>
-        {#if !rightExists}
+        <span class="mono ellipsis">{shownRightLabel}</span>
+        {#if !swapped && !rightExists}
           <span class="cmp-del-tag">Deleted on disk</span>
-        {:else if canEditRight}
+        {:else if canWriteRight}
           <span class="cmp-edit-hint dim">{editingRight ? 'Editing live' : 'Editable'}</span>
         {/if}
       </div>
@@ -331,7 +392,7 @@
             </div>
 
             <div class="cmp-gutter">
-              {#if row.isHunkStart && row.hunkIndex !== null && canEditRight}
+              {#if row.isHunkStart && row.hunkIndex !== null && canWriteRight}
                 {@const hIdx = row.hunkIndex}
                 <button
                   type="button"
@@ -372,6 +433,7 @@
     background: transparent; color: var(--text-dim); cursor: pointer; flex-shrink: 0;
   }
   .cmp-icon-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+  .cmp-icon-btn.is-on { background: var(--accent-soft); color: var(--accent-text); }
   .cmp-icon-btn:disabled { opacity: var(--disabled-opacity); cursor: default; }
   .cmp-diff-count { font-size: var(--fs-xs); font-weight: 600; color: var(--text); padding-inline: 4px; }
   .cmp-bar-btn { block-size: 22px; padding-block: 0; }

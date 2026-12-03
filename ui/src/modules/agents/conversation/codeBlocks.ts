@@ -69,6 +69,9 @@ export function decorateCodeBlocks(html: string): string {
         : '') +
       `<span class="code-sp"></span>` +
       (lines > 1 ? `<span class="code-n">${lines} lines</span>` : '') +
+      (long
+        ? `<button type="button" class="code-btn code-collapse" data-code-act="expand" aria-expanded="false" title="Collapse code">Collapse</button>`
+        : '') +
       `<button type="button" class="code-btn" data-code-act="wrap" aria-pressed="false" title="Wrap long lines">Wrap</button>` +
       `<button type="button" class="code-btn" data-code-act="open" title="Open in the side panel">Open</button>` +
       `<button type="button" class="code-btn" data-code-act="copy" title="Copy code">Copy</button></div>` +
@@ -108,6 +111,7 @@ const phoneWidth = (): boolean =>
 /** What a code block asks its host for (the chat opens the side panel). */
 export interface CodeActionHost {
   copy?: (text: string) => Promise<void>;
+  onCopied?: () => void;
   /** "Open": the block's code in the side panel. */
   openCode?: (code: { text: string; lang: string | null; file: string | null }) => void;
   /** The file name in the header. */
@@ -125,7 +129,10 @@ export function runCodeAction(target: EventTarget | null, host: CodeActionHost =
   if (act === 'copy') {
     const copy = host.copy ?? copyTextOrThrow;
     void copy(codeText(block)).then(
-      () => flash(btn, 'Copied'),
+      () => {
+        flash(btn, 'Copied');
+        host.onCopied?.();
+      },
       () => flash(btn, 'Copy failed'),
     );
   } else if (act === 'wrap') {
@@ -135,8 +142,12 @@ export function runCodeAction(target: EventTarget | null, host: CodeActionHost =
     btn.setAttribute('aria-pressed', String(on));
   } else if (act === 'expand') {
     const open = block.classList.toggle('expanded');
-    btn.setAttribute('aria-expanded', String(open));
-    btn.textContent = open ? 'Show less' : `Show all ${block.dataset.lines ?? ''} lines`;
+    for (const el of block.querySelectorAll<HTMLElement>('[data-code-act="expand"]')) {
+      el.setAttribute('aria-expanded', String(open));
+      if (el.classList.contains('code-more')) {
+        el.textContent = open ? 'Show less' : `Show all ${block.dataset.lines ?? ''} lines`;
+      }
+    }
   } else if (act === 'open') {
     const file = block.querySelector<HTMLElement>('[data-file]')?.dataset.file ?? null;
     host.openCode?.({ text: codeText(block), lang: block.dataset.lang ?? null, file });

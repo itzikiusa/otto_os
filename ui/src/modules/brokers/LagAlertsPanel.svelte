@@ -11,7 +11,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import type { BrokerCluster } from '../../lib/api/types';
+  import type { BrokerCluster, GroupSummary, TopicSummary } from '../../lib/api/types';
   import type { LagAlert } from './types';
 
   interface Props {
@@ -25,6 +25,8 @@
   let loadError = $state<string | null>(null);
   /** When the shown lag was read (the list fetch evaluates it). */
   let evaluatedAt = $state<Date | null>(null);
+  let topicNames = $state.raw<string[]>([]);
+  let groupNames = $state.raw<string[]>([]);
 
   // New alert form fields.
   let newTopic = $state('');
@@ -41,9 +43,29 @@
   );
 
   $effect(() => {
-    void cluster.id;
+    const cid = cluster.id;
+    let alive = true;
     alerts = [];
+    topicNames = [];
+    groupNames = [];
     loadAlerts();
+    void api
+      .get<TopicSummary[]>(`/brokers/clusters/${cid}/topics`)
+      .then((list) => {
+        if (alive && cluster.id === cid) {
+          topicNames = list.filter((t) => !t.internal).map((t) => t.name).sort((a, b) => a.localeCompare(b));
+        }
+      })
+      .catch(() => {});
+    void api
+      .get<GroupSummary[]>(`/brokers/clusters/${cid}/groups`)
+      .then((list) => {
+        if (alive && cluster.id === cid) {
+          groupNames = list.map((g) => g.group_id).sort((a, b) => a.localeCompare(b));
+        }
+      })
+      .catch(() => {});
+    return () => { alive = false; };
   });
 
   function loadAlerts(): void {
@@ -153,22 +175,50 @@
 
   {#if alerts.length > 0 || (!loading && !loadError)}
     <h5 class="create-head">Add alert</h5>
-    <div class="create-row">
-      <input dir="ltr" type="text" bind:value={newTopic} placeholder="orders.events" class="field" aria-label="Topic" />
-      <input dir="auto" type="text" bind:value={newGroup} placeholder="billing-service" class="field wide" aria-label="Consumer group" />
+    <datalist id="lag-alert-topics-{cluster.id}">
+      {#each topicNames as t (t)}<option value={t}></option>{/each}
+    </datalist>
+    <datalist id="lag-alert-groups-{cluster.id}">
+      {#each groupNames as g (g)}<option value={g}></option>{/each}
+    </datalist>
+    <form
+      class="create-row"
+      onsubmit={(e) => {
+        e.preventDefault();
+        void createAlert();
+      }}
+    >
+      <input
+        dir="ltr"
+        type="text"
+        list="lag-alert-topics-{cluster.id}"
+        bind:value={newTopic}
+        placeholder="orders.events"
+        class="field"
+        aria-label="Topic"
+      />
+      <input
+        dir="auto"
+        type="text"
+        list="lag-alert-groups-{cluster.id}"
+        bind:value={newGroup}
+        placeholder="billing-service"
+        class="field wide"
+        aria-label="Consumer group"
+      />
       <label class="thresh-label">
         Threshold
         <input type="number" bind:value={newThreshold} min="1" class="narrow" />
       </label>
       <button
+        type="submit"
         class="btn small primary"
-        onclick={createAlert}
         disabled={creating || addBlock !== null}
         title={addBlock ?? 'Add lag alert'}
       >
         {creating ? 'Creating…' : 'Add'}
       </button>
-    </div>
+    </form>
   {/if}
 </div>
 

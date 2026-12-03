@@ -425,15 +425,53 @@ pub async fn list_groups(
     a: &AwsAccountRow,
     q: &GroupsQuery,
 ) -> Result<GroupsResp> {
-    let max = page(q.max);
-    let token_arg;
-    let mut args: Vec<&str> = vec!["logs", "describe-log-groups", "--max-items", &max];
+    let max_num = q.max.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_CAP);
+    let max = max_num.to_string();
     let prefix = q.prefix.as_deref().map(str::trim).unwrap_or("");
     if !prefix.is_empty() {
         validate_group(prefix)?;
+    }
+    let token = q.token.as_deref().filter(|t| !t.is_empty());
+    if token.is_none_or(|t| crate::native::native_token(t).is_some()) {
+        if let Some(t) = svc.native_target(a, q.region.as_deref()).await? {
+            let mut input = serde_json::Map::new();
+            input.insert("limit".into(), serde_json::json!(max_num.min(50)));
+            if !prefix.is_empty() {
+                input.insert("logGroupNamePrefix".into(), prefix.into());
+            }
+            if let Some(tok) = token.and_then(crate::native::native_token) {
+                input.insert("nextToken".into(), tok.into());
+            }
+            let r = crate::native::json_call(
+                &t,
+                "logs",
+                "Logs_20140328",
+                "DescribeLogGroups",
+                &Value::Object(input),
+            )
+            .await;
+            if let Some(mut v) = crate::native::fallback(r)? {
+                if let Some(next) = v
+                    .get("nextToken")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                {
+                    v["nextToken"] = format!("{}{next}", crate::native::TOKEN_PREFIX).into();
+                }
+                return Ok(normalize_groups(&v));
+            }
+        }
+    }
+    if token.is_some_and(|t| crate::native::native_token(t).is_some()) {
+        return Err(crate::native::foreign_token_error());
+    }
+    let token_arg;
+    let mut args: Vec<&str> = vec!["logs", "describe-log-groups", "--max-items", &max];
+    if !prefix.is_empty() {
         args.extend(["--log-group-name-prefix", prefix]);
     }
-    if let Some(t) = q.token.as_deref().filter(|t| !t.is_empty()) {
+    if let Some(t) = token {
         crate::cli::reject_url_param_expansion("token", t)?;
         token_arg = format!("--starting-token={t}");
         args.push(token_arg.as_str());
@@ -448,7 +486,51 @@ pub async fn list_streams(
     q: &StreamsQuery,
 ) -> Result<StreamsResp> {
     validate_group(&q.group)?;
-    let max = page(q.max);
+    let max_num = q.max.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_CAP);
+    let max = max_num.to_string();
+    let prefix = q.prefix.as_deref().map(str::trim).unwrap_or("");
+    if !prefix.is_empty() {
+        no_control("stream prefix", prefix, 512)?;
+    }
+    let token = q.token.as_deref().filter(|t| !t.is_empty());
+    if token.is_none_or(|t| crate::native::native_token(t).is_some()) {
+        if let Some(t) = svc.native_target(a, q.region.as_deref()).await? {
+            let mut input = serde_json::Map::new();
+            input.insert("logGroupName".into(), q.group.clone().into());
+            input.insert("limit".into(), serde_json::json!(max_num.min(50)));
+            if prefix.is_empty() {
+                input.insert("orderBy".into(), "LastEventTime".into());
+                input.insert("descending".into(), true.into());
+            } else {
+                input.insert("logStreamNamePrefix".into(), prefix.into());
+            }
+            if let Some(tok) = token.and_then(crate::native::native_token) {
+                input.insert("nextToken".into(), tok.into());
+            }
+            let r = crate::native::json_call(
+                &t,
+                "logs",
+                "Logs_20140328",
+                "DescribeLogStreams",
+                &Value::Object(input),
+            )
+            .await;
+            if let Some(mut v) = crate::native::fallback(r)? {
+                if let Some(next) = v
+                    .get("nextToken")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                {
+                    v["nextToken"] = format!("{}{next}", crate::native::TOKEN_PREFIX).into();
+                }
+                return Ok(normalize_streams(&v));
+            }
+        }
+    }
+    if token.is_some_and(|t| crate::native::native_token(t).is_some()) {
+        return Err(crate::native::foreign_token_error());
+    }
     let prefix_arg;
     let token_arg;
     let mut args: Vec<&str> = vec![
@@ -459,18 +541,16 @@ pub async fn list_streams(
         "--max-items",
         &max,
     ];
-    let prefix = q.prefix.as_deref().map(str::trim).unwrap_or("");
     if prefix.is_empty() {
         // Newest first — the stream a user wants is almost always the latest.
         args.extend(["--order-by", "LastEventTime", "--descending"]);
     } else {
         // The API refuses a name prefix combined with LastEventTime ordering.
-        no_control("stream prefix", prefix, 512)?;
         crate::cli::reject_url_param_expansion("stream prefix", prefix)?;
         prefix_arg = format!("--log-stream-name-prefix={prefix}");
         args.push(prefix_arg.as_str());
     }
-    if let Some(t) = q.token.as_deref().filter(|t| !t.is_empty()) {
+    if let Some(t) = token {
         crate::cli::reject_url_param_expansion("token", t)?;
         token_arg = format!("--starting-token={t}");
         args.push(token_arg.as_str());

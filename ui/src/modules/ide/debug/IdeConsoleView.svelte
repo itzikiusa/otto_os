@@ -25,6 +25,7 @@
     stripAnsiCodes,
     type ConsoleFileLink,
     type ParsedJsonLog,
+    type PlainSegment,
   } from './ideLogParser';
 
   export interface ConsoleLineInput {
@@ -61,8 +62,10 @@
   }: Props = $props();
 
   const LOG_CAP = 500;
+  const PARSE_CACHE_MAX = 2_500;
 
   let filterQuery = $state('');
+  let debouncedFilter = $state('');
   let showAll = $state(false);
   /** Lines up to this sequence number were cleared. */
   let clearedSeq = $state(0);
@@ -72,6 +75,62 @@
   let scrollEl = $state<HTMLDivElement>();
   let stickBottom = $state(true);
 
+  $effect(() => {
+    const raw = filterQuery.trim().toLowerCase();
+    if (!raw) {
+      debouncedFilter = '';
+      return;
+    }
+    const timer = setTimeout(() => {
+      debouncedFilter = raw;
+    }, 80);
+    return () => clearTimeout(timer);
+  });
+
+  interface CachedLineParse {
+    rawText: string;
+    clean: string;
+    cleanLower: string;
+    plainError: boolean;
+    jsonChecked: boolean;
+    json: ParsedJsonLog | null;
+    segments: PlainSegment[] | null;
+  }
+
+  const parseCache = new Map<number, CachedLineParse>();
+
+  function getCachedLine(seq: number, rawText: string, wantJson: boolean): CachedLineParse {
+    let entry = parseCache.get(seq);
+    if (!entry || entry.rawText !== rawText) {
+      const clean = stripAnsiCodes(rawText).replace(/\r?\n$/, '');
+      entry = {
+        rawText,
+        clean,
+        cleanLower: clean.toLowerCase(),
+        plainError: isPlainErrorLine(clean),
+        jsonChecked: wantJson,
+        json: wantJson ? parseStructuredJsonLog(clean) : null,
+        segments: null,
+      };
+      if (parseCache.size >= PARSE_CACHE_MAX) {
+        const oldest = parseCache.keys().next().value;
+        if (oldest !== undefined) parseCache.delete(oldest);
+      }
+      parseCache.set(seq, entry);
+    } else if (wantJson && !entry.jsonChecked) {
+      entry.jsonChecked = true;
+      entry.json = parseStructuredJsonLog(entry.clean);
+    }
+    return entry;
+  }
+
+  function getCachedSegments(row: PreparedRow): PlainSegment[] {
+    if (row.cached.segments === null) {
+      row.cached.segments = parsePlainTextSegments(row.clean);
+    }
+    return row.cached.segments;
+  }
+
   const seqOf = (l: ConsoleLineInput, i: number): number => l.seq ?? i + 1;
   const lastSeq = $derived(lines.length > 0 ? (lines[lines.length - 1].endSeq ?? seqOf(lines[lines.length - 1], lines.length - 1)) : 0);
 
@@ -80,6 +139,7 @@
     const k = sessionKey;
     if (k !== lastSessionKey) {
       lastSessionKey = k;
+      parseCache.clear();
       clearedSeq = 0;
       expandedJsonRows = {};
       replOpen = {};
@@ -87,6 +147,7 @@
       showAll = false;
       stickBottom = true;
     } else if (lastSeq < clearedSeq) {
+      parseCache.clear();
       clearedSeq = 0; // the counter restarted (a restarted session)
     }
   });
@@ -97,6 +158,7 @@
     clean: string;
     isError: boolean;
     json: ParsedJsonLog | null;
+    cached: CachedLineParse;
   }
 
   const activeSlice = $derived.by((): { line: ConsoleLineInput; seq: number }[] => {
@@ -109,26 +171,27 @@
   });
 
   const filteredRows = $derived.by((): PreparedRow[] => {
-    const q = filterQuery.trim().toLowerCase();
+    const q = debouncedFilter;
     const pretty = ideDockPrefs.consolePrettyJson;
     const out: PreparedRow[] = [];
     for (const { line: src, seq } of activeSlice) {
-      const clean = stripAnsiCodes(src.text).replace(/\r?\n$/, '');
-      if (q && !clean.toLowerCase().includes(q)) continue;
-      const json = pretty ? parseStructuredJsonLog(clean) : null;
+      const cached = getCachedLine(seq, src.text, pretty);
+      if (q && !cached.cleanLower.includes(q)) continue;
+      const json = pretty ? cached.json : null;
       out.push({
         key: src.key ?? String(seq),
         seq,
-        clean,
-        isError: Boolean(src.isError) || (json ? json.tone === 'error' : isPlainErrorLine(clean)),
+        clean: cached.clean,
+        isError: Boolean(src.isError) || (json ? json.tone === 'error' : cached.plainError),
         json,
+        cached,
       });
     }
     return out;
   });
 
   const filteredRepl = $derived.by((): readonly IdeReplEntry[] => {
-    const q = filterQuery.trim().toLowerCase();
+    const q = debouncedFilter;
     if (!q) return replEntries;
     return replEntries.filter(
       (r) => r.expression.toLowerCase().includes(q) || r.result.toLowerCase().includes(q),
@@ -378,7 +441,7 @@
             </div>
           {:else}
             {@const row = item.line}
-            {@const segs = parsePlainTextSegments(row.clean)}
+            {@const segs = getCachedSegments(row)}
             <div class="con-plain-line mono" class:is-err={row.isError} data-testid="ide-console-line">
               {#if row.clean.length === 0}
                 {'\u00a0'}

@@ -66,7 +66,7 @@
   const PreviewPanel = lazyComponent(() => import('./PreviewPanel.svelte'));
   import { api } from '../../../lib/api/client';
   import { openExternal } from '../../../lib/external';
-  import { browser } from '../../../lib/stores/browser.svelte';
+  import { confirmer } from '../../../lib/confirm.svelte';
   import { router } from '../../../lib/router.svelte';
   import { events } from '../../../lib/events.svelte';
   import { sessionState } from '../../../lib/status';
@@ -82,7 +82,7 @@
     runApprovedPlanImplementation,
     UNAVAILABLE_TRANSCRIPT_COPY,
   } from './conversationMenu';
-  import { copyLoadedTranscriptMarkdown } from './exportMarkdown';
+  import { copyLoadedTranscriptMarkdown, downloadLoadedTranscriptMarkdown } from './exportMarkdown';
   import {
     captureFirstTurnAnchor,
     findAdjacentUserTurn,
@@ -215,9 +215,15 @@
   );
   const winEnd = $derived(Math.min(conv.turns.length, winStart + MAX_MOUNTED));
   const hasLater = $derived(winEnd < conv.turns.length);
-  // Stable items: unchanged responses keep their object across live deltas, so
-  // only the growing response re-renders (format.ts `stableGroupTurns`).
+  // Stable items: unchanged responses keep their object across live deltas; clear on session switch.
   const itemCache = new Map<string, RenderItem>();
+  let itemCacheSession = '';
+  $effect(() => {
+    if (sessionId !== itemCacheSession) {
+      itemCacheSession = sessionId;
+      itemCache.clear();
+    }
+  });
   const items = $derived(stableGroupTurns(conv.turns.slice(winStart, winEnd), itemCache));
   // The store drops the oldest turns of a very long live chat (TURN_CAP); keep
   // a pinned window on the same turns when the head shifts under it.
@@ -266,6 +272,7 @@
     }
     void (async () => {
       try {
+        const { browser } = await import('../../../lib/stores/browser.svelte');
         await browser.loadTabs(workspaceId);
         router.go('browser');
         await browser.openTab(url);
@@ -312,12 +319,28 @@
   }
   function reusePrompt(text: string): void {
     if (!sessionId) return;
-    transcript.setDraft(sessionId, text);
-    void tick().then(() => {
-      const ta = document.querySelector<HTMLTextAreaElement>(`.conv[data-session="${CSS.escape(sessionId)}"] .composer textarea`);
-      ta?.focus();
-      ta?.setSelectionRange(text.length, text.length);
-    });
+    const sid = sessionId;
+    const existing = transcript.draft(sid).trim();
+    const apply = () => {
+      transcript.setDraft(sid, text);
+      void tick().then(() => {
+        const ta = document.querySelector<HTMLTextAreaElement>(`.conv[data-session="${CSS.escape(sid)}"] .composer textarea`);
+        ta?.focus();
+        ta?.setSelectionRange(text.length, text.length);
+      });
+    };
+    if (existing && existing !== text.trim()) {
+      void confirmer
+        .ask('Your composer already has text. Replace it with this earlier message?', {
+          title: 'Replace unsent draft?',
+          confirmLabel: 'Replace draft',
+        })
+        .then((ok) => {
+          if (ok) apply();
+        });
+      return;
+    }
+    apply();
   }
   // The session is alive (has a PTY) — the tail is worth keeping warm.
   const alive = $derived(!!sessionId && status !== 'exited' && status !== 'reconnectable');
@@ -492,7 +515,7 @@
     if (!hits.length) return;
     hitIdx = ((i % hits.length) + hits.length) % hits.length;
     const id = hits[hitIdx];
-    // Make sure the turn is in the mounted window, then scroll it into view.
+    ctx.revealId = id;
     const at = conv.turns.findIndex((turn) => turn.id === id);
     if (at >= 0 && (at < winStart || at >= winEnd)) {
       followTail = false;
@@ -638,7 +661,13 @@
   const touched = (): void => {
     touchedAt = performance.now();
   };
-  function onScroll(): void {
+  let scrollRaf = 0;
+  let bottomRaf = 0;
+  $effect(() => () => {
+    cancelAnimationFrame(scrollRaf);
+    cancelAnimationFrame(bottomRaf);
+  });
+  function handleScroll(): void {
     const el = listEl;
     if (!el) return;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -653,19 +682,27 @@
       unseen = 0;
       if (!hasLater) conv.followLive();
     }
-    // Infinite "Load earlier" when the reader scrolls up near the top (not
-    // while the first mount is still only the newest few turns).
     if (mountAll && !atBottom && el.scrollTop < 220) {
       if (winStart > 0) void stepEarlierWindow();
       else if (t?.has_earlier && !conv.loadingEarlier) void loadEarlier();
     }
   }
+  function onScroll(): void {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      handleScroll();
+    });
+  }
   function scrollToBottom(): void {
-    const el = listEl;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
     atBottom = true;
     unseen = 0;
+    if (bottomRaf) return;
+    bottomRaf = requestAnimationFrame(() => {
+      bottomRaf = 0;
+      const el = listEl;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
   }
   // First paint of a conversation → bottom.
   let paintedFor = '';
@@ -791,6 +828,7 @@
         onToggleExpandAll: () => (ctx.expandAll = !ctx.expandAll),
         onOpenAllChanges: openAllChanges,
         onCopyMarkdown: conv.turns.length > 0 ? () => void copyLoadedTranscriptMarkdown({ title: t?.title ?? null, provider: effectiveProvider, model: t?.model, cwd: t?.cwd ?? ctx.cwd, turns: conv.turns }) : undefined,
+        onExportMarkdown: conv.turns.length > 0 ? () => void downloadLoadedTranscriptMarkdown({ title: t?.title ?? null, provider: effectiveProvider, model: t?.model, cwd: t?.cwd ?? ctx.cwd, turns: conv.turns }) : undefined,
         onPrevPrompt: () => jumpPrompt(-1),
         onNextPrompt: () => jumpPrompt(1),
         onJumpLatest: scrollToBottomAll,
@@ -822,11 +860,12 @@
   function bindScrollTouch(node: HTMLElement): { destroy(): void } {
     node.tabIndex = 0;
     const onDown = () => { lastPointer = performance.now(); touched(); };
+    node.addEventListener('scroll', onScroll, { passive: true });
     node.addEventListener('pointerdown', onDown);
     node.addEventListener('wheel', touched, { passive: true });
     node.addEventListener('touchstart', touched, { passive: true });
     node.addEventListener('keydown', touched);
-    return { destroy: () => { node.removeEventListener('pointerdown', onDown); node.removeEventListener('wheel', touched); node.removeEventListener('touchstart', touched); node.removeEventListener('keydown', touched); } };
+    return { destroy: () => { node.removeEventListener('scroll', onScroll); node.removeEventListener('pointerdown', onDown); node.removeEventListener('wheel', touched); node.removeEventListener('touchstart', touched); node.removeEventListener('keydown', touched); } };
   }
 </script>
 
@@ -869,7 +908,6 @@
   <div
     class="conv-list"
     bind:this={listEl}
-    onscroll={onScroll}
     use:bindScrollTouch
     role="region"
     aria-label="Conversation with {agentName}"
@@ -1138,67 +1176,18 @@
     height: 1px;
     background: var(--border);
   }
-  /* Editor-like token colours for every code surface in the chat (the app's
-     minimal hljs theme stays for the rest of the app). */
-  .conv :global(.hljs .hljs-keyword),
-  .conv :global(.hljs .hljs-selector-tag),
-  .conv :global(.hljs .hljs-built_in.hljs-keyword),
-  .conv :global(.hljs .hljs-doctag) {
-    color: var(--code-kw);
-  }
-  .conv :global(.hljs .hljs-string),
-  .conv :global(.hljs .hljs-regexp),
-  .conv :global(.hljs .hljs-template-tag),
-  .conv :global(.hljs .hljs-addition) {
-    color: var(--code-str);
-  }
-  .conv :global(.hljs .hljs-number),
-  .conv :global(.hljs .hljs-literal),
-  .conv :global(.hljs .hljs-symbol),
-  .conv :global(.hljs .hljs-bullet) {
-    color: var(--code-num);
-  }
-  .conv :global(.hljs .hljs-title),
-  .conv :global(.hljs .hljs-title.function_),
-  .conv :global(.hljs .hljs-function),
-  .conv :global(.hljs .hljs-section) {
-    color: var(--code-fn);
-  }
-  .conv :global(.hljs .hljs-type),
-  .conv :global(.hljs .hljs-built_in),
-  .conv :global(.hljs .hljs-title.class_),
-  .conv :global(.hljs .hljs-selector-class) {
-    color: var(--code-type);
-  }
-  .conv :global(.hljs .hljs-attr),
-  .conv :global(.hljs .hljs-attribute),
-  .conv :global(.hljs .hljs-name),
-  .conv :global(.hljs .hljs-selector-id),
-  .conv :global(.hljs .hljs-tag) {
-    color: var(--code-attr);
-  }
-  .conv :global(.hljs .hljs-variable),
-  .conv :global(.hljs .hljs-template-variable),
-  .conv :global(.hljs .hljs-params),
-  .conv :global(.hljs .hljs-deletion) {
-    color: var(--code-var);
-  }
-  .conv :global(.hljs .hljs-comment),
-  .conv :global(.hljs .hljs-quote) {
-    color: var(--text-dim);
-    font-style: italic;
-  }
-  .conv :global(.hljs .hljs-meta),
-  .conv :global(.hljs .hljs-subst),
-  .conv :global(.hljs .hljs-punctuation) {
-    color: var(--code-meta);
-  }
-  .conv :global(.hljs .hljs-emphasis) {
-    font-style: italic;
-  }
-  .conv :global(.hljs .hljs-strong) {
-    font-weight: 600;
-  }
+  /* Editor-like token colours for every code surface in the chat. */
+  .conv :global(.hljs :is(.hljs-keyword, .hljs-selector-tag, .hljs-built_in.hljs-keyword, .hljs-doctag)) { color: var(--code-kw); }
+  .conv :global(.hljs :is(.hljs-string, .hljs-regexp, .hljs-template-tag, .hljs-addition)) { color: var(--code-str); }
+  .conv :global(.hljs :is(.hljs-number, .hljs-literal, .hljs-symbol, .hljs-bullet)) { color: var(--code-num); }
+  .conv :global(.hljs :is(.hljs-title, .hljs-title.function_, .hljs-function, .hljs-section)) { color: var(--code-fn); }
+  .conv :global(.hljs :is(.hljs-type, .hljs-built_in, .hljs-title.class_, .hljs-selector-class)) { color: var(--code-type); }
+  .conv :global(.hljs :is(.hljs-attr, .hljs-attribute, .hljs-name, .hljs-selector-id, .hljs-tag)) { color: var(--code-attr); }
+  .conv :global(.hljs :is(.hljs-variable, .hljs-template-variable, .hljs-params, .hljs-deletion)) { color: var(--code-var); }
+  .conv :global(.hljs :is(.hljs-comment, .hljs-quote)) { color: var(--text-dim); font-style: italic; }
+  .conv :global(.hljs :is(.hljs-meta, .hljs-subst, .hljs-punctuation)) { color: var(--code-meta); }
+  .conv :global(.hljs .hljs-emphasis) { font-style: italic; }
+  .conv :global(.hljs .hljs-strong) { font-weight: 600; }
   .earlier {
     display: flex;
     justify-content: center;

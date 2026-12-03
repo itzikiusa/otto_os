@@ -104,6 +104,7 @@ pub const GROUPS: &[ToolGroup] = &[
             "get_pr_diff",
             "get_pr_checks",
             "comment_pr",
+            "update_pr",
             "create_pr",
             "merge_pr",
             "open_pr_draft",

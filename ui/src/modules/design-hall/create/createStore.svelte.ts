@@ -83,18 +83,58 @@ export interface PickedPicture {
   url: string;
 }
 
-/** Read a picked file as base64 for a 3D job (≤ 12 MB, like the server). */
+/** Read a picked file as base64 for a 3D job (≤ 12 MB, like the server) off
+ *  the main-thread JS string loop via `FileReader.readAsDataURL`. */
 export async function readPicture(file: File): Promise<PickedPicture> {
   if (!/^image\/(png|jpeg|webp)$/.test(file.type)) throw new Error('Please use a photo or drawing (PNG, JPEG or WebP).');
   if (file.size > 12 * 1024 * 1024) throw new Error('That picture is too big. Please use one under 12 MB.');
-  const buf = new Uint8Array(await file.arrayBuffer());
-  let bin = '';
-  for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-  return { b64: btoa(bin), mime: file.type, name: file.name, url: URL.createObjectURL(file) };
+  let b64: string;
+  if (typeof FileReader !== 'undefined') {
+    b64 = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = typeof reader.result === 'string' ? reader.result : '';
+        const comma = res.indexOf(',');
+        resolve(comma >= 0 ? res.slice(comma + 1) : res);
+      };
+      reader.onerror = () => reject(reader.error ?? new Error('Couldn’t read picture'));
+      reader.readAsDataURL(file);
+    });
+  } else {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    b64 = btoa(bin);
+  }
+  return { b64, mime: file.type, name: file.name, url: URL.createObjectURL(file) };
+}
+
+function revokePictureUrl(p: PickedPicture | null): void {
+  if (p?.url && p.url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try { URL.revokeObjectURL(p.url); } catch { /* already revoked */ }
+  }
 }
 
 class CreateStore {
-  picture = $state<PickedPicture | null>(null);
+  private _picture = $state<PickedPicture | null>(null);
+  get picture(): PickedPicture | null {
+    return this._picture;
+  }
+  set picture(next: PickedPicture | null) {
+    const prev = this._picture;
+    if (prev && prev.url !== next?.url) revokePictureUrl(prev);
+    this._picture = next;
+  }
+  clearPicture(): void {
+    this.picture = null;
+  }
+  destroy(): void {
+    this.clearPicture();
+    this.jobPoll?.stop();
+    this.jobPoll = null;
+    this.prodPoll?.stop();
+    this.prodPoll = null;
+  }
   engine = $state<{ loading: boolean; provider: Media3dProvider | null; error: string | null; checked: boolean }>({
     loading: false,
     provider: null,
@@ -260,3 +300,6 @@ class CreateStore {
 }
 
 export const createStore = new CreateStore();
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => createStore.destroy());
+}

@@ -187,3 +187,18 @@ export function remoteHost(url: string | null): string {
   const scp = u.match(/^(?:[^@/]+@)?([^:/]+):/);
   return scp?.[1] ?? 'this remote';
 }
+
+/** Shared Escape-to-cancel + ⌘↵-to-save keydown handler for inline edit fields. */
+export function handleEditKeydown(
+  e: KeyboardEvent,
+  opts: { busy: boolean; canSave?: boolean; onCancel: () => void; onSave: () => void },
+): void {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!opts.busy) opts.onCancel();
+  } else if (isComposerSubmitKey(e)) {
+    e.preventDefault();
+    if (!opts.busy && opts.canSave !== false) opts.onSave();
+  }
+}

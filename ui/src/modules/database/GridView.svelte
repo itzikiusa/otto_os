@@ -48,8 +48,20 @@
     oncolfocus?: (ci: number | null) => void;
     /** The keyboard/click cursor moved onto a row (its liveRows index). */
     onfocusrow?: (idx: number | null) => void;
+    /** The keyboard/click cursor moved onto a column (its original column index). */
+    onfocuscol?: (ci: number | null) => void;
     oncellmenu: (e: MouseEvent, ci: number, v: unknown, rowIdx: number) => void;
-    onheadermenu: (e: MouseEvent, ci: number) => void;
+    onheadermenu: (
+      e: MouseEvent,
+      ci: number,
+      layout?: {
+        pinned: boolean;
+        togglePin: () => void;
+        autoFit: () => void;
+        resetLayout: () => void;
+        hasCustomLayout: boolean;
+      },
+    ) => void;
     oncyclesort: (ci: number) => void;
     hidden?: string[]; // column names hidden in this tab (header menu → Hide column; hidden-cols.svelte.ts)
   }
@@ -70,6 +82,7 @@
     oncolfilter,
     oncolfocus,
     onfocusrow,
+    onfocuscol,
     oncellmenu,
     onheadermenu,
     oncyclesort,
@@ -149,17 +162,70 @@
     scrollTop = 0;
     if (scrollEl) scrollEl.scrollTop = 0;
     colWidths = {};
+    pinnedCols = [];
     dragName = null;
     order = untrack(() => result.columns.map((_c, i) => i));
   });
 
-  // ── Column order (drag a header onto another to move it) ─────────────────────
+  // ── Column order + pinned columns ──────────────────────────────────────────
   // Display position → ORIGINAL column index. Everything row-side (values,
-  // edits, menus, filters) keeps speaking original indices.
+  // edits, menus, filters) keeps speaking original indices. Pinned columns
+  // lead `cols` so their sticky offsets stack cleanly from the row-number edge.
   let order = $state<number[]>([]);
-  const cols = $derived(
+  let pinnedCols = $state<number[]>([]);
+  const baseCols = $derived(
     visibleOrder(order.length === result.columns.length ? order : result.columns.map((_c, i) => i), result.columns, hidden),
   );
+  const cols = $derived.by(() => {
+    if (pinnedCols.length === 0) return baseCols;
+    const pinSet = new Set(pinnedCols);
+    const pinned = pinnedCols.filter((ci) => baseCols.includes(ci));
+    const rest = baseCols.filter((ci) => !pinSet.has(ci));
+    return [...pinned, ...rest];
+  });
+  const pinOffsets = $derived.by(() => {
+    const out = new Map<number, number>();
+    let offset = 0;
+    for (const ci of cols) {
+      if (!pinnedCols.includes(ci)) break;
+      out.set(ci, offset);
+      offset += widthsCh[ci] ?? MIN_CH;
+    }
+    return out;
+  });
+  const fkTargetByCol = $derived.by(() => {
+    const map = new Map<string, string[]>();
+    for (const fk of flow.editFks) {
+      for (const colName of fk.columns) {
+        const list = map.get(colName) ?? [];
+        if (!list.includes(fk.ref_table)) list.push(fk.ref_table);
+        map.set(colName, list);
+      }
+    }
+    return map;
+  });
+  function togglePin(ci: number): void {
+    if (pinnedCols.includes(ci)) pinnedCols = pinnedCols.filter((x) => x !== ci);
+    else pinnedCols = [...pinnedCols, ci];
+  }
+  function resetColumnLayout(): void {
+    colWidths = {};
+    pinnedCols = [];
+    order = result.columns.map((_c, i) => i);
+  }
+  function hasCustomLayout(): boolean {
+    if (pinnedCols.length > 0 || Object.keys(colWidths).length > 0) return true;
+    return order.length === result.columns.length && order.some((ci, i) => ci !== i);
+  }
+  function openHeaderMenu(e: MouseEvent, ci: number): void {
+    onheadermenu(e, ci, {
+      pinned: pinnedCols.includes(ci),
+      togglePin: () => togglePin(ci),
+      autoFit: () => resetWidth(ci),
+      resetLayout: resetColumnLayout,
+      hasCustomLayout: hasCustomLayout(),
+    });
+  }
   let dragFrom = $state<number | null>(null);
   let dropAt = $state<number | null>(null);
   function onHeadDragStart(e: DragEvent, pos: number): void {
@@ -222,7 +288,7 @@
     if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
   });
 
-  const hvirt = $derived(virtualize && result.columns.length > HVIRT_MIN);
+  const hvirt = $derived(virtualize && result.columns.length > HVIRT_MIN && pinnedCols.length === 0);
   /** Horizontal scroll offset from the inline start (RTL scrolls negative). */
   const inlineScroll = $derived(Math.abs(scrollLeft));
   /** Right edge (px, from the table's start) of each display position:
@@ -381,7 +447,7 @@
    *  rows read an array instead of re-deriving 300 widths through the
    *  `colWidths` proxy each. */
   const widthsCh = $derived(result.columns.map((_c, ci) => widthFor(ci)));
-  const widthStyles = $derived(cols.map((ci) => widthStyle(widthsCh[ci])));
+  const widthStyles = $derived(cols.map((ci) => widthStyle(widthsCh[ci], pinOffsets.get(ci) ?? null)));
   /** The display positions the header + filter row mount (all of them unless
    *  the column window is on). */
   const headCols = $derived(hvirt ? cols.slice(colStart, colEnd) : cols);
@@ -511,10 +577,12 @@
     void result;
     focusCell = null;
   });
-  // Report the row under the cursor (drives the row-detail panel).
+  // Report the row and column under the cursor (drives row-detail & footer stats).
   $effect(() => {
     const r = focusCell?.r;
+    const c = focusCell?.c;
     onfocusrow?.(r === undefined ? null : (viewRows[r]?.idx ?? null));
+    onfocuscol?.(c === undefined ? null : (cols[c] ?? null));
   });
 
   // ── Body cells (imperative, see grid-cells.ts) ─────────────────────────────
@@ -537,6 +605,7 @@
       const columns = result.columns;
       const kindsNow = kinds;
       const editableNow = editableCols;
+      const pinsNow = pinOffsets;
       const pendingOn = anyPending;
       const ed = flow.editing;
       const editCol = ed && ed.rowIdx === idx ? ed.colIdx : -1;
@@ -554,7 +623,7 @@
         // the cells render from changed, keep the cells still in the window
         // where they are and build only the columns entering it (a 400 px
         // step swaps ~4 of ~20 columns instead of rebuilding every row).
-        const sig: unknown[] = [row, order, columns, kindsNow, editableNow, editCol, editCol >= 0 ? ed : null, needle, expand];
+        const sig: unknown[] = [row, order, columns, kindsNow, editableNow, pinsNow, editCol, editCol >= 0 ? ed : null, needle, expand];
         const prev = rowState.get(tr);
         const reuse = prev && !pendingOn && !prev.pending && sameSig(prev.sig, sig) ? prev.cells : null;
         const focusPos = focusIdx === idx ? (focusCell?.c ?? -1) : -1;
@@ -594,6 +663,7 @@
                   needle,
                   expandJson: expand,
                   focused: pos === focusPos,
+                  pinLeftCh: pinsNow.get(ci) ?? null,
                 });
           cells.set(pos, td);
           (pos < firstKept ? front : back).append(td);
@@ -836,9 +906,12 @@
           {@const pos = colStart + k}
           {@const c = result.columns[ci]}
           {@const isPk = flow.editable && flow.editPkCols.includes(c.name)}
+          {@const fkTargets = fkTargetByCol.get(c.name)}
+          {@const pinCh = pinOffsets.get(ci) ?? null}
           <th use:rowMenu
-            title={mini ? (c.type_hint ?? undefined) : `${c.name}${c.type_hint ? ` · ${c.type_hint}` : ''}${zoneOf(c) ? `. ${zoneOf(c)?.note}` : ''} — click to sort, drag to reorder, right-click for more`}
+            title={mini ? (c.type_hint ?? undefined) : `${c.name}${c.type_hint ? ` · ${c.type_hint}` : ''}${fkTargets ? ` · FK → ${fkTargets.join(', ')}` : ''}${zoneOf(c) ? `. ${zoneOf(c)?.note}` : ''} — click to sort, drag to reorder, right-click for more`}
             class:pk={isPk}
+            class:pinned={pinCh !== null}
             class:sortable={!mini}
             class:sorted={sortCol === ci}
             class:num={kinds[ci] === 'num'}
@@ -846,8 +919,8 @@
             class:drop-after={dropAt === pos && dragFrom !== null && dragFrom < pos}
             aria-sort={sortCol === ci ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
             aria-colindex={mini ? undefined : pos + 2}
-            style="width:{widthFor(ci)}ch; max-width:{widthFor(ci)}ch;"
-            oncontextmenu={(e) => onheadermenu(e, ci)}
+            style={widthStyle(widthFor(ci), pinCh)}
+            oncontextmenu={(e) => openHeaderMenu(e, ci)}
             ondragover={(e) => onHeadDragOver(e, pos)}
             ondrop={(e) => onHeadDrop(e, pos)}
           >
@@ -867,8 +940,10 @@
               >
                 <span class="th-inner">
                   <span class="th-line">
+                    {#if pinCh !== null}<span class="th-pin" title="Pinned column"><Icon name="pin" size={12} /></span>{/if}
                     <span class="th-name">{c.name}</span>
                     {#if isPk}<span class="th-pk" title={flow.engine === 'mongodb' ? 'Document key: a change is reviewed as a copy under the new _id, then a delete of the old one' : 'Primary key (read-only)'}>PK</span>{/if}
+                    {#if fkTargets && fkTargets.length > 0}<span class="th-fk" title="Foreign key → {fkTargets.join(', ')}">FK</span>{/if}
                     <span class="th-sort-ind" class:on={sortCol === ci} aria-hidden="true"
                       >{sortCol === ci ? (sortDir === 'asc' ? '▲' : '▼') : '↕'}</span
                     >
@@ -902,7 +977,8 @@
           {#if colStart > 0}<td class="hpad" colspan={colStart} aria-hidden="true"></td>{/if}
           {#each headCols as ci (ci)}
             {@const c = result.columns[ci]}
-            <td style="width:{widthFor(ci)}ch; max-width:{widthFor(ci)}ch;">
+            {@const pinCh = pinOffsets.get(ci) ?? null}
+            <td class:pinned={pinCh !== null} style={widthStyle(widthFor(ci), pinCh)}>
               <input dir="ltr"
                 class="col-filter mono"
                 type="text"
@@ -1146,6 +1222,40 @@
     color: var(--accent-text);
     background: var(--accent-soft);
   }
+  .th-fk {
+    flex: 0 0 auto;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    line-height: 14px;
+    padding: 0 4px;
+    border-radius: var(--radius-s);
+    color: var(--info);
+    background: var(--info-soft);
+  }
+  .th-pin {
+    flex: 0 0 auto;
+    display: inline-flex;
+    color: var(--accent-text);
+  }
+  .grid thead th.pinned,
+  .filter-row td.pinned {
+    position: sticky;
+    z-index: 3;
+    background: var(--surface-2);
+    border-inline-end: 1px solid var(--border-strong);
+  }
+  .grid tbody :global(td.pinned) {
+    position: sticky;
+    z-index: 1;
+    background: var(--surface);
+    border-inline-end: 1px solid var(--border-strong);
+  }
+  .grid tbody tr.odd :global(td.pinned) {
+    background: color-mix(in srgb, var(--text) 2.5%, var(--surface));
+  }
+  .grid tbody tr:not(.spacer):hover :global(td.pinned) {
+    background: linear-gradient(var(--hover), var(--hover)), var(--surface);
+  }
   .th-type {
     font-weight: 400;
     font-size: var(--fs-xs);
@@ -1357,6 +1467,17 @@
     font-style: italic;
     font-size: var(--fs-xs);
     letter-spacing: .06em;
+  }
+  /* Empty string (""): subtly distinct from NULL so "" vs NULL is immediately legible. */
+  .grid :global(.empty-glyph) {
+    display: inline-block;
+    padding: 0 var(--sp-1);
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-s);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-style: italic;
+    line-height: 1.3;
   }
   .grid :global(.cell.bool) {
     color: var(--text);

@@ -61,8 +61,8 @@ async function restoreTabs(
   await autoOpenInitialEntry(host);
 }
 
-/** Re-open a saved tab strip: every tab shows at once in its saved order, unread; the split
- *  starts its read, and this resolves once the active tab is read (interactive lane). The
+/** Re-open a saved tab strip: every tab shows at once in its saved order, unread; the active
+ *  tab is read first on the interactive lane before the split pane starts its read, and
  *  hidden tabs wait for {@link prefetchSavedTabs} or their activation. */
 export async function reopenSavedTabs(
   host: TabRestoreHost,
@@ -73,8 +73,8 @@ export async function reopenSavedTabs(
   for (const p of paths) void host.openFile(p, { preview: false, background: true, defer: true, projectScoped: o.projectScoped?.includes(p) });
   if (o.pinned) for (const t of host.tabs) if (o.pinned.includes(t.path)) t.pinned = true;
   const open = (p?: string | null): p is string => !!p && host.tabs.some((t) => t.path === p);
-  if (open(o.splitPath)) host.openInSplit?.(o.splitPath, 'right');
   await host.openFile(open(o.activePath) ? o.activePath : paths[0], { preview: false });
+  if (open(o.splitPath)) host.openInSplit?.(o.splitPath, 'right');
 }
 
 /** Read the tabs a restore left unread, two at a time on the background lane (the active

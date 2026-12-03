@@ -7,21 +7,33 @@ import { loadSource } from './sourceHarness.ts';
 import type * as Mod from '../src/lib/stores/updates.svelte.ts';
 
 type Call = { cmd: string; args?: Record<string, unknown> };
-function load(opts: { invoke?: (cmd: string, args?: Record<string, unknown>) => unknown; impact?: () => unknown; confirm?: boolean; desktop?: boolean } = {}) {
+function load(opts: {
+  invoke?: (cmd: string, args?: Record<string, unknown>) => unknown;
+  impact?: () => unknown;
+  confirm?: boolean;
+  choose?: string | null;
+  desktop?: boolean;
+} = {}) {
   const calls: Call[] = [];
   const toasts: string[] = [];
   const asks: { msg: string; opts: Record<string, unknown> }[] = [];
+  const choices: { msg: string; opts: Record<string, unknown> }[] = [];
   let listener: ((e: { payload: unknown }) => void) | null = null;
   const mod = loadSource(new URL('../src/lib/stores/updates.svelte.ts', import.meta.url), {
     '../desktop': { isTauri: opts.desktop ?? true },
     '../api/client': { api: { get: async (p: string) => { calls.push({ cmd: `GET ${p}` }); return opts.impact ? opts.impact() : { keeps: [], ends: [] }; } } },
-    '../confirm.svelte': { confirmer: { ask: async (msg: string, o: Record<string, unknown>) => { asks.push({ msg, opts: o }); return opts.confirm ?? true; } } },
+    '../confirm.svelte': {
+      confirmer: {
+        ask: async (msg: string, o: Record<string, unknown>) => { asks.push({ msg, opts: o }); return opts.confirm ?? true; },
+        choose: async (msg: string, o: Record<string, unknown>) => { choices.push({ msg, opts: o }); return { value: opts.choose ?? null, remember: false }; },
+      },
+    },
     '../toast.svelte': { toasts: { success: (t: string) => toasts.push(`ok:${t}`), error: (t: string) => toasts.push(`err:${t}`) } },
     '../loadError': { loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)) },
     '@tauri-apps/api/core': { invoke: async (cmd: string, args?: Record<string, unknown>) => { calls.push({ cmd, args }); return opts.invoke?.(cmd, args); } },
     '@tauri-apps/api/event': { listen: async (_: string, cb: (e: { payload: unknown }) => void) => { listener = cb; return () => {}; } },
   }) as typeof Mod;
-  return { mod, calls, toasts, asks, emit: (p: unknown) => listener?.({ payload: p }) };
+  return { mod, calls, toasts, asks, choices, emit: (p: unknown) => listener?.({ payload: p }) };
 }
 
 const st = (p: Partial<Mod.UpdateState>): Mod.UpdateState => ({ phase: 'idle', current: '0.5.3', channel: 'release', ...p });
@@ -64,6 +76,14 @@ test('the dialog has one primary that follows the state', () => {
   assert.equal(v(st({ phase: 'available', version: '0.5.4', blocked: 'Move Otto to the Applications folder…' })), 'available:Close:close');
   assert.equal(v(st({ phase: 'downloading', version: '0.5.4', size: 100, received: 9 })), 'downloading:Downloading… 9 %:null');
   assert.equal(v(st({ phase: 'staged', version: '0.5.4' })), 'staged:Restart to finish:restart');
+  assert.equal(
+    v(st({ phase: 'staged', version: '0.7.2', newer: { version: '0.7.3' } })),
+    'staged:Download 0.7.3 instead:download_newer',
+  );
+  assert.equal(
+    v(st({ phase: 'staged', version: '0.7.2', newer: { version: '0.7.3' }, blocked: 'not writable' })),
+    'staged:Restart to finish:restart',
+  );
   assert.equal(v(st({ phase: 'restarting', version: '0.5.4' })), 'restarting:Restarting…:null');
   assert.equal(v(st({ phase: 'error', version: '0.5.4', error: 'disk' })), 'error:Try again:download');
   assert.equal(v(st({ phase: 'error', version: '0.5.4', error: 'x', blocked: 'not writable' })), 'error:Close:close');
@@ -244,11 +264,13 @@ test('restartAsk: something ends or the count failed → the danger ask; from th
   assert.equal(mod.restartAsk(null, '0.7.2', true)?.message, 'Otto couldn’t count what a restart ends. Some work may stop.');
 });
 
-test('restartNow (footer / menu): counts what runs, asks once, installs; declining restarts nothing', async () => {
+test('restartNow (footer / menu): counts what runs, checks quickly, asks once, installs; declining restarts nothing', async () => {
   const running = load({ impact: () => ({ keeps: [{ label: 'agent and shell sessions', count: 3 }], ends: [] }) });
   running.mod.updates.apply(st({ phase: 'staged', version: '0.7.2' }));
   await running.mod.updates.restartNow();
-  assert.deepEqual(running.calls.map((c) => c.cmd), ['GET /system/restart-impact', 'update_restart']);
+  assert.deepEqual(running.calls.map((c) => c.cmd), ['GET /system/restart-impact', 'update_check', 'update_restart']);
+  assert.equal(json(running.calls[1]), json({ cmd: 'update_check', args: { quick: true } }));
+  assert.equal(json(running.calls[2]), json({ cmd: 'update_restart', args: { expectedVersion: '0.7.2' } }));
   assert.equal(running.asks.length, 1);
   assert.equal(running.asks[0].msg, '3 agent and shell sessions keep running; Otto restarts and picks up where it was.');
   assert.equal(running.mod.updates.restarting, true);
@@ -271,6 +293,98 @@ test('restartNow (footer / menu): counts what runs, asks once, installs; declini
   assert.equal(ends.asks.length, 1);
   assert.equal(ends.asks[0].opts.danger, true, 'the dialog’s safety is unchanged');
   assert.ok(!ends.calls.some((c) => c.cmd === 'update_restart'));
+});
+
+test('restartNow: superseded staged build offers Download newer vs Install staged; offline never blocks', async () => {
+  const withNewer = st({ phase: 'staged', version: '0.7.2', newer: { version: '0.7.3', notes: 'fixes' } });
+
+  // Quick check discovers 0.7.3 -> user picks "Download 0.7.3 instead".
+  const pickNewer = load({
+    choose: 'newer',
+    impact: () => ({ keeps: [{ label: 'sessions', count: 2 }], ends: [] }),
+    invoke: (cmd) => {
+      if (cmd === 'update_check') return withNewer;
+      if (cmd === 'update_download_newer') return st({ phase: 'downloading', version: '0.7.3', size: 100, received: 0 });
+      return null;
+    },
+  });
+  pickNewer.mod.updates.apply(st({ phase: 'staged', version: '0.7.2' }));
+  await pickNewer.mod.updates.restartNow();
+  assert.equal(pickNewer.choices.length, 1);
+  assert.match(pickNewer.choices[0].msg, /0\.7\.3/);
+  const opts = pickNewer.choices[0].opts.options as { label: string; value: string; kind: string }[];
+  assert.equal(opts[0].value, 'newer');
+  assert.equal(opts[0].label, 'Download 0.7.3 instead');
+  assert.equal(opts[0].kind, 'primary');
+  assert.equal(opts[1].value, 'staged');
+  assert.equal(opts[1].label, 'Install 0.7.2 now');
+  assert.ok(pickNewer.calls.some((c) => c.cmd === 'update_download_newer'));
+  assert.ok(!pickNewer.calls.some((c) => c.cmd === 'update_restart'));
+  assert.equal(pickNewer.mod.updates.state?.phase, 'downloading');
+  assert.equal(pickNewer.mod.updates.checkingBeforeRestart, false);
+
+  // Newer already known -> skips redundant update_check; user picks "Install 0.7.2 now".
+  const pickStaged = load({
+    choose: 'staged',
+    impact: () => ({ keeps: [], ends: [{ label: 'debug session', count: 1 }] }),
+  });
+  pickStaged.mod.updates.apply(withNewer);
+  await pickStaged.mod.updates.restartNow();
+  assert.ok(!pickStaged.calls.some((c) => c.cmd === 'update_check'), 'already has newer');
+  assert.equal(pickStaged.choices.length, 1);
+  const stagedOpts = pickStaged.choices[0].opts.options as { value: string; kind: string }[];
+  assert.equal(stagedOpts[1].kind, 'danger', 'ends work -> danger button');
+  assert.equal(json(pickStaged.calls.at(-1)), json({ cmd: 'update_restart', args: { expectedVersion: '0.7.2' } }));
+  assert.equal(pickStaged.asks.length, 0, 'no second confirm after choosing staged');
+
+  // Dismissing the choice dialog does nothing.
+  const cancelled = load({ choose: null });
+  cancelled.mod.updates.apply(withNewer);
+  await cancelled.mod.updates.restartNow();
+  assert.ok(!cancelled.calls.some((c) => c.cmd === 'update_download_newer'));
+  assert.ok(!cancelled.calls.some((c) => c.cmd === 'update_restart'));
+
+  // Offline quick check throws -> swallowed silently; staged 0.7.2 still installs.
+  const offline = load({
+    impact: () => ({ keeps: [], ends: [] }),
+    invoke: (cmd) => {
+      if (cmd === 'update_check') throw new Error('offline');
+      return null;
+    },
+  });
+  offline.mod.updates.apply(st({ phase: 'staged', version: '0.7.2' }));
+  await offline.mod.updates.restartNow();
+  assert.equal(offline.mod.updates.checkingBeforeRestart, false);
+  assert.equal(json(offline.calls.at(-1)), json({ cmd: 'update_restart', args: { expectedVersion: '0.7.2' } }));
+});
+
+test('downloadNewer triggers update_download_newer and reports inline errors', async () => {
+  const ok = load({
+    invoke: (cmd) => (cmd === 'update_download_newer' ? st({ phase: 'downloading', version: '0.7.3' }) : null),
+  });
+  ok.mod.updates.apply(st({ phase: 'staged', version: '0.7.2', newer: { version: '0.7.3' } }));
+  await ok.mod.updates.downloadNewer();
+  assert.equal(ok.calls.at(-1)?.cmd, 'update_download_newer');
+  assert.equal(ok.mod.updates.state?.phase, 'downloading');
+  assert.equal(ok.mod.updates.actionError, null);
+
+  const err = load({
+    invoke: () => { throw new Error('not enough disk'); },
+  });
+  await err.mod.updates.downloadNewer();
+  assert.equal(err.mod.updates.actionError, 'not enough disk');
+});
+
+test('skipping a superseding newer release while staged keeps the dialog open on the staged build', async () => {
+  const { mod, calls } = load({
+    invoke: (cmd, args) => (cmd === 'update_skip' ? st({ phase: 'staged', version: '0.7.2', skipped: (args?.version as string | null) ?? null, newer: null }) : null),
+  });
+  mod.updates.apply(st({ phase: 'staged', version: '0.7.2', newer: { version: '0.7.3' } }));
+  mod.updates.open = true;
+  await mod.updates.skip('0.7.3');
+  assert.equal(mod.updates.open, true, 'stays open so user can install 0.7.2');
+  assert.equal(json(calls.at(-1)), json({ cmd: 'update_skip', args: { version: '0.7.3' } }));
+  assert.equal(mod.updates.state?.newer, null);
 });
 
 test('restartNow is a no-op unless an update is staged, and outside the desktop app', async () => {

@@ -43,7 +43,7 @@ struct JobItem {
     node: Option<String>,
     statement: String,
     query_id: String,
-    result: Option<QueryResult>,
+    result: Option<Arc<QueryResult>>,
     /// The job's `seq` at this run's last change (`?since=` deltas).
     seq: u64,
 }
@@ -900,7 +900,7 @@ impl DbViewerService {
                 if j.bytes + bytes <= JOB_MAX_BYTES {
                     j.bytes += bytes;
                     let it = &mut j.items[idx];
-                    it.result = Some(res);
+                    it.result = Some(Arc::new(res));
                     it.view.has_result = true;
                 } else {
                     j.items[idx].view.result_dropped = true;

@@ -298,11 +298,26 @@
       type="text"
       dir="ltr"
       aria-label="Evaluate expression"
-      placeholder="Evaluate expression in current frame…"
+      placeholder={isPaused ? 'Evaluate expression (↑/↓ history)…' : 'Pause to evaluate…'}
       bind:value={replInput}
       onkeydown={onReplKeydown}
       disabled={!isLive}
     />
+    <button
+      type="button"
+      class="btn small ghost"
+      disabled={!replInput.trim()}
+      title="Add expression to Watches"
+      onclick={() => {
+        const expr = replInput.trim();
+        if (!expr) return;
+        ide.addWatch(expr);
+        replInput = '';
+      }}
+      data-testid="ide-debug-repl-watch"
+    >
+      <Icon name="eye" size={12} /><span>Watch</span>
+    </button>
     <button type="submit" class="btn small" disabled={!isLive || !replInput.trim() || evaluating}>
       {evaluating ? 'Evaluating…' : 'Evaluate'}
     </button>
@@ -344,6 +359,31 @@
           >{ideBasename(dbg.paused_file)}:{dbg.paused_line}</button>
         {/if}
       </div>
+    {/if}
+
+    {#if areIdeBreakpointsMuted()}
+      <button
+        type="button"
+        class="dbg-warn-pill"
+        title="Breakpoints are muted — click to unmute"
+        onclick={() => toggleIdeBreakpointsMuted()}
+        data-testid="ide-debug-muted-pill"
+      >
+        <Icon name="warning" size={12} />
+        <span>Breakpoints muted</span>
+      </button>
+    {/if}
+    {#if ide.breakOnExceptions}
+      <button
+        type="button"
+        class="dbg-exc-pill"
+        title="Breaking on exceptions — click to disable"
+        onclick={() => setExceptions(false)}
+        data-testid="ide-debug-exceptions-pill"
+      >
+        <Icon name="zap" size={12} />
+        <span>Exceptions</span>
+      </button>
     {/if}
 
     <span class="grow"></span>
@@ -479,6 +519,20 @@
     background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-xs); white-space: nowrap; cursor: pointer;
   }
   .dbg-pane-btn:hover { background: var(--hover); color: var(--text); }
+  .dbg-warn-pill {
+    display: inline-flex; align-items: center; gap: 4px; block-size: 22px; padding-inline: 8px;
+    border: 1px solid var(--warning); border-radius: var(--radius-s);
+    background: var(--warning-soft); color: var(--warning); font-size: var(--fs-xs); font-weight: 600;
+    white-space: nowrap; cursor: pointer; flex-shrink: 0;
+  }
+  .dbg-warn-pill:hover { filter: brightness(1.06); }
+  .dbg-exc-pill {
+    display: inline-flex; align-items: center; gap: 4px; block-size: 22px; padding-inline: 8px;
+    border: 1px solid var(--accent-line); border-radius: var(--radius-s);
+    background: var(--accent-soft); color: var(--accent-text); font-size: var(--fs-xs); font-weight: 500;
+    white-space: nowrap; cursor: pointer; flex-shrink: 0;
+  }
+  .dbg-exc-pill:hover { background: var(--hover); }
   .dbg-sep { inline-size: 1px; block-size: 14px; background: var(--border); margin-inline: 2px; flex-shrink: 0; }
   .dbg-empty-wrap { flex: 1; min-block-size: 0; overflow-y: auto; display: flex; align-items: center; justify-content: center; }
   .dbg-console-col[hidden] { display: none; }

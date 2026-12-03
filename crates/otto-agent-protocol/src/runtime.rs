@@ -206,7 +206,11 @@ impl QueuedRecord {
 }
 
 enum PersistOp {
-    Upsert(Vec<RuntimeEntityRow>),
+    Event {
+        kind: &'static str,
+        entity_id: String,
+        ev: Arc<RuntimeEvent>,
+    },
     Reserve(u64),
     NativeThreadId(String),
     /// The agent's own name for the conversation (the title stays auto).
@@ -226,18 +230,6 @@ enum PersistOp {
 }
 
 pub(crate) use projection::Projection;
-
-/// `&dyn Serialize` without the object-safety dance.
-mod erased {
-    pub trait Ser {
-        fn to_json(&self) -> serde_json::Value;
-    }
-    impl<T: serde::Serialize> Ser for T {
-        fn to_json(&self) -> serde_json::Value {
-            serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
-        }
-    }
-}
 
 pub(super) enum ProcTransport {
     Direct {
@@ -2537,16 +2529,21 @@ fn settle_background(inner: &Inner, live: &Live, st: &mut State, status: TurnIte
         .iter()
         .filter_map(|b| b.item_id.clone())
         .collect();
-    let mut open: Vec<TurnItem> = st
-        .proj
-        .items
-        .values()
-        .filter(|i| {
-            i.is_background_open()
-                || ((i.status.is_open() || i.is_streaming()) && bg_item_ids.contains(&i.id))
-        })
-        .cloned()
-        .collect();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut open: Vec<TurnItem> = Vec::new();
+    for id in st.proj.open_item_ids.iter().chain(bg_item_ids.iter()) {
+        if !seen.insert(id.as_str()) {
+            continue;
+        }
+        let Some(i) = st.proj.items.get(id) else {
+            continue;
+        };
+        if i.is_background_open()
+            || ((i.status.is_open() || i.is_streaming()) && bg_item_ids.contains(&i.id))
+        {
+            open.push(i.clone());
+        }
+    }
     open.sort_by_key(|i| i.ordinal);
     for mut item in open {
         settle_item(&mut item, status, now);
@@ -2640,9 +2637,7 @@ fn emit(inner: &Inner, live: &Live, st: &mut State, body: RuntimeEventBody) -> u
         st.reserved = seq + inner.config.seq_reserve;
         let _ = live.persist.send(PersistOp::Reserve(st.reserved));
     }
-    if let Some(row) = st.proj.apply(&body, seq) {
-        let _ = live.persist.send(PersistOp::Upsert(vec![row]));
-    }
+    let persist_target = st.proj.apply(&body, seq);
     outcome::on_event(&mut st.session, &st.proj, &body);
     // A provider retry is not progress (`RETRY_NOTICE_SUFFIX`).
     let retry = matches!(&body, RuntimeEventBody::TurnItemUpdated { turn_item }
@@ -2659,6 +2654,13 @@ fn emit(inner: &Inner, live: &Live, st: &mut State, body: RuntimeEventBody) -> u
         ts: Utc::now(),
         body,
     });
+    if let Some((kind, entity_id)) = persist_target {
+        let _ = live.persist.send(PersistOp::Event {
+            kind,
+            entity_id,
+            ev: Arc::clone(&ev),
+        });
+    }
     st.ring.push(Arc::clone(&ev));
     st.session.last_sequence = seq;
     inner.host.publish(&st.session, ev);
@@ -2925,17 +2927,20 @@ fn settle_children_of(
     status: TurnItemStatus,
     now: chrono::DateTime<Utc>,
 ) {
-    let mut child_map: HashMap<Id, TurnItem> = st
-        .proj
-        .items
-        .values()
-        .filter(|i| {
-            i.id != parent_id
-                && i.parent_item_id.as_deref() == Some(parent_id)
-                && (i.status.is_open() || i.is_streaming())
-        })
-        .map(|i| (i.id.clone(), i.clone()))
-        .collect();
+    let mut child_map: HashMap<Id, TurnItem> = HashMap::new();
+    if let Some(child_ids) = st.proj.children_by_parent.get(parent_id) {
+        for cid in child_ids {
+            if cid == parent_id {
+                continue;
+            }
+            let Some(i) = st.proj.items.get(cid) else {
+                continue;
+            };
+            if i.status.is_open() || i.is_streaming() {
+                child_map.insert(i.id.clone(), i.clone());
+            }
+        }
+    }
     for h in &st.held {
         if h.id != parent_id
             && h.parent_item_id.as_deref() == Some(parent_id)
@@ -3824,6 +3829,41 @@ async fn pump_inner(
 }
 
 async fn persister(repo: AgentRuntimeRepo, id: Id, mut rx: mpsc::UnboundedReceiver<PersistOp>) {
+    enum PendingRow {
+        Event {
+            kind: &'static str,
+            entity_id: String,
+            ev: Arc<RuntimeEvent>,
+        },
+        Queue {
+            sequence: u64,
+            queue: Vec<QueuedRecord>,
+        },
+    }
+    impl PendingRow {
+        fn sequence(&self) -> u64 {
+            match self {
+                Self::Event { ev, .. } => ev.sequence,
+                Self::Queue { sequence, .. } => *sequence,
+            }
+        }
+        fn into_row(self) -> Option<RuntimeEntityRow> {
+            match self {
+                Self::Event {
+                    kind,
+                    entity_id,
+                    ev,
+                } => projection::entity_row_from_event(kind, entity_id, &ev),
+                Self::Queue { sequence, queue } => Some(RuntimeEntityRow {
+                    kind: K_QUEUE.into(),
+                    entity_id: "queue".into(),
+                    sequence,
+                    payload: serde_json::to_value(&queue).unwrap_or(serde_json::Value::Null),
+                }),
+            }
+        }
+    }
+
     let mut ops: Vec<PersistOp> = Vec::new();
     while let Some(first) = rx.recv().await {
         ops.clear();
@@ -3831,23 +3871,27 @@ async fn persister(repo: AgentRuntimeRepo, id: Id, mut rx: mpsc::UnboundedReceiv
         while let Ok(next) = rx.try_recv() {
             ops.push(next);
         }
-        let mut upsert_batch: Vec<RuntimeEntityRow> = Vec::new();
-        let mut upsert_pos: HashMap<(String, String), usize> = HashMap::new();
-        let flush_upserts = |batch: &mut Vec<RuntimeEntityRow>,
-                             pos: &mut HashMap<(String, String), usize>|
+        let mut upsert_batch: Vec<PendingRow> = Vec::new();
+        let mut upsert_pos: HashMap<(&'static str, String), usize> = HashMap::new();
+        let flush_upserts = |batch: &mut Vec<PendingRow>,
+                             pos: &mut HashMap<(&'static str, String), usize>|
          -> Option<Vec<RuntimeEntityRow>> {
             if batch.is_empty() {
                 return None;
             }
             pos.clear();
-            Some(std::mem::take(batch))
+            let rows: Vec<RuntimeEntityRow> =
+                batch.drain(..).filter_map(PendingRow::into_row).collect();
+            (!rows.is_empty()).then_some(rows)
         };
-        let push_row = |batch: &mut Vec<RuntimeEntityRow>,
-                        pos: &mut HashMap<(String, String), usize>,
-                        row: RuntimeEntityRow| {
-            let key = (row.kind.clone(), row.entity_id.clone());
+        let push_row = |batch: &mut Vec<PendingRow>,
+                        pos: &mut HashMap<(&'static str, String), usize>,
+                        kind: &'static str,
+                        entity_id: String,
+                        row: PendingRow| {
+            let key = (kind, entity_id);
             if let Some(&idx) = pos.get(&key) {
-                if row.sequence >= batch[idx].sequence {
+                if row.sequence() >= batch[idx].sequence() {
                     batch[idx] = row;
                 }
             } else {
@@ -3858,20 +3902,33 @@ async fn persister(repo: AgentRuntimeRepo, id: Id, mut rx: mpsc::UnboundedReceiv
 
         for op in ops.drain(..) {
             match op {
-                PersistOp::Upsert(rows) => {
-                    for r in rows {
-                        push_row(&mut upsert_batch, &mut upsert_pos, r);
-                    }
+                PersistOp::Event {
+                    kind,
+                    entity_id,
+                    ev,
+                } => {
+                    let key_id = entity_id.clone();
+                    push_row(
+                        &mut upsert_batch,
+                        &mut upsert_pos,
+                        kind,
+                        key_id,
+                        PendingRow::Event {
+                            kind,
+                            entity_id,
+                            ev,
+                        },
+                    );
                     continue;
                 }
-                PersistOp::Queue(seq, queue) => {
-                    let row = RuntimeEntityRow {
-                        kind: K_QUEUE.into(),
-                        entity_id: "queue".into(),
-                        sequence: seq,
-                        payload: serde_json::to_value(&queue).unwrap_or(serde_json::Value::Null),
-                    };
-                    push_row(&mut upsert_batch, &mut upsert_pos, row);
+                PersistOp::Queue(sequence, queue) => {
+                    push_row(
+                        &mut upsert_batch,
+                        &mut upsert_pos,
+                        K_QUEUE,
+                        "queue".into(),
+                        PendingRow::Queue { sequence, queue },
+                    );
                     continue;
                 }
                 other => {
@@ -3898,7 +3955,7 @@ async fn persister(repo: AgentRuntimeRepo, id: Id, mut rx: mpsc::UnboundedReceiv
                             let _ = done.send(());
                             Ok(())
                         }
-                        PersistOp::Upsert(_) | PersistOp::Queue(_, _) => unreachable!(),
+                        PersistOp::Event { .. } | PersistOp::Queue(_, _) => unreachable!(),
                     };
                     if let Err(e) = res {
                         tracing::warn!(session = %id, "agent runtime persistence failed: {e}");

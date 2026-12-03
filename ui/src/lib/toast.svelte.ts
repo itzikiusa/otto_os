@@ -55,6 +55,7 @@ class ToastStore {
   private pageLifts = new Map<symbol, number>();
   private phoneLifts = new Map<symbol, number>();
   private timers = new Map<number, Timer>();
+  private pauseReasons = new Map<number, Set<string>>();
 
   /** Raise the desktop/tablet toast stack while a page with a bottom composer is mounted. */
   setPageLift(px: number): () => void {
@@ -103,7 +104,14 @@ class ToastStore {
     );
     if (dup) {
       this.toasts = this.toasts.map((t) => (t.id === dup.id ? { ...t, count: t.count + 1 } : t));
-      this.arm(dup.id, ttlMs);
+      const reasons = this.pauseReasons.get(dup.id);
+      if (reasons && reasons.size > 0) {
+        // Preserve paused state when a duplicate refreshes while hovered/focused.
+        const tm = this.timers.get(dup.id);
+        if (tm) tm.left = ttlMs;
+      } else {
+        this.arm(dup.id, ttlMs);
+      }
       return dup.id;
     }
     const id = nextId++;
@@ -148,8 +156,15 @@ class ToastStore {
     }
   }
 
-  /** Hold the timer (pointer / focus on the toast). */
-  pause(id: number): void {
+  /** Hold the timer (independent hover/focus reasons so leaving one doesn't
+   *  unpause while the other is still active). */
+  pause(id: number, reason = 'default'): void {
+    let reasons = this.pauseReasons.get(id);
+    if (!reasons) {
+      reasons = new Set();
+      this.pauseReasons.set(id, reasons);
+    }
+    reasons.add(reason);
     const tm = this.timers.get(id);
     if (!tm || tm.handle === null) return;
     clearTimeout(tm.handle);
@@ -157,17 +172,28 @@ class ToastStore {
     tm.left = Math.max(0, tm.left - (Date.now() - tm.startedAt));
   }
 
-  /** Let it run out again, with at least a short beat to move away. */
-  resume(id: number): void {
+  /** Let it run out again once all pause reasons clear, with at least a short beat. */
+  resume(id: number, reason = 'default'): void {
+    const reasons = this.pauseReasons.get(id);
+    if (reasons) {
+      reasons.delete(reason);
+      if (reasons.size > 0) return;
+      this.pauseReasons.delete(id);
+    }
     const tm = this.timers.get(id);
     if (!tm || tm.handle !== null) return;
     this.arm(id, Math.max(tm.left, 1500));
   }
 
   dismiss(id: number, reason: ToastCloseReason = 'dismissed'): void {
+    this.pauseReasons.delete(id);
     this.clearTimer(id);
     this.toasts = this.toasts.filter((t) => t.id !== id);
     this.notifyClose(id, reason);
+  }
+
+  dismissAll(): void {
+    for (const t of [...this.toasts]) this.dismiss(t.id, 'dismissed');
   }
 
   private onClose = new Map<number, (reason: ToastCloseReason) => void>();

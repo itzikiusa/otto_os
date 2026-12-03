@@ -433,22 +433,59 @@ async fn fs_read_file(
             resp.language = plugin_lang.id;
         }
     }
-    let (mut want_gutter, mut want_symbols) = (false, false);
+    let (mut want_gutter, mut want_symbols, mut want_warm_lsp) = (false, false, false);
     if let Some(inc) = q.include.as_deref() {
         for part in inc.split(',').map(str::trim) {
             if part.eq_ignore_ascii_case("gutter") {
                 want_gutter = true;
             } else if part.eq_ignore_ascii_case("symbols") {
                 want_symbols = true;
+            } else if part.eq_ignore_ascii_case("warm_lsp") {
+                want_warm_lsp = true;
             }
         }
+    }
+    // Kick off non-blocking background LSP pool warm-up concurrently with returning
+    // file bytes when requested by the IDE editor (respects all RBAC/trust gates).
+    if want_warm_lsp
+        && !resp.binary
+        && !crate::lsp_host::servers::is_lightweight_non_lsp_lang(&resp.language)
+    {
+        let ctx_bg = Arc::clone(&ctx);
+        let user_bg = user.clone();
+        let warm_q = crate::lsp_host::ws_bridge::LspWsQuery {
+            lang: Some(resp.language.clone()),
+            root: Some(spec.root.clone()),
+            file: Some(resp.path.clone()),
+            connection_id: spec.connection_id.clone(),
+        };
+        tokio::spawn(async move {
+            if let Ok(session) = crate::lsp_host::ws_bridge::prepare_lsp_ws_session(
+                ctx_bg.as_ref(),
+                &user_bg,
+                warm_q,
+            )
+            .await
+            {
+                let pool = Arc::clone(&ctx_bg.ide().lsp_pool);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = pool.warm_launch(
+                        session.key,
+                        &session.launch,
+                        session.file_hint.as_deref(),
+                    );
+                })
+                .await;
+            }
+        });
     }
     if (want_gutter || want_symbols) && !resp.binary {
         let path_for_compute = resp.path.clone();
         let lang_for_compute = resp.language.clone();
-        let content_for_compute = resp.content.clone();
+        // Zero-clone move of file content into the blocking compute task and back.
+        let content_for_compute = std::mem::take(&mut resp.content);
         let plugins = ctx.ide().plugins.clone();
-        let (gutter_opt, symbols_opt) = tokio::task::spawn_blocking(move || {
+        let (returned_content, gutter_opt, symbols_opt) = tokio::task::spawn_blocking(move || {
             let gutter = want_gutter.then(|| {
                 crate::gutter::detect_gutter_items_with_plugins(
                     &path_for_compute,
@@ -463,10 +500,11 @@ async fn fs_read_file(
                     &content_for_compute,
                 )
             });
-            (gutter, symbols)
+            (content_for_compute, gutter, symbols)
         })
         .await
         .map_err(|e| Error::Internal(format!("fs_read_file include compute: {e}")))?;
+        resp.content = returned_content;
 
         if let Some(mut items) = gutter_opt {
             if items

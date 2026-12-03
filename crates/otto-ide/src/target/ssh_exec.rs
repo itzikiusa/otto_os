@@ -8,10 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{Error, Result};
 use otto_ssh::{SftpParams, SftpSession};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
+
+static SSH_MASTER_LOCKS: KeyedLocks<String> = KeyedLocks::new();
 
 use crate::lsp_host::pool_spawn::kill_process_group_sync;
 use crate::types::IdeSshSpec;
@@ -180,6 +183,26 @@ impl TargetManager {
         env: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> Result<ExecOutput> {
+        // Single-flight SSH ControlMaster bootstrap: if the control socket does
+        // not exist yet, serialize the first command on this control path so
+        // concurrent probes multiplex over one established master instead of
+        // racing N full SSH handshakes.
+        let _master_guard = if let ResolvedTarget::Ssh { spec, actor_id, .. } = target {
+            let ctl = self.acquire_ssh_socket(actor_id, spec)?;
+            if !Path::new(&ctl.ctl_path).exists() {
+                let guard = SSH_MASTER_LOCKS.lock(&ctl.ctl_path).await;
+                if Path::new(&ctl.ctl_path).exists() {
+                    drop(guard);
+                    None
+                } else {
+                    Some(guard)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (mut cmd, preamble) =
             self.build_piped_command_with_preamble(target, program, args, cwd, env)?;
         if preamble.is_none() {
@@ -415,9 +438,17 @@ where
         let Some(k) = victim else { break };
         pool.remove(&k);
     }
-    let item = Arc::new(create()?);
-    pool.insert(key, (item.clone(), Instant::now()));
-    Ok(item)
+    match pool.entry(key) {
+        dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+            occ.get_mut().1 = Instant::now();
+            Ok(occ.get().0.clone())
+        }
+        dashmap::mapref::entry::Entry::Vacant(vac) => {
+            let item = Arc::new(create()?);
+            vac.insert((item.clone(), Instant::now()));
+            Ok(item)
+        }
+    }
 }
 
 /// Shared OpenSSH CLI argument builder across `target`, `dap`, `toolchains`,

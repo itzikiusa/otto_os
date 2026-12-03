@@ -51,8 +51,34 @@ fn is_compressible_mime(ct: &str) -> bool {
         || media.eq_ignore_ascii_case("image/svg+xml")
 }
 
+fn is_direct_loopback(req: &Request) -> bool {
+    if [
+        "x-forwarded-for",
+        "cf-connecting-ip",
+        "tailscale-user-login",
+        "forwarded",
+    ]
+    .iter()
+    .any(|h| req.headers().contains_key(*h))
+    {
+        return false;
+    }
+    let host_loopback = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| crate::host_guard::is_loopback_name(&crate::host_guard::host_cow(h)));
+    match req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        Some(ci) => ci.0.ip().is_loopback() && host_loopback.unwrap_or(true),
+        None => host_loopback.unwrap_or(false),
+    }
+}
+
 pub async fn gzip_responses(req: Request, next: Next) -> Response {
-    let can_gzip = req.method() != Method::HEAD && accepts_gzip(&req);
+    let can_gzip = req.method() != Method::HEAD && !is_direct_loopback(&req) && accepts_gzip(&req);
     let res = next.run(req).await;
     if !can_gzip {
         return res;
@@ -235,5 +261,72 @@ mod tests {
             .get(header::CONTENT_LENGTH)
             .is_none_or(|v| v == "0"));
         assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+    }
+
+    #[tokio::test]
+    async fn skips_gzip_for_direct_loopback_and_compresses_remote_or_proxied() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+        let app = Router::new()
+            .route(
+                "/medium",
+                get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        format!("{{\"items\":\"{}\"}}", "abcd".repeat(1_024)),
+                    )
+                }),
+            )
+            .layer(axum::middleware::from_fn(gzip_responses));
+
+        // Direct loopback peer: skip gzip.
+        let mut loopback_req = Request::builder()
+            .uri("/medium")
+            .header(header::HOST, "127.0.0.1:7700")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        loopback_req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:54321".parse::<SocketAddr>().unwrap(),
+        ));
+        let res = app.clone().oneshot(loopback_req).await.unwrap();
+        assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+
+        // Proxied loopback (X-Forwarded-For): still compress.
+        let mut proxied_req = Request::builder()
+            .uri("/medium")
+            .header(header::HOST, "127.0.0.1:7700")
+            .header("x-forwarded-for", "203.0.113.1")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        proxied_req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:54322".parse::<SocketAddr>().unwrap(),
+        ));
+        let res = app.clone().oneshot(proxied_req).await.unwrap();
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+
+        // Remote LAN/Tailscale peer: still compress.
+        let mut remote_req = Request::builder()
+            .uri("/medium")
+            .header(header::HOST, "100.64.0.1:7443")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        remote_req.extensions_mut().insert(ConnectInfo(
+            "100.64.0.2:54323".parse::<SocketAddr>().unwrap(),
+        ));
+        let res = app.oneshot(remote_req).await.unwrap();
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
     }
 }

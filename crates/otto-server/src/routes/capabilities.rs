@@ -149,22 +149,15 @@ fn which_sync(name: &str) -> Option<String> {
     None
 }
 
-/// Async PATH check with a tight timeout (for providers whose binary may be a
-/// shell alias or wrapper; we just confirm it exists on disk).
-async fn which_async(name: &str) -> bool {
-    // First: fast synchronous check (no subprocess needed for disk presence).
-    if which_sync(name).is_some() {
-        return true;
+async fn which_async_path(name: &str) -> (bool, Option<String>) {
+    if let Some(p) = which_sync(name) {
+        return (true, Some(p));
     }
-    // Fallback: `which` subprocess (catches shell builtins / PATH wrappers).
-    matches!(
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            Command::new("which").arg(name).kill_on_drop(true).output(),
-        )
-        .await,
+    let ok = matches!(
+        tokio::time::timeout(Duration::from_secs(2), Command::new("which").arg(name).kill_on_drop(true).output()).await,
         Ok(Ok(o)) if o.status.success()
-    )
+    );
+    (ok, None)
 }
 
 fn status_from_deps(deps: &[CapabilityDep]) -> CapabilityStatus {
@@ -177,38 +170,41 @@ fn status_from_deps(deps: &[CapabilityDep]) -> CapabilityStatus {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-feature capability builders
-// ---------------------------------------------------------------------------
-
-/// **Sessions / agent providers** — each registered provider name checked via PATH.
 async fn cap_sessions(ctx: &ServerCtx) -> ModuleCapability {
     let names = ctx.manager.providers().names();
-    let mut deps = Vec::new();
     let mut reasons = Vec::new();
     let mut fixes = Vec::new();
-
     if names.is_empty() {
         reasons.push("No agent providers are registered.".into());
         fixes.push("Add a provider in Settings → Providers.".into());
     }
-
-    for name in &names {
-        let raw_cmd = ctx.manager.providers().program_for(name);
-        let raw_cmd = raw_cmd.as_deref().unwrap_or(name.as_str());
-        let binary = otto_sessions::tool_probe::extract_custom_cmd_executable(raw_cmd)
-            .unwrap_or_else(|| raw_cmd.to_string());
-        let mut found = which_async(&binary).await;
-        if !found {
-            let cmd_owned = raw_cmd.to_string();
-            found = tokio::task::spawn_blocking(move || {
-                otto_sessions::tool_probe::command_resolves_fast(&cmd_owned)
-            })
-            .await
-            .unwrap_or(false);
+    let probed = futures_util::future::join_all(names.into_iter().map(|name| {
+        let raw_cmd = ctx
+            .manager
+            .providers()
+            .program_for(&name)
+            .unwrap_or_else(|| name.clone());
+        let binary = otto_sessions::tool_probe::extract_custom_cmd_executable(&raw_cmd)
+            .unwrap_or_else(|| raw_cmd.clone());
+        async move {
+            let (mut found, mut path) = which_async_path(&binary).await;
+            if !found {
+                let cmd_owned = raw_cmd.clone();
+                found = tokio::task::spawn_blocking(move || {
+                    otto_sessions::tool_probe::command_resolves_fast(&cmd_owned)
+                })
+                .await
+                .unwrap_or(false);
+                if found && std::path::Path::new(&binary).is_file() {
+                    path = Some(binary.clone());
+                }
+            }
+            (name, binary, found, path)
         }
-        let path = which_sync(&binary)
-            .or_else(|| (found && std::path::Path::new(&binary).is_file()).then(|| binary.clone()));
+    }))
+    .await;
+    let mut deps = Vec::with_capacity(probed.len());
+    for (name, binary, found, path) in probed {
         if !found {
             reasons.push(format!("Agent CLI '{name}' ({binary}) not found on PATH."));
             fixes.push(format!(
@@ -217,7 +213,7 @@ async fn cap_sessions(ctx: &ServerCtx) -> ModuleCapability {
         }
         deps.push(CapabilityDep {
             kind: "provider".into(),
-            name: name.clone(),
+            name,
             ok: found,
             detail: path,
         });

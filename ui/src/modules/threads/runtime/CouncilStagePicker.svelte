@@ -20,8 +20,9 @@
     model: string | null;
     effort: EffortLevel | null;
     disabled?: boolean;
+    onadd?: () => void;
   }
-  let { part, provider, model, effort, disabled = false }: Props = $props();
+  let { part, provider, model, effort, disabled = false, onadd }: Props = $props();
 
   const runtime = $derived(isRuntimeProvider(provider));
 </script>
@@ -60,6 +61,11 @@
         </button>
       </span>
     {/each}
+    {#if !council.full && onadd}
+      <button type="button" class="cp-add" data-testid="new-thread-council-add" onclick={onadd}>
+        <Icon name="plus" size={12} />Add model
+      </button>
+    {/if}
     <span class="cp-hint">
       {council.seats.length < COUNCIL_MIN_SEATS
         ? 'Pick another model in the agent menu — the same provider can sit twice.'
@@ -122,6 +128,25 @@
   .cp-remove {
     inline-size: 22px;
     block-size: 22px;
+  }
+  .cp-add {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    block-size: 26px;
+    padding-inline: 8px;
+    border: 1px dashed var(--border-strong);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-s);
+    cursor: pointer;
+  }
+  .cp-add:hover {
+    background: var(--hover);
+    color: var(--text);
+    border-color: var(--accent-line-strong);
   }
   .cp-hint {
     font-size: var(--fs-xs);

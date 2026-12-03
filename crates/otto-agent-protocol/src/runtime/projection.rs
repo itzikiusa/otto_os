@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use otto_core::agent_runtime::{
     McpServerStatus, PlanArtifact, ProviderCommand, ProviderSession, ProviderThread, ProviderTurn,
-    RuntimeEventBody, RuntimeRequest, RuntimeSnapshot, TurnItem, TurnItemKind,
+    RuntimeEvent, RuntimeEventBody, RuntimeRequest, RuntimeSnapshot, TurnItem, TurnItemKind,
 };
 use otto_core::Id;
 use otto_state::{RawRuntimeEntityRow, RuntimeEntityRow};
 
 use super::{
-    erased, paging, QueuedRecord, K_COMMANDS, K_ITEM, K_MCP, K_PLAN, K_QUEUE, K_REQUEST, K_SESSION,
+    paging, QueuedRecord, K_COMMANDS, K_ITEM, K_MCP, K_PLAN, K_QUEUE, K_REQUEST, K_SESSION,
     K_THREAD, K_TURN,
 };
 
@@ -221,27 +221,26 @@ impl Projection {
         }
     }
 
-    /// Fold one event in; returns the entity row to persist, if any.
-    pub(super) fn apply(&mut self, body: &RuntimeEventBody, seq: u64) -> Option<RuntimeEntityRow> {
-        let row = |kind: &str, id: &str, v: serde_json::Value| RuntimeEntityRow {
-            kind: kind.into(),
-            entity_id: id.into(),
-            sequence: seq,
-            payload: v,
-        };
-        let json = |v: &dyn erased::Ser| v.to_json();
+    /// Fold one event in; returns the `(kind, entity_id)` to persist off-lock,
+    /// avoiding `serde_json::to_value` serialization while holding `live.lock()`.
+    pub(super) fn apply(
+        &mut self,
+        body: &RuntimeEventBody,
+        _seq: u64,
+    ) -> Option<(&'static str, String)> {
         match body {
             RuntimeEventBody::ProviderSessionUpdated { provider_session } => {
                 self.session = Some(provider_session.clone());
-                Some(row(K_SESSION, "session", json(provider_session)))
+                Some((K_SESSION, "session".into()))
             }
             RuntimeEventBody::ProviderThreadUpdated { provider_thread } => {
                 self.thread = Some(provider_thread.clone());
-                Some(row(K_THREAD, "thread", json(provider_thread)))
+                Some((K_THREAD, "thread".into()))
             }
             RuntimeEventBody::ProviderTurnUpdated { provider_turn } => {
+                let id = provider_turn.id.clone();
                 self.upsert_turn_entry(provider_turn.clone());
-                Some(row(K_TURN, &provider_turn.id, json(provider_turn)))
+                Some((K_TURN, id))
             }
             RuntimeEventBody::TurnItemUpdated { turn_item } => {
                 if let TurnItemKind::ApprovalRequest { request_id, .. } = &turn_item.kind {
@@ -249,6 +248,7 @@ impl Projection {
                         .insert(request_id.clone(), turn_item.id.clone());
                 }
                 let existed = self.items.contains_key(&turn_item.id);
+                let id = turn_item.id.clone();
                 self.upsert_item_entry(turn_item.clone());
                 // Streaming text is written once it settles (T3 Code persists
                 // every update; the settled item carries the whole text).
@@ -258,24 +258,25 @@ impl Projection {
                     || (existed
                         && matches!(turn_item.kind, TurnItemKind::Subagent { .. })
                         && turn_item.status.is_open());
-                (!skip_db).then(|| row(K_ITEM, &turn_item.id, json(turn_item)))
+                (!skip_db).then_some((K_ITEM, id))
             }
             RuntimeEventBody::RuntimeRequestUpdated { runtime_request } => {
-                self.requests
-                    .insert(runtime_request.id.clone(), runtime_request.clone());
-                Some(row(K_REQUEST, &runtime_request.id, json(runtime_request)))
+                let id = runtime_request.id.clone();
+                self.requests.insert(id.clone(), runtime_request.clone());
+                Some((K_REQUEST, id))
             }
             RuntimeEventBody::PlanUpdated { plan } => {
-                self.plans.insert(plan.id.clone(), plan.clone());
-                Some(row(K_PLAN, &plan.id, json(plan)))
+                let id = plan.id.clone();
+                self.plans.insert(id.clone(), plan.clone());
+                Some((K_PLAN, id))
             }
             RuntimeEventBody::CommandsUpdated { commands } => {
                 self.commands = commands.clone();
-                Some(row(K_COMMANDS, "commands", json(commands)))
+                Some((K_COMMANDS, "commands".into()))
             }
             RuntimeEventBody::McpServersUpdated { mcp_servers } => {
                 self.mcp_servers = mcp_servers.clone();
-                Some(row(K_MCP, K_MCP, json(mcp_servers)))
+                Some((K_MCP, K_MCP.into()))
             }
             // The queue's row (the whole prompts) is written by `emit_queue`.
             RuntimeEventBody::CommandOutputDelta { .. }
@@ -285,4 +286,40 @@ impl Projection {
             | RuntimeEventBody::SessionDeleted => None,
         }
     }
+}
+
+/// Serialize one surviving deduplicated event into a `RuntimeEntityRow` off
+/// the session mutex (called inside the per-session `persister` task).
+pub(super) fn entity_row_from_event(
+    kind: &'static str,
+    entity_id: String,
+    ev: &RuntimeEvent,
+) -> Option<RuntimeEntityRow> {
+    let payload = match &ev.body {
+        RuntimeEventBody::ProviderSessionUpdated { provider_session } => {
+            serde_json::to_value(provider_session).ok()?
+        }
+        RuntimeEventBody::ProviderThreadUpdated { provider_thread } => {
+            serde_json::to_value(provider_thread).ok()?
+        }
+        RuntimeEventBody::ProviderTurnUpdated { provider_turn } => {
+            serde_json::to_value(provider_turn).ok()?
+        }
+        RuntimeEventBody::TurnItemUpdated { turn_item } => serde_json::to_value(turn_item).ok()?,
+        RuntimeEventBody::RuntimeRequestUpdated { runtime_request } => {
+            serde_json::to_value(runtime_request).ok()?
+        }
+        RuntimeEventBody::PlanUpdated { plan } => serde_json::to_value(plan).ok()?,
+        RuntimeEventBody::CommandsUpdated { commands } => serde_json::to_value(commands).ok()?,
+        RuntimeEventBody::McpServersUpdated { mcp_servers } => {
+            serde_json::to_value(mcp_servers).ok()?
+        }
+        _ => return None,
+    };
+    Some(RuntimeEntityRow {
+        kind: kind.into(),
+        entity_id,
+        sequence: ev.sequence,
+        payload,
+    })
 }

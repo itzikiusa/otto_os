@@ -24,7 +24,32 @@
 //! through but keep cloud-metadata addresses and the daemon's own listener
 //! blocked always.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+/// Short-lived cache of strictly vetted public IPs per hostname. Eliminates
+/// double `getaddrinfo` calls across pre-flight `check_url` + `GuardedResolver`
+/// and across bursts to the same host while keeping DNS-rebinding exposure low.
+const DNS_CACHE_TTL: Duration = Duration::from_secs(10);
+const DNS_CACHE_CAP: usize = 256;
+
+type DnsCacheMap = HashMap<String, (Instant, Vec<IpAddr>)>;
+
+fn vetted_dns_cache() -> &'static RwLock<DnsCacheMap> {
+    static CACHE: OnceLock<RwLock<DnsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn host_cache_key(host: &str) -> Cow<'_, str> {
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
+}
 
 /// Max redirect hops we follow (matches reqwest's prior `Policy::limited(10)`).
 pub const MAX_REDIRECTS: usize = 10;
@@ -240,6 +265,14 @@ pub async fn resolve_host_checked(host: &str, port: u16) -> Result<Vec<SocketAdd
             Ok(vec![SocketAddr::new(ip, port)])
         };
     }
+    let key = host_cache_key(host);
+    if let Ok(guard) = vetted_dns_cache().read() {
+        if let Some((at, ips)) = guard.get(key.as_ref()) {
+            if at.elapsed() < DNS_CACHE_TTL {
+                return Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect());
+            }
+        }
+    }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("dns resolution failed for {host}: {e}"))?
@@ -252,6 +285,16 @@ pub async fn resolve_host_checked(host: &str, port: u16) -> Result<Vec<SocketAdd
             "blocked address {} for host {host} (SSRF guard)",
             bad.ip()
         ));
+    }
+    let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+    if let Ok(mut guard) = vetted_dns_cache().write() {
+        if guard.len() >= DNS_CACHE_CAP {
+            guard.retain(|_, (at, _)| at.elapsed() < DNS_CACHE_TTL);
+            if guard.len() >= DNS_CACHE_CAP {
+                guard.clear();
+            }
+        }
+        guard.insert(key.into_owned(), (Instant::now(), ips));
     }
     Ok(addrs)
 }

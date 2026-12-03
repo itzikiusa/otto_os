@@ -6,11 +6,14 @@
   // offered on a Read-only connection (the server refuses it there too) and a
   // production connection takes the usual typed confirm after this one.
   import { untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { api } from '../../lib/api/client';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { pollWhileVisible } from '../../lib/poll';
   import type { Connection, QueryResult } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -30,6 +33,41 @@
   let loading = $state(false);
   let error = $state<string | null>(null);
   let killing = $state<string | null>(null);
+  let activeOnly = $state(false);
+  let search = $state('');
+  let autoRefresh = $state(false);
+  const expandedIds = new SvelteSet<string>();
+
+  function isActiveRow(p: ProcessRow): boolean {
+    const st = (p.state ?? '').trim().toLowerCase();
+    return st !== 'sleep' && st !== 'idle' && st !== 'daemon';
+  }
+  function toggleExpand(id: string): void {
+    if (expandedIds.has(id)) expandedIds.delete(id);
+    else expandedIds.add(id);
+  }
+  const filteredRows = $derived.by(() => {
+    const q = search.trim().toLowerCase();
+    return rows.filter((p) => {
+      if (activeOnly && !isActiveRow(p)) return false;
+      if (!q) return true;
+      return (
+        p.id.toLowerCase().includes(q) ||
+        (p.user ?? '').toLowerCase().includes(q) ||
+        (p.database ?? '').toLowerCase().includes(q) ||
+        (p.state ?? '').toLowerCase().includes(q) ||
+        (p.query ?? '').toLowerCase().includes(q)
+      );
+    });
+  });
+
+  $effect(() => {
+    if (!autoRefresh || !engine) return;
+    const poller = pollWhileVisible(async () => {
+      await load();
+    }, { ms: 5000, immediate: false });
+    return () => poller.stop();
+  });
 
   async function load(): Promise<void> {
     if (!engine || loading) return;
@@ -98,9 +136,40 @@
     <span class="pl-note">
       {[error || !engine ? '' : `${runningCount(engine, rows)} running`, conn.read_only ? 'Read-only connection: Kill is not available' : ''].filter(Boolean).join(' · ')}
     </span>
-    <button class="btn" type="button" onclick={() => void load()} disabled={loading} title="Refresh the list" data-testid="db-processes-refresh">
-      <Icon name="refresh" size={13} /> Refresh
-    </button>
+    <div class="pl-controls">
+      <input
+        dir="ltr"
+        type="search"
+        class="pl-search"
+        bind:value={search}
+        placeholder="Filter processes…"
+        aria-label="Filter processes"
+        spellcheck="false"
+      />
+      <button
+        class="btn small"
+        class:active-toggle={activeOnly}
+        type="button"
+        aria-pressed={activeOnly}
+        onclick={() => (activeOnly = !activeOnly)}
+        title="Show only active (non-idle/non-sleeping) processes"
+      >
+        Active only
+      </button>
+      <button
+        class="btn small"
+        class:active-toggle={autoRefresh}
+        type="button"
+        aria-pressed={autoRefresh}
+        onclick={() => (autoRefresh = !autoRefresh)}
+        title="Auto-refresh every 5 seconds"
+      >
+        <Icon name="clock" size={12} /> 5s
+      </button>
+      <button class="btn small" type="button" onclick={() => void load()} disabled={loading} title="Refresh the list" data-testid="db-processes-refresh">
+        <Icon name="refresh" size={13} /> Refresh
+      </button>
+    </div>
   </div>
   {#if !engine}
     <EmptyState title="Not available for this database" body="The process list covers MySQL, PostgreSQL, ClickHouse and MongoDB connections." />
@@ -114,7 +183,8 @@
             <tr><th>Id</th><th>User</th>{#if hasDb}<th>{engine === 'mongodb' ? 'Namespace' : 'Database'}</th>{/if}<th>Time</th><th>State</th><th>Query</th>{#if canKill}<th><span class="sr-only">Kill</span></th>{/if}</tr>
           </thead>
           <tbody>
-            {#each rows as p (p.id)}
+            {#each filteredRows as p (p.id)}
+              {@const isExpanded = expandedIds.has(p.id)}
               <tr>
                 <td class="mono">{p.id}</td>
                 <td>{p.user}</td>
@@ -124,7 +194,31 @@
                 {#if p.hidden}
                   <td class="pl-hidden" title="PostgreSQL hides another role’s query from a login without pg_read_all_stats">Hidden by PostgreSQL</td>
                 {:else}
-                  <td class="mono pl-query" title={p.query} dir="ltr">{queryPreview(p.query, 160)}</td>
+                  <td class="mono pl-query" class:expanded={isExpanded} dir="ltr">
+                    <div class="pl-query-cell">
+                      <button
+                        type="button"
+                        class="pl-query-btn mono"
+                        class:expanded={isExpanded}
+                        aria-expanded={isExpanded}
+                        onclick={() => toggleExpand(p.id)}
+                        title={isExpanded ? 'Click to collapse query' : `${p.query} — click to expand`}
+                      >
+                        {isExpanded ? p.query : queryPreview(p.query, 160)}
+                      </button>
+                      {#if p.query}
+                        <button
+                          type="button"
+                          class="icon-btn pl-copy"
+                          onclick={() => void copyWithToast(p.query, 'Query')}
+                          aria-label="Copy query {p.id}"
+                          title="Copy query"
+                        >
+                          <Icon name="copy" size={12} />
+                        </button>
+                      {/if}
+                    </div>
+                  </td>
                 {/if}
                 {#if canKill}
                   <td>
@@ -137,6 +231,9 @@
                 {/if}
               </tr>
             {/each}
+            {#if filteredRows.length === 0}
+              <tr><td colspan={hasDb ? (canKill ? 7 : 6) : (canKill ? 6 : 5)} class="pl-hidden">No processes match this filter.</td></tr>
+            {/if}
           </tbody>
         </table>
       </div>
@@ -147,10 +244,32 @@
 <style>
   .pl-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     margin-block-end: 8px;
+  }
+  .pl-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+  .pl-search {
+    inline-size: 160px;
+    min-inline-size: 0;
+    padding: var(--sp-1) var(--sp-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: var(--fs-s);
+  }
+  .active-toggle {
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+    color: var(--accent-text);
   }
   .pl-note {
     color: var(--text-dim);
@@ -211,8 +330,32 @@
   .pl-query {
     inline-size: 100%;
     max-inline-size: 0;
+  }
+  .pl-query-cell {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-1);
+    min-inline-size: 0;
+  }
+  .pl-query-btn {
+    flex: 1;
+    min-inline-size: 0;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .pl-query-btn.expanded {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .pl-copy {
+    flex-shrink: 0;
   }
 </style>

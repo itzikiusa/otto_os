@@ -520,12 +520,27 @@ impl Driver for MysqlDriver {
             }
         };
 
+        let indexes_q = async {
+            if is_view {
+                Ok(Vec::new())
+            } else {
+                // Indexes via SHOW INDEX, grouped by Key_name (ordered by Seq_in_index).
+                self.indexes_of(&pool, &db, &table).await
+            }
+        };
+        let fks_q = async {
+            if is_view {
+                Ok(Vec::new())
+            } else {
+                // Foreign keys (CRITICAL for the JOIN builder).
+                self.foreign_keys_of(&pool, &db, &table).await
+            }
+        };
+
         let (col_rows, indexes, foreign_keys, ddl, est) = tokio::join!(
             cols_q,
-            // Indexes via SHOW INDEX, grouped by Key_name (ordered by Seq_in_index).
-            self.indexes_of(&pool, &db, &table),
-            // Foreign keys (CRITICAL for the JOIN builder).
-            self.foreign_keys_of(&pool, &db, &table),
+            indexes_q,
+            fks_q,
             // DDL via SHOW CREATE TABLE / VIEW (2nd column).
             self.show_create(&pool, &db, &table, is_view),
             stats_q,
@@ -628,52 +643,85 @@ impl Driver for MysqlDriver {
     ) -> Result<Option<types::SchemaGraph>> {
         use crate::drivers::sql_common::{assemble_bulk_graph, BulkCol, BulkFk, BulkRel};
         let pool = self.pool(cfg).await?;
+        let rel_limit = (max_tables as i64).saturating_add(1);
         // Same objects and order as the lazy tree's Tables then Views folders.
-        let rels_q = sqlx::query_as::<_, (String, String)>(
+        // Push LIMIT into `information_schema.tables` first, then filter
+        // `columns` and `key_column_usage` to only the kept table names so
+        // MySQL's information_schema table-name pushdown avoids opening
+        // metadata for thousands of unkept tables.
+        let rels = sqlx::query_as::<_, (String, String)>(
             "SELECT CAST(table_name AS CHAR), CAST(table_type AS CHAR) \
              FROM information_schema.tables \
              WHERE table_schema = ? AND table_type IN ('BASE TABLE', 'VIEW') \
-             ORDER BY (table_type = 'VIEW'), table_name",
+             ORDER BY (table_type = 'VIEW'), table_name \
+             LIMIT ?",
         )
         .bind(schema)
-        .fetch_all(&pool);
-        let cols_q = sqlx::query_as::<_, (String, String, String, String, Option<String>)>(
-            "SELECT CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
-                    CAST(COALESCE(NULLIF(column_type, ''), data_type) AS CHAR), \
-                    CAST(is_nullable AS CHAR), CAST(column_key AS CHAR) \
-             FROM information_schema.columns \
-             WHERE table_schema = ? \
-             ORDER BY table_name, ordinal_position",
-        )
-        .bind(schema)
-        .fetch_all(&pool);
-        #[allow(clippy::type_complexity)]
-        let fks_q = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            ),
-        >(
-            "SELECT CAST(kcu.table_name AS CHAR), CAST(kcu.constraint_name AS CHAR), \
-                    CAST(kcu.column_name AS CHAR), \
-                    CAST(kcu.referenced_table_schema AS CHAR), \
-                    CAST(kcu.referenced_table_name AS CHAR), \
-                    CAST(kcu.referenced_column_name AS CHAR) \
-             FROM information_schema.key_column_usage kcu \
-             JOIN information_schema.referential_constraints rc \
-               ON rc.constraint_schema = kcu.table_schema \
-              AND rc.constraint_name = kcu.constraint_name \
-             WHERE kcu.table_schema = ? AND kcu.referenced_table_name IS NOT NULL \
-             ORDER BY kcu.table_name, kcu.constraint_name, kcu.ordinal_position",
-        )
-        .bind(schema)
-        .fetch_all(&pool);
-        let (rels, cols, fks) = tokio::try_join!(rels_q, cols_q, fks_q).map_err(types::upstream)?;
+        .bind(rel_limit)
+        .fetch_all(&pool)
+        .await
+        .map_err(types::upstream)?;
+
+        let kept_names: Vec<&str> = rels
+            .iter()
+            .take(max_tables)
+            .map(|(name, _)| name.as_str())
+            .collect();
+
+        let (cols, fks) = if kept_names.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut cols_qb = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                "SELECT CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
+                        CAST(COALESCE(NULLIF(column_type, ''), data_type) AS CHAR), \
+                        CAST(is_nullable AS CHAR), CAST(column_key AS CHAR) \
+                 FROM information_schema.columns \
+                 WHERE table_schema = ",
+            );
+            cols_qb.push_bind(schema).push(" AND table_name IN (");
+            let mut sep = cols_qb.separated(", ");
+            for name in &kept_names {
+                sep.push_bind(*name);
+            }
+            cols_qb.push(") ORDER BY table_name, ordinal_position");
+
+            let mut fks_qb = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                "SELECT CAST(kcu.table_name AS CHAR), CAST(kcu.constraint_name AS CHAR), \
+                        CAST(kcu.column_name AS CHAR), \
+                        CAST(kcu.referenced_table_schema AS CHAR), \
+                        CAST(kcu.referenced_table_name AS CHAR), \
+                        CAST(kcu.referenced_column_name AS CHAR) \
+                 FROM information_schema.key_column_usage kcu \
+                 JOIN information_schema.referential_constraints rc \
+                   ON rc.constraint_schema = kcu.table_schema \
+                  AND rc.constraint_name = kcu.constraint_name \
+                 WHERE kcu.table_schema = ",
+            );
+            fks_qb
+                .push_bind(schema)
+                .push(" AND kcu.referenced_table_name IS NOT NULL AND kcu.table_name IN (");
+            let mut sep = fks_qb.separated(", ");
+            for name in &kept_names {
+                sep.push_bind(*name);
+            }
+            fks_qb.push(") ORDER BY kcu.table_name, kcu.constraint_name, kcu.ordinal_position");
+
+            let cols_q = cols_qb
+                .build_query_as::<(String, String, String, String, Option<String>)>()
+                .fetch_all(&pool);
+            #[allow(clippy::type_complexity)]
+            let fks_q = fks_qb
+                .build_query_as::<(
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                )>()
+                .fetch_all(&pool);
+            tokio::try_join!(cols_q, fks_q).map_err(types::upstream)?
+        };
 
         let db = NodePath::parse(&format!("db:{schema}"));
         let rels = rels

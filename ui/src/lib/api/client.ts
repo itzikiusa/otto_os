@@ -1,24 +1,9 @@
 // Minimal fetch wrapper for /api/v1 + WS URL helper.
 
 import type {
-  Problem,
-  ImportReq,
-  ImportResult,
-  DbAssistReq,
-  DbAssistResp,
-  DbAssistSummaryResp,
-  DbCloseResp,
-  ImportSource,
-  SourceStatus,
-  ImportScanResult,
-  ImportCreateReq,
-  ImportCreateResult,
-  Finding,
-  FindingDetail,
-  FindingActionResp,
-  RepoRule,
-  ReviewProofPack,
-  ReviewProofPackExport,
+  Problem, ImportReq, ImportResult, DbAssistReq, DbAssistResp, DbAssistSummaryResp, DbCloseResp,
+  ImportSource, SourceStatus, ImportScanResult, ImportCreateReq, ImportCreateResult,
+  Finding, FindingDetail, FindingActionResp, RepoRule, ReviewProofPack, ReviewProofPackExport,
 } from './types';
 import { apiComponent, clientSpanName, startMeasurement, type SpanParent } from '../telemetry';
 import { serviceHealth } from '../stores/serviceHealth.svelte';
@@ -27,7 +12,6 @@ import { inheritedLane, type Lane } from './lane';
 export class ApiError extends Error {
   code: string;
   status: number;
-
   constructor(status: number, problem: Problem) {
     super(problem.message);
     this.code = problem.code;
@@ -35,19 +19,12 @@ export class ApiError extends Error {
   }
 }
 
-/** Endpoints whose 5xx actually means "a remote git PROVIDER (GitHub /
- *  Bitbucket / GitLab) failed" — the only ones allowed to raise the global
- *  provider-outage banner. Everything else (local git ops like pull/merge/
- *  checkout, Kafka/DB/SSH infra, LLM-agent endpoints) reports its failure in
- *  its own error toast; a 502 there is NOT a provider outage, and the old
- *  any-path rule made "commit your changes before you merge" announce a
- *  GitHub outage. */
+/** Remote git provider endpoints (GitHub/Bitbucket/GitLab) — the only 5xx allowed to raise the global outage banner. */
 function isProviderPath(path: string): boolean {
   return /\/repos\/[^/]+\/(prs|collaborators)([/?]|$)/.test(path);
 }
 
-/** Guarded storage (see lib/storage.ts — inlined: this is the base module).
- *  A throwing accessor here failed EVERY request, i.e. the whole app. */
+/** Guarded storage (see lib/storage.ts — inlined: this is the base module). */
 function storedItem(key: string): string | null {
   try {
     return localStorage.getItem(key);
@@ -55,27 +32,6 @@ function storedItem(key: string): string | null {
     return null;
   }
 }
-
-export function baseUrl(): string {
-  // Native app + remote browser both talk to the daemon. When the SPA is
-  // served BY the daemon, same-origin works; the localStorage override is for
-  // dev mode (vite on :5173, daemon on :7700).
-  return storedItem('otto_base') ?? defaultBase();
-}
-
-function defaultBase(): string {
-  if (location.port === '5173' || location.protocol === 'tauri:' || location.protocol === 'file:') {
-    return 'http://127.0.0.1:7700';
-  }
-  return location.origin;
-}
-
-/** sessionStorage key of THIS tab's impersonation bearer (S13-303). It used
- *  to overwrite the shared `localStorage.otto_token`, so every other window
- *  and tab silently started acting as the impersonated user while still
- *  rendering the admin. Per tab, like the admin token it overlays. */
-const IMP_TOKEN_KEY = 'otto_imp_token';
-let impTokenMem: string | null = null;
 
 function sessionItem(key: string): string | null {
   try {
@@ -85,13 +41,54 @@ function sessionItem(key: string): string | null {
   }
 }
 
-/** This tab's impersonation bearer, or null when not impersonating. */
-export function getImpersonationToken(): string | null {
-  return impTokenMem ?? sessionItem(IMP_TOKEN_KEY);
+function defaultBase(): string {
+  if (location.port === '5173' || location.protocol === 'tauri:' || location.protocol === 'file:') {
+    return 'http://127.0.0.1:7700';
+  }
+  return location.origin;
 }
 
-/** Start (token) or end (null) THIS tab's impersonation. Never touches the
- *  shared `otto_token`, so other windows keep their own identity. */
+const IMP_TOKEN_KEY = 'otto_imp_token';
+// In-memory memoization for baseUrl / token / impersonation token so every
+// request avoids repeated synchronous WebStorage IPC. Updated immediately by
+// setters and invalidated on cross-tab `storage` events.
+let cachedBaseUrl: string | undefined;
+let cachedToken: string | null | undefined;
+let impTokenMem: string | null | undefined;
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e: StorageEvent) => {
+    if (e.key === null || e.key === 'otto_base') cachedBaseUrl = undefined;
+    if (e.key === null || e.key === 'otto_token') cachedToken = undefined;
+    if (e.key === null || e.key === IMP_TOKEN_KEY) impTokenMem = undefined;
+  });
+}
+
+export function baseUrl(): string {
+  // Native app + remote browser both talk to the daemon. When the SPA is
+  // served BY the daemon, same-origin works; the localStorage override is for
+  // dev mode (vite on :5173, daemon on :7700).
+  if (cachedBaseUrl === undefined) cachedBaseUrl = storedItem('otto_base') ?? defaultBase();
+  return cachedBaseUrl;
+}
+
+export function setBaseUrl(url: string | null): void {
+  try {
+    if (url === null) localStorage.removeItem('otto_base');
+    else localStorage.setItem('otto_base', url);
+  } catch {
+    /* blocked storage */
+  }
+  cachedBaseUrl = url ?? defaultBase();
+}
+
+/** This tab's impersonation bearer, or null when not impersonating (S13-303). */
+export function getImpersonationToken(): string | null {
+  if (impTokenMem === undefined) impTokenMem = sessionItem(IMP_TOKEN_KEY);
+  return impTokenMem;
+}
+
+/** Start (token) or end (null) THIS tab's impersonation without touching `otto_token`. */
 export function setImpersonationToken(token: string | null): void {
   impTokenMem = token;
   try {
@@ -100,70 +97,53 @@ export function setImpersonationToken(token: string | null): void {
   } catch {
     /* blocked storage: the in-memory copy still drives this document */
   }
-  if (typeof window !== 'undefined') window.dispatchEvent(new Event('otto:auth-changed'));
+  if (typeof window !== 'undefined' && typeof Event === 'function') window.dispatchEvent(new Event('otto:auth-changed'));
 }
 
-/** The bearer every request sends: this tab's impersonation token when one is
- *  active, else the shared sign-in token. */
+/** Bearer every request sends: this tab's impersonation token, else the shared sign-in token. */
 export function getToken(): string | null {
-  return getImpersonationToken() ?? storedItem('otto_token');
+  const imp = getImpersonationToken();
+  if (imp !== null) return imp;
+  if (cachedToken === undefined) cachedToken = storedItem('otto_token');
+  return cachedToken;
 }
 
 export function setToken(token: string | null): void {
+  cachedToken = token;
   try {
     if (token === null) localStorage.removeItem('otto_token');
     else localStorage.setItem('otto_token', token);
   } catch {
     /* blocked storage: the token cannot persist; callers still proceed */
   }
-  if (typeof window !== 'undefined') window.dispatchEvent(new Event('otto:auth-changed'));
+  if (typeof window !== 'undefined' && typeof Event === 'function') window.dispatchEvent(new Event('otto:auth-changed'));
 }
 
-/** Window event fired when a request made WITH the stored token is answered
- *  401. The auth store listens (it imports this module, so it cannot be
- *  called from here) and confirms against /auth/me before treating the
- *  session as expired — without this, an expired/revoked token left every
- *  page failing with scattered error toasts instead of returning to login. */
+/** Window event fired when a request with a stored token returns 401 (auth store confirms via /auth/me). */
 export const UNAUTHORIZED_EVENT = 'otto:unauthorized';
 
-// Request lanes (TRANSPORT_PLAN §3d/§4): HTTP/1.1 keeps ~6 sockets per host
-// shared across all windows, so `bg`/`long` ride `alt_loopback_base` when
-// advertised, leaving `127.0.0.1` free for `int` (interactive user actions).
-//  - `bg`: poll ticks & resyncs (`api.bg.*` or ambient `inLane('bg')`), capped
-//    per document (`BG_MAX`) and app-wide (`otto-bg-fast-0..2` / `otto-bg-slow-0..1`).
-//  - `long`: multi-second calls (`api.long.*`, `LONG_PATHS`, raw streams).
+// Request lanes (TRANSPORT_PLAN §3d/§4): `bg`/`long` ride `alt_loopback_base` when advertised,
+// leaving `127.0.0.1` free for `int` (interactive). `bg` is capped per doc (`BG_MAX`) and app-wide.
 
 export type { Lane } from './lane';
 
-/** Paths that hold a socket for seconds. Matched against the `/api/v1`-relative
- *  path (query included); a caller can still force a lane explicitly. */
+/** Paths that hold a socket for seconds (matched against the `/api/v1`-relative path). */
 export const LONG_PATHS: readonly RegExp[] = [
   /^\/repos\/[^/]+\/(fetch|pull|push)([/?]|$)/,
   /^\/repos\/[^/]+\/(prs|collaborators)([/?]|$)/,
-  // Local git that walks history / the tree or runs hooks: `log --all`
-  // (10k commits), `/refs` (2k branches with ahead/behind), status, commit
-  // (pre-commit hooks), merge, checkout, stash, blame, rebase, worktrees. NOT `/diff`:
-  // the diff of a commit the user just clicked is interactive, and the
-  // alt host is a separate origin, so each distinct `/diff?…` URL paid its
-  // own CORS preflight there (the huge-branch file list missed 300 ms).
+  // Local git walks/hooks (NOT `/diff`, which is interactive and avoids cross-origin preflights).
   /^\/repos\/[^/]+\/(log|refs|status|commit|merge|checkout|stash|blame|rebase-preview|rebase|bisect|reflog|submodules|worktrees)([/?]|$)/,
   /^\/auth\/provider-accounts\/[^/]+\/status([/?]|$)/,
   /^\/sessions\/[^/]+\/wait([/?]|$)/,
   /(^|\/)k8s\//,
   /(^|\/)aws\//,
-  /^\/brokers\/clusters\/[^/]+\/[^?]/, // every sub-route dials Kafka
+  /^\/brokers\/clusters\/[^/]+\/[^?]/,
   /^\/connections\/[^/]+\/db\/(query|nl-to-sql|assist|explain|test|search-objects|schema|schema\/children|object|schema-graph|completion|query-status)([/?]|$)/,
-  // SSH / DB dial on open or test.
   /^\/connections\/[^/]+\/(open|test)([/?]|$)/,
-  // A DB dashboard widget runs its query.
   /^\/db\/widgets\/[^/]+\/run([/?]|$)/,
-  // The user's remote HTTP call (API client "Send"), up to its own timeout.
   /^\/workspaces\/[^/]+\/api-client\/execute([/?]|$)/,
-  // Jira / Confluence (remote Atlassian APIs).
   /^\/issue\//,
-  // Usage reads spawn `clickhouse local`.
   /^\/usage\//,
-  // Workspace code search and vault full-text search.
   /^\/workspaces\/[^/]+\/search([/?]|$)/,
   /^\/workspaces\/[^/]+\/vault\/vaults\/[^/]+\/search([/?]|$)/,
 ];
@@ -172,15 +152,7 @@ export function isLongPath(path: string): boolean {
   return LONG_PATHS.some((re) => re.test(path));
 }
 
-// ---- The alias host ---------------------------------------------------------
-// `altBase` is what the daemon advertised (validated). A network-level failure
-// on it SUSPENDS it (every lane falls back to the interactive base) and arms a
-// cheap re-probe (`GET {alt}/api/v1/health`) with backoff (5 s → 60 s); a pass
-// re-enables it. It is never dropped for good on one error: the old
-// `altBase = null` left every `bg`/`long` call of every later hour on the six
-// interactive sockets after a single daemon restart. The events client also
-// suspends it while its socket is down and re-arms it from `/meta` when the
-// daemon's `boot_id` changed (a restarted daemon may no longer hold the alias).
+// ---- Alias host (suspended on network failure, re-probed with 5s→60s backoff) ----
 
 const ALT_RETRY_MIN_MS = 5_000;
 const ALT_RETRY_MAX_MS = 60_000;
@@ -299,9 +271,11 @@ export async function laneFetch(lane: Lane, path: string, init: RequestInit = {}
       startMeasurement('ui.request.queue', comp, 'internal', spanCtx.queue.start, parent)
         ?.finish('ok', { 'otto.duration_ms': spanCtx.queue.elapsed });
     }
-    const headers = new Headers(init.headers);
-    headers.set('traceparent', measured.traceparent);
-    init = { ...init, headers };
+    const h = init.headers;
+    if (h instanceof Headers) h.set('traceparent', measured.traceparent);
+    else if (Array.isArray(h)) h.push(['traceparent', measured.traceparent]);
+    else if (h) (h as Record<string, string>)['traceparent'] = measured.traceparent;
+    else init.headers = { traceparent: measured.traceparent };
   }
   let status = 0;
   let route: string | null = null;
@@ -337,21 +311,19 @@ export async function laneFetch(lane: Lane, path: string, init: RequestInit = {}
   }
 }
 
-/** Default deadline for an `int` / `bg` READ (S13-05). Without one, a daemon
- *  that accepted the connection but stalled (runtime lag, sleep/wake, a
- *  wedged handler) left the promise pending forever: pollers with an
- *  in-flight guard never ticked again and spinners spun until a reload.
- *  Writes get none (a timed-out write may still have been applied — a retry
- *  could duplicate it), nor does the `long` lane (slow by design) or a
- *  stream (`laneFetch` direct callers). */
+const noop = (): void => {};
+
+/** Default deadline for an `int` / `bg` READ (S13-05). Writes, `long` lane, and raw streams get none. */
 export const READ_DEADLINE_MS = 20_000;
 
-/** `caller` combined with a `ms` deadline. `timedOut()` tells the deadline
- *  apart from the caller's own abort; `done()` clears the timer. */
+/** `caller` combined with a `ms` deadline. Short-circuits pre-aborted signals without allocating timers. */
 export function withDeadline(
   ms: number,
   caller?: AbortSignal,
 ): { signal: AbortSignal; timedOut: () => boolean; done: () => void } {
+  if (caller?.aborted) {
+    return { signal: caller, timedOut: () => false, done: noop };
+  }
   const ctl = new AbortController();
   let fired = false;
   const timer = setTimeout(() => {
@@ -359,8 +331,7 @@ export function withDeadline(
     ctl.abort(new DOMException('The request timed out.', 'TimeoutError'));
   }, ms);
   const onAbort = (): void => ctl.abort(caller?.reason);
-  if (caller?.aborted) ctl.abort(caller.reason);
-  else caller?.addEventListener('abort', onAbort, { once: true });
+  caller?.addEventListener('abort', onAbort, { once: true });
   return {
     signal: ctl.signal,
     timedOut: () => fired && !caller?.aborted,
@@ -388,12 +359,13 @@ async function request<T>(
   lane: Lane,
   cond?: ConditionalOpts,
   queue?: { start: number; elapsed: number },
+  onBodyDone?: () => void,
 ): Promise<T> {
   const isRead = method === 'GET' || method === 'HEAD';
-  if (!isRead || lane === 'long') return requestOnce<T>(method, path, body, signal, lane, cond, queue);
+  if (!isRead || lane === 'long') return requestOnce<T>(method, path, body, signal, lane, cond, queue, onBodyDone);
   const deadline = withDeadline(READ_DEADLINE_MS, signal);
   try {
-    return await requestOnce<T>(method, path, body, deadline.signal, lane, cond, queue);
+    return await requestOnce<T>(method, path, body, deadline.signal, lane, cond, queue, onBodyDone);
   } catch (e) {
     if (deadline.timedOut()) throw timeoutError();
     throw e;
@@ -463,6 +435,7 @@ async function requestOnce<T>(
   lane: Lane,
   cond?: ConditionalOpts,
   queue?: { start: number; elapsed: number },
+  onBodyDone?: () => void,
 ): Promise<T> {
   const headers: Record<string, string> = {};
   const token = getToken();
@@ -483,14 +456,35 @@ async function requestOnce<T>(
   if (cond) {
     cond.status = resp.status;
     cond.etag = resp.headers.get('ETag');
-    if (resp.status === 304) return undefined as T;
+    if (resp.status === 304) {
+      onBodyDone?.();
+      return undefined as T;
+    }
   }
-  if (!resp.ok) throw await problemOf(resp);
-  if (resp.status === 204) return undefined as T;
+  if (!resp.ok) {
+    const err = await problemOf(resp);
+    onBodyDone?.();
+    throw err;
+  }
+  if (resp.status === 204 || resp.headers.get('content-length') === '0') {
+    onBodyDone?.();
+    return undefined as T;
+  }
   const decodeStart = performance.now();
   try {
-    const text = await resp.text();
-    const result = text.trim() === '' ? undefined as T : JSON.parse(text) as T;
+    const ct = resp.headers.get('content-type') ?? '';
+    let result: T;
+    if (ct.includes('json') && typeof resp.json === 'function') {
+      // Parse non-empty JSON bodies directly without an intermediate resp.text() string copy.
+      result = (await resp.json()) as T;
+      onBodyDone?.();
+    } else {
+      const text = await resp.text();
+      // Network transfer finished — release the concurrency slot / Web Lock
+      // before synchronous JSON.parse so queued requests don't stall behind decode.
+      onBodyDone?.();
+      result = text.trim() === '' ? (undefined as T) : (JSON.parse(text) as T);
+    }
     const decodeElapsed = performance.now() - decodeStart;
     if (!path.startsWith('/telemetry') && decodeElapsed >= 5) {
       startMeasurement('ui.response.decode', apiComponent(path), 'internal', decodeStart, spanCtx.parent)
@@ -498,6 +492,7 @@ async function requestOnce<T>(
     }
     return result;
   } catch (error) {
+    onBodyDone?.();
     if (!path.startsWith('/telemetry') && !isAbortError(error)) {
       startMeasurement('ui.response.decode', apiComponent(path), 'internal', decodeStart, spanCtx.parent)
         ?.finish('error', { 'otto.duration_ms': performance.now() - decodeStart });
@@ -513,8 +508,16 @@ const BG_MAX = 2;
 const BG_GLOBAL_FAST = 3;
 const BG_GLOBAL_SLOW = 2;
 const BG_GLOBAL_WAIT_MS = 5_000;
-const bgPool = { active: 0, waiters: [] as (() => void)[] };
-const slowBgPool = { active: 0, waiters: [] as (() => void)[] };
+type BgWaiter = { go: () => void; priority: number };
+const bgPool = { active: 0, waiters: [] as BgWaiter[] };
+const slowBgPool = { active: 0, waiters: [] as BgWaiter[] };
+
+function enqueueWaiter(pool: { waiters: BgWaiter[] }, entry: BgWaiter): void {
+  // Lower priority number runs first (0 = visible/foreground bg work, 1 = hidden/speculative).
+  let idx = pool.waiters.length;
+  while (idx > 0 && pool.waiters[idx - 1].priority > entry.priority) idx--;
+  pool.waiters.splice(idx, 0, entry);
+}
 
 function abortError(): DOMException {
   return new DOMException('The operation was aborted.', 'AbortError');
@@ -540,8 +543,6 @@ function holdLock(locks: LockManagerLike, name: string, opts: { ifAvailable?: bo
     }).catch(reject);
   });
 }
-
-const noop = (): void => {};
 
 /** One app-wide slot from the fast or slow Web Lock tier; races all slots when busy. */
 async function globalBgSlot(signal: AbortSignal | undefined, slow: boolean): Promise<{ release: () => void; waited: boolean }> {
@@ -597,7 +598,13 @@ async function globalBgSlot(signal: AbortSignal | undefined, slow: boolean): Pro
   }
 }
 
-async function withBgSlot<T>(run: (waited: boolean) => Promise<T>, signal?: AbortSignal, pool = bgPool, slow = false): Promise<T> {
+async function withBgSlot<T>(
+  run: (waited: boolean, releaseSlot: () => void) => Promise<T>,
+  signal?: AbortSignal,
+  pool = bgPool,
+  slow = false,
+  priority = typeof document !== 'undefined' && document.hidden ? 1 : 0,
+): Promise<T> {
   if (signal?.aborted) throw abortError();
   let waited = false;
   if (pool.active < BG_MAX) {
@@ -605,39 +612,197 @@ async function withBgSlot<T>(run: (waited: boolean) => Promise<T>, signal?: Abor
   } else {
     waited = true;
     await new Promise<void>((resolve, reject) => {
-      const go = (): void => { signal?.removeEventListener('abort', onAbort); resolve(); };
+      const entry: BgWaiter = {
+        priority,
+        go: (): void => { signal?.removeEventListener('abort', onAbort); resolve(); },
+      };
       const onAbort = (): void => {
-        const i = pool.waiters.indexOf(go);
+        const i = pool.waiters.indexOf(entry);
         if (i >= 0) pool.waiters.splice(i, 1);
         reject(abortError());
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      pool.waiters.push(go);
+      enqueueWaiter(pool, entry);
     });
   }
   let releaseGlobal = noop;
+  let slotReleased = false;
+  const releaseSlot = (): void => {
+    if (slotReleased) return;
+    slotReleased = true;
+    const rel = releaseGlobal;
+    releaseGlobal = noop;
+    rel();
+    const next = pool.waiters.shift();
+    if (next) next.go();
+    else pool.active -= 1;
+  };
   try {
     const slot = await globalBgSlot(signal, slow);
     releaseGlobal = slot.release;
-    return await run(waited || slot.waited);
+    return await run(waited || slot.waited, releaseSlot);
   } finally {
-    releaseGlobal();
-    const next = pool.waiters.shift();
-    if (next) next();
-    else pool.active -= 1;
+    releaseSlot();
+  }
+}
+
+export interface GetOptions {
+  /** Skip in-flight GET coalescing for this call. */
+  noDedupe?: boolean;
+}
+
+interface InFlightGet {
+  ctl: AbortController;
+  refs: number;
+  joined: number;
+  queued: boolean;
+  promise: Promise<{ value: unknown; status?: number; etag?: string | null }>;
+}
+
+const inFlightGets = new Map<string, InFlightGet>();
+
+function cloneJson<T>(v: T): T {
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map(cloneJson) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(v)) out[k] = cloneJson((v as Record<string, unknown>)[k]);
+  return out as T;
+}
+
+function runSingleGet<T>(
+  path: string,
+  signal: AbortSignal | undefined,
+  eff: Lane,
+  cond?: ConditionalOpts,
+  onDequeued?: () => void,
+): Promise<T> {
+  if (eff === 'bg') {
+    const slow = isLongPath(path);
+    const queueStart = performance.now();
+    const priority = (typeof document !== 'undefined' && document.hidden) || slow ? 1 : 0;
+    return withBgSlot((waited, releaseSlot) => {
+      onDequeued?.();
+      const elapsed = performance.now() - queueStart;
+      return requestOnce<T>('GET', path, undefined, signal, 'bg', cond, waited || elapsed >= 5 ? { start: queueStart, elapsed } : undefined, releaseSlot);
+    }, signal, slow ? slowBgPool : bgPool, slow, priority);
+  }
+  return requestOnce<T>('GET', path, undefined, signal, eff, cond);
+}
+
+/** Coalesce concurrent identical GETs behind one underlying fetch with a ref-counted AbortController. */
+async function coalescedGet<T>(
+  path: string,
+  signal: AbortSignal | undefined,
+  eff: Lane,
+  cond?: ConditionalOpts,
+  noDedupe?: boolean,
+): Promise<T> {
+  if (signal?.aborted) throw signal.reason ?? abortError();
+  const deadline = eff === 'long' ? null : withDeadline(READ_DEADLINE_MS, signal);
+  const callerSig = deadline ? deadline.signal : signal;
+
+  if (noDedupe) {
+    try {
+      return await runSingleGet<T>(path, callerSig, eff, cond);
+    } catch (e) {
+      if (deadline?.timedOut()) throw timeoutError();
+      throw e;
+    } finally {
+      deadline?.done();
+    }
+  }
+
+  const key = `${laneBase(eff)}\0${path}\0${getToken() ?? ''}\0${cond ? `c:${cond.ifNoneMatch ?? ''}` : 'p'}`;
+  let entry = inFlightGets.get(key);
+  // Don't let an interactive/long caller wait behind a queued bg request.
+  if (entry && entry.queued && eff !== 'bg') entry = undefined;
+
+  let waiterIdx: number;
+  if (entry) {
+    entry.refs += 1;
+    entry.joined += 1;
+    waiterIdx = entry.joined;
+  } else {
+    const ctl = new AbortController();
+    const sharedCond: ConditionalOpts | undefined = cond ? { ifNoneMatch: cond.ifNoneMatch } : undefined;
+    const created: InFlightGet = {
+      ctl,
+      refs: 1,
+      joined: 1,
+      queued: eff === 'bg',
+      promise: null as unknown as InFlightGet['promise'],
+    };
+    const clear = (): void => {
+      if (inFlightGets.get(key) === created) inFlightGets.delete(key);
+    };
+    created.promise = runSingleGet<unknown>(path, ctl.signal, eff, sharedCond, () => { created.queued = false; }).then(
+      (value) => { clear(); return { value, status: sharedCond?.status, etag: sharedCond?.etag }; },
+      (err) => { clear(); throw err; },
+    );
+    created.promise.catch(noop);
+    inFlightGets.set(key, created);
+    entry = created;
+    waiterIdx = 1;
+  }
+
+  const active = entry;
+  let settled = false;
+  try {
+    const res = await new Promise<{ value: unknown; status?: number; etag?: string | null }>((resolve, reject) => {
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        active.refs -= 1;
+        if (active.refs <= 0) {
+          if (inFlightGets.get(key) === active) inFlightGets.delete(key);
+          active.ctl.abort(callerSig?.reason ?? abortError());
+        }
+        reject(deadline?.timedOut() ? timeoutError() : (callerSig?.reason ?? abortError()));
+      };
+      if (callerSig?.aborted) {
+        onAbort();
+        return;
+      }
+      callerSig?.addEventListener('abort', onAbort, { once: true });
+      active.promise.then(
+        (out) => {
+          if (settled) return;
+          settled = true;
+          callerSig?.removeEventListener('abort', onAbort);
+          resolve(out);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          callerSig?.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+    if (cond) {
+      cond.status = res.status;
+      cond.etag = res.etag;
+    }
+    return (waiterIdx === 1 ? res.value : cloneJson(res.value)) as T;
+  } finally {
+    deadline?.done();
   }
 }
 
 /** Issue a request on its effective lane (resolved synchronously for `inLane`); `bg` uses slot caps. */
-function send<T>(method: string, path: string, body: unknown, signal: AbortSignal | undefined, lane?: Lane): Promise<T> {
+function send<T>(method: string, path: string, body: unknown, signal: AbortSignal | undefined, lane?: Lane, opts?: GetOptions): Promise<T> {
   const eff = resolveLane(path, signal, lane);
+  if (method === 'GET' && body === undefined) {
+    return coalescedGet<T>(path, signal, eff, undefined, opts?.noDedupe);
+  }
   if (eff === 'bg') {
     const slow = isLongPath(path);
     const queueStart = performance.now();
-    return withBgSlot((waited) => {
+    const priority = (typeof document !== 'undefined' && document.hidden) || slow ? 1 : 0;
+    return withBgSlot((waited, releaseSlot) => {
       const elapsed = performance.now() - queueStart;
-      return request<T>(method, path, body, signal, 'bg', undefined, waited || elapsed >= 5 ? { start: queueStart, elapsed } : undefined);
-    }, signal, slow ? slowBgPool : bgPool, slow);
+      return request<T>(method, path, body, signal, 'bg', undefined, waited || elapsed >= 5 ? { start: queueStart, elapsed } : undefined, releaseSlot);
+    }, signal, slow ? slowBgPool : bgPool, slow, priority);
   }
   return request<T>(method, path, body, signal, eff);
 }
@@ -646,16 +811,10 @@ function send<T>(method: string, path: string, body: unknown, signal: AbortSigna
 interface ConditionalOpts { ifNoneMatch?: string | null; status?: number; etag?: string | null }
 export type Conditional<T> = { notModified: true; etag: string | null } | { notModified: false; etag: string | null; data: T };
 
-function sendConditional<T>(path: string, ifNoneMatch: string | null | undefined, signal: AbortSignal | undefined, lane?: Lane): Promise<Conditional<T>> {
+function sendConditional<T>(path: string, ifNoneMatch: string | null | undefined, signal: AbortSignal | undefined, lane?: Lane, opts?: GetOptions): Promise<Conditional<T>> {
   const eff = resolveLane(path, signal, lane);
   const cond: ConditionalOpts = { ifNoneMatch };
-  const slow = eff === 'bg' && isLongPath(path);
-  const queueStart = eff === 'bg' ? performance.now() : 0;
-  const run = (waited = false): Promise<T> => {
-    const elapsed = eff === 'bg' ? performance.now() - queueStart : 0;
-    return request<T>('GET', path, undefined, signal, eff, cond, eff === 'bg' && (waited || elapsed >= 5) ? { start: queueStart, elapsed } : undefined);
-  };
-  return (eff === 'bg' ? withBgSlot(run, signal, slow ? slowBgPool : bgPool, slow) : run()).then((data) =>
+  return coalescedGet<T>(path, signal, eff, cond, opts?.noDedupe).then((data) =>
     cond.status === 304
       ? { notModified: true as const, etag: cond.etag ?? ifNoneMatch ?? null }
       : { notModified: false as const, etag: cond.etag ?? null, data },
@@ -663,50 +822,35 @@ function sendConditional<T>(path: string, ifNoneMatch: string | null | undefined
 }
 
 export const api = {
-  /** Conditional GET (perf K8s): sends `If-None-Match: <ifNoneMatch>` when
-   *  given and resolves `{ notModified: true }` on a 304 instead of throwing. */
-  getConditional: <T>(path: string, ifNoneMatch: string | null | undefined, signal?: AbortSignal) =>
-    sendConditional<T>(path, ifNoneMatch, signal),
+  /** Conditional GET (perf K8s): sends `If-None-Match` and resolves `{ notModified: true }` on 304. */
+  getConditional: <T>(path: string, ifNoneMatch: string | null | undefined, signal?: AbortSignal, opts?: GetOptions) =>
+    sendConditional<T>(path, ifNoneMatch, signal, undefined, opts),
   /** Background (poll) lane — see {@link withBgSlot}. */
   bg: {
-    get: <T>(path: string, signal?: AbortSignal) => send<T>('GET', path, undefined, signal, 'bg'),
+    get: <T>(path: string, signal?: AbortSignal, opts?: GetOptions) => send<T>('GET', path, undefined, signal, 'bg', opts),
     /** A background WRITE that tolerates delay (a keep-alive ping). */
     post: <T>(path: string, body?: unknown, signal?: AbortSignal) => send<T>('POST', path, body, signal, 'bg'),
   },
-  /** Known-slow lane (remote calls, dials, infra sweeps): the alias host
-   *  when advertised, never queued in JS. Paths in LONG_PATHS get it anyway;
-   *  call sites use this where the PATH alone can't tell (the API client's
-   *  "Send", an SSH open). */
+  /** Known-slow lane (remote calls, dials, infra sweeps): alias host when advertised, never queued in JS. */
   long: {
-    get: <T>(path: string, signal?: AbortSignal) => send<T>('GET', path, undefined, signal, 'long'),
+    get: <T>(path: string, signal?: AbortSignal, opts?: GetOptions) => send<T>('GET', path, undefined, signal, 'long', opts),
     post: <T>(path: string, body?: unknown, signal?: AbortSignal) => send<T>('POST', path, body, signal, 'long'),
   },
-  get: <T>(path: string, signal?: AbortSignal) => send<T>('GET', path, undefined, signal),
+  get: <T>(path: string, signal?: AbortSignal, opts?: GetOptions) => send<T>('GET', path, undefined, signal, undefined, opts),
   post: <T>(path: string, body?: unknown, signal?: AbortSignal) => send<T>('POST', path, body, signal),
   patch: <T>(path: string, body?: unknown) => send<T>('PATCH', path, body, undefined),
   put: <T>(path: string, body?: unknown) => send<T>('PUT', path, body, undefined),
   del: <T>(path: string) => send<T>('DELETE', path, undefined, undefined),
 };
 
-/** True for the daemon's 409 "the working tree is in the way" git refusals —
- *  the ones a stash can fix (dirty tree blocking a pull/checkout/merge), as
- *  opposed to auth/network failures. Shared by the git views that offer a
- *  "stash & retry" follow-up on exactly these. */
+/** True for the daemon's 409 "working tree in the way" git refusals a stash can fix. */
 export function isDirtyGitRefusal(e: unknown): boolean {
-  return (
-    e instanceof ApiError &&
-    e.status === 409 &&
-    /overwritten|commit your changes|stash|unstaged changes/i.test(e.message)
-  );
+  return e instanceof ApiError && e.status === 409 && /overwritten|commit your changes|stash|unstaged changes/i.test(e.message);
 }
 
-/** The API client's `409 needs_confirm=new_host` refusal: a stored secret
- *  would be sent to a host it isn't bound to. Returns that host (or `''`
- *  when the message doesn't name one), `null` for any other error. */
+/** The API client's `409 needs_confirm=new_host` refusal: returns the unbound host (or `''`), else `null`. */
 export function newHostConfirmHost(e: unknown): string | null {
-  if (!(e instanceof ApiError) || e.status !== 409 || !e.message.includes('needs_confirm=new_host')) {
-    return null;
-  }
+  if (!(e instanceof ApiError) || e.status !== 409 || !e.message.includes('needs_confirm=new_host')) return null;
   return /host '([^']*)'/.exec(e.message)?.[1] ?? '';
 }
 
@@ -715,13 +859,7 @@ export function isAbortError(e: unknown): boolean {
   return e instanceof DOMException && e.name === 'AbortError';
 }
 
-/**
- * `fetch(/api/v1<path>)` with the stored Bearer token for callers that need the
- * raw `Response` (a binary body, a multipart upload, custom headers). Rides the
- * same path as every `api.*` call — lane fallback, provider health, the 401 →
- * re-auth event — and throws a typed `ApiError` on a non-2xx, so a call site
- * never hand-rolls `Authorization` + `fetch` + Problem parsing.
- */
+/** `fetch(/api/v1<path>)` with Bearer auth, lane fallback, 401 re-auth event, and typed ApiError on non-2xx. */
 export function authedResponse(
   path: string,
   init: { method?: string; body?: BodyInit | null; contentType?: string; accept?: string; signal?: AbortSignal; headers?: Record<string, string> } = {},
@@ -729,48 +867,29 @@ export function authedResponse(
   return rawRequest('int', path, init);
 }
 
-/**
- * Fetch a text resource (e.g. a `text/markdown` report) from /api/v1<path> with
- * the stored Bearer token. Throws `ApiError` on a non-2xx response; a 401
- * sends the user back to login like any `api.*` call (via `rawRequest`).
- */
+/** Fetch a text resource from /api/v1<path> with Bearer auth (throws ApiError on non-2xx). */
 export async function authedText(path: string): Promise<string> {
   return (await rawRequest('int', path)).text();
 }
 
-/**
- * Fetch a binary resource from /api/v1<path> with the stored Bearer token,
- * then return a revocable object URL. The caller is responsible for calling
- * URL.revokeObjectURL() when done (e.g. on component unmount).
- */
+/** Fetch a binary resource from /api/v1<path> and return a revocable object URL (caller calls URL.revokeObjectURL). */
 export async function authedBlobUrl(path: string): Promise<string> {
   return URL.createObjectURL(await (await rawRequest('int', path)).blob());
 }
 
-/**
- * POST a raw binary body (e.g. an `image/png` Blob) to /api/v1<path> and parse
- * the JSON reply. Skips JSON/base64 framing entirely — a 15 MB PNG goes over
- * the wire as 15 MB, not ~20 MB of base64 inside a JSON string.
- */
+/** POST a raw binary Blob to /api/v1<path> and parse the JSON reply (no base64 overhead). */
 export async function postBlob<T>(path: string, body: Blob, contentType: string): Promise<T> {
   const resp = await rawRequest('int', path, { method: 'POST', body, contentType });
   return (await resp.json()) as T;
 }
 
-/**
- * POST a JSON body to /api/v1<path> and read a streamed NDJSON response,
- * invoking `onLine` for each parsed JSON line as it arrives. For long-running
- * endpoints that emit incremental progress (e.g. the streaming DB export) so the
- * caller can drive a progress bar and the connection never idles out.
- */
+/** POST a JSON body to /api/v1<path> and stream parsed NDJSON lines on the `long` lane. */
 export async function postNdjsonStream(
   path: string,
   body: unknown,
   onLine: (obj: unknown) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  // DB export-to-path / import run for minutes: the long lane (alias host),
-  // never one of the six interactive sockets.
   const resp = await rawRequest('long', path, {
     method: 'POST',
     body: JSON.stringify(body),
@@ -799,18 +918,8 @@ export async function postNdjsonStream(
   if (tail) onLine(JSON.parse(tail) as unknown);
 }
 
-/**
- * Import a local file into a SQL table (`POST …/db/import`). Reads the same
- * streamed NDJSON the export uses; `onLine` fires for each line and the promise
- * resolves with the final `{done…}` / `{error}` line so the caller can drive a
- * progress UI and handle the guarded-write retry. The server emits one final
- * line in v1 (run-to-completion), but the streaming reader is future-proof.
- */
-export async function dbImport(
-  connId: string,
-  body: ImportReq,
-  onLine?: (line: ImportResult) => void,
-): Promise<ImportResult> {
+/** Import a local file into a SQL table (`POST …/db/import`) via streamed NDJSON. */
+export async function dbImport(connId: string, body: ImportReq, onLine?: (line: ImportResult) => void): Promise<ImportResult> {
   let last: ImportResult = {};
   await postNdjsonStream(`/connections/${connId}/db/import`, body, (msg) => {
     const line = msg as ImportResult;
@@ -820,186 +929,55 @@ export async function dbImport(
   return last;
 }
 
-// --- DB Assistant (file-backed, embedded agent panel) -----------------------
-//
-// The embedded DB Assistant runs an agent as a managed Otto session in an
-// ephemeral, trusted working dir seeded with the full schema + a read-only `q`
-// tool. Each turn POSTs a question; the live session shows up via the
-// `db_assist_session_started` WS event (and is mirrored in the response), and the
-// agent's proposed SQL streams in via `db_assist_updated`. See db_assist.rs.
+// --- DB Assistant, connection import & review findings wrappers --------------
+export const dbAssistStart = (connId: string, body: DbAssistReq, signal?: AbortSignal): Promise<DbAssistResp> =>
+  api.post<DbAssistResp>(`/connections/${connId}/db/assist`, body, signal);
+export const dbAssistSummary = (connId: string, assistId: string): Promise<DbAssistSummaryResp> =>
+  api.post<DbAssistSummaryResp>(`/connections/${connId}/db/assist/${assistId}/summary`, {});
+export const dbAssistClose = (connId: string, assistId: string): Promise<void> =>
+  api.del<void>(`/connections/${connId}/db/assist/${assistId}`);
+export const dbCloseConnection = (connId: string): Promise<DbCloseResp> =>
+  api.post<DbCloseResp>(`/connections/${connId}/db/close`, {});
 
-/** Run ONE DB Assistant turn (start a new assist, or resume one via `assist_id`). */
-export function dbAssistStart(
-  connId: string,
-  body: DbAssistReq,
-  signal?: AbortSignal,
-): Promise<DbAssistResp> {
-  return api.post<DbAssistResp>(`/connections/${connId}/db/assist`, body, signal);
-}
+export const importSources = (wsId: string): Promise<SourceStatus[]> =>
+  api.get<SourceStatus[]>(`/workspaces/${wsId}/connections/import/sources`);
+export const importScan = (wsId: string, source: ImportSource): Promise<ImportScanResult> =>
+  api.post<ImportScanResult>(`/workspaces/${wsId}/connections/import/scan`, { source });
+export const importCreate = (wsId: string, body: ImportCreateReq): Promise<ImportCreateResult> =>
+  api.post<ImportCreateResult>(`/workspaces/${wsId}/connections/import/create`, body);
 
-/** Ask the assist agent to write SUMMARY.md and return its rendered markdown
- *  (the panel triggers a browser download of it). */
-export function dbAssistSummary(connId: string, assistId: string): Promise<DbAssistSummaryResp> {
-  return api.post<DbAssistSummaryResp>(`/connections/${connId}/db/assist/${assistId}/summary`, {});
-}
+export const listFindings = (reviewId: string): Promise<Finding[]> => api.get<Finding[]>(`/reviews/${reviewId}/findings`);
+export const getFinding = (id: string): Promise<FindingDetail> => api.get<FindingDetail>(`/findings/${id}`);
+export const acceptFinding = (id: string): Promise<Finding> => api.post<Finding>(`/findings/${id}/accept`);
+export const waiveFinding = (id: string, reason?: string): Promise<Finding> => api.post<Finding>(`/findings/${id}/waive`, { reason });
+export const falsePositiveFinding = (id: string, reason?: string): Promise<Finding> => api.post<Finding>(`/findings/${id}/false-positive`, { reason });
+export const requireApprovalFinding = (id: string): Promise<Finding> => api.post<Finding>(`/findings/${id}/require-approval`);
+export const approveFinding = (id: string, decision: 'approve' | 'reject', note?: string): Promise<Finding> =>
+  api.post<Finding>(`/findings/${id}/approve`, { decision, note });
+export const findingToJira = (id: string, body: { project_key: string; issue_type?: string; account_id?: string }): Promise<Finding> =>
+  api.post<Finding>(`/findings/${id}/jira`, body);
+export const findingToRepoRule = (id: string, body?: { title?: string; body?: string; glob?: string }): Promise<RepoRule> =>
+  api.post<RepoRule>(`/findings/${id}/repo-rule`, body ?? {});
+export const fixFinding = (id: string): Promise<FindingActionResp> => api.post<FindingActionResp>(`/findings/${id}/fix`);
+export const verifyFinding = (id: string): Promise<FindingActionResp> => api.post<FindingActionResp>(`/findings/${id}/verify`);
+export const regressionTestFinding = (id: string): Promise<FindingActionResp> => api.post<FindingActionResp>(`/findings/${id}/regression-test`);
+export const getProofPack = (reviewId: string): Promise<ReviewProofPack> => api.get<ReviewProofPack>(`/reviews/${reviewId}/proof-pack`);
+export const exportProofPack = (reviewId: string, format?: string): Promise<ReviewProofPackExport> =>
+  api.post<ReviewProofPackExport>(`/reviews/${reviewId}/proof-pack/export`, { format });
 
-/** Close an assist: kill its session + discard its working dir (Close = discard). */
-export function dbAssistClose(connId: string, assistId: string): Promise<void> {
-  return api.del<void>(`/connections/${connId}/db/assist/${assistId}`);
-}
-
-/** Tear down a connection's live server-side resources (`POST …/db/close`):
- *  drops the SSH tunnel, closes pooled engine connections, and cancels any
- *  in-flight queries. Fire-and-forget from the workbench — closing the tab must
- *  never block on (or surface) a failure here. */
-export function dbCloseConnection(connId: string): Promise<DbCloseResp> {
-  return api.post<DbCloseResp>(`/connections/${connId}/db/close`, {});
-}
-
-// --- Import connections from other DB tools ---------------------------------
-//
-// The daemon runs locally and reads each tool's config from its default macOS
-// location — the user picks a tool, never a file. Editor-gated; created
-// connections always use `secret:null` (passwords are unrecoverable from the
-// source tools — the user adds them later via edit). `wsId` authorizes the
-// caller; created connections are global.
-
-/** Detect which DB tools have importable configs (GET …/import/sources). */
-export function importSources(wsId: string): Promise<SourceStatus[]> {
-  return api.get<SourceStatus[]>(`/workspaces/${wsId}/connections/import/sources`);
-}
-
-/** Read + parse one tool's default config into ParsedConnections (POST …/import/scan). */
-export function importScan(wsId: string, source: ImportSource): Promise<ImportScanResult> {
-  return api.post<ImportScanResult>(`/workspaces/${wsId}/connections/import/scan`, { source });
-}
-
-/** Best-effort batch-create the chosen connections (POST …/import/create). */
-export function importCreate(wsId: string, body: ImportCreateReq): Promise<ImportCreateResult> {
-  return api.post<ImportCreateResult>(`/workspaces/${wsId}/connections/import/create`, body);
-}
-
-// --- Review findings workflow ----------------------------------------------
-//
-// The multi-agent code review persists each finding as a tracked workflow
-// record (6-state `status` + immutable event trail). These mirror the
-// `/findings/*`, `/repo-rules/*`, and `/reviews/{id}/proof-pack*` endpoints
-// (see crates/otto-server/src/routes/{findings,repo_rules,proof_pack}.rs).
-
-/** List all persistent workflow findings for a completed review. */
-export function listFindings(reviewId: string): Promise<Finding[]> {
-  return api.get<Finding[]>(`/reviews/${reviewId}/findings`);
-}
-
-/** Fetch one finding with its full event timeline. */
-export function getFinding(id: string): Promise<FindingDetail> {
-  return api.get<FindingDetail>(`/findings/${id}`);
-}
-
-/** Accept an open finding (open → accepted). */
-export function acceptFinding(id: string): Promise<Finding> {
-  return api.post<Finding>(`/findings/${id}/accept`);
-}
-
-/** Waive a finding (→ waived). */
-export function waiveFinding(id: string, reason?: string): Promise<Finding> {
-  return api.post<Finding>(`/findings/${id}/waive`, { reason });
-}
-
-/** Mark a finding a false positive (→ false_positive). */
-export function falsePositiveFinding(id: string, reason?: string): Promise<Finding> {
-  return api.post<Finding>(`/findings/${id}/false-positive`, { reason });
-}
-
-/** Flag a finding as needing human sign-off (sets the approval gate). */
-export function requireApprovalFinding(id: string): Promise<Finding> {
-  return api.post<Finding>(`/findings/${id}/require-approval`);
-}
-
-/** Resolve the approval gate. `approve` clears it (open → accepted); `reject` → false_positive. */
-export function approveFinding(
-  id: string,
-  decision: 'approve' | 'reject',
-  note?: string,
-): Promise<Finding> {
-  return api.post<Finding>(`/findings/${id}/approve`, { decision, note });
-}
-
-/** Create a Jira issue from a finding. 400 `{code:'invalid'}` when no Jira account is configured. */
-export function findingToJira(
-  id: string,
-  body: { project_key: string; issue_type?: string; account_id?: string },
-): Promise<Finding> {
-  return api.post<Finding>(`/findings/${id}/jira`, body);
-}
-
-/** Generalize a finding into a durable repo rule (fed into the Context Engine). */
-export function findingToRepoRule(
-  id: string,
-  body?: { title?: string; body?: string; glob?: string },
-): Promise<RepoRule> {
-  return api.post<RepoRule>(`/findings/${id}/repo-rule`, body ?? {});
-}
-
-/** Spawn a fix agent for a finding (open|accepted → accepted; commit → fixed). */
-export function fixFinding(id: string): Promise<FindingActionResp> {
-  return api.post<FindingActionResp>(`/findings/${id}/fix`);
-}
-
-/** Verify a finding is resolved (accepted|fixed|verified → verified on pass). */
-export function verifyFinding(id: string): Promise<FindingActionResp> {
-  return api.post<FindingActionResp>(`/findings/${id}/verify`);
-}
-
-/** Spawn an agent to add a regression test (sets `linked_test`). */
-export function regressionTestFinding(id: string): Promise<FindingActionResp> {
-  return api.post<FindingActionResp>(`/findings/${id}/regression-test`);
-}
-
-/** Assemble the live Proof Pack for a review (summary + per-finding evidence). */
-export function getProofPack(reviewId: string): Promise<ReviewProofPack> {
-  return api.get<ReviewProofPack>(`/reviews/${reviewId}/proof-pack`);
-}
-
-/** Persist a Proof Pack snapshot (markdown) + ingest verified findings into memory. */
-export function exportProofPack(
-  reviewId: string,
-  format?: string,
-): Promise<ReviewProofPackExport> {
-  return api.post<ReviewProofPackExport>(`/reviews/${reviewId}/proof-pack/export`, { format });
-}
-
-/** Build a daemon WS URL, e.g. wsUrl('/ws/term/SESSION_ID'). It never carries
- *  the token: the daemon accepts the bearer ONLY in the `otto-bearer`
- *  subprotocol (S11-312) — open it with {@link wsConnect}, or pass
- *  `[WS_BEARER_SUBPROTOCOL, token]` yourself for a non-stored token. */
+/** Build a daemon WS URL (never carries the token — use {@link wsConnect} / `otto-bearer` subprotocol). */
 export function wsUrl(path: string): string {
   const base = new URL(baseUrl());
   const proto = base.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${base.host}${path}`;
 }
 
-/** Fixed first subprotocol paired with the bearer token on auth-by-subprotocol
- *  WebSockets (keeps the token out of the URL/query string). The server reads
- *  the token from `Sec-WebSocket-Protocol` and echoes this marker back. */
+/** Fixed first subprotocol paired with the bearer token on auth-by-subprotocol WebSockets. */
 export const WS_BEARER_SUBPROTOCOL = 'otto-bearer';
 
-/**
- * Open a WebSocket whose bearer token travels in the `Sec-WebSocket-Protocol`
- * header — the only place the daemon accepts it (a `?token=` query is refused),
- * so the token never lands in access logs. The browser offers `[WS_BEARER_SUBPROTOCOL, token]`;
- * the daemon validates the token and echoes `WS_BEARER_SUBPROTOCOL` back.
- *
- * Tokens are not valid `Sec-WebSocket-Protocol` values if they contain spaces or
- * other separators; Otto tokens are URL-safe so this is fine. When no token is
- * stored we open without a subprotocol (the server will 401).
- */
+/** Open a WebSocket whose bearer token travels in `Sec-WebSocket-Protocol` (`[WS_BEARER_SUBPROTOCOL, token]`). */
 export function wsConnect(path: string): WebSocket {
-  const base = new URL(baseUrl());
-  const proto = base.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = `${proto}//${base.host}${path}`;
+  const url = wsUrl(path);
   const token = getToken();
-  return token
-    ? new WebSocket(url, [WS_BEARER_SUBPROTOCOL, token])
-    : new WebSocket(url);
+  return token ? new WebSocket(url, [WS_BEARER_SUBPROTOCOL, token]) : new WebSocket(url);
 }

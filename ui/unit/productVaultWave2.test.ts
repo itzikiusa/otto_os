@@ -65,8 +65,8 @@ test('SceneList clearFilter empties filter and restores focus to filter input', 
   assert.equal(focused, true);
 });
 
-test('RightPanel jumpToHeading exits edit mode before scrolling to heading', async () => {
-  let scrolled = false;
+test('RightPanel jumpToHeading delegates to vault.scrollToHeading without exiting edit mode', () => {
+  const scrolledTo: string[] = [];
   const viewCalls: boolean[] = [];
   const state = componentFunctions(new URL('../src/modules/vault/RightPanel.svelte', import.meta.url), ['jumpToHeading'], {
     vault: {
@@ -75,17 +75,13 @@ test('RightPanel jumpToHeading exits edit mode before scrolling to heading', asy
         viewCalls.push(v);
         this.editing = v;
       },
+      scrollToHeading(text: string) {
+        scrolledTo.push(text);
+      },
     },
-    tick: async () => {},
-    slugifyHeading: (s: string) => s.toLowerCase().replace(/\s+/g, '-'),
-    scrollBehavior: () => 'auto',
-    CSS: { escape: (s: string) => s },
-    document: {
-      querySelector: (sel: string) => (sel === '.read #h-overview' ? { scrollIntoView() { scrolled = true; } } : null),
-    },
-    requestAnimationFrame: (cb: () => void) => cb(),
   });
-  await state.jumpToHeading('Overview');
-  assert.deepEqual(viewCalls, [false]);
-  assert.equal(scrolled, true);
+  state.jumpToHeading('Overview');
+  assert.deepEqual(scrolledTo, ['Overview']);
+  assert.deepEqual(viewCalls, []);
+  assert.equal(state.vault.editing, true);
 });

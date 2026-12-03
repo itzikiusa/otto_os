@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use otto_core::redact::redact_text;
@@ -15,58 +16,64 @@ use crate::store::{db_error, encode, now};
 use crate::{Check, Finding, ScanDetail, Severity};
 
 pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
-    let results: Vec<_> = scan
-        .findings
+    let root_index: HashMap<&Path, usize> = roots
         .iter()
-        .filter_map(|finding| {
-            let root = roots
-                .iter()
-                .position(|root| root == Path::new(&finding.root))?;
-            let uri = finding
-                .path
-                .split('/')
-                .map(|part| utf8_percent_encode(part, NON_ALPHANUMERIC).to_string())
-                .collect::<Vec<_>>()
-                .join("/");
-            let artifact = if matches!(finding.check, Check::Dast | Check::Edge) {
-                json!({"uri": finding.path})
-            } else {
-                json!({"uri": uri, "uriBaseId": format!("ROOT_{root}")})
-            };
-            let mut physical = json!({"artifactLocation": artifact});
-            if let Some(line) = finding.line {
-                let mut region = json!({"startLine": line});
-                if let Some(end_line) = finding.end_line {
-                    region["endLine"] = json!(end_line);
-                }
-                physical["region"] = region;
-            }
-            let level = match finding.severity {
-                Severity::Critical | Severity::High => "error",
-                Severity::Medium => "warning",
-                Severity::Low | Severity::Unknown => "note",
-            };
-            let mut props =
-                json!({"check": finding.check, "engine": finding.engine, "fix": finding.fix});
-            if !finding.cve_ids.is_empty() {
-                props["cve_ids"] = json!(finding.cve_ids);
-            }
-            if !finding.cwe_ids.is_empty() {
-                props["cwe_ids"] = json!(finding.cwe_ids);
-            }
-            let mut item = json!({
-                "ruleId": finding.rule, "level": level,
-                "message": {"text": finding.description},
-                "locations": [{"physicalLocation": physical}],
-                "partialFingerprints": {"otto/v1": finding.fingerprint},
-                "properties": props,
-            });
-            if let Some(reason) = scan.annotations.suppressions.get(&finding.fingerprint) {
-                item["suppressions"] = json!([{"kind": "external", "justification": reason}]);
-            }
-            Some(item)
-        })
+        .enumerate()
+        .map(|(idx, root)| (root.as_path(), idx))
         .collect();
+    let uri_base_ids: Vec<String> = (0..roots.len()).map(|i| format!("ROOT_{i}")).collect();
+    let mut results = Vec::with_capacity(scan.findings.len());
+    for finding in &scan.findings {
+        let Some(&root) = root_index.get(Path::new(&finding.root)) else {
+            continue;
+        };
+        let artifact = if matches!(finding.check, Check::Dast | Check::Edge) {
+            json!({"uri": finding.path})
+        } else {
+            let mut uri = String::with_capacity(finding.path.len() + 16);
+            for (i, part) in finding.path.split('/').enumerate() {
+                if i > 0 {
+                    uri.push('/');
+                }
+                for chunk in utf8_percent_encode(part, NON_ALPHANUMERIC) {
+                    uri.push_str(chunk);
+                }
+            }
+            json!({"uri": uri, "uriBaseId": uri_base_ids[root]})
+        };
+        let mut physical = json!({"artifactLocation": artifact});
+        if let Some(line) = finding.line {
+            let mut region = json!({"startLine": line});
+            if let Some(end_line) = finding.end_line {
+                region["endLine"] = json!(end_line);
+            }
+            physical["region"] = region;
+        }
+        let level = match finding.severity {
+            Severity::Critical | Severity::High => "error",
+            Severity::Medium => "warning",
+            Severity::Low | Severity::Unknown => "note",
+        };
+        let mut props =
+            json!({"check": finding.check, "engine": finding.engine, "fix": finding.fix});
+        if !finding.cve_ids.is_empty() {
+            props["cve_ids"] = json!(finding.cve_ids);
+        }
+        if !finding.cwe_ids.is_empty() {
+            props["cwe_ids"] = json!(finding.cwe_ids);
+        }
+        let mut item = json!({
+            "ruleId": finding.rule, "level": level,
+            "message": {"text": finding.description},
+            "locations": [{"physicalLocation": physical}],
+            "partialFingerprints": {"otto/v1": finding.fingerprint},
+            "properties": props,
+        });
+        if let Some(reason) = scan.annotations.suppressions.get(&finding.fingerprint) {
+            item["suppressions"] = json!([{"kind": "external", "justification": reason}]);
+        }
+        results.push(item);
+    }
     json!({
         "version": "2.1.0",
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -102,7 +109,11 @@ fn parse(data: &Value, roots: &[PathBuf]) -> Result<Vec<Finding>> {
     let runs = data["runs"]
         .as_array()
         .ok_or_else(|| Error::Invalid("The SARIF report has no runs.".into()))?;
-    let mut findings = Vec::new();
+    let estimated: usize = runs
+        .iter()
+        .filter_map(|run| run["results"].as_array().map(Vec::len))
+        .sum();
+    let mut findings = Vec::with_capacity(estimated.min(MAX_FINDINGS));
     for item in runs
         .iter()
         .filter_map(|run| run["results"].as_array())

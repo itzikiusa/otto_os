@@ -12,7 +12,9 @@
   //   • enforced — hooks / settings the runtime imposes regardless.
   // See docs/contracts/api.md (POST /workspaces/{id}/context/preview).
   import Icon from '../../lib/components/Icon.svelte';
-  import { toastError } from '../../lib/toastError';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { loadErrorText } from '../../lib/loadError';
   import { onDestroy } from 'svelte';
   import { contextApi } from '../../lib/api/context';
   import type {
@@ -32,6 +34,7 @@
 
   let result: ContextPreviewProvider | null = $state(null);
   let loading = $state(false);
+  let previewError = $state<string | null>(null);
   const requestKey = $derived(JSON.stringify([wsId, provider, overrides]));
   let generation = 0;
   onDestroy(() => { generation++; });
@@ -42,24 +45,23 @@
     if (!wsId || loading) return;
     const key = requestKey; const request = ++generation; const selectedProvider = provider;
     loading = true;
+    previewError = null;
     try {
       const resp = await contextApi.preview(wsId, { provider: selectedProvider, ...overrides });
       if (request !== generation || requestKey !== key) return;
       result = resp.providers.find((p) => p.provider === selectedProvider) ?? resp.providers[0] ?? null;
       openFile = null;
     } catch (e) {
-      if (request === generation && requestKey === key) toastError('Couldn’t preview the context', e);
+      if (request === generation && requestKey === key) previewError = loadErrorText(e);
     } finally {
       if (request === generation && requestKey === key) loading = false;
     }
   }
 
-  // A preview belongs to the exact workspace, provider and draft that requested
-  // it. Changing any input invalidates both displayed and in-flight results.
   $effect(() => {
     void requestKey;
     generation++;
-    result = null; loading = false; openFile = null;
+    result = null; loading = false; previewError = null; openFile = null;
   });
 
   // Last path segment, for a compact file label (the absolute path is in title).
@@ -91,7 +93,9 @@
     </span>
   </div>
 
-  {#if result}
+  {#if previewError}
+    <LoadState what="the context preview" variant="compact" error={previewError} empty onretry={() => void run()} />
+  {:else if result}
     {#if result.skipped}
       <div class="skipped dim">
         <code>{provider}</code> materializes no context (plain shells and custom providers
@@ -152,7 +156,10 @@
               <span class="chevron" class:open={openFile === f.path}><Icon name="chevronRight" noflip size={12} /></span>
             </button>
             {#if openFile === f.path}
-              <pre class="file-body mono">{f.first_lines}{f.truncated ? '\n…' : ''}</pre>
+              <div class="code-wrap">
+                <button type="button" class="icon-btn copy-overlay reveal-on-hover" aria-label="Copy {leaf(f.path)}" title="Copy content" onclick={() => void copyWithToast(f.first_lines, leaf(f.path))}><Icon name="copy" size={12} /></button>
+                <pre class="file-body mono">{f.first_lines}{f.truncated ? '\n…' : ''}</pre>
+              </div>
             {/if}
           </li>
         {/each}
@@ -165,7 +172,10 @@
             Generated {result.instructions_file_name}
             <Badge label="Advisory" />
           </summary>
-          <pre class="mono">{result.generated_instructions}</pre>
+          <div class="code-wrap">
+            <button type="button" class="icon-btn copy-overlay reveal-on-hover" aria-label="Copy generated instructions" title="Copy generated instructions" onclick={() => void copyWithToast(result?.generated_instructions ?? '', 'instructions')}><Icon name="copy" size={12} /></button>
+            <pre class="mono">{result.generated_instructions}</pre>
+          </div>
         </details>
       {/if}
 
@@ -176,7 +186,10 @@
             Generated hooks / settings
             <Badge tone="accent" label="Enforced" />
           </summary>
-          <pre class="mono">{result.generated_hooks}</pre>
+          <div class="code-wrap">
+            <button type="button" class="icon-btn copy-overlay reveal-on-hover" aria-label="Copy generated hooks" title="Copy generated hooks" onclick={() => void copyWithToast(result?.generated_hooks ?? '', 'hooks')}><Icon name="copy" size={12} /></button>
+            <pre class="mono">{result.generated_hooks}</pre>
+          </div>
         </details>
       {/if}
     {/if}
@@ -316,6 +329,19 @@
   }
   .chevron.open {
     transform: rotate(90deg);
+  }
+  .code-wrap {
+    position: relative;
+  }
+  .copy-overlay {
+    position: absolute;
+    top: 6px;
+    inset-inline-end: 6px;
+    z-index: 2;
+    width: 22px;
+    height: 22px;
+    background: var(--surface);
+    border: 1px solid var(--border);
   }
   .file-body {
     margin: 0;

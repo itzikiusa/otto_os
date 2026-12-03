@@ -168,7 +168,7 @@ impl Github {
     async fn pr_files_diff(&self, r: &RemoteRef, number: u64) -> Result<DiffResp> {
         let rows = self
             .http
-            .paginate_json(
+            .paginate_json_cached(
                 self.req(
                     reqwest::Method::GET,
                     &format!("{}/{number}/files", Self::prs_path(r)),

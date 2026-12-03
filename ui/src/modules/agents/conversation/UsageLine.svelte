@@ -16,6 +16,11 @@
   const parts = $derived(usageParts(usage));
   const dur = $derived(fmtDuration(durationMs));
   const total = $derived(usage ? usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_creation_tokens : 0);
+  const cacheHitPct = $derived.by(() => {
+    if (!usage || usage.cache_read_tokens <= 0) return null;
+    const denom = usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens;
+    return denom > 0 ? Math.round((usage.cache_read_tokens / denom) * 100) : null;
+  });
 </script>
 
 {#if parts.length || dur || model}
@@ -23,8 +28,8 @@
     {#if dur}<span class="u-dur" title="How long the agent worked on this response">{dur}</span>{/if}
     {#if model}<span class="u-model mono" title="Model">{model}</span>{/if}
     {#each parts as p (p.key)}
-      <span class="u-part u-{p.key}" title={`${p.title}: ${p.value.toLocaleString()}`} data-part={p.key}>
-        <span class="u-dot" aria-hidden="true"></span>{fmtTokens(p.value) || '0'} <span class="u-lbl">{p.label}</span>
+      <span class="u-part u-{p.key}" title={`${p.title}: ${p.value.toLocaleString()}${p.key === 'cache_read' && cacheHitPct != null ? ` (${cacheHitPct}% cache hit)` : ''}`} data-part={p.key}>
+        <span class="u-dot" aria-hidden="true"></span>{fmtTokens(p.value) || '0'} <span class="u-lbl">{p.label}{#if p.key === 'cache_read' && cacheHitPct != null} ({cacheHitPct}%){/if}</span>
       </span>
     {/each}
   </span>

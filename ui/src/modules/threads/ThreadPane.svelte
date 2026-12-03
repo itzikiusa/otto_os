@@ -1,11 +1,13 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import StatusDot from '../../lib/components/StatusDot.svelte';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { events } from '../../lib/events.svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
+  import { rowMenu } from '../../lib/rowMenu';
   import { resolveSessionThreadConfig, type InteractionMode } from '../../lib/providerModels';
   import { sessionState } from '../../lib/status';
   import { git } from '../../lib/stores/git.svelte';
@@ -36,10 +38,28 @@
     paneId: string;
     focused: boolean;
     multiPane: boolean;
+    zoomed?: boolean;
+    ontogglezoom?: () => void;
+    dragOver?: boolean;
+    onpanedragstart?: (id: string) => void;
+    onpanedragover?: (id: string) => void;
+    onpanedrop?: (id: string) => void;
+    onpanedragend?: () => void;
     /** Kept for callers: rooms now start from the header's Related threads popover. */
     onstartroom?: (sessionId: string) => void;
   }
-  let { paneId, focused, multiPane }: Props = $props();
+  let {
+    paneId,
+    focused,
+    multiPane,
+    zoomed = false,
+    ontogglezoom,
+    dragOver = false,
+    onpanedragstart,
+    onpanedragover,
+    onpanedrop,
+    onpanedragend,
+  }: Props = $props();
 
   const runtime = $derived(runtimeThreads.get(paneId));
   const session = $derived(ws.getSession(paneId) ?? (runtime ? asThreadSession(runtime) : null));
@@ -67,8 +87,18 @@
   const branch = $derived(detectedBranch ?? sessionBranch(session, git.repos, git.statusById));
 
   let convRef = $state<{ triggerSearch(): void } | null>(null);
+  let titleBtn = $state<HTMLButtonElement | null>(null);
   let renaming = $state(false);
   let draftTitle = $state('');
+  const statusBadge = $derived(
+    paneState.key === 'needs-you'
+      ? { text: 'Needs you', tone: 'warn' }
+      : paneState.key === 'working' || paneState.key === 'running'
+        ? { text: 'Working', tone: 'work' }
+        : paneState.key === 'failed'
+          ? { text: 'Failed', tone: 'err' }
+          : null,
+  );
   // The terminal drawer lives in the store so the page's top bar can drive
   // the focused pane (single view has no pane header of its own).
   const showTerminal = $derived(threads.isTerminalOpen(paneId));
@@ -105,11 +135,19 @@
     if (!renaming) return;
     renaming = false;
     const next = draftTitle.trim();
-    if (!session || !next || next === session.title) return;
+    if (!session || !next || next === session.title) {
+      await tick();
+      titleBtn?.focus();
+      return;
+    }
     try {
       if (runtime) await runtimeThreads.rename(paneId, next);
       else await ws.renameSession(paneId, next);
+      await tick();
+      titleBtn?.focus();
     } catch (e) {
+      draftTitle = next;
+      renaming = true;
       toastError('Couldn’t rename thread', e);
     }
   }
@@ -121,6 +159,7 @@
     } else if (e.key === 'Escape') {
       e.preventDefault();
       renaming = false;
+      void tick().then(() => titleBtn?.focus());
     }
   }
 
@@ -178,10 +217,35 @@
   }
 
   function openPaneMenu(e: MouseEvent): void {
+    e.preventDefault();
     // Related threads (message, rooms) sits in every pane's ⋯ (threadMenu.ts).
-    const term = narrow && !isPlainShellSession(session) ? [{ label: showTerminal ? 'Hide terminal drawer' : 'Terminal drawer', icon: 'terminal', action: toggleTerminal }, { separator: true }] : [];
-    if (runtime) ctxMenu.show(e, [...term, ...runtimeThreadMenu(paneId), { separator: true }, relatedThreadsItem(paneId)]);
-    else if (session) ctxMenu.show(e, [...term, ...buildThreadMenu(session)]);
+    const others = multiPane ? threads.paneIds.filter((id) => id !== paneId) : [];
+    const swapItems: MenuItem[] =
+      others.length === 1
+        ? [{ label: 'Swap panes', icon: 'swap', action: () => threads.swapPanes(paneId, others[0]) }]
+        : others.length > 1
+          ? [
+              {
+                label: 'Swap with',
+                icon: 'swap',
+                children: others.map((oid) => ({
+                  label: runtimeThreads.get(oid)?.title ?? ws.getSession(oid)?.title ?? 'Pane',
+                  action: () => threads.swapPanes(paneId, oid),
+                })),
+              },
+            ]
+          : [];
+    const zoomItem: MenuItem[] = ontogglezoom
+      ? [{ label: zoomed ? 'Restore split' : 'Zoom pane', icon: zoomed ? 'minimize' : 'maximize', action: ontogglezoom }]
+      : [];
+    const term: MenuItem[] =
+      narrow && !isPlainShellSession(session)
+        ? [{ label: showTerminal ? 'Hide terminal drawer' : 'Terminal drawer', icon: 'terminal', action: toggleTerminal }]
+        : [];
+    const prefix = [...zoomItem, ...swapItems, ...term];
+    const sep: MenuItem[] = prefix.length ? [{ separator: true }] : [];
+    if (runtime) ctxMenu.show(e, [...prefix, ...sep, ...runtimeThreadMenu(paneId), { separator: true }, relatedThreadsItem(paneId)]);
+    else if (session) ctxMenu.show(e, [...prefix, ...sep, ...buildThreadMenu(session)]);
   }
   function paneFocus(node: HTMLElement): { destroy(): void } {
     const mark = (): void => {
@@ -201,15 +265,40 @@
 <article
   class="tp-pane"
   class:focused={focused && multiPane}
+  class:drag-over={dragOver}
   class:narrow
   aria-label={session ? `Thread ${seat ?? session.title}` : 'Thread pane'}
   aria-current={focused && multiPane ? 'true' : undefined}
   data-testid="thread-pane-{paneId}"
   bind:clientWidth={paneW}
   use:paneFocus
+  ondragover={(e) => {
+    if (!multiPane || !onpanedragover) return;
+    e.preventDefault();
+    onpanedragover(paneId);
+  }}
+  ondrop={(e) => {
+    if (!multiPane || !onpanedrop) return;
+    e.preventDefault();
+    onpanedrop(paneId);
+  }}
 >
   {#if multiPane}
-    <header class="tp-head">
+    <header
+      class="tp-head"
+      role="toolbar"
+      tabindex="-1"
+      aria-label="Pane header"
+      draggable={!renaming && !!onpanedragstart}
+      ondragstart={(e) => {
+        if (renaming) return;
+        e.dataTransfer?.setData('text/plain', paneId);
+        onpanedragstart?.(paneId);
+      }}
+      ondragend={() => onpanedragend?.()}
+      oncontextmenu={openPaneMenu}
+      use:rowMenu
+    >
       <div class="tp-lead">
         <StatusDot state={paneState} />
         {#if session && hasProviderIcon(session.provider)}
@@ -227,10 +316,11 @@
           />
         {:else}
           <button
+            bind:this={titleBtn}
             type="button"
             class="tp-title ellipsis"
             dir="auto"
-            title="{session?.title ?? 'Thread'}{branch ? ` · ${branch}` : ''} — double-click to rename"
+            title="{session?.title ?? 'Thread'}{branch ? ` · ${branch}` : ''} — double-click to rename (F2)"
             data-testid="pane-title-{paneId}"
             ondblclick={beginRename}
             onkeydown={(e) => {
@@ -242,6 +332,14 @@
           >
             {seat ?? session?.title ?? 'Loading thread…'}
           </button>
+          {#if statusBadge && !narrow}
+            <span class="tp-status tp-st-{statusBadge.tone}">{statusBadge.text}</span>
+          {/if}
+          {#if branch && !narrow}
+            <span class="tp-branch ellipsis" dir="ltr" title="Branch: {branch}">
+              <Icon name="branch" size={12} />{branch}
+            </span>
+          {/if}
           {#if tokens && !narrow}<span class="tp-tokens" data-testid="pane-tokens-{paneId}">{tokens}</span>{/if}
         {/if}
       </div>
@@ -258,6 +356,20 @@
             onclick={toggleTerminal}
           >
             <Icon name="terminal" size={13} />
+          </button>
+        {/if}
+        {#if ontogglezoom}
+          <button
+            type="button"
+            class="icon-btn"
+            class:active={zoomed}
+            aria-pressed={zoomed}
+            aria-label={zoomed ? 'Restore split layout' : 'Zoom pane'}
+            title={zoomed ? 'Restore split layout' : 'Zoom pane'}
+            data-testid="pane-zoom-{paneId}"
+            onclick={ontogglezoom}
+          >
+            <Icon name={zoomed ? 'minimize' : 'maximize'} size={13} />
           </button>
         {/if}
         <button
@@ -351,12 +463,39 @@
     border-color: var(--accent-line-strong);
     box-shadow: inset 0 2px 0 var(--accent-solid);
   }
+  .tp-pane.drag-over {
+    border-color: var(--accent-solid);
+    box-shadow: inset 0 0 0 2px var(--accent-soft);
+  }
   .tp-pane.focused .tp-head {
     background: var(--accent-soft);
   }
   .tp-pane:not(.focused) .tp-title {
     font-weight: 500;
     color: var(--text-dim);
+  }
+  .tp-status {
+    flex-shrink: 0;
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    padding: 0 6px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .tp-st-warn { color: var(--warning); background: var(--warning-soft); }
+  .tp-st-work { color: var(--success); background: var(--success-soft); }
+  .tp-st-err { color: var(--danger); background: var(--danger-soft); }
+  .tp-branch {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-inline-size: 130px;
+    padding: 0 6px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    white-space: nowrap;
   }
   .tp-tokens {
     flex-shrink: 0;

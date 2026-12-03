@@ -4,6 +4,8 @@
 //! stores an immutable snapshot and appends the security audit row in the same
 //! SQLite transaction.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::DbPool;
 use chrono::Utc;
 use otto_core::access::{
@@ -14,6 +16,20 @@ use otto_core::{new_id, Error, Id, Result};
 use sqlx::{Row, Sqlite, Transaction};
 
 use crate::convert::{dberr, dberr_unique, fmt, ts};
+
+/// Process-wide generation bumped on every `access_groups` deletion or
+/// `access_group_members` mutation so authorization caches can immediately
+/// invalidate cached user→group memberships.
+static GROUP_MEMBERSHIP_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Current group-membership generation.
+pub fn group_membership_generation() -> u64 {
+    GROUP_MEMBERSHIP_GENERATION.load(Ordering::Acquire)
+}
+
+fn bump_group_membership_generation() {
+    GROUP_MEMBERSHIP_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
 
 #[derive(Clone)]
 pub struct ResourceAccessRepo {
@@ -80,7 +96,14 @@ impl ResourceAccessRepo {
         )
         .await?;
         tx.commit().await.map_err(dberr("create group commit"))?;
-        self.get_group(&id).await
+        let now_ts = ts(&now)?;
+        Ok(AccessGroup {
+            id,
+            name: name.to_string(),
+            description: description.map(str::to_string),
+            created_at: now_ts,
+            updated_at: now_ts,
+        })
     }
 
     pub async fn get_group(&self, id: &Id) -> Result<AccessGroup> {
@@ -167,6 +190,7 @@ impl ResourceAccessRepo {
         )
         .await?;
         tx.commit().await.map_err(dberr("delete group commit"))?;
+        bump_group_membership_generation();
         Ok(())
     }
 
@@ -234,6 +258,9 @@ impl ResourceAccessRepo {
             .await?;
         }
         tx.commit().await.map_err(dberr("membership commit"))?;
+        if changed > 0 {
+            bump_group_membership_generation();
+        }
         Ok(())
     }
 

@@ -5,11 +5,15 @@
   // recomposed file (context + chosen lines), with "conflict k of m" navigation
   // that scrolls the hunk list. When every conflict has a choice the file can
   // be "marked resolved" — we recompose the full file text and POST it.
+  import { untrack } from 'svelte';
   import { scrollBehavior } from '../../lib/motion';
   import type { ConflictFile, ConflictSegment } from '../../lib/api/types';
   import { toastError } from '../../lib/toastError';
   import { git } from '../../lib/stores/git.svelte';
   import { api } from '../../lib/api/client';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { router } from '../../lib/router.svelte';
+  import { buildIdeRoute } from './gitQuickJump';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -24,10 +28,22 @@
     /** Side labels for the A/B pickers (checked-out branch vs merge source). */
     oursLabel?: string;
     theirsLabel?: string;
+    /** Previously saved per-hunk choices for this file (preserved across file switches). */
+    initialChoices?: (string[] | null)[] | null;
+    /** Report per-hunk choice updates up so switching files doesn't lose partial work. */
+    onchoiceschange?: (choices: (string[] | null)[]) => void;
     /** Called once the file has been marked resolved on the daemon. */
     onresolved: (path: string) => void;
   }
-  let { repoId, path, oursLabel = 'OURS', theirsLabel = 'THEIRS', onresolved }: Props = $props();
+  let {
+    repoId,
+    path,
+    oursLabel = 'OURS',
+    theirsLabel = 'THEIRS',
+    initialChoices = null,
+    onchoiceschange,
+    onresolved,
+  }: Props = $props();
 
   // Replaced wholesale on load, never mutated: raw skips deep-proxying every
   // line of a lockfile-sized conflict.
@@ -54,6 +70,7 @@
     const id = repoId;
     const p = path;
     void reloadKey;
+    const saved = untrack(() => initialChoices);
     loading = true;
     loadError = null;
     file = null;
@@ -63,7 +80,11 @@
       .then((f) => {
         file = f;
         const conflictCount = f.segments.filter((s) => s.kind === 'conflict').length;
-        choices = new Array(conflictCount).fill(null);
+        if (saved && saved.length === conflictCount) {
+          choices = [...saved];
+        } else {
+          choices = new Array(conflictCount).fill(null);
+        }
         current = 0;
       })
       .catch((e) => {
@@ -102,9 +123,16 @@
     const next = [...choices];
     next[ordinal] = lines;
     choices = next;
+    onchoiceschange?.(next);
   }
 
-  // ── Conflict navigation (Output pane header) ────────────────────────────────
+  function openInIde(): void {
+    const repo = git.allRepos.find((r) => r.id === repoId) ?? git.repos.find((r) => r.id === repoId) ?? null;
+    const route = buildIdeRoute(repo?.path, path);
+    if (route) router.go(route);
+  }
+
+  // ── Conflict navigation (Output pane header + ⌥↓ / ⌥↑ unresolved jump) ─────
   // 0-based index of the "current" conflict; prev/next scroll its hunk into
   // view in the hunk list so long files stay navigable.
   let current = $state(0);
@@ -115,6 +143,30 @@
     const next = ((ord % conflictCount) + conflictCount) % conflictCount;
     current = next;
     hunkEls[next]?.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
+  }
+
+  function goToUnresolved(delta: 1 | -1): void {
+    if (conflictCount === 0) return;
+    for (let step = 1; step <= conflictCount; step++) {
+      const idx = ((current + delta * step) % conflictCount + conflictCount) % conflictCount;
+      if (choices[idx] === null) {
+        goTo(idx);
+        return;
+      }
+    }
+    // Every hunk is decided — fall back to normal stepping.
+    goTo(current + delta);
+  }
+
+  function onPaneKeydown(e: KeyboardEvent): void {
+    if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      goToUnresolved(1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      goToUnresolved(-1);
+    }
   }
 
   // ── Output preview ──────────────────────────────────────────────────────────
@@ -213,9 +265,29 @@
   }
 </script>
 
+<svelte:window onkeydown={onPaneKeydown} />
+
 <div class="pane">
   <div class="pane-head">
     <span class="mono pane-path" title={path}>{path}</span>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={() => void copyWithToast(path, 'file path')}
+      title="Copy file path"
+      aria-label="Copy file path"
+    >
+      <Icon name="copy" size={13} />
+    </button>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={openInIde}
+      title="Open in IDE"
+      aria-label="Open file in IDE"
+    >
+      <Icon name="code" size={13} />
+    </button>
     <span class="grow"></span>
     {#if conflictCount > 0}
       <span class="progress" class:done={allDecided}>
@@ -270,6 +342,7 @@
                 {oursLabel}
                 {theirsLabel}
                 fileCrlf={crlfFile}
+                initialChoice={choices[ord] ?? null}
                 onresolve={(lines) => setChoice(ord, lines)}
               />
             </div>
@@ -307,18 +380,20 @@
         <span class="output-nav">
           <span class="output-count">conflict {Math.min(current + 1, conflictCount)} of {conflictCount}</span>
           <button
+            type="button"
             class="nav-btn"
-            onclick={() => goTo(current - 1)}
-            title="Previous conflict"
-            aria-label="Previous conflict"
+            onclick={() => goToUnresolved(-1)}
+            title="Previous unresolved conflict (⌥↑)"
+            aria-label="Previous unresolved conflict"
           >
             <Icon name="chevronUp" size={12} />
           </button>
           <button
+            type="button"
             class="nav-btn"
-            onclick={() => goTo(current + 1)}
-            title="Next conflict"
-            aria-label="Next conflict"
+            onclick={() => goToUnresolved(1)}
+            title="Next unresolved conflict (⌥↓)"
+            aria-label="Next unresolved conflict"
           >
             <Icon name="chevronDown" size={12} />
           </button>

@@ -22,7 +22,7 @@ import { stripSecretsForStorage } from '../../api/apiSecretShapes';
 import { confirmer } from '../../confirm.svelte';
 import type { ApiClientStore } from '../apiClient.svelte';
 import {
-  blankDraft, emptySlot, MAX_TAB_RESPONSES, sanitizeDraft, tabsKey, TABS_FALLBACK_BODY_MAX, TABS_WRITE_DELAY_MS,
+  blankDraft, emptySlot, MAX_TAB_RESPONSE_BYTES, MAX_TAB_RESPONSES, sanitizeDraft, tabResponseBytes, tabsKey, TABS_FALLBACK_BODY_MAX, TABS_WRITE_DELAY_MS,
   type ApiDraft, type PersistedTabs, type TabResponse,
 } from './model';
 import { newId } from '../../id';
@@ -260,16 +260,23 @@ export class ApiTabs {
     return tabId ? this.responses.get(tabId) : undefined;
   }
   /** Merge `patch` into `tabId`'s slot (moving it to most-recent), evicting
-   *  the least-recently-touched idle slots beyond the cap. */
+   *  the least-recently-touched idle slots beyond the count OR 24 MiB byte cap
+   *  (always preserving `tabId` and the currently active tab). */
   patchSlot(tabId: string | null | undefined, patch: Partial<TabResponse>): void {
     if (!tabId) return;
     const next = new Map(this.responses);
     const prev = next.get(tabId) ?? emptySlot();
     next.delete(tabId);
     next.set(tabId, { ...prev, ...patch, at: Date.now() });
+    const activeId = this.draft?.tabId;
+    let totalBytes = 0;
+    for (const v of next.values()) totalBytes += tabResponseBytes(v);
     for (const [k, v] of next) {
-      if (next.size <= MAX_TAB_RESPONSES) break;
-      if (k !== tabId && !v.sending) next.delete(k);
+      if (next.size <= MAX_TAB_RESPONSES && totalBytes <= MAX_TAB_RESPONSE_BYTES) break;
+      if (k !== tabId && k !== activeId && !v.sending) {
+        totalBytes -= tabResponseBytes(v);
+        next.delete(k);
+      }
     }
     this.responses = next;
   }

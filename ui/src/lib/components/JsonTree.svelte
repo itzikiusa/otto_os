@@ -31,6 +31,8 @@
   // paths open, grows "show more" slices and unclips strings on top of the plan.
   import { tick } from 'svelte';
   import Self from './JsonTree.svelte';
+  import Icon from './Icon.svelte';
+  import { copyWithToast } from '../clipboard';
   import { bsonScalar } from '../jsonTree/bson';
   import { setOverride, stickyKey, type ExpansionState } from '../jsonTree/expansion-plan';
   import { searchableLabel, STR_MAX, type RevealState } from '../jsonTree/json-find';
@@ -64,12 +66,12 @@
   const isObj = $derived(!isArr && value !== null && typeof value === 'object' && bson === null);
   const isContainer = $derived(isArr || isObj);
 
-  const entries = $derived.by<[string, unknown][]>(() => {
-    if (isArr) return (value as unknown[]).map((v, i) => [String(i), v]);
-    if (isObj) return Object.entries(value as Record<string, unknown>);
-    return [];
+  // Compute size directly without allocating entry arrays for collapsed nodes.
+  const size = $derived.by(() => {
+    if (isArr) return (value as unknown[]).length;
+    if (isObj) return Object.keys(value as Record<string, unknown>).length;
+    return 0;
   });
-  const size = $derived(entries.length);
 
   // Initial disclosure computed WITHOUT reading a $derived during init — the
   // derived graph isn't settled yet at that point and a lazy read here is exactly
@@ -110,8 +112,77 @@
   }
   const keySkip = $derived(label !== null && !searchableLabel(label));
 
-  const visible = $derived(open ? entries.slice(0, shown) : []);
+  // Lazily slice only the visible window [0..shown) when expanded.
+  const visible = $derived.by<[string, unknown][]>(() => {
+    if (!open || size === 0) return [];
+    const end = Math.min(size, shown);
+    if (isArr) {
+      const arr = value as unknown[];
+      const out: [string, unknown][] = new Array(end);
+      for (let i = 0; i < end; i++) out[i] = [String(i), arr[i]];
+      return out;
+    }
+    if (isObj) {
+      const obj = value as Record<string, unknown>;
+      const keys = Object.keys(obj);
+      const limit = Math.min(keys.length, shown);
+      const out: [string, unknown][] = new Array(limit);
+      for (let i = 0; i < limit; i++) {
+        const k = keys[i];
+        out[i] = [k, obj[k]];
+      }
+      return out;
+    }
+    return [];
+  });
   const hiddenCount = $derived(Math.max(0, size - shown));
+
+  function copyNode(e: MouseEvent): void {
+    e.stopPropagation();
+    if (e.altKey) {
+      void copyWithToast(path || '$', 'path');
+      return;
+    }
+    const text =
+      bson !== null
+        ? bson
+        : typeof value === 'string'
+          ? value
+          : typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint'
+            ? String(value)
+            : value === null || value === undefined
+              ? 'null'
+              : JSON.stringify(value, null, 2);
+    void copyWithToast(text, 'value');
+  }
+
+  function onToggleKeydown(e: KeyboardEvent): void {
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      if (!open) {
+        toggle();
+      } else {
+        const first = kidsEl?.querySelector<HTMLElement>(
+          ':scope > .node > .line-row > .toggle, :scope > .node > .line, :scope > .line',
+        );
+        if (first) {
+          if (first.tabIndex < 0 && !(first instanceof HTMLButtonElement)) first.tabIndex = -1;
+          first.focus();
+        }
+      }
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      if (open) {
+        toggle();
+      } else {
+        const parentKids = (e.currentTarget as HTMLElement).closest('.kids');
+        const prev = parentKids?.previousElementSibling;
+        const parentToggle =
+          prev?.querySelector<HTMLElement>('.toggle') ?? (prev instanceof HTMLElement ? prev : null);
+        parentToggle?.focus();
+      }
+    }
+  }
 
   let kidsEl = $state<HTMLDivElement>();
   /** Reveal the next chunk. The button stays while more is hidden (focus
@@ -121,7 +192,9 @@
     shownLocal = shown + CHUNK;
     await tick();
     if (hiddenCount > 0 || !kidsEl) return;
-    const rows = kidsEl.querySelectorAll<HTMLElement>(':scope > .node > .line, :scope > .line');
+    const rows = kidsEl.querySelectorAll<HTMLElement>(
+      ':scope > .node > .line-row > .toggle, :scope > .node > .line, :scope > .line',
+    );
     const last = rows[rows.length - 1];
     if (!last) return;
     if (last.tabIndex < 0 && !(last instanceof HTMLButtonElement)) last.tabIndex = -1;
@@ -149,20 +222,43 @@
       <div class="line" data-jpath={path}>
         {#if label !== null}<span class="k" data-find-skip={keySkip || undefined}>{label}</span><span class="sep" data-find-skip>:</span>{/if}
         <span class="empty">{summary}</span>
+        <button
+          class="copy-btn"
+          type="button"
+          onclick={copyNode}
+          aria-label="Copy value"
+          title="Copy value (⌥-click to copy path)"
+          data-find-skip
+        >
+          <Icon name="copy" size={12} />
+        </button>
       </div>
     {:else}
-      <button
-        class="line toggle"
-        type="button"
-        aria-expanded={open}
-        onclick={toggle}
-        title={open ? 'Collapse' : 'Expand'}
-        data-jpath={path}
-      >
-        <span class="chev" aria-hidden="true" data-find-skip>{open ? '▾' : '▸'}</span>
-        {#if label !== null}<span class="k" data-find-skip={keySkip || undefined}>{label}</span><span class="sep" data-find-skip>:</span>{/if}
-        <span class="sum" class:dimmed={open} data-find-skip>{summary}</span>
-      </button>
+      <div class="line-row">
+        <button
+          class="line toggle"
+          type="button"
+          aria-expanded={open}
+          onclick={toggle}
+          onkeydown={onToggleKeydown}
+          title={open ? 'Collapse (←)' : 'Expand (→)'}
+          data-jpath={path}
+        >
+          <span class="chev" aria-hidden="true" data-find-skip>{open ? '▾' : '▸'}</span>
+          {#if label !== null}<span class="k" data-find-skip={keySkip || undefined}>{label}</span><span class="sep" data-find-skip>:</span>{/if}
+          <span class="sum" class:dimmed={open} data-find-skip>{summary}</span>
+        </button>
+        <button
+          class="copy-btn"
+          type="button"
+          onclick={copyNode}
+          aria-label="Copy value"
+          title="Copy value (⌥-click to copy path)"
+          data-find-skip
+        >
+          <Icon name="copy" size={12} />
+        </button>
+      </div>
       {#if open}
         <div class="kids" bind:this={kidsEl}>
           {#each visible as [k, v] (k)}
@@ -200,12 +296,28 @@
     {:else}
       <span class="json-str">{String(value)}</span>
     {/if}
+    <button
+      class="copy-btn"
+      type="button"
+      onclick={copyNode}
+      aria-label="Copy value"
+      title="Copy value (⌥-click to copy path)"
+      data-find-skip
+    >
+      <Icon name="copy" size={12} />
+    </button>
   </div>
 {/if}
 
 <style>
   .node.root {
     display: block;
+  }
+  .line-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
   }
   .line {
     display: flex;
@@ -216,13 +328,42 @@
     min-width: 0;
     text-align: start;
   }
+  .copy-btn {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .line-row:hover > .copy-btn,
+  .line-row:focus-within > .copy-btn,
+  .line:hover > .copy-btn,
+  .line:focus-within > .copy-btn,
+  .copy-btn:focus-visible {
+    opacity: 1;
+  }
+  .copy-btn:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
   .leaf {
     /* Long scalars wrap rather than force the pane to scroll sideways. */
     flex-wrap: wrap;
     word-break: break-word;
   }
   .toggle {
-    width: 100%;
+    flex: 1 1 auto;
+    width: auto;
     background: none;
     border: none;
     padding: 0;

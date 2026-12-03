@@ -16,6 +16,7 @@ pub fn label_for(tool: &str) -> Option<(&'static str, &'static str)> {
         .unwrap_or(tool);
     Some(match name {
         "comment_pr" => ("PR comments", "posted"),
+        "update_pr" => ("Pull request", "updated"),
         "create_pr" => ("Pull request", "created"),
         "merge_pr" => ("PR merge", "merged"),
         "comment_issue" => ("Jira comment", "posted"),

@@ -746,7 +746,7 @@ impl super::GitProvider for Gitlab {
     async fn get_pr_diff(&self, r: &RemoteRef, number: u64) -> Result<DiffResp> {
         let v = self
             .http
-            .json(self.req(
+            .get_cached_json(self.req(
                 reqwest::Method::GET,
                 &Self::mr_path(r, &format!("/{number}/changes")),
             ))

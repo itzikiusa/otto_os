@@ -2,6 +2,7 @@
   import { announce } from '../../lib/announce.svelte';
   import { tick } from 'svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { api } from '../../lib/api/client';
   import type { Connection, NetworkEndpoint, NetworkProfile, NetworkProfileInput } from '../../lib/api/types';
@@ -50,16 +51,55 @@
       .finally(() => { if (current) connectionsLoading = false; });
     return () => { current = false; };
   });
-  function edit(profile: NetworkProfile | null) {
+  let baseline = $state('');
+  function snapshotForm(): string {
+    return JSON.stringify({
+      name: name.trim(),
+      sshId,
+      archived,
+      endpoints: endpoints.map((e) => ({
+        name: e.name.trim(),
+        remote_host: e.remote_host.trim(),
+        remote_port: Number(e.remote_port),
+        host_env: e.host_env?.trim() || '',
+        port_env: e.port_env?.trim() || '',
+      })),
+    });
+  }
+  const isDirty = $derived(baseline !== '' && snapshotForm() !== baseline);
+  $effect(() => {
+    if (baseline === '') baseline = snapshotForm();
+  });
+  function applyEdit(profile: NetworkProfile | null) {
     editing = profile; name = profile?.name ?? ''; sshId = profile?.ssh_connection_id ?? '';
     endpoints = profile?.endpoints.map((e) => ({...e})) ?? [emptyEndpoint()];
     endpointIds = endpoints.map(() => nextEpId++);
     archived = profile?.archived ?? false; error = '';
+    baseline = snapshotForm();
+  }
+  async function edit(profile: NetworkProfile | null) {
+    if (isDirty) {
+      const ok = await confirmer.ask('Discard unsaved edits to this network profile?', {
+        title: 'Discard unsaved changes?',
+        confirmLabel: 'Discard',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    applyEdit(profile);
   }
   async function reloadSaved() {
     if (!editing) return;
+    if (isDirty) {
+      const ok = await confirmer.ask('Reload the saved profile and discard your unsaved edits?', {
+        title: 'Discard unsaved changes?',
+        confirmLabel: 'Reload',
+        danger: true,
+      });
+      if (!ok) return;
+    }
     busy = true; error = '';
-    try { const profile = await api.get<NetworkProfile>(`/network-profiles/${editing.id}`); if (alive) edit(profile); }
+    try { const profile = await api.get<NetworkProfile>(`/network-profiles/${editing.id}`); if (alive) applyEdit(profile); }
     catch (e) { if (alive) error = `Couldn’t reload the saved profile. ${loadErrorText(e)}`; }
     finally { busy = false; }
   }
@@ -73,7 +113,7 @@
       const saved = editing
         ? await api.put<NetworkProfile>(`/network-profiles/${editing.id}`, {...payload, version: editing.version})
         : await api.post<NetworkProfile>(`/workspaces/${workspaceId}/network-profiles`, payload);
-      if (alive) { edit(saved); onsaved(saved); }
+      if (alive) { applyEdit(saved); onsaved(saved); }
     } catch (e) { error = loadErrorText(e); }
     finally { busy = false; }
   }
@@ -84,8 +124,8 @@
 <div class="manager">
   <p>Forward explicit TCP endpoints through an existing SSH connection. Programs must use the localhost addresses or mapped environment variables.</p>
   <div class="profiles">
-    {#each profiles as profile (profile.id)}<button class="btn small" type="button" disabled={busy} onclick={() => edit(profile)} aria-pressed={editing?.id === profile.id} aria-label={`Edit ${profile.name}`}>{profile.name}{profile.archived ? ' (archived)' : ''}</button>{/each}
-    <button class="btn small" type="button" disabled={busy} onclick={() => edit(null)}>New network profile</button>
+    {#each profiles as profile (profile.id)}<button class="btn small" type="button" disabled={busy} onclick={() => void edit(profile)} aria-pressed={editing?.id === profile.id} aria-label={`Edit ${profile.name}`}>{profile.name}{profile.archived ? ' (archived)' : ''}</button>{/each}
+    <button class="btn small" type="button" disabled={busy} onclick={() => void edit(null)}>New network profile</button>
   </div>
   <label>Network profile name<input dir="auto" aria-label="Network profile name" bind:value={name} disabled={busy} maxlength="120" /></label>
   <label>SSH connection<select aria-label="SSH connection" bind:value={sshId} disabled={busy || connectionsLoading || !!connectionsError}>
@@ -110,9 +150,9 @@
   <p>Otto also sets OTTO_TUNNEL_&lt;NAME&gt;_HOST and _PORT. TLS server names and topology discovery may need application configuration.</p>
   {#if editing}<label class="archive"><input type="checkbox" bind:checked={archived} disabled={busy} />Archived (unavailable for new launches)</label>{/if}
   {#if error}<p class="error">{error}</p>{/if}
-  <div class="profiles"><button class="btn small" type="button" disabled={busy || connectionsLoading || !!connectionsError || !name.trim() || !sshId || invalidEndpoints} onclick={save}>{busy ? 'Saving…' : 'Save network profile'}</button>
-  {#if editing}<button class="btn small" type="button" disabled={busy} onclick={reloadSaved}>Refresh saved profile</button>{/if}
-  <button class="btn small" type="button" disabled={busy} onclick={() => edit(null)}>Cancel edits</button></div>
+  <div class="profiles"><button class="btn small primary" type="button" disabled={busy || connectionsLoading || !!connectionsError || !name.trim() || !sshId || invalidEndpoints} onclick={save}>{busy ? 'Saving…' : 'Save network profile'}</button>
+  {#if editing}<button class="btn small" type="button" disabled={busy} onclick={() => void reloadSaved()}>Refresh saved profile</button>{/if}
+  <button class="btn small" type="button" disabled={busy} onclick={() => void edit(null)}>Cancel edits</button></div>
 </div>
 <style>
   /* The containing sheet/panel owns scrolling: nesting a 60vh viewport here

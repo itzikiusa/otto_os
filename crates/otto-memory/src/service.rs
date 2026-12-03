@@ -620,28 +620,73 @@ impl MemoryService {
             ("Learnings", &[kind::LEARNING]),
             ("Background", &[kind::SUMMARY, kind::SNAPSHOT]),
         ];
+        const PER_GROUP: usize = 8;
+        const COMBINED_K: usize = 64;
         let total = if opts.token_budget == 0 {
             2000
         } else {
             opts.token_budget
         };
-        let mk_query = |kinds: &[&str]| MemoryQuery {
-            text: opts.focus.clone(),
-            story_id: Some(story.to_string()),
-            kinds: kinds.iter().map(|s| s.to_string()).collect(),
-            k: 8,
-            mode: SearchMode::Keyword,
-            viewer: opts.viewer.clone(),
-            ..Default::default()
-        };
-        let (g0, g1, g2, g3, g4, g5) = tokio::try_join!(
-            self.search_inner(ws, mk_query(groups[0].1), false),
-            self.search_inner(ws, mk_query(groups[1].1), false),
-            self.search_inner(ws, mk_query(groups[2].1), false),
-            self.search_inner(ws, mk_query(groups[3].1), false),
-            self.search_inner(ws, mk_query(groups[4].1), false),
-            self.search_inner(ws, mk_query(groups[5].1), false),
-        )?;
+        let all_kinds: Vec<String> = groups
+            .iter()
+            .flat_map(|(_, ks)| ks.iter().map(|s| (*s).to_string()))
+            .collect();
+        // Single FTS5/LIKE query across all 8 brief kinds instead of 6–12
+        // separate queries. Only if a single story hits the combined cap and
+        // crowds out a sparser group do we backfill that group.
+        let combined = self
+            .search_inner(
+                ws,
+                MemoryQuery {
+                    text: opts.focus.clone(),
+                    story_id: Some(story.to_string()),
+                    kinds: all_kinds,
+                    k: COMBINED_K,
+                    mode: SearchMode::Keyword,
+                    viewer: opts.viewer.clone(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await?;
+        let saturated = combined.len() >= COMBINED_K;
+        let mut buckets: [Vec<MemoryHit>; 6] = Default::default();
+        for hit in combined {
+            let idx = match hit.memory.kind.as_str() {
+                kind::CONSTRAINT | kind::REQUIREMENT => 0,
+                kind::DECISION => 1,
+                kind::FACT => 2,
+                kind::QA => 3,
+                kind::LEARNING => 4,
+                kind::SUMMARY | kind::SNAPSHOT => 5,
+                _ => continue,
+            };
+            if buckets[idx].len() < PER_GROUP {
+                buckets[idx].push(hit);
+            }
+        }
+        if saturated {
+            for (idx, (_, kinds)) in groups.iter().enumerate() {
+                if buckets[idx].len() < PER_GROUP {
+                    buckets[idx] = self
+                        .search_inner(
+                            ws,
+                            MemoryQuery {
+                                text: opts.focus.clone(),
+                                story_id: Some(story.to_string()),
+                                kinds: kinds.iter().map(|s| (*s).to_string()).collect(),
+                                k: PER_GROUP,
+                                mode: SearchMode::Keyword,
+                                viewer: opts.viewer.clone(),
+                                ..Default::default()
+                            },
+                            false,
+                        )
+                        .await?;
+                }
+            }
+        }
+        let [g0, g1, g2, g3, g4, g5] = buckets;
         let group_hits = [
             (groups[0].0, g0),
             (groups[1].0, g1),
@@ -665,8 +710,10 @@ impl MemoryService {
                     continue;
                 }
                 budget -= cost;
-                body.push_str(&format!("- {}\n", fence_inline(&h.memory.body)));
-                refs.extend(h.memory.refs.clone());
+                body.push_str("- ");
+                push_fenced_inline(&mut body, &h.memory.body);
+                body.push('\n');
+                refs.extend(h.memory.refs);
                 used.push(h.memory.id);
             }
             if !body.is_empty() {
@@ -715,8 +762,15 @@ fn est_tokens(s: &str) -> usize {
 
 /// Defang untrusted-derived text so role markers / code fences can't act as
 /// instructions when the brief is composed into a prompt.
-fn fence_inline(s: &str) -> String {
-    s.replace('`', "ʼ").replace('\n', " ")
+fn push_fenced_inline(out: &mut String, s: &str) {
+    out.reserve(s.len());
+    for ch in s.chars() {
+        match ch {
+            '`' => out.push('ʼ'),
+            '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
 }
 
 /// Non-negative elapsed days since `updated_at` (falling back to `created_at`).

@@ -5,6 +5,7 @@
   // retries and keeping the thread open.
   import type { WorkflowGraph, WorkflowNode } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import RetryFields from './RetryFields.svelte';
   import SkillsField from './SkillsField.svelte';
   import StepModel from './StepModel.svelte';
@@ -12,6 +13,7 @@
   import { paramBool, paramNum, paramStr, type SetParam } from './util';
   import { providerName } from '../editor/nodeSummary';
   import { continueChoices, stepProvider } from '../editor/stepRules';
+  import { startFields } from '../runs/startForm';
 
   interface Props {
     node: WorkflowNode;
@@ -32,6 +34,64 @@
   const source = $derived(graph.nodes.find((n) => n.id === from));
   const skills = $derived(Array.isArray((node.params as { skills?: unknown } | null)?.skills) ? ((node.params as { skills: unknown[] }).skills.filter((s) => typeof s === 'string') as string[]) : []);
   const minutes = $derived(paramNum(node, 'timeout_s', 0) / 60);
+  let promptEl = $state<HTMLTextAreaElement | null>(null);
+
+  const inputVars = $derived(
+    startFields(graph.nodes.find((n) => n.kind === 'manual_trigger')?.params).map((f) => ({
+      token: `{input.${f.key}}`,
+      label: `input.${f.key}`,
+      hint: f.label,
+    })),
+  );
+  const upstreamVars = $derived.by(() => {
+    // Walk incoming edges backwards so true upstream steps appear first.
+    const parents = new Map<string, string[]>();
+    for (const e of graph.edges) parents.set(e.target, [...(parents.get(e.target) ?? []), e.source]);
+    const seen = new Set<string>();
+    const queue = [...(parents.get(node.id) ?? [])];
+    while (queue.length) {
+      const id = queue.shift()!;
+      if (seen.has(id) || id === node.id) continue;
+      seen.add(id);
+      for (const p of parents.get(id) ?? []) queue.push(p);
+    }
+    const candidates = seen.size > 0
+      ? graph.nodes.filter((n) => seen.has(n.id) && n.kind !== 'manual_trigger')
+      : graph.nodes.filter((n) => n.id !== node.id && n.kind !== 'manual_trigger');
+    return candidates.map((n) => ({
+      token: `{steps.${n.id}.output}`,
+      label: `steps.${n.id}.output`,
+      hint: n.name || n.kind,
+    }));
+  });
+
+  function insertVar(token: string): void {
+    const cur = paramStr(node, 'prompt');
+    const el = promptEl;
+    if (el) {
+      const start = el.selectionStart ?? cur.length;
+      const end = el.selectionEnd ?? start;
+      const next = cur.slice(0, start) + token + cur.slice(end);
+      set('prompt', next);
+      requestAnimationFrame(() => {
+        el.focus();
+        const pos = start + token.length;
+        el.setSelectionRange(pos, pos);
+      });
+    } else {
+      set('prompt', cur ? `${cur} ${token}` : token);
+    }
+  }
+
+  function openVarMenu(e: MouseEvent): void {
+    const items: MenuItem[] = [
+      ...inputVars.map((v): MenuItem => ({ label: v.label, hint: v.hint, action: () => insertVar(v.token) })),
+      ...(inputVars.length && upstreamVars.length ? [{ separator: true } satisfies MenuItem] : []),
+      ...upstreamVars.map((v): MenuItem => ({ label: v.label, hint: v.hint, action: () => insertVar(v.token) })),
+    ];
+    if (!items.length) items.push({ label: 'No variables available', disabled: true });
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { filter: items.length > 8, filterPlaceholder: 'Filter variables…', align: 'end' });
+  }
 
   function setModel(v: { provider: string; model: string; effort: string }): void {
     set('provider', v.provider || undefined);
@@ -44,11 +104,14 @@
 
 <div class="np-jsonlabel">
   <label for="{ids}-prompt">Prompt</label>
-  <button type="button" class="np-zoom" aria-label="Open the prompt in a larger editor" title="Open the prompt in a larger editor" onclick={() => onzoom('prompt', 'Prompt')}>
-    <Icon name="maximize" size={12} />
-  </button>
+  <div class="as-ptools">
+    <button type="button" class="btn small ghost" onclick={openVarMenu} title="Insert a run input or upstream step variable">Insert variable &#123;…&#125;</button>
+    <button type="button" class="np-zoom" aria-label="Open the prompt in a larger editor" title="Open the prompt in a larger editor" onclick={() => onzoom('prompt', 'Prompt')}>
+      <Icon name="maximize" size={12} />
+    </button>
+  </div>
 </div>
-<textarea dir="auto" id="{ids}-prompt" class="np-prompt np-prompt-lg" rows="10" value={paramStr(node, 'prompt')} oninput={(e) => set('prompt', e.currentTarget.value)}></textarea>
+<textarea bind:this={promptEl} dir="auto" id="{ids}-prompt" class="np-prompt np-prompt-lg" rows="10" value={paramStr(node, 'prompt')} oninput={(e) => set('prompt', e.currentTarget.value)}></textarea>
 <p class="node-hint">Insert run data with {'{input.…}'} and {'{steps.…}'}.</p>
 
 <span class="np-label np-sec">Agent</span>
@@ -102,6 +165,11 @@
 </details>
 
 <style>
+  .as-ptools {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+  }
   .as-conv {
     display: flex;
     flex-direction: column;

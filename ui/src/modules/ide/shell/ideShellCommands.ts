@@ -138,6 +138,20 @@ export const WINDOW_COMMANDS: Record<IdeShortcutId, WindowCommand | undefined> =
   replaceInPath: { overSearch: true, window: true, run: () => ide.openSearchEverywhere('text', { replace: true }) },
   navigateBack: { run: () => (ide.canNavigateBack ? void ide.navigateBack() : false) },
   navigateForward: { run: () => (ide.canNavigateForward ? void ide.navigateForward() : false) },
+  nextProblem: {
+    noTerm: true,
+    run: () => {
+      ide.openBottomTab('problems');
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('otto:ide-step-problem', { detail: { delta: 1 } }));
+    },
+  },
+  prevProblem: {
+    noTerm: true,
+    run: () => {
+      ide.openBottomTab('problems');
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('otto:ide-step-problem', { detail: { delta: -1 } }));
+    },
+  },
   switchHeaderSource: { file: true, noTerm: true, run: () => void ide.switchHeaderSource(focusedPath() ?? undefined) },
   fileStructure: undefined,
   goToDefinition: undefined,

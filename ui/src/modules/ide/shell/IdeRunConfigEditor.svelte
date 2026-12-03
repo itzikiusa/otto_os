@@ -73,12 +73,14 @@
 
 <script lang="ts">
   import { announceShown } from '../../../lib/announce.svelte';
+  import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
   import ListPane from '../../../lib/components/side/ListPane.svelte';
   import SideRow from '../../../lib/components/side/SideRow.svelte';
   import SideSection from '../../../lib/components/side/SideSection.svelte';
   import PathField from '../../../lib/components/PathField.svelte';
   import Switch from '../../../lib/components/Switch.svelte';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
   import { toasts } from '../../../lib/toast.svelte';
   import { parseDotenvBlock } from './IdeShellEnvCard.svelte';
@@ -105,8 +107,11 @@
     onopentoolchains,
   }: Props = $props();
 
+  const SENSITIVE_KEY_RE = /secret|token|pass|key|auth|pwd|cred/i;
+
   let cfgPasteOpen = $state(false);
   let cfgPasteRaw = $state('');
+  let revealedOverrides = $state<Record<string, boolean>>({});
   // null = follow the draft (open when an advanced field has a value); a click pins it.
   let advancedPinned = $state<boolean | null>(null);
   let advancedFor = $state('');
@@ -148,6 +153,43 @@
 
   function removeOverrideRow(rowId: string): void {
     cfgDraft.overrides = cfgDraft.overrides.filter((r) => r.rowId !== rowId);
+  }
+
+  function duplicateOverrideRow(idx: number): void {
+    const src = cfgDraft.overrides[idx];
+    if (!src) return;
+    const copy = { rowId: `ov-dup-${Date.now()}-${idx}`, key: `${src.key}_COPY`, value: src.value };
+    cfgDraft.overrides = [...cfgDraft.overrides.slice(0, idx + 1), copy, ...cfgDraft.overrides.slice(idx + 1)];
+  }
+
+  function moveOverrideRow(idx: number, delta: -1 | 1): void {
+    const next = idx + delta;
+    if (next < 0 || next >= cfgDraft.overrides.length) return;
+    const list = [...cfgDraft.overrides];
+    [list[idx], list[next]] = [list[next], list[idx]];
+    cfgDraft.overrides = list;
+  }
+
+  function copyOverridesAsDotenv(): void {
+    const text = cfgDraft.overrides
+      .filter((o) => o.key.trim())
+      .map((o) => `${o.key.trim()}=${/\s/.test(o.value) ? JSON.stringify(o.value) : o.value}`)
+      .join('\n');
+    if (text) void copyWithToast(text, '.env overrides');
+  }
+
+  function openOverrideMenu(e: MouseEvent, idx: number, rowId: string): void {
+    ctxMenu.showAt(
+      e.currentTarget as HTMLElement,
+      [
+        { label: 'Duplicate row', icon: 'copy', action: () => duplicateOverrideRow(idx) },
+        { label: 'Move up', icon: 'arrowUp', disabled: idx === 0, action: () => moveOverrideRow(idx, -1) },
+        { label: 'Move down', icon: 'arrowDown', disabled: idx === cfgDraft.overrides.length - 1, action: () => moveOverrideRow(idx, 1) },
+        { separator: true },
+        { label: 'Delete row', icon: 'trash', action: () => removeOverrideRow(rowId) },
+      ],
+      { align: 'end' },
+    );
   }
 
   function applyCfgPastedEnv(): void {
@@ -310,6 +352,12 @@
       <div class="env-rail-head">
         <span class="env-sec-title">Environment variables</span>
         <div class="env-vars-btns">
+          {#if cfgDraft.overrides.some((o) => o.key.trim())}
+            <button type="button" class="btn small ghost" onclick={copyOverridesAsDotenv} title="Copy overrides as KEY=VALUE .env block">
+              <Icon name="copy" size={12} />
+              Copy as .env
+            </button>
+          {/if}
           <button type="button" class="btn small ghost" aria-expanded={cfgPasteOpen} onclick={() => (cfgPasteOpen = !cfgPasteOpen)} data-testid="ide-cfg-paste-env-btn">
             <Icon name="file" size={12} />
             Paste .env…
@@ -340,12 +388,40 @@
 
       {#if cfgDraft.overrides.length > 0}
         <div class="env-var-list">
-          {#each cfgDraft.overrides as ov (ov.rowId)}
+          {#each cfgDraft.overrides as ov, idx (ov.rowId)}
+            {@const isSensitive = SENSITIVE_KEY_RE.test(ov.key)}
+            {@const revealed = Boolean(revealedOverrides[ov.rowId])}
             <div class="env-ovr-row">
               <input class="input env-key-in" type="text" dir="ltr" aria-label="Override variable name" placeholder="KEY" bind:value={ov.key} />
-              <input class="input env-val-in" type="text" dir="ltr" aria-label="Override value" placeholder="Value" bind:value={ov.value} />
-              <button type="button" class="icon-btn" aria-label="Remove override" title="Remove override" onclick={() => removeOverrideRow(ov.rowId)}>
-                <Icon name="trash" size={13} />
+              <input
+                class="input env-val-in"
+                type={isSensitive && !revealed ? 'password' : 'text'}
+                dir="ltr"
+                autocomplete="off"
+                aria-label="Override value"
+                placeholder="Value"
+                bind:value={ov.value}
+              />
+              {#if isSensitive}
+                <button
+                  type="button"
+                  class="icon-btn"
+                  aria-label={revealed ? 'Hide sensitive value' : 'Reveal sensitive value'}
+                  title={revealed ? 'Hide value' : 'Reveal value'}
+                  onclick={() => (revealedOverrides = { ...revealedOverrides, [ov.rowId]: !revealed })}
+                >
+                  <Icon name={revealed ? 'eyeOff' : 'eye'} size={13} />
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="Row actions for {ov.key || 'override'}"
+                title="Duplicate, move, or delete row"
+                aria-haspopup="menu"
+                onclick={(e) => openOverrideMenu(e, idx, ov.rowId)}
+              >
+                <Icon name="more" size={13} />
               </button>
             </div>
           {/each}

@@ -132,9 +132,11 @@ impl Store {
                 }
             };
             let mut s = a.state.lock().unwrap();
+            let mut dirty = false;
             if s.metadata.status != RecapState::Stopped {
                 s.metadata.status = RecapState::Stopped;
                 s.metadata.capture_epoch += 1;
+                dirty = true;
             }
             if matches!(
                 s.metadata.summary_status,
@@ -143,12 +145,16 @@ impl Store {
                 s.metadata.summary_status = RecapSummaryStatus::Error;
                 s.metadata.summary_error =
                     Some("Daemon restarted; generate the draft again".into());
+                dirty = true;
             }
             a.set_capture(s.metadata.capture_epoch, false);
-            // The normalised state stays in memory either way; a failed
-            // write (ENOSPC, read-only dir) is retried by the next save.
-            if let Err(e) = a.save(&s) {
-                tracing::warn!(archive = %id, "recap archive restart normalisation not saved: {e}");
+            // Skip rewriting metadata.json when nothing changed on restart;
+            // when normalised, a failed write (ENOSPC, read-only dir) keeps the
+            // normalised state in memory and is retried by the next save.
+            if dirty {
+                if let Err(e) = a.save(&s) {
+                    tracing::warn!(archive = %id, "recap archive restart normalisation not saved: {e}");
+                }
             }
         }
         Ok(store)
@@ -328,6 +334,8 @@ impl Archive {
             last = event.seq;
             offset += count as u64;
         }
+        let prev_last_seq = s.metadata.last_seq;
+        let prev_bytes_used = s.metadata.bytes_used;
         s.offsets = offsets;
         s.journal_bytes = offset;
         s.metadata.last_seq = last;
@@ -351,7 +359,10 @@ impl Archive {
                 .len();
         }
         s.indexed = true;
-        self.save(&s)
+        if s.metadata.last_seq != prev_last_seq || s.metadata.bytes_used != prev_bytes_used {
+            self.save(&s)?;
+        }
+        Ok(())
     }
     pub fn export_extent(&self) -> Result<(u64, Vec<u8>)> {
         let s = self.state.lock().unwrap();

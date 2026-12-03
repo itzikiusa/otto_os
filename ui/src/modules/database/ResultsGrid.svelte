@@ -11,6 +11,10 @@
   const AggregateBuilderLazy = lazyComponent(() => import('./AggregateBuilder.svelte'));
   const ReviewModalLazy = lazyComponent(() => import('./ReviewModal.svelte'));
   const ContextPacketDialogLazy = lazyComponent(() => import('../../lib/components/ContextPacketDialog.svelte'));
+  const VerticalViewLazy = lazyComponent(() => import('./VerticalView.svelte'));
+  const JsonViewLazy = lazyComponent(() => import('./JsonView.svelte'));
+  const CellViewerLazy = lazyComponent(() => import('./CellViewer.svelte'));
+  const MongoFilterBarLazy = lazyComponent(() => import('./MongoFilterBar.svelte'));
 </script>
 
 <script lang="ts">
@@ -57,14 +61,9 @@
   import type { QueryResult, DbForeignKey } from '../../lib/api/types';
   import ErrorPanel from './ErrorPanel.svelte';
   import GridView from './GridView.svelte';
-  import VerticalView from './VerticalView.svelte';
-  import JsonView from './JsonView.svelte';
-  import CellViewer from './CellViewer.svelte';
-  // Modal-only children (DocEditor / RawDocViewer reach CodeEditor, the rest
-  // are dialogs) load on first open through the module-level `lazyComponent`s
-  // above, so the grid — and Home's DB widget that embeds it — doesn't carry
-  // them up front.
-  import MongoFilterBar from './MongoFilterBar.svelte';
+  // Alt views, CellViewer, MongoFilterBar and modal-only children load on first
+  // use through the module-level `lazyComponent`s above, so the default grid
+  // (and Home's DB widget) stays lean.
   import { EditFlow, SET_EMPTY, SET_NULL, type RowPatch } from './EditFlow.svelte';
   import { qid, valueLiteral } from './edit-sql';
   import { ALT_BATCH, cellStr, copyWithToast, isComplex } from './results-format';
@@ -802,15 +801,23 @@
   // target the row's key regardless of filter/sort order.
   /** How many records the alt views may draw right now (batch ∩ hard cap). */
   const altCap = $derived(Math.min(altShown, VIEW_CAP));
-  // Duplicate column names (e.g. `SELECT a.id, b.id …` on an engine that keeps
-  // both as `id`) must not silently collapse when rows are objectified for the
-  // JSON / vertical views — later duplicates become `name (2)`, `name (3)`, …
+  // Duplicate column names (e.g. `SELECT a.id, b.id …` or `SELECT a, "a (2)", a`)
+  // must never silently collide when rows are objectified for JSON / Vertical views.
   const uniqueColNames = $derived.by<string[]>(() => {
-    const seen = new Map<string, number>();
+    const used = new Set<string>();
     return (result?.columns ?? []).map((c) => {
-      const n = (seen.get(c.name) ?? 0) + 1;
-      seen.set(c.name, n);
-      return n === 1 ? c.name : `${c.name} (${n})`;
+      if (!used.has(c.name)) {
+        used.add(c.name);
+        return c.name;
+      }
+      let n = 2;
+      let candidate = `${c.name} (${n})`;
+      while (used.has(candidate)) {
+        n++;
+        candidate = `${c.name} (${n})`;
+      }
+      used.add(candidate);
+      return candidate;
     });
   });
   const objRows = $derived.by<{ obj: Record<string, unknown>; idx: number }[]>(() => {
@@ -926,9 +933,9 @@
     const s = v === null || v === undefined ? 'NULL' : cellStr(v);
     return s.length > 28 ? s.slice(0, 28) + '…' : s;
   }
-  /** The FK (if any) whose `columns` include `col` — drives in-grid FK nav. */
-  function fkForColumn(col: string): DbForeignKey | null {
-    return flow.editFks.find((fk) => fk.columns.includes(col)) ?? null;
+  /** All FKs whose `columns` include `col` — drives in-grid FK nav. */
+  function fksForColumn(col: string): DbForeignKey[] {
+    return flow.editFks.filter((fk) => fk.columns.includes(col));
   }
 
   /** Build `SELECT * FROM <ref_table> WHERE <ref_col> = <val> [AND …] LIMIT 1`
@@ -966,14 +973,14 @@
           { label: `Exclude:  ${col} ≠ ${short}`, icon: 'x', action: () => database.addQuickFilter(col, v, 'exclude'), ...binOff },
         ]
       : [];
-    // In-grid foreign-key navigation (0003a): a cell in an FK column gets a
-    // "→ Go to <ref_table>" jump opening a new tab with the referenced row.
-    const fk = fkForColumn(col);
-    if (fk) {
+    // In-grid foreign-key navigation: offer ALL resolvable FK targets for this column.
+    const fks = fksForColumn(col);
+    for (const fk of fks) {
       const sql = fkTargetSql(fk, rowIdx);
       if (sql) {
+        const refLabel = fk.ref_schema ? `${fk.ref_schema}.${fk.ref_table}` : fk.ref_table;
         items.push({
-          label: `→ Go to ${fk.ref_table}`,
+          label: `→ Go to ${refLabel}`,
           icon: 'external',
           action: () =>
             void database.openInNewTab(sql, {
@@ -1019,8 +1026,10 @@
     // Explicit NULL / '' — the typed editor can't express the difference (an
     // empty draft parks as NULL). Both park a pending change, review-gated.
     if (flow.isEditableCell(ci)) {
+      const isDirtyCell = flow.pendingValue(rowIdx, ci) !== undefined;
       items.push(
         { separator: true },
+        ...(isDirtyCell ? [{ label: 'Revert cell edit', icon: 'undo' as const, action: () => flow.revertCell(rowIdx, ci) }] : []),
         { label: 'Set NULL', icon: 'x', disabled: v === null || v === undefined, action: () => flow.parkValue(rowIdx, ci, SET_NULL) },
         { label: 'Set empty string', icon: 'edit', action: () => flow.parkValue(rowIdx, ci, SET_EMPTY) },
       );
@@ -1049,7 +1058,42 @@
     }
     showMenu(e, items);
   }
-  function headerMenu(e: MouseEvent, ci: number): void {
+  function copyColumnAsIn(ci: number): void {
+    const col = result?.columns[ci];
+    if (!col) return;
+    const rows = exportRows();
+    const seen = new Set<string>();
+    const literals: string[] = [];
+    for (const r of rows) {
+      const v = r[ci];
+      if (v === null || v === undefined) continue;
+      const lit = valueLiteral(engine, v, col.type_hint);
+      if (!seen.has(lit)) {
+        seen.add(lit);
+        literals.push(lit);
+      }
+    }
+    if (literals.length === 0) {
+      toasts.info('No non-NULL values', `Column “${col.name}” has no non-NULL values in the current view.`);
+      return;
+    }
+    void copyWithToast(`${qid(engine, col.name)} IN (${literals.join(', ')})`, [
+      'Copied',
+      `${literals.length.toLocaleString()} distinct values as IN (…)`,
+    ]);
+  }
+
+  function headerMenu(
+    e: MouseEvent,
+    ci: number,
+    layout?: {
+      pinned: boolean;
+      togglePin: () => void;
+      autoFit: () => void;
+      resetLayout: () => void;
+      hasCustomLayout: boolean;
+    },
+  ): void {
     if (mini) return;
     const col = result?.columns[ci]?.name;
     if (!col) return;
@@ -1058,9 +1102,18 @@
       { label: 'Sort descending', icon: 'arrowDown', action: () => { sortCol = ci; sortDir = 'desc'; } },
       { label: 'Clear sort', disabled: sortCol !== ci, action: () => { sortCol = null; sortDir = null; } },
       { separator: true },
-      ...(hosted ? [{ label: `Filter by ${col}…`, icon: 'search', action: () => database.addColumnFilter(col) }] : []),
+      ...(hosted ? [{ label: `Filter by ${col}…`, icon: 'search' as const, action: () => database.addColumnFilter(col) }] : []),
       { label: 'Copy column name', icon: 'file', action: () => copyWithToast(col) },
-      ...(hosted && tabKey ? [{ label: 'Hide column', icon: 'eyeOff' as const, disabled: hiddenCols.of(tabKey, colKey).length >= (result?.columns.length ?? 0) - 1, action: () => hiddenCols.hide(tabKey, colKey, col, (result?.columns ?? []).map((c) => c.name)) }] : []),
+      { label: 'Copy column values as IN (…)', icon: 'copy', action: () => copyColumnAsIn(ci) },
+      ...(layout
+        ? [
+            { separator: true as const },
+            { label: layout.pinned ? 'Unpin column' : 'Pin column left', icon: 'pin' as const, action: layout.togglePin },
+            { label: 'Auto-fit width', icon: 'columns' as const, action: layout.autoFit },
+            { label: 'Reset column layout', icon: 'undo' as const, disabled: !layout.hasCustomLayout, action: layout.resetLayout },
+          ]
+        : []),
+      ...(hosted && tabKey ? [{ separator: true as const }, { label: 'Hide column', icon: 'eyeOff' as const, disabled: hiddenCols.of(tabKey, colKey).length >= (result?.columns.length ?? 0) - 1, action: () => hiddenCols.hide(tabKey, colKey, col, (result?.columns ?? []).map((c) => c.name)) }] : []),
       ...(hosted && hiddenCols.of(tabKey, colKey).length ? [{ label: `Show all columns (${hiddenCols.of(tabKey, colKey).length} hidden)`, icon: 'eye' as const, action: () => hiddenCols.showAll(tabKey, colKey) }] : []),
     ]);
   }
@@ -1203,15 +1256,99 @@
     if (!canExport) return;
     download(await withProgress('JSON', jsonParts), 'result.json', 'application/json');
   }
-  async function copyAs(kind: 'csv' | 'json' | 'columns'): Promise<void> {
+  function mdCell(v: unknown): string {
+    return (v === null || v === undefined ? 'NULL' : exportText(v))
+      .replace(/\|/g, '\\|')
+      .replace(/\r?\n/g, ' ');
+  }
+  function markdownParts(): Promise<string[]> {
+    if (!result) return Promise.resolve(['']);
+    const headers = result.columns.map((c) => mdCell(c.name));
+    const head = `| ${headers.join(' | ')} |\n| ${headers.map(() => '---').join(' | ')} |\n`;
+    return buildParts(head, (r) => `| ${r.map(mdCell).join(' | ')} |`);
+  }
+  const copyScopeCount = $derived(exportRows().length);
+  const copyScopeLabel = $derived(
+    `${copyScopeCount.toLocaleString()} ${filtering || chipFiltering ? 'filtered ' : ''}${pluralNoun(copyScopeCount, 'row')}`,
+  );
+  async function copyAs(kind: 'csv' | 'json' | 'markdown' | 'columns'): Promise<void> {
     try {
       if (kind === 'columns') await copyTextOrThrow((result?.columns ?? []).map((c) => c.name).join(', '));
-      else await withProgress(kind.toUpperCase(), () => copyBuilt(kind === 'csv' ? csvParts : jsonParts));
-      const what = kind === 'columns' ? 'Column names copied' : `Result copied as ${kind.toUpperCase()}${exportScope}`;
+      else await withProgress(kind.toUpperCase(), () => copyBuilt(kind === 'csv' ? csvParts : kind === 'markdown' ? markdownParts : jsonParts));
+      const what = kind === 'columns' ? 'Column names copied' : `${copyScopeLabel} copied as ${kind === 'markdown' ? 'Markdown' : kind.toUpperCase()}`;
       toasts.success('Copied', what);
     } catch {
       toasts.error('Couldn’t copy', 'Select the text and copy it manually.');
     }
+  }
+
+  // Focused column quick stats (sum · avg · distinct) for `.grid-foot`.
+  let focusCol = $state<number | null>(null);
+  let statsColOverride = $state<number | null>(null);
+  $effect(() => {
+    void colKey;
+    focusCol = null;
+    statsColOverride = null;
+  });
+  const activeStatsCol = $derived(
+    statsColOverride !== null && result?.columns[statsColOverride]
+      ? statsColOverride
+      : focusCol !== null && result?.columns[focusCol]
+        ? focusCol
+        : sortCol !== null && result?.columns[sortCol]
+          ? sortCol
+          : null,
+  );
+  const colStats = $derived.by(() => {
+    if (mini || !result || activeStatsCol === null) return null;
+    const col = result.columns[activeStatsCol];
+    if (!col) return null;
+    const rows = viewRows;
+    const maxSample = Math.min(rows.length, 25_000);
+    let sum = 0;
+    let numCount = 0;
+    let nonNull = 0;
+    const distinct = new Set<string>();
+    for (let i = 0; i < maxSample; i++) {
+      const v = rows[i].row[activeStatsCol];
+      if (v === null || v === undefined) continue;
+      nonNull++;
+      if (distinct.size <= 10_000) distinct.add(typeof v === 'object' ? JSON.stringify(v) : String(v));
+      const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' && /^-?\d+(?:\.\d+)?$/.test(v.trim()) ? Number(v) : Number.NaN);
+      if (Number.isFinite(n)) {
+        sum += n;
+        numCount++;
+      }
+    }
+    const fmtNum = (n: number): string =>
+      Number.isInteger(n) ? n.toLocaleString() : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    const distinctText = distinct.size > 10_000 ? '10k+' : distinct.size.toLocaleString();
+    const summary =
+      numCount > 0 && numCount === nonNull
+        ? `sum ${fmtNum(sum)} · avg ${fmtNum(sum / numCount)} · ${distinctText} distinct`
+        : `${nonNull.toLocaleString()} non-null · ${distinctText} distinct`;
+    return { col: col.name, ci: activeStatsCol, summary, sampled: rows.length > maxSample };
+  });
+
+  function openStatsMenu(e: MouseEvent): void {
+    if (!result) return;
+    const items: MenuItem[] = [];
+    if (colStats) {
+      items.push(
+        { label: `Copy stats (${colStats.col})`, icon: 'copy', action: () => void copyWithToast(`${colStats.col}: ${colStats.summary}`, ['Copied column stats', colStats.col]) },
+        { label: `Copy ${colStats.col} values as IN (…)`, icon: 'copy', action: () => copyColumnAsIn(colStats.ci) },
+        { separator: true },
+      );
+    }
+    for (let i = 0; i < result.columns.length; i++) {
+      const c = result.columns[i];
+      items.push({
+        label: c.name,
+        checked: activeStatsCol === i,
+        action: () => (statsColOverride = i),
+      });
+    }
+    showMenu(e, items);
   }
 
   // ── Toolbar menus ────────────────────────────────────────────────────────────
@@ -1220,9 +1357,13 @@
   // buttons that re-flowed when the editability probe added items. 
   function copyItems(): MenuItem[] {
     const items: MenuItem[] = [
-      { label: 'Copy as TSV', icon: 'copy', action: () => void copyTsv() },
-      { label: 'Copy as CSV', icon: 'copy', action: () => void copyAs('csv') },
-      { label: 'Copy as JSON', icon: 'copy', action: () => void copyAs('json') },
+      { label: `Copy ${copyScopeLabel} as TSV`, icon: 'copy', action: () => void copyTsv() },
+      { label: `Copy ${copyScopeLabel} as CSV`, icon: 'copy', action: () => void copyAs('csv') },
+      { label: `Copy ${copyScopeLabel} as JSON`, icon: 'copy', action: () => void copyAs('json') },
+      { label: `Copy ${copyScopeLabel} as Markdown table`, icon: 'copy', action: () => void copyAs('markdown') },
+      ...(activeStatsCol !== null && result?.columns[activeStatsCol]
+        ? [{ label: `Copy ${result.columns[activeStatsCol].name} as IN (…)`, icon: 'copy' as const, action: () => copyColumnAsIn(activeStatsCol) }]
+        : []),
       { label: 'Copy column names', icon: 'file', action: () => void copyAs('columns') },
     ];
     if (flow.copyTarget) {
@@ -1244,8 +1385,8 @@
     const items: MenuItem[] = [
       ...copyItems(),
       { separator: true },
-      { label: `Download CSV${exportScope}`, icon: 'download', disabled: !canExport, action: exportCsv },
-      { label: `Download JSON${exportScope}`, icon: 'download', disabled: !canExport, action: exportJson },
+      { label: `Download ${copyScopeLabel} as CSV`, icon: 'download', disabled: !canExport, action: exportCsv },
+      { label: `Download ${copyScopeLabel} as JSON`, icon: 'download', disabled: !canExport, action: exportJson },
     ];
     if (connectionId && statement) {
       // Export RE-RUNS the statement uncapped — for an obvious write
@@ -1430,7 +1571,11 @@
         onclick={() => (resultIdx = i)}
       >
         {#if rs.errored}<span class="rg-seg-dot" aria-hidden="true"></span>{/if}
-        Result {i + 1}{#if rs.errored}<span class="sr-only">, failed</span>{/if}
+        Result {i + 1}
+        <span class="rg-seg-meta">
+          ({rs.errored ? 'err' : rs.columns.length > 0 ? rs.stats.row_count.toLocaleString() : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} aff` : 'ok'})
+        </span>
+        {#if rs.errored}<span class="sr-only">, failed</span>{/if}
       </button>
     {/each}
   </div>
@@ -1631,45 +1776,60 @@
     {#if !mini && liveRows.length === 0 && !running && offset === 0}<AddRowButton {flow} variant="cta" />{/if}
     <!-- WP4: filter bar -->
     {#if engine === 'mongodb' && !mini && statement}
-      <MongoFilterBar
-        {statement}
-        columns={result.columns.map((c) => c.name)}
-        onrun={(q) => { database.setStatementFromCellFilter(q); void database.runQuery(); }}
+      <LazyMount
+        lazy={MongoFilterBarLazy}
+        what="the MongoDB filter bar"
+        quiet
+        props={{
+          statement,
+          columns: result.columns.map((c) => c.name),
+          onrun: (q: string) => { database.setStatementFromCellFilter(q); void database.runQuery(); },
+        }}
       />
     {/if}
     {#if mode === 'json'}
-      <JsonView
-        {result}
-        {objRows}
-        {uniqueColNames}
-        {engine}
-        {flow}
-        {mini}
-        {altRemaining}
-        {viewTruncated}
-        viewCap={VIEW_CAP}
-        totalRows={viewRows.length}
-        onshowmore={() => (altShown += ALT_BATCH)}
-        {expansion}
-        oncompare={(l, r) => (compare = [l, r])}
-        {findRows}
+      <LazyMount
+        lazy={JsonViewLazy}
+        what="the JSON view"
+        variant="panel"
+        props={{
+          result,
+          objRows,
+          uniqueColNames,
+          engine,
+          flow,
+          mini,
+          altRemaining,
+          viewTruncated,
+          viewCap: VIEW_CAP,
+          totalRows: viewRows.length,
+          onshowmore: () => (altShown += ALT_BATCH),
+          expansion,
+          oncompare: (l: number, r: number) => (compare = [l, r]),
+          findRows,
+        }}
       />
     {:else if mode === 'vertical'}
-      <VerticalView
-        {result}
-        {objRows}
-        {uniqueColNames}
-        {engine}
-        {flow}
-        {mini}
-        {altRemaining}
-        {viewTruncated}
-        viewCap={VIEW_CAP}
-        totalRows={viewRows.length}
-        onshowmore={() => (altShown += ALT_BATCH)}
-        {expansion}
-        oncompare={(l, r) => (compare = [l, r])}
-        {findRows}
+      <LazyMount
+        lazy={VerticalViewLazy}
+        what="the vertical view"
+        variant="panel"
+        props={{
+          result,
+          objRows,
+          uniqueColNames,
+          engine,
+          flow,
+          mini,
+          altRemaining,
+          viewTruncated,
+          viewCap: VIEW_CAP,
+          totalRows: viewRows.length,
+          onshowmore: () => (altShown += ALT_BATCH),
+          expansion,
+          oncompare: (l: number, r: number) => (compare = [l, r]),
+          findRows,
+        }}
       />
     {:else}
       <div class="grid-body" class:mini>
@@ -1690,6 +1850,7 @@
           oncolfilter={setColFilter}
           oncolfocus={onColFilterFocus}
           onfocusrow={(i) => { if (i !== null) detailIdx = i; }}
+          onfocuscol={(ci) => { if (ci !== null) focusCol = ci; }}
           oncellmenu={cellMenu}
           onheadermenu={headerMenu}
           oncyclesort={cycleSort}
@@ -1703,6 +1864,7 @@
             total={viewRows.length}
             onstep={stepDetail}
             onopen={(ci) => { if (detailRow !== null) flow.openCell(liveRows[detailRow]?.[ci], detailRow, ci); }}
+            onfilter={hosted ? (col, val) => database.addQuickFilter(col, val, 'include') : undefined}
             rawLabel={flow.rawDocLabel}
             onraw={() => { if (detailRow !== null) flow.openRawDoc(detailRow); }}
             onclose={toggleDetail}
@@ -1727,10 +1889,23 @@
       <!-- Status bar: one fixed-height line. Late-arriving facts (the edit
            probe's verdict) land in its trailing slot without moving anything. -->
       <div class="grid-foot">
-        {#if filtering || chipFiltering}
+        {#if (filtering || chipFiltering) && showPager && pageRowCount > 0}
+          <span><strong>{viewRows.length.toLocaleString()}</strong> shown from rows {pageFrom.toLocaleString()}–{pageTo.toLocaleString()}</span>
+        {:else if filtering || chipFiltering}
           <span><strong>{viewRows.length.toLocaleString()}</strong> of {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}</span>
         {:else}
           <span><strong>{result.stats.row_count.toLocaleString()}</strong> {pluralNoun(result.stats.row_count, 'row')}</span>
+        {/if}
+        {#if colStats}
+          <button
+            type="button"
+            class="foot-stats mono"
+            onclick={openStatsMenu}
+            aria-haspopup="menu"
+            title={`${colStats.col}: ${colStats.summary}${colStats.sampled ? ' (first 25k rows)' : ''} — click to copy or pick another column`}
+          >
+            {colStats.col}: {colStats.summary}
+          </button>
         {/if}
         {#if sorting && sortCol !== null && sortDir !== null}
           <!-- A capped / paged result sorts only its loaded rows: the chip says so and offers an ORDER BY re-run. -->
@@ -1809,7 +1984,7 @@
 {/if}
 
 {#if flow.viewer}
-  <CellViewer {flow} />
+  <LazyMount lazy={CellViewerLazy} what="the cell viewer" quiet onerror={() => (flow.viewer = null)} props={{ flow }} />
 {/if}
 
 {#if flow.docEditor}
@@ -2555,6 +2730,31 @@
   }
   .grow {
     flex: 1;
+  }
+  .rg-seg-meta {
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+    margin-inline-start: var(--sp-1);
+  }
+  .foot-stats {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
+    padding: 0 var(--sp-2);
+    height: 18px;
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    max-width: 300px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .foot-stats:hover {
+    border-color: var(--accent-line);
+    color: var(--accent-text);
   }
 
   /* ───────────────── Phone (≤640px) ─────────────────

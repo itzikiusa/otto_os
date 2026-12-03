@@ -130,6 +130,19 @@ fn clip(s: String) -> String {
     }
 }
 
+const SLASH_MD_HEAD_BYTES: u64 = 4096;
+const SLASH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+const SLASH_CACHE_CAP: usize = 64;
+
+#[allow(clippy::disallowed_methods)] // called via tokio::task::spawn_blocking
+fn read_head_4k(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(SLASH_MD_HEAD_BYTES as usize);
+    f.take(SLASH_MD_HEAD_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 #[allow(clippy::disallowed_methods)] // called via tokio::task::spawn_blocking
 fn scan_commands(
     dir: &Path,
@@ -155,7 +168,7 @@ fn scan_commands(
         if p.extension().and_then(|x| x.to_str()) != Some("md") {
             continue;
         }
-        let body = std::fs::read_to_string(&p).unwrap_or_default();
+        let body = read_head_4k(&p).unwrap_or_default();
         let description = frontmatter_description(&body)
             .or_else(|| first_line(&body))
             .unwrap_or_default();
@@ -182,7 +195,7 @@ fn scan_skills(dir: &Path, source: &'static str, out: &mut BTreeMap<String, Slas
             continue;
         };
         let skill = p.join("SKILL.md");
-        let Ok(body) = std::fs::read_to_string(&skill) else {
+        let Some(body) = read_head_4k(&skill) else {
             continue;
         };
         let description = frontmatter_description(&body)
@@ -209,6 +222,22 @@ pub fn dirs_home() -> PathBuf {
 }
 
 pub fn list(provider: &str, cwd: &Path, home: &Path, codex_home: &Path) -> Vec<SlashCommand> {
+    type CacheKey = (String, PathBuf, PathBuf, PathBuf);
+    type CacheVal = (std::time::Instant, Vec<SlashCommand>);
+    static CACHE: std::sync::OnceLock<dashmap::DashMap<CacheKey, CacheVal>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(dashmap::DashMap::new);
+    let key = (
+        provider.to_string(),
+        cwd.to_path_buf(),
+        home.to_path_buf(),
+        codex_home.to_path_buf(),
+    );
+    if let Some(hit) = cache.get(&key) {
+        if hit.0.elapsed() < SLASH_CACHE_TTL {
+            return hit.1.clone();
+        }
+    }
     let mut custom: BTreeMap<String, SlashCommand> = BTreeMap::new();
     let builtins: &[(&str, &str)] = match provider {
         "claude" => {
@@ -239,6 +268,10 @@ pub fn list(provider: &str, cwd: &Path, home: &Path, codex_home: &Path) -> Vec<S
         })
         .collect();
     out.extend(custom.into_values());
+    if cache.len() >= SLASH_CACHE_CAP && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, (std::time::Instant::now(), out.clone()));
     out
 }
 

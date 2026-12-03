@@ -5,8 +5,10 @@
 //! `otto_telemetry_collector::TelemetryService`). No ClickHouse, no
 //! collector, no otto-usage dependency here.
 pub mod context;
+pub mod http;
 mod types;
 mod ui_ingest;
+pub use http::{http_route_meta, route_component};
 pub use types::*;
 pub use ui_ingest::validate_ui_batch;
 

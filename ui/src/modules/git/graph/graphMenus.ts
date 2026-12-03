@@ -467,7 +467,11 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
       const url = sub.url;
       items.push({ label: 'Copy URL', icon: 'copy', action: () => void clip(url, url) });
     }
-    items.push({ label: 'Copy commit SHA', icon: 'copy', action: () => void clip(sub.sha, sub.sha.slice(0, 10)) });
+    items.push({ label: `Copy recorded SHA (${sub.sha.slice(0, 8)})`, icon: 'copy', action: () => void clip(sub.sha, sub.sha.slice(0, 10)) });
+    if (sub.describe) {
+      const desc = sub.describe;
+      items.push({ label: `Copy checked-out ref (${desc})`, icon: 'copy', action: () => void clip(desc, desc) });
+    }
     ctxMenu.show(e, items);
   }
 

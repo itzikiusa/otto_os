@@ -366,149 +366,10 @@ pub struct CancelOutcome {
     pub status: CancelStatus,
 }
 
-/// How long a finished-but-unclaimed query outcome is parked for re-attach.
-const FINISHED_TTL: Duration = Duration::from_secs(10 * 60);
-/// Cap on parked outcomes; the oldest is evicted first when full.
-const FINISHED_MAX: usize = 50;
-/// Cap on the parked outcomes' estimated size together. One result may reach
-/// `RESULT_BYTE_BUDGET` (32 MB), so the count cap alone allowed 50 × 32 MB =
-/// 1.6 GB resident (r3-05-04); the oldest are evicted past this budget.
-const FINISHED_MAX_BYTES: usize = 32 * 1024 * 1024;
-/// How often the janitor expires parked outcomes nobody came back for.
-const FINISHED_SWEEP_EVERY: Duration = Duration::from_secs(60);
-
-/// Estimated resident size of a parked outcome (JSON-size estimate of every
-/// cell, across `more_results` too).
-fn outcome_bytes(outcome: &std::result::Result<QueryResult, String>) -> usize {
-    fn result_bytes(r: &QueryResult) -> usize {
-        let rows: usize = r
-            .rows
-            .iter()
-            .map(|row| 16 + row.iter().map(crate::types::approx_json_len).sum::<usize>())
-            .sum();
-        256 + r.columns.len() * 64 + rows + r.more_results.iter().map(result_bytes).sum::<usize>()
-    }
-    match outcome {
-        Ok(r) => result_bytes(r),
-        Err(e) => 64 + e.len(),
-    }
-}
-
-/// Outcome of a detached query whose HTTP waiter was gone when it finished
-/// (the user navigated away and the browser dropped the request). Parked so the
-/// client can re-attach by `query_id` and still see the result.
-struct FinishedQuery {
-    conn_id: Id,
-    outcome: std::result::Result<QueryResult, String>,
-    at: Instant,
-    bytes: usize,
-}
-
-/// Bounded TTL store for [`FinishedQuery`]: expired entries are pruned on every
-/// touch, and the oldest entry is evicted beyond [`FINISHED_MAX`]. Row counts
-/// are already capped per query (`max_rows`), so worst-case memory is bounded
-/// by `FINISHED_MAX × one result page`. Pure map logic so it's unit-testable.
-#[derive(Default)]
-struct FinishedStore {
-    map: HashMap<String, FinishedQuery>,
-    /// Sum of the parked outcomes' `bytes`.
-    total: usize,
-    /// The periodic sweep was started (see `ensure_finished_janitor`).
-    janitor: bool,
-}
-
-impl FinishedStore {
-    fn park(
-        &mut self,
-        query_id: String,
-        conn_id: Id,
-        outcome: std::result::Result<QueryResult, String>,
-        now: Instant,
-    ) {
-        self.prune(now);
-        let bytes = outcome_bytes(&outcome);
-        if let Some(old) = self.map.remove(&query_id) {
-            self.total -= old.bytes;
-        }
-        // Oldest out past the count cap or the byte budget; the new outcome
-        // itself is always kept (it is what the client comes back for).
-        while !self.map.is_empty()
-            && (self.map.len() >= FINISHED_MAX || self.total + bytes > FINISHED_MAX_BYTES)
-        {
-            let Some(oldest) = self
-                .map
-                .iter()
-                .min_by_key(|(_, f)| f.at)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(f) = self.map.remove(&oldest) {
-                self.total -= f.bytes;
-            }
-        }
-        self.total += bytes;
-        self.map.insert(
-            query_id,
-            FinishedQuery {
-                conn_id,
-                outcome,
-                at: now,
-                bytes,
-            },
-        );
-    }
-
-    fn prune(&mut self, now: Instant) {
-        let mut freed = 0;
-        self.map.retain(|_, f| {
-            let keep = now.duration_since(f.at) < FINISHED_TTL;
-            if !keep {
-                freed += f.bytes;
-            }
-            keep
-        });
-        self.total -= freed;
-        if self.map.is_empty() {
-            self.map.shrink_to_fit();
-        }
-    }
-
-    /// The parked outcome for `(query_id, conn_id)`, if present and unexpired.
-    /// The connection must match — a status probe must not read another
-    /// connection's result through a guessed/reused query id.
-    fn get(&mut self, query_id: &str, conn_id: &Id, now: Instant) -> Option<&FinishedQuery> {
-        self.prune(now);
-        self.map.get(query_id).filter(|f| &f.conn_id == conn_id)
-    }
-}
-
-/// Start (once per store) the sweep that expires parked outcomes every
-/// minute. The TTL used to run only on the next park / status probe, so an
-/// unclaimed 32 MB result stayed resident until the next detached query —
-/// possibly days (r3-05-04). The task holds a weak handle and ends with the
-/// service.
-fn ensure_finished_janitor(store: &Arc<std::sync::Mutex<FinishedStore>>) {
-    {
-        let Ok(mut s) = store.lock() else { return };
-        if s.janitor {
-            return;
-        }
-        s.janitor = true;
-    }
-    let weak = Arc::downgrade(store);
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(FINISHED_SWEEP_EVERY);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            let Some(store) = weak.upgrade() else { break };
-            let mut s = store.lock().unwrap_or_else(|p| p.into_inner());
-            s.prune(Instant::now());
-        }
-    });
-}
+mod finished;
+use finished::{ensure_finished_janitor, outcome_bytes, FinishedStore};
+#[cfg(test)]
+use finished::{FINISHED_MAX, FINISHED_MAX_BYTES, FINISHED_TTL};
 
 #[derive(Clone)]
 pub struct DbViewerService {
@@ -516,8 +377,13 @@ pub struct DbViewerService {
     secrets: Arc<dyn SecretStore>,
     repo: DbExplorerRepo,
     registry: Registry,
-    /// Live SSH tunnels, keyed by connection id, reused across operations.
+    /// Live SSH tunnels, keyed by physical route fingerprint (`route\0<sha256>`),
+    /// shared across DB profiles that traverse the exact same bastion + destination
+    /// while keeping credentials, pools, and access grants isolated per profile.
     tunnels: Arc<ResourceCache<CachedTunnel>>,
+    /// Active `conn_id → tunnel route_key` leases so `close_connection` / config
+    /// edits only tear down a physical tunnel once no remaining connection uses it.
+    tunnel_routes: Arc<std::sync::Mutex<HashMap<Id, String>>>,
     /// In-flight cancellable queries, keyed by the client's `query_id`. Populated
     /// for the duration of a `run` that carries a `query_id`; a `cancel` request
     /// looks the target up here to issue engine-native cancellation. A plain
@@ -676,6 +542,21 @@ pub struct ImportCounts {
 /// present, keeps a reference to the (cached) SSH forward alive for at least
 /// the lifetime of this struct; the cache holds the other reference, so the
 /// tunnel persists after the operation completes.
+struct PreparedResolve {
+    conn_id: Id,
+    user_id: Id,
+    snap: AccessSnapshot,
+    driver: Arc<dyn Driver>,
+    config: ResolvedConfig,
+    ssh: Option<crate::types::SshTunnelConfig>,
+    engine: Engine,
+    profile_id: Id,
+    lifecycle: Lifecycle,
+    meta_cache_key: String,
+    secret_ref: Option<String>,
+    secret_from_cache: bool,
+}
+
 #[derive(Clone)]
 struct Resolved {
     driver: Arc<dyn Driver>,
@@ -683,6 +564,13 @@ struct Resolved {
     /// Credential profile selected for this call. Equal to the logical
     /// connection id when the rule uses that connection's own account.
     profile_id: Id,
+    /// Access snapshot loaded during resolution so post-fetch checks can reuse
+    /// it instead of re-reading SQLite.
+    snap: AccessSnapshot,
+    /// Stable pre-tunnel cache key (`{conn_id}\0{pre_tunnel_config_key}`) used
+    /// by metadata caches (`schema_roots`, `object_details`, `graphs`) so cache
+    /// hits avoid SSH tunnel resolution.
+    meta_cache_key: String,
     /// Whether the connection's access policy was `Enforced` in the snapshot
     /// loaded by `resolve_with` / `resolve_snap`.
     enforced: bool,
@@ -727,6 +615,7 @@ impl DbViewerService {
             repo,
             registry: Registry::new(),
             tunnels: Arc::new(ResourceCache::default()),
+            tunnel_routes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             lifecycles: Arc::new(std::sync::Mutex::new(HashMap::new())),
             close_phase_timeout: Duration::from_secs(5),
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -790,11 +679,15 @@ impl DbViewerService {
         .await
     }
 
-    /// Load the request-scoped [`AccessSnapshot`]: two indexed state reads.
+    /// Load the request-scoped [`AccessSnapshot`]: two indexed state reads
+    /// executed concurrently over the reader pool.
     async fn access_snapshot(&self, conn_id: &Id) -> Result<AccessSnapshot> {
         crate::access::count_read();
-        let conn = self.connections.get(conn_id).await?;
-        let policy = crate::access::policy(&self.connections.pool(), conn_id).await?;
+        let pool = self.connections.pool();
+        let (conn, policy) = tokio::try_join!(
+            self.connections.get(conn_id),
+            crate::access::policy(&pool, conn_id),
+        )?;
         Ok(AccessSnapshot { conn, policy })
     }
 
@@ -1366,9 +1259,11 @@ impl DbViewerService {
             .await
     }
 
-    /// [`Self::resolve_with`] against a loaded [`AccessSnapshot`] — the Run
-    /// path loads it once and shares it with the access/write guards.
-    async fn resolve_snap(
+    /// Pre-tunnel resolution phase: settle close, check lifecycle, authorize &
+    /// load credential profile, read secret, parse config, and compute the
+    /// pre-tunnel `meta_cache_key`. Metadata cache hits return before opening
+    /// or probing an SSH tunnel.
+    async fn prepare_resolve_snap(
         &self,
         snap: &AccessSnapshot,
         conn_id: &Id,
@@ -1376,7 +1271,7 @@ impl DbViewerService {
         child: Option<&str>,
         operation: &str,
         secret_read: SecretRead,
-    ) -> Result<Resolved> {
+    ) -> Result<PreparedResolve> {
         self.settle_close(conn_id).await;
         let lifecycle = {
             let mut states = self.lifecycles.lock().unwrap_or_else(|e| e.into_inner());
@@ -1453,19 +1348,65 @@ impl DbViewerService {
                 map.insert("__read_only_execution".into(), Value::Bool(true));
             }
         }
-        let tunnel = match parsed.ssh {
-            Some(ssh) => Some(self.tunnel_for(conn_id, &ssh, &config, engine).await?),
-            None => None,
+        let meta_cache_key = format!("{conn_id}\0{}", config.cache_key());
+        Ok(PreparedResolve {
+            conn_id: conn_id.clone(),
+            user_id: user_id.clone(),
+            snap: snap.clone(),
+            driver,
+            config,
+            ssh: parsed.ssh,
+            engine,
+            profile_id,
+            lifecycle,
+            meta_cache_key,
+            secret_ref,
+            secret_from_cache,
+        })
+    }
+
+    async fn prepare_resolve(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        child: Option<&str>,
+        operation: &str,
+        secret_read: SecretRead,
+    ) -> Result<PreparedResolve> {
+        self.settle_close(conn_id).await;
+        {
+            let mut states = self.lifecycles.lock().unwrap_or_else(|e| e.into_inner());
+            states.entry(conn_id.clone()).or_default().token.check()?;
+        }
+        let snap = self.access_snapshot(conn_id).await?;
+        self.prepare_resolve_snap(&snap, conn_id, user_id, child, operation, secret_read)
+            .await
+    }
+
+    async fn finish_resolve(&self, prep: PreparedResolve) -> Result<Resolved> {
+        let PreparedResolve {
+            conn_id,
+            user_id,
+            snap,
+            driver,
+            mut config,
+            ssh,
+            engine,
+            profile_id,
+            lifecycle,
+            meta_cache_key,
+            secret_ref,
+            secret_from_cache,
+        } = prep;
+        let (tunnel, route_key) = match ssh {
+            Some(ssh) => {
+                let (t, rk) = self.tunnel_for(&conn_id, &ssh, &config, engine).await?;
+                (Some(t), Some(rk))
+            }
+            None => (None, None),
         };
         if let Some(t) = &tunnel {
             if engine == Engine::Mongodb {
-                // MongoDB tunnels via a dynamic SOCKS5 forward, NOT a local
-                // forward: a `mongodb+srv` (Atlas) profile resolves its replica
-                // set's real shard hosts at runtime via SRV/SDAM, so there's no
-                // single endpoint to rewrite, and Atlas's load balancer routes by
-                // SNI. We leave host/port (and any conn_string) untouched and just
-                // hand the driver the SOCKS proxy port — it then dials each real
-                // host through the bastion with the real SNI preserved.
                 let socks_port = t.local_port();
                 if let Value::Object(map) = &mut config.params {
                     map.insert("__socks_port".into(), Value::from(socks_port));
@@ -1473,13 +1414,6 @@ impl DbViewerService {
                     config.params = serde_json::json!({ "__socks_port": socks_port });
                 }
             } else {
-                // Single-endpoint engines: point the driver at the (cached) local
-                // forward, but stash the ORIGINAL host/port in params so
-                // TLS-sensitive drivers (e.g. ClickHouse over HTTPS to an
-                // SNI-routed managed service like Yandex/clickhouse.cloud) can
-                // still present the real hostname for SNI/Host while the TCP goes
-                // through the tunnel. Without this we'd send SNI=127.0.0.1 and the
-                // managed frontend can't route it → the TLS handshake stalls.
                 let real_host = config.host.clone();
                 let real_port = config.port;
                 config.host = t.local_host().to_string();
@@ -1495,11 +1429,6 @@ impl DbViewerService {
                 }
             }
         }
-        // Track the cache key this connection now resolves to, and EVICT the
-        // superseded driver-side handle when the key changed (credential/param
-        // edit, or a restarted tunnel minting a new local port / `__socks_port`)
-        // — otherwise the old pool, its backend connections, and its reconnect
-        // loops are retained for the daemon's lifetime.
         let key = config.cache_key();
         let stale = {
             let _states = self.lifecycles.lock().unwrap_or_else(|e| e.into_inner());
@@ -1528,19 +1457,37 @@ impl DbViewerService {
                     tokio::time::timeout(Duration::from_secs(5), captured.close(&old_key)).await;
             });
         }
-        let tunnel_evict = tunnel
-            .is_some()
-            .then(|| (Arc::clone(&self.tunnels), format!("{conn_id}\0")));
+        let tunnel_evict = route_key.map(|rk| (Arc::clone(&self.tunnels), rk));
+        let enforced = snap.enforced();
         Ok(Resolved {
             driver,
             config,
             profile_id,
-            enforced: snap.enforced(),
+            snap,
+            meta_cache_key,
+            enforced,
             tunnel_evict,
             _tunnel: tunnel,
             secret_ref,
             secret_from_cache,
         })
+    }
+
+    /// [`Self::resolve_with`] against a loaded [`AccessSnapshot`] — the Run
+    /// path loads it once and shares it with the access/write guards.
+    async fn resolve_snap(
+        &self,
+        snap: &AccessSnapshot,
+        conn_id: &Id,
+        user_id: &Id,
+        child: Option<&str>,
+        operation: &str,
+        secret_read: SecretRead,
+    ) -> Result<Resolved> {
+        let prep = self
+            .prepare_resolve_snap(snap, conn_id, user_id, child, operation, secret_read)
+            .await?;
+        self.finish_resolve(prep).await
     }
 
     /// Tear down everything the daemon holds for a connection: cancel its
@@ -1615,7 +1562,16 @@ impl DbViewerService {
                             .map(|driver| (engine, key, driver))
                     })
                     .collect();
-                let tunnels = self.tunnels.remove_where(|key| key.starts_with(&prefix));
+                let orphaned_route = {
+                    let mut routes = self.tunnel_routes.lock().unwrap_or_else(|e| e.into_inner());
+                    routes
+                        .remove(conn_id)
+                        .filter(|rk| !routes.values().any(|other| other == rk))
+                };
+                let tunnels = match orphaned_route {
+                    Some(rk) => self.tunnels.remove_where(|key| key == rk),
+                    None => Vec::new(),
+                };
                 self.schema_roots.invalidate_prefix(&prefix);
                 self.object_details.invalidate_prefix(&prefix);
                 self.graphs.invalidate_prefix(&prefix);
@@ -1728,30 +1684,43 @@ impl DbViewerService {
         ssh: &crate::types::SshTunnelConfig,
         config: &ResolvedConfig,
         engine: Engine,
-    ) -> Result<Arc<SshTunnel>> {
+    ) -> Result<(Arc<SshTunnel>, String)> {
         use sha2::{Digest, Sha256};
         self.reap_idle().await;
-        let prefix = format!("{conn_id}\0");
-        let fingerprint = hex::encode(Sha256::digest(format!(
-            "{ssh:?}|{}|{}|{}",
-            engine.as_str(),
-            config.host,
-            config.port
-        )));
-        let key = format!("{prefix}{fingerprint}");
-        // Fingerprint changes retire pending old setup; held query leases remain alive.
+        // Key by physical SSH route identity (bastion config + transport mode +
+        // target host:port for TCP forwards; bastion config alone for MongoDB
+        // dynamic SOCKS5). Multiple DB profiles traversing the exact same route
+        // share one physical tunnel while keeping credentials, pools, and access
+        // grants strictly separate.
+        let fingerprint = if engine == Engine::Mongodb {
+            hex::encode(Sha256::digest(format!("{ssh:?}|socks")))
+        } else {
+            hex::encode(Sha256::digest(format!(
+                "{ssh:?}|tcp|{}|{}",
+                config.host, config.port
+            )))
+        };
+        let key = format!("route\0{fingerprint}");
+        // Fingerprint changes retire the old route only if no other connection
+        // still leases it; held query leases remain alive.
         {
             let _states = self.lifecycles.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(token) = config.lifecycle.as_ref() {
                 token.check()?;
             }
-            self.tunnels
-                .remove_where(|old| old.starts_with(&prefix) && old != key);
+            let orphaned = {
+                let mut routes = self.tunnel_routes.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = routes.insert(conn_id.clone(), key.clone());
+                prev.filter(|old| old != &key && !routes.values().any(|other| other == old))
+            };
+            if let Some(old_route) = orphaned {
+                self.tunnels.remove_where(|k| k == old_route);
+            }
         }
         let cached = self
             .tunnels
             .get_or_try_init(
-                key,
+                key.clone(),
                 config.lifecycle.as_ref(),
                 |c| c.tunnel.is_alive(),
                 async {
@@ -1768,7 +1737,7 @@ impl DbViewerService {
             )
             .await?;
         *cached.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-        Ok(cached.tunnel)
+        Ok((cached.tunnel, key))
     }
 
     pub async fn test(&self, conn_id: &Id, user_id: &Id) -> Result<TestResult> {
@@ -1907,13 +1876,19 @@ impl DbViewerService {
         user_id: &Id,
     ) -> Result<(Vec<SchemaNode>, Option<String>)> {
         let child = crate::access::child(None);
-        let mut r = self
-            .resolve(conn_id, user_id, child.as_deref(), "discover")
+        let prep = self
+            .prepare_resolve(
+                conn_id,
+                user_id,
+                child.as_deref(),
+                "discover",
+                SecretRead::CompletionCached,
+            )
             .await?;
-        let cache_key = format!("{conn_id}\0{}", r.config.cache_key());
-        let (nodes, server_version) = match self.schema_roots.get(&cache_key) {
-            Some(hit) => hit,
+        let (nodes, server_version, snap) = match self.schema_roots.get(&prep.meta_cache_key) {
+            Some((nodes, server_version)) => (nodes, server_version, prep.snap),
             None => {
+                let mut r = self.finish_resolve(prep).await?;
                 let nodes = self
                     .read_with_auth_retry(
                         conn_id,
@@ -1925,15 +1900,18 @@ impl DbViewerService {
                     )
                     .await?;
                 let server_version = r.driver.cached_server_version(&r.config);
-                let cache_key = format!("{conn_id}\0{}", r.config.cache_key());
-                self.schema_roots
-                    .put(cache_key, (nodes.clone(), server_version.clone()));
-                (nodes, server_version)
+                self.schema_roots.put(
+                    r.meta_cache_key.clone(),
+                    (nodes.clone(), server_version.clone()),
+                );
+                (nodes, server_version, r.snap)
             }
         };
-        // One snapshot + one membership load for every root, not 2+ state
-        // reads per database (500 databases used to cost ~1,000 reads).
-        let snap = self.access_snapshot(conn_id).await?;
+        if !snap.enforced() {
+            return Ok((nodes, server_version));
+        }
+        // Reuse the snapshot loaded during resolve — one membership load for
+        // every root, zero redundant connection/policy SQLite reads.
         let ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
         let allowed = self
             .authorize_nodes(&snap, user_id, &ids, "db_browse")
@@ -1992,8 +1970,10 @@ impl DbViewerService {
                 },
             )
             .await?;
-        self.authorize(conn_id, user_id, Some(path), "db_browse")
-            .await?;
+        if r.enforced {
+            self.authorize_snap(&r.snap, user_id, Some(path), "db_browse")
+                .await?;
+        }
         Ok(result)
     }
 
@@ -2025,25 +2005,26 @@ impl DbViewerService {
                 |r| async move { r.driver.search_objects(&r.config, req).await },
             )
             .await?;
-        let snap = self.access_snapshot(conn_id).await?;
-        let schemas: Vec<&str> = result.hits.iter().map(|h| h.schema.as_str()).collect();
-        let allowed = self
-            .authorize_nodes(&snap, user_id, &schemas, "db_browse")
-            .await?;
-        result.hits = std::mem::take(&mut result.hits)
-            .into_iter()
-            .zip(allowed)
-            .filter_map(|(hit, ok)| ok.then_some(hit))
-            .collect();
-        // Counts cannot reveal how many hidden databases were inspected.
-        result.scanned = result
-            .hits
-            .iter()
-            .map(|h| &h.schema)
-            .collect::<std::collections::HashSet<_>>()
-            .len();
-        self.authorize_snap(&snap, user_id, None, "discover")
-            .await?;
+        if r.enforced {
+            let schemas: Vec<&str> = result.hits.iter().map(|h| h.schema.as_str()).collect();
+            let allowed = self
+                .authorize_nodes(&r.snap, user_id, &schemas, "db_browse")
+                .await?;
+            result.hits = std::mem::take(&mut result.hits)
+                .into_iter()
+                .zip(allowed)
+                .filter_map(|(hit, ok)| ok.then_some(hit))
+                .collect();
+            // Counts cannot reveal how many hidden databases were inspected.
+            result.scanned = result
+                .hits
+                .iter()
+                .map(|h| &h.schema)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            self.authorize_snap(&r.snap, user_id, None, "discover")
+                .await?;
+        }
         Ok(result)
     }
 
@@ -2059,17 +2040,24 @@ impl DbViewerService {
         approx_row_count: bool,
     ) -> Result<ObjectDetail> {
         let child = crate::access::child(Some(path));
-        let mut r = self
-            .resolve(conn_id, user_id, child.as_deref(), "db_browse")
+        let prep = self
+            .prepare_resolve(
+                conn_id,
+                user_id,
+                child.as_deref(),
+                "db_browse",
+                SecretRead::CompletionCached,
+            )
             .await?;
         let cache_key = format!(
-            "{conn_id}\0{}\0{path}\0{}",
-            r.config.cache_key(),
+            "{}\0{path}\0{}",
+            prep.meta_cache_key,
             u8::from(approx_row_count)
         );
-        let mut result = match self.object_details.get(&cache_key) {
-            Some(hit) => hit,
+        let (mut result, snap, engine) = match self.object_details.get(&cache_key) {
+            Some(hit) => (hit, prep.snap, prep.engine),
             None => {
+                let mut r = self.finish_resolve(prep).await?;
                 let node = NodePath::parse(path);
                 let node_ref = &node;
                 let detail = self
@@ -2087,15 +2075,15 @@ impl DbViewerService {
                     )
                     .await?;
                 let cache_key = format!(
-                    "{conn_id}\0{}\0{path}\0{}",
-                    r.config.cache_key(),
+                    "{}\0{path}\0{}",
+                    r.meta_cache_key,
                     u8::from(approx_row_count)
                 );
                 self.object_details.put(cache_key, detail.clone());
-                detail
+                let engine = r.config.engine;
+                (detail, r.snap, engine)
             }
         };
-        let snap = self.access_snapshot(conn_id).await?;
         if snap.enforced() {
             // Many keys usually reference the same database. Load membership
             // once and evaluate each distinct scope, not once per FK.
@@ -2133,21 +2121,18 @@ impl DbViewerService {
                 })
                 .collect();
             if self
-                .authorize(conn_id, user_id, None, "db_browse")
+                .authorize_snap(&snap, user_id, None, "db_browse")
                 .await
                 .is_err()
             {
                 result.ddl = None;
             }
-            result.extra =
-                if r.config.engine == Engine::Mongodb && result.kind == NodeKind::Collection {
-                    metadata::mongo_schema_extra(&result.extra)
-                } else {
-                    Value::Null
-                };
+            result.extra = if engine == Engine::Mongodb && result.kind == NodeKind::Collection {
+                metadata::mongo_schema_extra(&result.extra)
+            } else {
+                Value::Null
+            };
         }
-        self.authorize(conn_id, user_id, Some(path), "db_browse")
-            .await?;
         Ok(result)
     }
 
@@ -2251,19 +2236,23 @@ impl DbViewerService {
         max_tables: usize,
     ) -> Result<SchemaGraph> {
         let child = crate::access::child(Some(schema));
-        let r = self
-            .resolve(conn_id, user_id, child.as_deref(), "db_browse")
+        let prep = self
+            .prepare_resolve(
+                conn_id,
+                user_id,
+                child.as_deref(),
+                "db_browse",
+                SecretRead::CompletionCached,
+            )
             .await?;
-        let driver = Arc::clone(&r.driver);
-        let cfg = r.config.clone();
-        let relationships = driver.capabilities().joins;
+        let relationships = prep.driver.capabilities().joins;
 
         // Redis has no `db:`-rooted tree (its root is `kdb:<n>` keyspaces), so
         // walking it below would error ("expected a keyspace node"). It also has
         // no relationships. Return an empty graph instead of failing the diagram.
         // Mongo (also `relationships = false`) DOES use `db:` nodes, so it keeps
         // walking the tree and yields collection cards with no edges.
-        if cfg.engine == Engine::Redis {
+        if prep.engine == Engine::Redis {
             return Ok(SchemaGraph {
                 schema: schema.to_string(),
                 tables: Vec::new(),
@@ -2273,17 +2262,24 @@ impl DbViewerService {
             });
         }
 
-        let key = format!("{conn_id}\0{}\0{schema}\0{max_tables}", cfg.cache_key());
-        let graph = match self.graphs.get(&key) {
-            Some(graph) => graph,
+        let key = format!("{}\0{schema}\0{max_tables}", prep.meta_cache_key);
+        let (graph, snap) = match self.graphs.get(&key) {
+            Some(graph) => (graph, prep.snap),
             None => {
                 // Single-flight: concurrent diagram / assistant / completion
                 // requests for the same schema wait for ONE build.
                 let gate = self.graphs.gate(&key);
                 let _built = gate.lock().await;
                 match self.graphs.get(&key) {
-                    Some(graph) => graph,
+                    Some(graph) => (graph, prep.snap),
                     None => {
+                        let r = match self.finish_resolve(prep).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                self.graphs.release_gate(&key);
+                                return Err(e);
+                            }
+                        };
                         let built = self.build_schema_graph(&r, schema, max_tables).await;
                         let built = match built {
                             Ok(graph) => Arc::new(graph),
@@ -2294,29 +2290,33 @@ impl DbViewerService {
                         };
                         self.graphs.put(key.clone(), Arc::clone(&built));
                         self.graphs.release_gate(&key);
-                        built
+                        (built, r.snap)
                     }
                 }
             }
         };
 
-        // The cached graph is caller-independent; the edge filter is not, so
-        // it runs per request — one snapshot + one membership load for all
-        // edge targets.
-        let snap = self.access_snapshot(conn_id).await?;
-        let targets: Vec<&str> = graph.edges.iter().map(|e| e.to_schema.as_str()).collect();
-        let allowed = self
-            .authorize_nodes(&snap, user_id, &targets, "db_browse")
-            .await?;
-        let visible_edges = graph
-            .edges
-            .iter()
-            .zip(allowed)
-            .filter(|(_, ok)| *ok)
-            .map(|(edge, _)| edge.clone())
-            .collect();
-        self.authorize_snap(&snap, user_id, Some(schema), "db_browse")
-            .await?;
+        let visible_edges = if snap.enforced() {
+            // The cached graph is caller-independent; the edge filter is not, so
+            // it runs per request — reusing the loaded snapshot with one
+            // membership load for all edge targets.
+            let targets: Vec<&str> = graph.edges.iter().map(|e| e.to_schema.as_str()).collect();
+            let allowed = self
+                .authorize_nodes(&snap, user_id, &targets, "db_browse")
+                .await?;
+            let edges = graph
+                .edges
+                .iter()
+                .zip(allowed)
+                .filter(|(_, ok)| *ok)
+                .map(|(edge, _)| edge.clone())
+                .collect();
+            self.authorize_snap(&snap, user_id, Some(schema), "db_browse")
+                .await?;
+            edges
+        } else {
+            graph.edges.clone()
+        };
         Ok(SchemaGraph {
             schema: graph.schema.clone(),
             tables: graph.tables.clone(),

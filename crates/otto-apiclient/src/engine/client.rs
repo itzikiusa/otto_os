@@ -92,15 +92,15 @@ pub(crate) fn http_client(wid: &Id, allow_local: bool) -> Result<reqwest::Client
     Ok(client)
 }
 
-/// Workspace opt-in for local/private targets: reads
-/// `settings.api_client.allow_local` off the workspace row. Off by default;
-/// flipping it is an ADMIN action (workspace settings PATCH). Scope: only the
-/// API client's user-initiated requests — the rest of the daemon's outbound
-/// paths keep the full guard.
+/// Workspace opt-in for local/private targets: projects only
+/// `settings.api_client.allow_local` via SQLite `json_type` instead of
+/// `SELECT *` + deserializing the full workspace `settings_json` blob on every
+/// execute call. Off by default; flipping it is an ADMIN action.
 pub async fn workspace_allows_local(ctx: &dyn ApiClientCtx, wid: &Id) -> bool {
-    ctx.workspace_settings(wid)
+    let repo = ctx.repo();
+    otto_state::WorkspacesRepo::new(repo.pool().clone())
+        .api_client_allow_local(wid)
         .await
-        .and_then(|settings| settings.get("api_client")?.get("allow_local")?.as_bool())
         .unwrap_or(false)
 }
 

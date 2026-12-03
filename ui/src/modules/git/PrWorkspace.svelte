@@ -25,10 +25,14 @@
   import PrList from './PrList.svelte';
   import PrDetail from './PrDetail.svelte';
   import PrFilesPanel from './PrFilesPanel.svelte';
-  import PrAgentPanel from './PrAgentPanel.svelte';
-  import PrAgentLinePick from './PrAgentLinePick.svelte';
-  import CreatePr from './CreatePr.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { prAgentBridge } from './pr-agent-bridge.svelte';
+
+  // Code-split heavy optional PR workspace panels/modals until first use.
+  const PrAgentPanelLazy = lazyComponent(() => import('./PrAgentPanel.svelte'));
+  const PrAgentLinePickLazy = lazyComponent(() => import('./PrAgentLinePick.svelte'));
+  const CreatePrLazy = lazyComponent(() => import('./CreatePr.svelte'));
   import { prAgentOriginId } from './pr-agent-thread';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
@@ -286,7 +290,7 @@
         <div class="prw-pane-body" role="tabpanel" id="pr-pane-panel-{paneView}" aria-labelledby="pr-pane-tab-{paneView}">
           {#if tabs.active !== null && paneView === 'agent'}
             {#key `${repoId}:${tabs.active}`}
-              <PrAgentPanel {repoId} number={tabs.active} title={titleOf(tabs.active)} onmaximize={() => (agentMax = !agentMax)} onasked={() => showPane('agent')} />
+              <LazyMount lazy={PrAgentPanelLazy} what="the PR agent" variant="panel" props={{ repoId, number: tabs.active, title: titleOf(tabs.active), onmaximize: () => (agentMax = !agentMax), onasked: () => showPane('agent') }} />
             {/key}
           {:else}
             <div class="prw-card">{@render detailsCard?.()}</div>
@@ -357,8 +361,14 @@
 </div>
 
 {#if tabs.active !== null}
-  <PrAgentLinePick onexplain={(n, pick) => prAgentBridge.ask(repoId, n, { kind: 'lines', pick })} />
-  {#if !agentShown}
+  {#if PrAgentLinePickLazy.component}
+    {@const PrAgentLinePick = PrAgentLinePickLazy.component}
+    <PrAgentLinePick onexplain={(n, pick) => prAgentBridge.ask(repoId, n, { kind: 'lines', pick })} />
+  {:else}
+    <LazyMount lazy={PrAgentLinePickLazy} what="line explain" quiet props={{ onexplain: (n: number, pick: unknown) => prAgentBridge.ask(repoId, n, { kind: 'lines', pick } as never) }} />
+  {/if}
+  {#if !agentShown && PrAgentPanelLazy.component}
+    {@const PrAgentPanel = PrAgentPanelLazy.component}
     <div hidden>
       {#key `${repoId}:${tabs.active}`}<PrAgentPanel {repoId} number={tabs.active} title={titleOf(tabs.active)} statusOnly />{/key}
     </div>
@@ -366,14 +376,20 @@
 {/if}
 
 {#if createOpen}
-  <CreatePr
-    {repoId}
-    onclose={() => (createOpen = false)}
-    oncreated={(pr) => {
-      createOpen = false;
-      invalidatePr(repoId);
-      listEmpty = false;
-      openPr(pr, { background: false });
+  <LazyMount
+    lazy={CreatePrLazy}
+    what="the New pull request sheet"
+    quiet
+    onerror={() => (createOpen = false)}
+    props={{
+      repoId,
+      onclose: () => (createOpen = false),
+      oncreated: (pr: PrSummary) => {
+        createOpen = false;
+        invalidatePr(repoId);
+        listEmpty = false;
+        openPr(pr, { background: false });
+      },
     }}
   />
 {/if}

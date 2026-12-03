@@ -61,6 +61,8 @@
   let pending = $state<string[]>([]);
   let resolved = $state<Set<string>>(new Set());
   let selected = $state<string | null>(null);
+  /** Preserve partial per-hunk choices when switching between conflicted files. */
+  const choicesByFile = new Map<string, (string[] | null)[]>();
 
   let busy = $state<'' | 'abort' | 'complete'>('');
 
@@ -100,6 +102,7 @@
         op = s.op ?? null;
         // Prefer the daemon's authoritative list; fall back to the seed.
         const files = s.conflicted_files;
+        choicesByFile.clear();
         pending = [...files];
         resolved = new Set();
         selected = files[0] ?? null;
@@ -139,6 +142,7 @@
   }
 
   function handleResolved(path: string): void {
+    choicesByFile.delete(path);
     resolved = new Set(resolved).add(path);
     // Auto-advance to the next unresolved file for a smoother flow.
     const next = pending.find((f) => !resolved.has(f) && f !== path);
@@ -281,6 +285,10 @@
               path={selected}
               {oursLabel}
               {theirsLabel}
+              initialChoices={choicesByFile.get(selected) ?? null}
+              onchoiceschange={(c) => {
+                if (selected) choicesByFile.set(selected, c);
+              }}
               onresolved={handleResolved}
             />
           {/key}

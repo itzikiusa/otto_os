@@ -9,7 +9,9 @@
 
 {#if lightMode.available && !viewport.navDrawer}
   <button
+    type="button"
     class="nav-light-btn"
+    aria-pressed={lightMode.active}
     data-testid="nav-light-toggle"
     onclick={() => {
       ui.navDrawerOpen = false;
@@ -28,9 +30,10 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    width: 100%;
-    height: 28px;
-    padding: 0 8px;
+    inline-size: 100%;
+    block-size: 28px;
+    padding-block: 0;
+    padding-inline: 8px;
     border: none;
     background: transparent;
     border-radius: var(--radius-s);
@@ -41,11 +44,15 @@
     transition: background var(--dur-fast) ease-out;
   }
   .nav-light-btn:hover {
-    background: color-mix(in srgb, var(--text-dim) 12%, transparent);
+    background: var(--hover);
+  }
+  .nav-light-btn:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
   }
   @media (pointer: coarse), (max-width: 640px) {
     .nav-light-btn {
-      height: auto;
+      block-size: auto;
       min-block-size: 40px;
     }
   }

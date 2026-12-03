@@ -45,6 +45,7 @@ export interface GraphActionsHost {
   mutate(path: string, body: unknown, okTitle: string, okDetail?: string): Promise<boolean>;
   holdDiff(): void;
   stashShortMsg(s: StashInfo): string;
+  onresolveconflicts?: () => void;
 }
 
 export type GraphActions = ReturnType<typeof createGraphActions>;
@@ -268,10 +269,17 @@ export function createGraphActions(h: GraphActionsHost) {
     await mutate('/tag/delete', { name, remote }, remote ? 'Tag deleted on origin' : 'Tag deleted', name);
   }
 
+  /** Shared stash apply/pop runner: SHA-anchored (not positional index) so a
+   *  renumbered stack can't apply the wrong entry; `mutate` routes conflicts
+   *  directly into the Conflict Resolver with a durable banner. */
+  async function runStashRestore(op: 'apply' | 'pop', s: StashInfo): Promise<void> {
+    await mutate('/stash', { op, sha: s.sha }, op === 'pop' ? 'Stash popped' : 'Stash applied', stashShortMsg(s));
+  }
+
   async function stashApply(s: StashInfo): Promise<void> {
     // SHA-anchored (not positional index): the backend resolves the live
     // stash@{N} so a renumbered stack can't apply the wrong entry.
-    await mutate('/stash', { op: 'apply', sha: s.sha }, 'Stash applied', stashShortMsg(s));
+    await runStashRestore('apply', s);
   }
 
   async function stashDrop(s: StashInfo): Promise<void> {
@@ -424,7 +432,7 @@ export function createGraphActions(h: GraphActionsHost) {
   }
 
   async function stashPop(s: StashInfo): Promise<void> {
-    await mutate('/stash', { op: 'pop', sha: s.sha }, 'Stash popped', stashShortMsg(s));
+    await runStashRestore('pop', s);
   }
 
   async function wtPrune(): Promise<void> {

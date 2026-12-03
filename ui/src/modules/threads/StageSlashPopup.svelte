@@ -78,7 +78,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    max-height: min(220px, 35vh);
+    max-height: var(--pop-max, 220px);
     overflow-y: auto;
     padding: 4px;
     border-radius: var(--radius-m);

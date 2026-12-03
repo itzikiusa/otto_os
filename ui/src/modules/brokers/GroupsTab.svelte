@@ -12,22 +12,30 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { pollWhileVisible } from '../../lib/poll';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import type { BrokerCluster, GroupDetail, GroupOffset, GroupSummary } from '../../lib/api/types';
-  import type { DryRunResp } from './types';
+  import type { DryRunResp, TopicJumpTarget } from './types';
   import ResetWarning, { resetWarning } from './ResetWarning.svelte';
   import GroupLagBadge from './GroupLagBadge.svelte'; import { nextLagPoll } from './brokerFigures';
   import { buildResetBody as makeResetBody, groupStateClass as stateClass, resetTargetText as formatResetTarget } from './groupsUtil';
 
   interface Props {
     cluster: BrokerCluster;
+    onjumptopic?: (target: Omit<TopicJumpTarget, 'seq'>) => void;
   }
-  let { cluster }: Props = $props();
+  let { cluster, onjumptopic }: Props = $props();
 
   const guarded = $derived(cluster.read_only || cluster.environment === 'prod');
+  const lagClass = (lag: number): 'lag-high' | 'lag-warn' | '' =>
+    lag >= 1000 ? 'lag-high' : lag > 0 ? 'lag-warn' : '';
 
   // Raw: thousands of groups; the list is replaced wholesale per load, never mutated in place.
   let groups = $state.raw<GroupSummary[]>([]);
+  let groupQuery = $state('');
+  let onlyWithLag = $state(false);
+  let autoRefresh = $state(false);
   let loading = $state(true);
   /** Failed loads — inline with Retry, never "No consumer groups." / a blank detail. */
   let loadError = $state<string | null>(null);
@@ -72,6 +80,9 @@
     detailLoading = false;
     dryRunResult = null;
     detailError = null;
+    groupQuery = '';
+    onlyWithLag = false;
+    autoRefresh = false;
     // Another cluster's groups are not "stale data" for this one.
     groups = [];
     untrack(() => groupsTw.reset(groupsEl));
@@ -82,6 +93,19 @@
       listRequest++;
       detailRequest++;
     };
+  });
+
+  // 5s auto-refresh for the open group's lag when toggled on.
+  $effect(() => {
+    if (!autoRefresh || !selected) return;
+    const gid = selected;
+    const poller = pollWhileVisible(
+      async () => {
+        if (!detailLoading && selected === gid) open(gid);
+      },
+      { ms: 5000, immediate: false },
+    );
+    return () => poller.stop();
   });
 
   function loadGroups(poll = 0): void {
@@ -141,7 +165,17 @@
       .finally(() => { if (current()) detailLoading = false; });
   }
 
-  // Per-topic subtotals: sum lag across partitions.
+  // Filtered groups list (search + "With lag" toggle).
+  const filteredGroups = $derived.by(() => {
+    const q = groupQuery.trim().toLowerCase();
+    return groups.filter((g) => {
+      if (onlyWithLag && !((g.total_lag ?? 0) > 0)) return false;
+      if (q && !g.group_id.toLowerCase().includes(q) && !g.state.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  });
+
+  // Per-topic subtotals: sum lag across partitions, hoisted & sorted once per detail change.
   const topicSubtotals = $derived.by(() => {
     if (!detail) return new Map<string, number>();
     const m = new Map<string, number>();
@@ -150,6 +184,9 @@
     }
     return m;
   });
+  const sortedTopicSubtotals = $derived(
+    [...topicSubtotals.entries()].sort((a, b) => b[1] - a[1]),
+  );
 
   // Sorted offsets view.
   const sortedOffsets = $derived.by(() => {
@@ -165,18 +202,26 @@
   // Max lag scales the per-row bars (a loop: `Math.max(...)` on 12k partitions blows the arg limit).
   const maxLag = $derived(sortedOffsets.reduce((m, o) => (o.lag > m ? o.lag : m), 1));
 
-  // Window the group list and the offsets table (SC-22): 1k groups / 12k
-  // offset rows mount only the visible slice between two spacers.
+  // Window the group list, members, offsets, and dry-run tables (SC-22).
   const groupsTw = new TableWindow();
-  const groupsWin = $derived(groupsTw.range(groups.length));
+  const groupsWin = $derived(groupsTw.range(filteredGroups.length));
   let groupsEl = $state<HTMLDivElement>();
   $effect(() => {
     void groupsWin;
-    // The rows mount one flush AFTER `groups` lands (`loading` clears in the
-    // load's `.finally`); without this the row height stays the 30 px guess,
-    // the spacers are ~40 % short and scrolling to the end lands mid-list.
     void loading;
     groupsTw.measure(groupsEl, '.grow-row');
+  });
+  $effect(() => {
+    void groupQuery;
+    void onlyWithLag;
+    groupsTw.reset(groupsEl);
+  });
+  const membersTw = new TableWindow();
+  const membersWin = $derived(membersTw.range(detail?.members.length ?? 0));
+  let membersEl = $state<HTMLDivElement>();
+  $effect(() => {
+    void membersWin;
+    membersTw.measure(membersEl);
   });
   const offsetsTw = new TableWindow();
   const offsetsWin = $derived(offsetsTw.range(sortedOffsets.length));
@@ -185,11 +230,18 @@
     void offsetsWin;
     offsetsTw.measure(offsetsEl);
   });
+  const dryRunTw = new TableWindow();
+  const dryRunWin = $derived(dryRunTw.range(dryRunResult?.partitions.length ?? 0));
+  let dryRunEl = $state<HTMLDivElement>();
+  $effect(() => {
+    void dryRunWin;
+    dryRunTw.measure(dryRunEl);
+  });
   // ⌘F over every group / offset row, not just the mounted slice.
   $effect(() =>
     groupsTw.findRows(
       () => groupsEl,
-      () => groups,
+      () => filteredGroups,
       (g) => `${g.group_id}\n${g.state}\n${plural(g.members, 'member')}`,
       '.grow-row',
     ),
@@ -202,12 +254,22 @@
         [o.topic, o.partition, o.current_offset.toLocaleString(), o.high_watermark.toLocaleString(), o.lag.toLocaleString()].join('\n'),
     ),
   );
-  // A new group (or a re-sort) starts the offsets table at the top.
+  // A new group (or a re-sort) starts the tables at the top.
   $effect(() => {
     void detail;
     void sortByLag;
     offsetsTw.reset(offsetsEl);
+    membersTw.reset(membersEl);
   });
+  $effect(() => {
+    void dryRunResult;
+    dryRunTw.reset(dryRunEl);
+  });
+
+  // Guarded/prod clusters require a dry-run preview before resetting offsets.
+  const needsPreview = $derived(
+    guarded && !(dryRunResult && dryRunResult.group === selected),
+  );
 
   // Unique topics in the current group (for the topic filter dropdown).
   const groupTopics = $derived(
@@ -313,46 +375,72 @@
 >
   {#snippet list()}
     <ListPane
-      count={groups.length}
+      count={filteredGroups.length}
       menu={() => [{ label: 'Refresh', icon: 'refresh', action: () => loadGroups() }]}
       loading={loading && groups.length === 0}
       error={groups.length === 0 ? loadError : null}
       onretry={() => loadGroups()}
       testid="brokers-groups-list"
     >
+      {#if groups.length > 0}
+        <div class="group-filters">
+          <input
+            dir="ltr"
+            type="search"
+            class="group-search"
+            bind:value={groupQuery}
+            placeholder="Filter groups…"
+            aria-label="Filter consumer groups"
+          />
+          <button
+            type="button"
+            class="lag-pill"
+            class:active={onlyWithLag}
+            aria-pressed={onlyWithLag}
+            onclick={() => (onlyWithLag = !onlyWithLag)}
+            title="Show only consumer groups with lag > 0"
+          >
+            With lag
+          </button>
+        </div>
+      {/if}
       <div
         class="list"
-        class:windowed={groupsTw.active(groups.length)}
+        class:windowed={groupsTw.active(filteredGroups.length)}
         bind:this={groupsEl}
         bind:clientHeight={groupsTw.viewH}
         onscroll={groupsTw.onscroll}
       >
-        {#if groupsWin.top}<div class="tw-spacer" aria-hidden="true" style="height:{groupsWin.top}px"></div>{/if}
-        {#each groups.slice(groupsWin.start, groupsWin.end) as g (g.group_id)}
-          {@const sel = selected === g.group_id}
-          <div class="side-row two-line" class:selected={sel}>
-            <button
-              type="button"
-              class="side-row-main grow-row"
-              data-side-row
-              aria-current={sel ? 'true' : undefined}
-              onclick={() => {
-                open(g.group_id);
-                phoneOpen = true;
-              }}
-            >
-              <span class="side-row-text">
-                <span class="side-row-title gid" title={g.group_id}>{g.group_id}</span>
-                <span class="side-row-meta badges">
-                  <span class="state {stateClass(g.state)}">{g.state}</span>
-                  <span>{plural(g.members, 'member')}</span>
-                  <GroupLagBadge group={g} />
+        {#if filteredGroups.length === 0 && (groupQuery.trim() || onlyWithLag)}
+          <p class="muted small pad">No matching groups.</p>
+        {:else}
+          {#if groupsWin.top}<div class="tw-spacer" aria-hidden="true" style="height:{groupsWin.top}px"></div>{/if}
+          {#each filteredGroups.slice(groupsWin.start, groupsWin.end) as g (g.group_id)}
+            {@const sel = selected === g.group_id}
+            <div class="side-row two-line" class:selected={sel}>
+              <button
+                type="button"
+                class="side-row-main grow-row"
+                data-side-row
+                aria-current={sel ? 'true' : undefined}
+                onclick={() => {
+                  open(g.group_id);
+                  phoneOpen = true;
+                }}
+              >
+                <span class="side-row-text">
+                  <span class="side-row-title gid" title={g.group_id}>{g.group_id}</span>
+                  <span class="side-row-meta badges">
+                    <span class="state {stateClass(g.state)}">{g.state}</span>
+                    <span>{plural(g.members, 'member')}</span>
+                    <GroupLagBadge group={g} />
+                  </span>
                 </span>
-              </span>
-            </button>
-          </div>
-        {/each}
-        {#if groupsWin.bottom}<div class="tw-spacer" aria-hidden="true" style="height:{groupsWin.bottom}px"></div>{/if}
+              </button>
+            </div>
+          {/each}
+          {#if groupsWin.bottom}<div class="tw-spacer" aria-hidden="true" style="height:{groupsWin.bottom}px"></div>{/if}
+        {/if}
       </div>
     </ListPane>
   {/snippet}
@@ -368,13 +456,26 @@
       {/if}
       <header>
         <span class="gid big">{detail.group_id}</span>
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => detail && void copyWithToast(detail.group_id, 'group ID')}
+          aria-label="Copy group ID"
+          title="Copy group ID"
+        >
+          <Icon name="copy" size={13} />
+        </button>
         <span class="state {stateClass(detail.state)}">{detail.state}</span>
-        <span class="lag-total" class:has-lag={detail.total_lag > 0}>
+        <span class="lag-total {lagClass(detail.total_lag)}">
           total lag {detail.total_lag.toLocaleString()}
         </span>
+        <label class="auto-poll" class:on={autoRefresh} title="Auto-refresh group lag every 5 seconds">
+          <input type="checkbox" bind:checked={autoRefresh} /> 5s auto
+        </label>
         {#if selected}
           {@const gid = selected}
           <button
+            type="button"
             class="icon-btn"
             onclick={() => open(gid)}
             disabled={detailLoading}
@@ -387,11 +488,19 @@
       </header>
 
       {#if detail.members.length > 0}
-        <h5>Members</h5>
+        <h5>Members ({detail.members.length})</h5>
+        <div
+          class="sub-wrap"
+          class:windowed={membersTw.active(detail.members.length)}
+          bind:this={membersEl}
+          bind:clientHeight={membersTw.viewH}
+          onscroll={membersTw.onscroll}
+        >
         <table>
           <thead><tr><th>Member</th><th>Client</th><th>Host</th><th>Assignments</th></tr></thead>
           <tbody>
-            {#each detail.members as m (m.member_id)}
+            {#if membersWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style="height:{membersWin.top}px"></td></tr>{/if}
+            {#each detail.members.slice(membersWin.start, membersWin.end) as m (m.member_id)}
               <tr>
                 <td class="mono small">{m.member_id}</td>
                 <td>{m.client_id}</td>
@@ -399,8 +508,10 @@
                 <td class="muted small">{m.assignments.length} partitions</td>
               </tr>
             {/each}
+            {#if membersWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style="height:{membersWin.bottom}px"></td></tr>{/if}
           </tbody>
         </table>
+        </div>
       {/if}
 
       <div class="offsets-header">
@@ -427,16 +538,39 @@
         <tbody>
           {#if offsetsWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="6" style="height:{offsetsWin.top}px"></td></tr>{/if}
           {#each sortedOffsets.slice(offsetsWin.start, offsetsWin.end) as o (o.topic + '-' + o.partition)}
+            {@const tier = lagClass(o.lag)}
             <tr>
-              <td class="mono">{o.topic}</td>
+              <td class="mono">
+                {#if onjumptopic}
+                  <button
+                    type="button"
+                    class="jump-link mono"
+                    onclick={() => onjumptopic({ topic: o.topic, partition: o.partition, offset: Math.max(0, o.current_offset) })}
+                    title="Peek {o.topic} P{o.partition} at offset {o.current_offset}"
+                  >{o.topic}</button>
+                {:else}
+                  {o.topic}
+                {/if}
+              </td>
               <td>{o.partition}</td>
-              <td class="muted">{o.current_offset.toLocaleString()}</td>
+              <td class="muted">
+                {#if onjumptopic}
+                  <button
+                    type="button"
+                    class="jump-link muted"
+                    onclick={() => onjumptopic({ topic: o.topic, partition: o.partition, offset: Math.max(0, o.current_offset) })}
+                    title="Peek {o.topic} P{o.partition} at offset {o.current_offset}"
+                  >{o.current_offset.toLocaleString()}</button>
+                {:else}
+                  {o.current_offset.toLocaleString()}
+                {/if}
+              </td>
               <td class="muted">{o.high_watermark.toLocaleString()}</td>
-              <td class:has-lag={o.lag > 0}>{o.lag.toLocaleString()}</td>
+              <td class={tier}>{o.lag.toLocaleString()}</td>
               <td class="bar-col">
                 {#if o.lag > 0}
-                  <div class="lag-bar">
-                    <div class="lag-fill" style="width: {Math.round((o.lag / maxLag) * 100)}%"></div>
+                  <div class="lag-bar {tier}">
+                    <div class="lag-fill {tier}" style="width: {Math.round((o.lag / maxLag) * 100)}%"></div>
                   </div>
                 {/if}
               </td>
@@ -446,15 +580,15 @@
         </tbody>
       </table>
       </div>
-      {#if topicSubtotals.size > 1}
+      {#if sortedTopicSubtotals.length > 1}
         <h5>Per-topic totals</h5>
         <table>
           <thead><tr><th>Topic</th><th>Total lag</th></tr></thead>
           <tbody>
-            {#each [...topicSubtotals.entries()].sort((a, b) => b[1] - a[1]) as [t, lag] (t)}
+            {#each sortedTopicSubtotals as [t, lag] (t)}
               <tr>
                 <td class="mono">{t}</td>
-                <td class:has-lag={lag > 0}>{lag.toLocaleString()}</td>
+                <td class={lagClass(lag)}>{lag.toLocaleString()}</td>
               </tr>
             {/each}
           </tbody>
@@ -489,6 +623,7 @@
           </select>
         {/if}
         <button
+          type="button"
           class="btn small"
           onclick={previewReset}
           disabled={dryRunLoading || resetting || !!resetError}
@@ -496,9 +631,18 @@
         >
           {dryRunLoading ? 'Previewing…' : 'Preview'}
         </button>
-        <button class="btn small danger" onclick={applyReset}
-          disabled={resetting || dryRunLoading || !!resetError || !!blockedBy}
-          title={blockedBy ? `Can’t reset yet: ${blockedBy}` : guarded ? 'Cluster is guarded — requires confirmation' : 'Reset committed offsets'}
+        <button
+          type="button"
+          class="btn small danger"
+          onclick={applyReset}
+          disabled={resetting || dryRunLoading || !!resetError || !!blockedBy || needsPreview}
+          title={blockedBy
+            ? `Can’t reset yet: ${blockedBy}`
+            : needsPreview
+              ? 'Run Preview first before resetting offsets on a production or read-only cluster'
+              : guarded
+                ? 'Cluster is guarded — requires confirmation'
+                : 'Reset committed offsets'}
         >
           {resetting ? 'Resetting…' : 'Reset'}
         </button>
@@ -517,6 +661,7 @@
             ({plural(dryRunResult.partitions.length, 'partition')} affected)
             </span>
             <button
+              type="button"
               class="icon-btn close-dry"
               onclick={() => (dryRunResult = null)}
               aria-label="Close preview"
@@ -525,10 +670,18 @@
               <Icon name="x" size={12} />
             </button>
           </div>
+          <div
+            class="dryrun-wrap"
+            class:windowed={dryRunTw.active(dryRunResult.partitions.length)}
+            bind:this={dryRunEl}
+            bind:clientHeight={dryRunTw.viewH}
+            onscroll={dryRunTw.onscroll}
+          >
           <table class="dryrun-table">
             <thead><tr><th>Topic</th><th>P</th><th>Current</th><th>Target</th><th>Lag Δ</th></tr></thead>
             <tbody>
-              {#each dryRunResult.partitions as p (p.topic + '-' + p.partition)}
+              {#if dryRunWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="5" style="height:{dryRunWin.top}px"></td></tr>{/if}
+              {#each dryRunResult.partitions.slice(dryRunWin.start, dryRunWin.end) as p (p.topic + '-' + p.partition)}
                 <tr>
                   <td class="mono">{p.topic}</td>
                   <td>{p.partition}</td>
@@ -539,8 +692,10 @@
                   </td>
                 </tr>
               {/each}
+              {#if dryRunWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="5" style="height:{dryRunWin.bottom}px"></td></tr>{/if}
             </tbody>
           </table>
+          </div>
           {#if !blockedBy}<p class="muted small">Click <strong>Reset</strong> above to apply after reviewing.</p>{/if}
         </div>
       {/if}
@@ -570,18 +725,59 @@
     height: 100%;
     min-width: 0;
   }
+  .group-filters {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .group-search {
+    flex: 1;
+    min-width: 0;
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    color: var(--text);
+    font-size: var(--fs-s);
+  }
+  .lag-pill {
+    flex: none;
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .lag-pill:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .lag-pill.active {
+    background: var(--warning-soft);
+    border-color: var(--warning);
+    color: var(--warning);
+    font-weight: 600;
+  }
   /* The windowed scroller fills the list pane's body. */
   .list {
     block-size: 100%;
     overflow-y: auto;
   }
-  /* The offsets table scrolls on its own only while windowed (the detail
-     pane holds more above/below it). */
-  .offsets-wrap.windowed {
+  /* The offsets/members/dry-run tables scroll on their own only while windowed. */
+  .offsets-wrap.windowed,
+  .sub-wrap.windowed,
+  .dryrun-wrap.windowed {
     max-height: 60vh;
     overflow: auto;
   }
-  .offsets-wrap.windowed th {
+  .offsets-wrap.windowed th,
+  .sub-wrap.windowed th,
+  .dryrun-wrap.windowed th {
     position: sticky;
     top: 0;
     background: var(--surface);
@@ -589,6 +785,34 @@
   .tw-spacer td {
     padding: 0;
     border: 0;
+  }
+  .auto-poll {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .auto-poll.on {
+    color: var(--accent-text);
+  }
+  .jump-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--accent-text);
+    font: inherit;
+    cursor: pointer;
+    text-align: start;
+  }
+  .jump-link.muted {
+    color: var(--text-dim);
+  }
+  .jump-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
   }
   .gid {
     font-family: var(--font-mono);
@@ -637,9 +861,14 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
-  .lag-total.has-lag,
-  td.has-lag {
+  .lag-total.lag-warn,
+  td.lag-warn {
     color: var(--warning);
+    font-weight: 600;
+  }
+  .lag-total.lag-high,
+  td.lag-high {
+    color: var(--danger);
     font-weight: 600;
   }
   .offsets-header {
@@ -670,10 +899,16 @@
     background: color-mix(in srgb, var(--warning) 15%, transparent);
     overflow: hidden;
   }
+  .lag-bar.lag-high {
+    background: color-mix(in srgb, var(--danger) 15%, transparent);
+  }
   .lag-fill {
     height: 100%;
     background: var(--status-warn);
     border-radius: var(--radius-s);
+  }
+  .lag-fill.lag-high {
+    background: var(--danger);
   }
   .reset-bar {
     display: flex;

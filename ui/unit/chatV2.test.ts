@@ -155,6 +155,51 @@ test('the chat markdown extension: file refs, chips, and URLs left alone', () =>
   assert.match(html, /and\/or v0.4.1/, 'no false paths');
 });
 
+test('chatMarkdown rejects prose OR-slashes, supports rooted spaced paths, relative markdown links, and marks auto refs', () => {
+  // Rooted backticked paths with spaces are accepted; unrooted spaced names stay rejected.
+  assert.deepEqual(
+    chat.codeSpanFile('/Users/itziklavon/Library/Application Support/Otto/snips/img.png'),
+    { path: '/Users/itziklavon/Library/Application Support/Otto/snips/img.png', line: null, col: null },
+  );
+  assert.equal(chat.codeSpanFile('a b.rs'), null);
+
+  // Prose OR-slashes and intermediate file-ext lists are rejected.
+  for (const bad of [
+    'Icon.svelte/VirtualList/Modal/ContextMenu/Toasts/CommandPalette/keys.ts',
+    'PRAGMA/WAL/statement-cache',
+    'EventBus/ws_events',
+    'router/pages',
+    'foo.ts/bar.ts',
+    '4-5/10',
+    '0/10',
+    'UI/UX',
+    'GET/POST',
+    '2026/12/03',
+  ]) {
+    assert.equal(chat.codeSpanFile(bad), null, `codeSpanFile must reject ${bad}`);
+  }
+
+  // Dot-directory exceptions and line ranges work.
+  assert.deepEqual(chat.codeSpanFile('.github/workflows/ci.yml'), { path: '.github/workflows/ci.yml', line: null, col: null });
+  assert.deepEqual(chat.codeSpanFile('My.app/Contents/Info.plist'), { path: 'My.app/Contents/Info.plist', line: null, col: null });
+  assert.deepEqual(chat.codeSpanFile('crates/otto-ide/src/http.rs#L12-L34'), { path: 'crates/otto-ide/src/http.rs', line: 12, col: null, endLine: 34 });
+  assert.deepEqual(chat.codeSpanFile('src/main.rs(88,12)'), { path: 'src/main.rs', line: 88, col: 12 });
+
+  const m = new Marked({ gfm: true, breaks: true }).use(chat.chatMarkedExtension);
+  const html = m.parse(
+    'See [http](crates/otto-ide/src/http.rs#L12-L34), `crates/otto-server/src/routes/fs.rs:42`, Icon.svelte/VirtualList/Modal/keys.ts, PRAGMA/WAL/statement-cache, EventBus/ws_events, router/pages.',
+  ) as string;
+  // Explicit markdown link has NO data-unresolved (not auto-demoted).
+  assert.match(html, /<a class="file-ref" data-path="crates\/otto-ide\/src\/http.rs" data-anchor="12-34" title="[^"]*">http<\/a>/);
+  // Auto-detected codespan carries data-unresolved="1" (promoted to data-auto="1" in renderChatMarkdown).
+  assert.match(html, /<a class="file-ref code" data-path="crates\/otto-server\/src\/routes\/fs.rs" data-anchor="42" data-unresolved="1"/);
+  // Bogus prose OR-slashes are NOT linkified.
+  assert.doesNotMatch(html, /data-path="Icon\.svelte\//);
+  assert.doesNotMatch(html, /data-path="PRAGMA\//);
+  assert.doesNotMatch(html, /data-path="EventBus\//);
+  assert.doesNotMatch(html, /data-path="router\//);
+});
+
 test('linkifyOutput links paths and URLs in escaped command output', () => {
   const out = chat.linkifyOutput("panicked at crates/otto-net/src/retry.rs:88:9:\nsee &lt;https://x.dev/a?b=1&amp;c=2&gt;.");
   assert.match(out, /<a class="file-ref" data-path="crates\/otto-net\/src\/retry.rs" data-anchor="88:9"/);

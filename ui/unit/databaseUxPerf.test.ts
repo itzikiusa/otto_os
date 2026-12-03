@@ -151,7 +151,7 @@ test('QueryEditor okToDiscard confirms before closing a tab with unsaved edits t
 
   const ctx = componentFunctions(
     new URL('../src/modules/database/QueryEditor.svelte', import.meta.url),
-    ['unappliedEdits', 'okToDiscard'],
+    ['pendingEditsFor', 'unappliedEdits', 'okToDiscard'],
     {
       database: { tab: cleanTab, livePendingEdits: 0 },
       isSavedDirty: (t: any) => {
@@ -233,7 +233,7 @@ test('SchemaTree openHit routes through onClick(hitNode(hit)) and per-node Refre
   let shownItems: any[] = [];
   const ctx = componentFunctions(
     new URL('../src/modules/database/SchemaTree.svelte', import.meta.url),
-    ['hitNode', 'openHit', 'showMenu'],
+    ['qualifiedNameOf', 'hitNode', 'openHit', 'showMenu'],
     {
       OBJECT_KINDS: new Set(['table', 'view', 'procedure', 'function', 'collection', 'key']),
       onClick: (node: any) => clicked.push(node),

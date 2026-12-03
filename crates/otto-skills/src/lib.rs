@@ -10,8 +10,10 @@
 //! decides whether to keep their copy or sync the new one. This module is the
 //! read-only catalogue + the install primitive; consent/backup is the caller's job.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use include_dir::{include_dir, Dir};
 use otto_context::Library;
@@ -91,17 +93,56 @@ fn frontmatter_version(body: &str) -> Option<u32> {
         .ok()
 }
 
-/// Locate the embedded directory for skill `name` (searched across all categories).
-fn bundled_dir(name: &str) -> Option<(&'static Dir<'static>, String)> {
-    for cat in BUNDLED.dirs() {
-        let category = dir_name(cat);
-        for skill in cat.dirs() {
-            if dir_name(skill) == name {
-                return Some((skill, category));
+struct BundledEntry {
+    meta: BundledSkill,
+    dir: &'static Dir<'static>,
+    files: Vec<String>,
+    tree_hash: OnceLock<Option<String>>,
+}
+
+struct BundledIndex {
+    list: Vec<BundledSkill>,
+    by_name: HashMap<String, BundledEntry>,
+}
+
+/// Process-wide index of the compile-time embedded skill tree. Built once on
+/// first access so listing/lookup/version/hash checks never re-walk or re-parse
+/// embedded YAML frontmatter.
+fn bundled_index() -> &'static BundledIndex {
+    static INDEX: OnceLock<BundledIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut list = Vec::new();
+        let mut by_name = HashMap::new();
+        for cat in BUNDLED.dirs() {
+            let category = dir_name(cat);
+            for skill in cat.dirs() {
+                let Some(m) = meta(skill, &category) else {
+                    continue;
+                };
+                let mut files = Vec::new();
+                collect_bundled(skill, skill.path(), &mut files);
+                files.sort();
+                let key = m.name.clone();
+                list.push(m.clone());
+                by_name.insert(
+                    key,
+                    BundledEntry {
+                        meta: m,
+                        dir: skill,
+                        files,
+                        tree_hash: OnceLock::new(),
+                    },
+                );
             }
         }
-    }
-    None
+        list.sort_by(|a, b| (a.category.as_str(), a.name.as_str()).cmp(&(&b.category, &b.name)));
+        BundledIndex { list, by_name }
+    })
+}
+
+/// Locate the embedded directory for skill `name` via the cached index.
+fn bundled_dir(name: &str) -> Option<&'static Dir<'static>> {
+    bundled_index().by_name.get(name).map(|e| e.dir)
 }
 
 fn dir_name(d: &Dir<'_>) -> String {
@@ -133,23 +174,12 @@ fn meta(skill_dir: &Dir<'_>, category_dir: &str) -> Option<BundledSkill> {
 
 /// Every bundled skill, sorted by `(category, name)`.
 pub fn list_bundled() -> Vec<BundledSkill> {
-    let mut out = Vec::new();
-    for cat in BUNDLED.dirs() {
-        let category = dir_name(cat);
-        for skill in cat.dirs() {
-            if let Some(m) = meta(skill, &category) {
-                out.push(m);
-            }
-        }
-    }
-    out.sort_by(|a, b| (a.category.as_str(), a.name.as_str()).cmp(&(&b.category, &b.name)));
-    out
+    bundled_index().list.clone()
 }
 
 /// The bundled version for `name`, if it exists.
 pub fn bundled_version(name: &str) -> Option<u32> {
-    let (dir, cat) = bundled_dir(name)?;
-    meta(dir, &cat).map(|m| m.version)
+    bundled_index().by_name.get(name).map(|e| e.meta.version)
 }
 
 /// The installed version for `name` (parsed from `<library>/skills/<name>/SKILL.md`),
@@ -167,7 +197,7 @@ pub fn installed_version(library: &Library, name: &str) -> Option<u32> {
 /// review engine, the Skills Lab viewer) read a bundled skill's method without
 /// first installing it into the Library.
 pub fn bundled_body(name: &str) -> Option<String> {
-    let (dir, _cat) = bundled_dir(name)?;
+    let dir = bundled_dir(name)?;
     skill_md(dir)?.contents_utf8().map(str::to_string)
 }
 
@@ -181,21 +211,18 @@ pub fn bundled_file(name: &str, rel: &str) -> Option<String> {
     {
         return None;
     }
-    let (dir, _cat) = bundled_dir(name)?;
+    let dir = bundled_dir(name)?;
     let full = dir.path().join(rel);
     dir.get_file(&full)?.contents_utf8().map(str::to_string)
 }
 
 /// List every embedded file inside skill `name`, as skill-relative paths.
 pub fn bundled_files(name: &str) -> Vec<String> {
-    let Some((dir, _cat)) = bundled_dir(name) else {
-        return Vec::new();
-    };
-    let base = dir.path();
-    let mut out = Vec::new();
-    collect_bundled(dir, base, &mut out);
-    out.sort();
-    out
+    bundled_index()
+        .by_name
+        .get(name)
+        .map(|e| e.files.clone())
+        .unwrap_or_default()
 }
 
 fn collect_bundled(dir: &Dir<'_>, base: &Path, out: &mut Vec<String>) {
@@ -303,21 +330,26 @@ fn collect_disk(base: &Path, dir: &Path, out: &mut Vec<String>) -> io::Result<()
     Ok(())
 }
 
-/// [`tree_hash`] of the embedded tree for `name`, computed the same way.
+/// [`tree_hash`] of the embedded tree for `name`, computed once and cached.
 fn bundled_tree_hash(name: &str) -> Option<String> {
-    let (dir, _cat) = bundled_dir(name)?;
-    let mut manifest = String::new();
-    for rel in bundled_files(name) {
-        if rel.split('/').any(|seg| seg.starts_with('.')) {
-            continue;
-        }
-        let bytes = dir.get_file(dir.path().join(&rel))?.contents();
-        manifest.push_str(&format!(
-            "{rel}\0{}\n",
-            otto_core::text::bytes_sha256(bytes)
-        ));
-    }
-    Some(otto_core::text::content_sha256(&manifest))
+    let entry = bundled_index().by_name.get(name)?;
+    entry
+        .tree_hash
+        .get_or_init(|| {
+            let mut manifest = String::new();
+            for rel in &entry.files {
+                if rel.split('/').any(|seg| seg.starts_with('.')) {
+                    continue;
+                }
+                let bytes = entry.dir.get_file(entry.dir.path().join(rel))?.contents();
+                manifest.push_str(&format!(
+                    "{rel}\0{}\n",
+                    otto_core::text::bytes_sha256(bytes)
+                ));
+            }
+            Some(otto_core::text::content_sha256(&manifest))
+        })
+        .clone()
 }
 
 /// Install (or overwrite) bundled skill `name` into the Library at
@@ -332,7 +364,7 @@ pub fn install_into(library: &Library, name: &str) -> io::Result<bool> {
     let Some(name) = safe_component(name) else {
         return Ok(false);
     };
-    let Some((skill_dir, _cat)) = bundled_dir(name) else {
+    let Some(skill_dir) = bundled_dir(name) else {
         return Ok(false);
     };
     let dest = library.root.join("skills").join(name);
@@ -400,7 +432,7 @@ pub fn copy_bundled_into(name: &str, dest: &Path) -> io::Result<bool> {
     if !is_safe_skill_name(name) {
         return Ok(false);
     }
-    let Some((skill_dir, _cat)) = bundled_dir(name) else {
+    let Some(skill_dir) = bundled_dir(name) else {
         return Ok(false);
     };
     match std::fs::symlink_metadata(dest) {

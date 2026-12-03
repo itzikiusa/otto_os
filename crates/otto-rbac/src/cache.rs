@@ -46,6 +46,7 @@ pub const AUTH_CACHE_TTL: Duration = Duration::from_secs(10);
 
 type Entries = DashMap<String, (AuthContext, Instant)>;
 type ByUser = DashMap<String, HashSet<String>>;
+type ManagedRev = DashMap<String, u64>;
 const MAX_ENTRIES: usize = 4096;
 const MAX_INVALIDATIONS: usize = 128;
 
@@ -188,6 +189,9 @@ pub struct AuthCache {
     entries: Arc<Entries>,
     /// user_id → set of token_hashes owned by that user (for per-user eviction)
     by_user: Arc<ByUser>,
+    /// token_hash → revocation_generation() captured when a managed-session
+    /// token was cached, so any process-wide revocation immediately misses.
+    managed_rev: Arc<ManagedRev>,
     /// Serializes fill publication with revocation; captured before the DB read.
     generation: Arc<Mutex<InvalidationHistory>>,
     /// When false, reads miss and fills are ignored: the authenticator always
@@ -216,11 +220,13 @@ impl AuthCache {
     fn build(enabled: bool) -> Self {
         let entries = Arc::default();
         let by_user = Arc::default();
+        let managed_rev = Arc::default();
         let generation = Arc::new(Mutex::new(InvalidationHistory::default()));
         register(&entries, &by_user, &generation);
         Self {
             entries,
             by_user,
+            managed_rev,
             generation,
             enabled,
             grants: otto_state::GrantCache::new(),
@@ -235,7 +241,12 @@ impl AuthCache {
         }
         let entry = self.entries.get(token_hash)?;
         let (ctx, inserted_at) = entry.value();
-        if inserted_at.elapsed() > AUTH_CACHE_TTL {
+        let stale_managed = ctx.managed_session_id.is_some()
+            && self
+                .managed_rev
+                .get(token_hash)
+                .is_none_or(|g| *g != crate::tokens::revocation_generation());
+        if inserted_at.elapsed() > AUTH_CACHE_TTL || stale_managed {
             let expired_at = *inserted_at;
             drop(entry);
             let _write = self.generation.lock().unwrap_or_else(|e| e.into_inner());
@@ -245,6 +256,7 @@ impl AuthCache {
                 .entries
                 .remove_if(token_hash, |_, (_, at)| *at == expired_at)
             {
+                self.managed_rev.remove(token_hash);
                 self.by_user.remove_if_mut(&ctx.real_user.id, |_, hashes| {
                     hashes.remove(token_hash);
                     hashes.is_empty()
@@ -263,9 +275,29 @@ impl AuthCache {
     }
 
     /// Publish a DB lookup that began at `started`.
+    #[cfg(test)]
     pub(crate) fn insert_if_current(
         &self,
         started: u64,
+        token_hash: String,
+        user_id: String,
+        ctx: AuthContext,
+    ) {
+        self.insert_if_current_with_rev(
+            started,
+            crate::tokens::revocation_generation(),
+            token_hash,
+            user_id,
+            ctx,
+        );
+    }
+
+    /// Publish a DB lookup that began at `(started, rev_gen)`. Managed-session
+    /// entries are gated by `rev_gen == revocation_generation()`.
+    pub(crate) fn insert_if_current_with_rev(
+        &self,
+        started: u64,
+        rev_gen: u64,
         token_hash: String,
         user_id: String,
         ctx: AuthContext,
@@ -274,7 +306,15 @@ impl AuthCache {
             return;
         }
         let history = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if ctx.managed_session_id.is_some() && rev_gen != crate::tokens::revocation_generation() {
+            return;
+        }
         if history.allows(started, &token_hash, &user_id) {
+            if ctx.managed_session_id.is_some() {
+                self.managed_rev.insert(token_hash.clone(), rev_gen);
+            } else {
+                self.managed_rev.remove(&token_hash);
+            }
             self.insert_locked(token_hash, user_id, ctx);
         }
     }
@@ -303,6 +343,10 @@ impl AuthCache {
                 // introducing per-hit LRU contention or unbounded retention.
                 self.entries.clear();
                 self.by_user.clear();
+                self.managed_rev.clear();
+            } else {
+                self.managed_rev
+                    .retain(|hash, _| self.entries.contains_key(hash));
             }
         }
         self.entries

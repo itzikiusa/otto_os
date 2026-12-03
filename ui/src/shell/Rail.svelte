@@ -1,10 +1,9 @@
 <script lang="ts">
   import { rowMenu } from '../lib/rowMenu';
   // Collapsed 44px icon rail (⌘1 expands to the Navigator), in the
-  // Navigator's language: the workspace tile (same switcher), the Now block
-  // as one button with its count (opens Triage), group-tinted icons, the
-  // selection pill with the accent bar on the window edge, badges on the
-  // icon's corner (a solid needs count, a running dot), the footer icons.
+  // Navigator's language: workspace tile, Back/Forward, Bell, Now button,
+  // group-tinted icons with scroll-aware fades, grouped More menu, footer
+  // icons, and a right-edge drag handle to expand back to Navigator.
   import { navBadge, runningCount } from '../lib/navBadge';
   import NavWorkspace from './NavWorkspace.svelte';
   import { triage } from './triage.svelte';
@@ -19,6 +18,7 @@
   import { plugins } from '../lib/stores/plugins.svelte';
   import { ctxMenu, type MenuItem } from '../lib/contextmenu.svelte';
   import { sidePane, splitMenuItems, navClick, SPLIT_HINT } from '../lib/stores/sidePane.svelte';
+  import { startMouseDrag } from '../lib/dragCursor';
   import { tick } from 'svelte';
   import {
     activeNavId,
@@ -35,13 +35,8 @@
   import UpdateRestart from './UpdateRestart.svelte';
   import { navUsage } from '../lib/stores/navUsage.svelte';
 
-  // The collapsed rail mirrors the same resolved module list as the Navigator
-  // (shared registry → RBAC filter + plugins → user's saved order, minus hidden
-  // ones), section by section with a thin separator between sections (no
-  // headers or folding — the Navigator owns those): Favorites first, then the
-  // rest in the user's section order. It's read-only here: reordering /
-  // show-hide / favoriting happens in the expanded Navigator (and Settings →
-  // Appearance). See ui.svelte.ts for persistence.
+  const EXPAND_DRAG_PX = 48;
+
   const pluginEntries = $derived(
     plugins.list
       .filter((p) => auth.canPlugin(p.slug, 'view'))
@@ -61,37 +56,68 @@
     ),
   );
 
-  // The module column scrolls when the window is short; keep the active icon
-  // in view on every route change (same rule as the Navigator).
+  // Scroll-aware fade masks + keep active icon in view on route change.
   let listEl = $state<HTMLDivElement>();
+  let canScrollTop = $state(false);
+  let canScrollBottom = $state(false);
+  function syncScrollMasks(): void {
+    const el = listEl;
+    if (!el) return;
+    canScrollTop = el.scrollTop > 2;
+    canScrollBottom = el.scrollHeight - el.clientHeight - el.scrollTop > 2;
+  }
+  $effect(() => {
+    const el = listEl;
+    if (!el) return;
+    syncScrollMasks();
+    const ro = new ResizeObserver(syncScrollMasks);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
   $effect(() => {
     void router.parts.join('/');
     const el = listEl;
     if (!el) return;
-    void tick().then(() => el.querySelector<HTMLElement>('.rail-btn.active')?.scrollIntoView({ block: 'nearest' }));
+    void tick().then(() => {
+      el.querySelector<HTMLElement>('.rail-btn.active')?.scrollIntoView({ block: 'nearest' });
+      syncScrollMasks();
+    });
   });
 
-  // Active when the route highlights the entry (plugin slug, default route →
-  // Agents, database/brokers → Connections: see activeNavId).
-  const activeId = $derived(activeNavId(router.parts));
-  function isActive(id: string): boolean {
-    return activeId === id;
+  // Right-edge drag-to-expand handle (desktop only).
+  let expanding = $state(false);
+  function startExpandDrag(e: MouseEvent): void {
+    expanding = true;
+    const startX = e.clientX;
+    let expanded = false;
+    const rtl = typeof document !== 'undefined' && getComputedStyle(document.documentElement).direction === 'rtl';
+    startMouseDrag(e, {
+      onMove: (ev) => {
+        if (expanded) return;
+        const delta = rtl ? startX - ev.clientX : ev.clientX - startX;
+        if (delta >= EXPAND_DRAG_PX) {
+          expanded = true;
+          ui.toggleRail();
+        }
+      },
+      onEnd: () => {
+        expanding = false;
+      },
+    });
   }
-  // What he uses stays; the rest folds under one More button (sidebarMore.ts).
+
+  const activeId = $derived(activeNavId(router.parts));
+  const isActive = (id: string): boolean => activeId === id;
   const split = $derived(navUsage.split(sections));
 
-  // Same row menu as the Navigator (minus in-section moves): the side-by-side
-  // entries, Favorites, and a way into Customize — which lives in the
-  // expanded Navigator, so it expands the sidebar first.
   function moduleMenu(e: MouseEvent, id: string, label: string): void {
     const fav = ui.sidebarFavorites.includes(id);
-    const split = splitMenuItems(id, label);
+    const splitItems = splitMenuItems(id, label);
     const items: MenuItem[] = [
-      // Plain clicks resume the module where it was left; this is the way home.
       { label: `Open ${label} main page`, icon: 'home', action: () => router.go(moduleHome(id)) },
       { separator: true },
-      ...split,
-      ...(split.length ? [{ separator: true }] : []),
+      ...splitItems,
+      ...(splitItems.length ? [{ separator: true }] : []),
       fav
         ? { label: 'Remove from Favorites', icon: 'star', action: () => ui.removeSidebarFavorite(id) }
         : { label: 'Add to Favorites', icon: 'star', action: () => ui.addSidebarFavorite(id) },
@@ -108,8 +134,6 @@
     ctxMenu.show(e, items);
   }
 
-  // The Now block, folded to one button: what waits on you (count) or, when
-  // nothing does, a running dot; absent when calm.
   triage.watchApprovals();
   const nowNeeds = $derived(triage.items.length);
   const nowRunning = $derived(runningCount());
@@ -117,15 +141,25 @@
     [nowNeeds === 1 ? '1 needs you' : nowNeeds ? `${nowNeeds} need you` : '', nowRunning ? `${nowRunning} running` : ''].filter(Boolean).join(' · '),
   );
 
-  // The account avatar was a button that did nothing — and the collapsed
-  // rail had no way to sign out (only the expanded Navigator's footer did).
+  function openShortcuts(): void {
+    queueMicrotask(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }));
+    });
+  }
+
   function accountMenu(e: MouseEvent): void {
     const name = auth.me?.display_name ?? 'Account';
     const sub = auth.isRoot ? 'root' : auth.me?.username;
     ctxMenu.showAt(e.currentTarget as HTMLElement, [
-      { label: sub && sub !== name ? `${name} (${sub})` : name, icon: 'user', disabled: true },
+      { label: sub && sub !== name ? `${name} · ${sub}` : name, icon: 'user', disabled: true },
       { separator: true },
-      // Help and Settings are the rail buttons right above this one.
+      { label: 'Light', checked: ui.scheme === 'light', action: () => ui.setScheme('light') },
+      { label: 'Dark', checked: ui.scheme === 'dark', action: () => ui.setScheme('dark') },
+      { label: 'Auto', checked: ui.scheme === 'auto', action: () => ui.setScheme('auto') },
+      { separator: true },
+      { label: 'Shortcuts', icon: 'command', hint: '?', action: openShortcuts },
+      { label: 'Settings', icon: 'gear', hint: '⌘,', action: () => router.openModule('settings') },
+      { separator: true },
       { label: 'Sign out', icon: 'logout', action: () => auth.logout() },
     ]);
   }
@@ -134,7 +168,7 @@
 {#snippet railRow(m: SidebarModule)}
   {@const inSide = sidePane.active && sidePane.key === m.id}
   {@const b = navBadge(m.id)}
-  <button use:rowMenu
+  <button type="button" use:rowMenu
     class="rail-btn t-{m.group}"
     class:active={isActive(m.id)}
     aria-current={isActive(m.id) ? 'page' : undefined}
@@ -148,7 +182,6 @@
     aria-busy={navPending.id === m.id || undefined}
   >
     <Icon name={m.icon} size={16} />
-    <!-- Needs you outranks running: a solid count, else a running dot. -->
     {#if b?.tone === 'needs'}
       <span class="rail-badge" aria-hidden="true">{b.count}</span>
     {:else if b}
@@ -157,8 +190,18 @@
   </button>
 {/snippet}
 
-<nav class="rail sidebar-material" aria-label="Modules" use:listNav={{ rows: '.rail-btn' }}>
+<nav class="rail sidebar-material" class:expanding aria-label="Modules" use:listNav={{ rows: '.rail-btn, .ws-switch, .sm-toggle, .bell-btn' }}>
+  {#if viewport.isDesktop}
+    <div
+      class="rail-expand-handle"
+      role="presentation"
+      title="Drag right or double-click to expand sidebar"
+      onmousedown={startExpandDrag}
+      ondblclick={() => ui.toggleRail()}
+    ></div>
+  {/if}
   <button
+    type="button"
     class="rail-btn"
     onclick={() => (viewport.isTablet ? viewport.toggleTabletRail(true) : ui.toggleRail())}
     title="Expand sidebar"
@@ -168,9 +211,8 @@
     <Icon name="sidebar" size={16} />
   </button>
   <NavWorkspace compact />
-  <!-- Back / Forward: the expanded Navigator's header carries them; the
-       collapsed rail must not lose them (⌘⇧←/→ are not discoverable). -->
   <button
+    type="button"
     class="rail-btn"
     onclick={() => router.back()}
     disabled={!router.canBack}
@@ -182,6 +224,7 @@
     <Icon name="chevronLeft" size={14} />
   </button>
   <button
+    type="button"
     class="rail-btn"
     onclick={() => router.forward()}
     disabled={!router.canForward}
@@ -195,7 +238,9 @@
   <NotificationBell />
   {#if nowNeeds > 0 || nowRunning > 0}
     <button
+      type="button"
       class="rail-btn rail-now"
+      class:urgent={nowNeeds > 0}
       onclick={() => triage.show()}
       title={`Now · ${nowLabel}`}
       aria-label={`Now, ${nowLabel}`}
@@ -207,7 +252,13 @@
     </button>
   {/if}
 
-  <div class="rail-modules" bind:this={listEl}>
+  <div
+    class="rail-modules"
+    class:fade-top={canScrollTop}
+    class:fade-bottom={canScrollBottom}
+    bind:this={listEl}
+    onscroll={syncScrollMasks}
+  >
     {#each split.sections as sec, si (sec.group.id)}
       {#if si > 0}
         <div class="rail-sep" role="separator" aria-label={sec.group.label} data-testid="rail-sep"></div>
@@ -222,6 +273,7 @@
   <div class="rail-bottom">
     {#if lightMode.available}
       <button
+        type="button"
         class="rail-btn"
         class:active={lightMode.active}
         aria-pressed={lightMode.active}
@@ -230,12 +282,13 @@
         title={lightMode.active ? 'Switch to Full app' : 'Switch to Light version'}
         aria-label={lightMode.active ? 'Switch to Full app' : 'Switch to Light version'}
       >
-        <Icon name={lightMode.active ? 'maximize' : 'minimize'} />
+        <Icon name={lightMode.active ? 'maximize' : 'minimize'} size={16} />
       </button>
     {/if}
     <UpdateRow rail />
     <UpdateRestart rail />
     <button
+      type="button"
       class="rail-btn"
       class:active={router.module === 'walkthroughs'}
       aria-current={router.module === 'walkthroughs' ? 'page' : undefined}
@@ -246,6 +299,7 @@
       <Icon name="help" size={16} />
     </button>
     <button
+      type="button"
       class="rail-btn"
       onclick={() => {
         if (!ui.railExpanded) ui.toggleRail();
@@ -257,6 +311,7 @@
       <Icon name="sliders" size={16} />
     </button>
     <button
+      type="button"
       class="rail-btn"
       class:active={router.module === 'settings'}
       aria-current={router.module === 'settings' ? 'page' : undefined}
@@ -268,6 +323,7 @@
       <Icon name="gear" size={16} />
     </button>
     <button
+      type="button"
       class="rail-btn user"
       onclick={accountMenu}
       title={auth.me?.display_name ?? 'Account'}
@@ -281,42 +337,60 @@
 
 <style>
   .rail {
-    width: 44px;
-    height: 100%;
+    position: relative;
+    inline-size: 44px;
+    block-size: 100%;
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 8px 0;
+    padding-block: 8px;
+    padding-inline: 0;
     gap: 2px;
     border-inline-end: 1px solid var(--separator);
   }
-  /* Scrolls (scrollbar hidden) when the window is shorter than the icon
-     column, so the bottom Settings/account buttons are never pushed under the
-     status bar. */
+  .rail-expand-handle {
+    position: absolute;
+    inset-inline-end: -3px;
+    inset-block: 0;
+    inline-size: 7px;
+    cursor: col-resize;
+    z-index: var(--z-sticky);
+    transition: background var(--dur-fast) ease-out;
+    transition-delay: 100ms;
+  }
+  .rail-expand-handle:hover,
+  .rail.expanding .rail-expand-handle {
+    background: linear-gradient(to right, transparent 0, var(--accent-line) 45%, var(--accent-line) 55%, transparent 100%);
+  }
+  .rail.expanding .rail-expand-handle { transition-delay: 0ms; }
+  /* Unify NotificationBell button size with the 34x32 rail icon grid. */
+  .rail :global(.bell-btn) {
+    inline-size: 34px;
+    block-size: 32px;
+    border-radius: var(--radius-m);
+  }
   .rail-modules {
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 2px;
-    margin-top: 8px;
+    margin-block-start: 8px;
     flex: 1;
     min-height: 0;
-    width: 100%;
+    inline-size: 100%;
     overflow-y: auto;
     scrollbar-width: none;
-    /* A scroller clips: room for the first/last icon's focus ring and the
-       count badge that overhangs the icon's top edge. */
     padding-block: 4px;
   }
-  .rail-modules::-webkit-scrollbar {
-    display: none;
-  }
-  /* A 20 px hairline between groups. */
+  .rail-modules::-webkit-scrollbar { display: none; }
+  .rail-modules.fade-top { mask-image: linear-gradient(to bottom, transparent, var(--bg) 14px); }
+  .rail-modules.fade-bottom { mask-image: linear-gradient(to bottom, var(--bg) calc(100% - 16px), transparent); }
+  .rail-modules.fade-top.fade-bottom { mask-image: linear-gradient(to bottom, transparent, var(--bg) 14px, var(--bg) calc(100% - 16px), transparent); }
   .rail-sep {
     flex-shrink: 0;
-    width: 20px;
-    height: 1px;
-    margin: 4px 0;
+    inline-size: 20px;
+    block-size: 1px;
+    margin-block: 4px;
     background: var(--separator);
   }
   .rail-bottom {
@@ -324,14 +398,14 @@
     flex-direction: column;
     gap: 2px;
     align-items: center;
-    padding-top: 6px;
-    border-top: 1px solid var(--separator);
-    width: 34px;
+    padding-block-start: 6px;
+    border-block-start: 1px solid var(--separator);
+    inline-size: 34px;
   }
   .rail-btn {
     position: relative;
-    width: 34px;
-    height: 32px;
+    inline-size: 34px;
+    block-size: 32px;
     display: grid;
     place-items: center;
     border: none;
@@ -342,68 +416,48 @@
     flex-shrink: 0;
     transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
   }
-  .rail-btn:hover:not(:disabled) {
-    background: var(--hover);
-    color: var(--text);
-  }
-  .rail-btn:focus-visible {
-    outline: 2px solid var(--accent-text);
-    outline-offset: -2px;
-  }
-  .rail-btn:disabled {
-    opacity: var(--disabled-opacity);
-    cursor: default;
-  }
-  /* Module icons take their group's tint (the Navigator's rule). */
-  .rail-modules .rail-btn > :global(svg) {
-    color: var(--t, var(--text-dim));
-  }
+  .rail-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+  .rail-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+  .rail-btn:disabled { opacity: var(--disabled-opacity); cursor: default; }
+  .rail-modules .rail-btn > :global(svg) { color: var(--t, var(--text-dim)); }
   .t-work { --t: var(--tint-work); }
   .t-automate { --t: var(--tint-automate); }
   .t-build { --t: var(--tint-build); }
   .t-infra { --t: var(--tint-infra); }
   .t-insight { --t: var(--tint-insight); }
-  /* Same selection language as the Navigator: the raised neutral pill, and a
-     3 px accent bar on the window edge. */
   .rail-btn.active {
     background: var(--sel-fill);
     box-shadow: var(--sel-edge);
     color: var(--text);
   }
-  /* The module shown in the side-by-side pane: open, but not the page — a
-     hairline ring instead of the selection pill. */
-  .rail-btn.side {
-    color: var(--text);
-    box-shadow: inset 0 0 0 1px var(--border-strong);
-  }
+  .rail-btn.side { color: var(--text); box-shadow: inset 0 0 0 1px var(--border-strong); }
+  /* Inset inside the 5px gutter so overflow-y: auto never clips the accent bar. */
   .rail-modules .rail-btn.active::before {
     content: '';
     position: absolute;
-    inset-inline-start: -5px;
-    inset-block: 8px;
-    width: 3px;
-    border-radius: 0 2px 2px 0;
+    inset-inline-start: -4px;
+    inset-block: 6px;
+    inline-size: 3px;
+    border-radius: 2px;
     background: var(--accent);
   }
-  :global([dir='rtl']) .rail-modules .rail-btn.active::before {
-    border-radius: 2px 0 0 2px;
-  }
-  /* The Now button: the card's fill, so it reads as the Now block folded. */
   .rail-now {
     margin-block-start: 4px;
     background: color-mix(in srgb, var(--surface) 55%, transparent);
     box-shadow: 0 0 0 0.5px var(--separator);
     color: var(--text);
   }
-  /* Badges on the icon's corner, ringed in the rail's colour: a solid needs
-     count, or an 8 px running dot. */
+  .rail-now.urgent {
+    background: var(--warning-soft);
+    box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--warning) 30%, transparent);
+  }
   .rail-badge {
     position: absolute;
-    top: -2px;
+    inset-block-start: -2px;
     inset-inline-end: -2px;
-    min-width: 16px;
-    height: 16px;
-    padding: 0 4px;
+    min-inline-size: 16px;
+    block-size: 16px;
+    padding-inline: 4px;
     border-radius: 999px;
     background: var(--badge-solid-needs);
     color: var(--badge-solid-text);
@@ -417,17 +471,17 @@
   }
   .rail-dot {
     position: absolute;
-    top: 2px;
+    inset-block-start: 2px;
     inset-inline-end: 2px;
-    width: 8px;
-    height: 8px;
+    inline-size: 8px;
+    block-size: 8px;
     border-radius: 50%;
     background: var(--status-working);
     box-shadow: 0 0 0 2px var(--bg-sidebar);
   }
   .avatar {
-    width: 24px;
-    height: 24px;
+    inline-size: 24px;
+    block-size: 24px;
     border-radius: 50%;
     background: linear-gradient(145deg, var(--tint-insight), var(--accent-solid));
     color: var(--accent-contrast);

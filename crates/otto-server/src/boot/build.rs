@@ -36,7 +36,7 @@ pub async fn build_ctx(
     pool: DbPool,
     secrets: Arc<dyn SecretStore>,
 ) -> Result<BuiltCtx, String> {
-    let (events, _) = broadcast::channel::<Event>(1024);
+    let (events, _) = broadcast::channel::<Event>(256);
     wire_approval_change_hook(&events);
 
     // Module construction (Task A9): run independent settings/user/workspace

@@ -622,6 +622,16 @@ export function hasLintDiagnosticAtPos(state: EditorState, pos: number): boolean
   return covered;
 }
 
+function hasLintDiagnosticAtLine(state: EditorState, lineNo: number): boolean {
+  if (lineNo < 1 || lineNo > state.doc.lines) return false;
+  const ln = state.doc.line(lineNo);
+  let covered = false;
+  forEachDiagnostic(state, (_d, from, to) => {
+    if (!covered && from <= ln.to && to >= ln.from) covered = true;
+  });
+  return covered;
+}
+
 export function shouldShowInspectionHoverFallback(params: {
   hasParsedDoc: boolean;
   hasPrimaryLineFix: boolean;
@@ -635,7 +645,19 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
   const tip = hoverTooltip(async (view, pos) => {
     if (isDepManifestPath(opts.filePath)) return null;
     const isCompact = (opts.getPreferences ? opts.getPreferences() : readIdeEditorPreferences()).compactHover !== false;
-    const [{ hasWarmPooledLspClient, normalizeIdeLspLanguage, queryPooledLspHover, resolveIdeLspModuleRoot, toAbsoluteIdeFilePath, tokenSpanAtPos }, { queryPooledLspCodeActions }] = await Promise.all([import('./cm-ide-lsp.ts'), import('./cm-ide-lsp-requests.ts')]);
+    const [lspMod, { queryPooledLspCodeActions }] = await Promise.all([
+      import('./cm-ide-lsp.ts'),
+      import('./cm-ide-lsp-requests.ts'),
+    ]);
+    const {
+      hasWarmPooledLspClient,
+      normalizeIdeLspLanguage,
+      queryPooledLspDefinitionOnly,
+      queryPooledLspHoverOnly,
+      resolveIdeLspModuleRoot,
+      toAbsoluteIdeFilePath,
+      tokenSpanAtPos,
+    } = lspMod;
     const ln = view.state.doc.lineAt(pos), lineNo = ln.number, char0 = pos - ln.from, docText = view.state.doc.toString();
     const span = tokenSpanAtPos(view.state, pos);
     const word = span && !span.isStringPath && span.word && !/^\d+$/.test(span.word) ? span.word : '';
@@ -646,17 +668,24 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
     const serverLang = normalizeIdeLspLanguage(opts.language || lang) ?? (opts.language || lang);
     const resolvedLspRoot = opts.root ? resolveIdeLspModuleRoot(opts.root, opts.filePath, opts.projectFolders) : '';
     const warmLsp = Boolean(resolvedLspRoot && serverLang && hasWarmPooledLspClient(serverLang, resolvedLspRoot, opts.connectionId, toAbsoluteIdeFilePath(resolvedLspRoot, opts.filePath)));
-    const pooledHover = hoverWord ? queryPooledLspHover(view, pos) : null, lineFixes = getIdeQuickFixesAtLine(view.state, lineNo); // hover in flight with the code actions
+    const lineFixes = getIdeQuickFixesAtLine(view.state, lineNo);
+    const hasLineDiag = hasLintDiagnosticAtLine(view.state, lineNo);
+    // Start hover, definition, and (only when diagnostics overlap the line) code actions concurrently.
+    const pooledHoverPromise = hoverWord ? queryPooledLspHoverOnly(view, pos) : null;
+    const pooledDefPromise = hoverWord && warmLsp ? queryPooledLspDefinitionOnly(view, pos) : null;
+    const lspFixesPromise = (hasLineDiag || lineFixes.length > 0) && warmLsp
+      ? queryPooledLspCodeActions(view, lineNo).then((r) => (r ?? []).filter((f) => f.edits.every((e) => e.path === f.edits[0].path))).catch(() => [])
+      : null;
     const detFixes = computeDeterministicQuickFixes(docText, opts.filePath, opts.language, lineNo, word || undefined);
-    const lspFixes = ((await queryPooledLspCodeActions(view, lineNo)) ?? []).filter((f) => f.edits.every((e) => e.path === f.edits[0].path)); // the server's one-file fixes lead
-    const primaryLspFix = lspFixes.find((f) => f.isPreferred) ?? lspFixes[0] ?? null, primaryLineFix = lineFixes[0] ?? null;
+    const primaryLineFix = lineFixes[0] ?? null;
     const primaryDetFix = detFixes.find((f) => f.isPreferred) ?? null; // Otto's heuristic only when preferred (never "Prefix with _")
 
     let parsed: ParsedQuickDoc | null = null, authoritativeDef: { path: string; line: number } | null = null;
-    if (hoverWord) {
-      const pooled = await pooledHover;
-      if (pooled?.definedIn) authoritativeDef = { path: pooled.definedIn.path, line: pooled.definedIn.line };
-      if (pooled?.markdown) parsed = sanitizeAndSplitHoverDoc({ symbol: hoverWord, rawDoc: pooled.markdown, definedIn: authoritativeDef, compact: isCompact });
+    if (hoverWord && pooledHoverPromise) {
+      const hoverMd = await pooledHoverPromise;
+      if (hoverMd) {
+        parsed = sanitizeAndSplitHoverDoc({ symbol: hoverWord, rawDoc: hoverMd, definedIn: null, compact: isCompact });
+      }
     }
     if (!parsed && hoverWord && !warmLsp) {
       const hoverPayload = buildIdeHoverRequest({ root: opts.root, filePath: opts.filePath, content: docText, line: lineNo, character: char0, connectionId: opts.connectionId, projectFolders: opts.projectFolders });
@@ -678,9 +707,7 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
                 mGoRecv?.[1] ?? null,
                 resp.defined_in?.line ?? null,
               );
-            const mismatchedAuthoritativeDef =
-              Boolean(authoritativeDef && resp.defined_in?.path && authoritativeDef.path !== resp.defined_in.path);
-            if (!mismatchedSameFile && !mismatchedAuthoritativeDef) {
+            if (!mismatchedSameFile) {
               parsed = sanitizeAndSplitHoverDoc({
                 symbol: resp.symbol || hoverWord,
                 kind: resp.kind,
@@ -688,7 +715,7 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
                 signature: resp.signature,
                 rawDoc: resp.summary,
                 fullDoc: resp.full_doc,
-                definedIn: authoritativeDef ?? resp.defined_in,
+                definedIn: resp.defined_in,
                 compact: isCompact,
               });
             }
@@ -696,8 +723,15 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
         } catch { /* fall through */ }
       }
     }
-    if (!parsed && hoverWord && (!authoritativeDef || authoritativeDef.path === opts.filePath)) {
-      parsed = extractCleanSymbolHoverFromSource(docText, hoverWord, lang, isCompact, span?.from);
+    if (!parsed && hoverWord) {
+      // Only await definition before local AST fallback if hover itself returned nothing.
+      if (pooledDefPromise) {
+        const d = await pooledDefPromise;
+        if (d) authoritativeDef = { path: d.path, line: d.line };
+      }
+      if (!authoritativeDef || authoritativeDef.path === opts.filePath) {
+        parsed = extractCleanSymbolHoverFromSource(docText, hoverWord, lang, isCompact, span?.from);
+      }
     }
     if (
       shouldShowInspectionHoverFallback({
@@ -739,27 +773,54 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
         }
 
         const foot = document.createElement('div'); foot.className = 'cm-ide-qdoc-foot';
-        if (primaryLspFix || primaryLineFix || primaryDetFix) {
-          const qfBtn = document.createElement('button'); qfBtn.type = 'button'; qfBtn.className = 'cm-ide-qdoc-act cm-ide-qdoc-qf'; qfBtn.dataset.testid = 'ide-hover-quickfix-btn';
-          const title = (primaryLspFix ?? primaryLineFix ?? primaryDetFix)!.title;
-          qfBtn.textContent = `Quick Fix: ${title} (⌥⏎)`;
-          qfBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
-          qfBtn.addEventListener('click', (e) => {
-            e.preventDefault(); e.stopPropagation();
-            if (primaryLspFix) applyConcreteEditsToView(view, primaryLspFix.edits); else if (primaryLineFix) applyClientQuickFix(view, primaryLineFix);
-            else if (primaryDetFix) applyConcreteEditsToView(view, primaryDetFix.edits, opts.filePath);
-          });
-          foot.appendChild(qfBtn);
-          if (opts.onQuickFix) {
-            const moreQf = document.createElement('button'); moreQf.type = 'button'; moreQf.className = 'cm-ide-qdoc-act'; moreQf.textContent = 'More actions... (⌥⏎)';
-            moreQf.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
-            moreQf.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); opts.onQuickFix?.({ line: lineNo, column: char0 + 1, symbol: word || undefined }); });
-            foot.appendChild(moreQf);
+        let liveDefinedIn = doc.definedIn;
+        let qfBtnEl: HTMLButtonElement | null = null;
+        let moreQfEl: HTMLButtonElement | null = null;
+
+        const renderQuickFixButtons = (
+          lspFix: { title: string; edits: Parameters<typeof applyConcreteEditsToView>[1] } | null,
+        ) => {
+          const best = lspFix ?? primaryLineFix ?? primaryDetFix;
+          if (!best) return;
+          if (!qfBtnEl) {
+            qfBtnEl = document.createElement('button');
+            qfBtnEl.type = 'button';
+            qfBtnEl.className = 'cm-ide-qdoc-act cm-ide-qdoc-qf';
+            qfBtnEl.dataset.testid = 'ide-hover-quickfix-btn';
+            qfBtnEl.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
+            foot.prepend(qfBtnEl);
           }
-        }
+          qfBtnEl.textContent = `Quick Fix: ${best.title} (⌥⏎)`;
+          qfBtnEl.onclick = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (lspFix) applyConcreteEditsToView(view, lspFix.edits);
+            else if (primaryLineFix) applyClientQuickFix(view, primaryLineFix);
+            else if (primaryDetFix) applyConcreteEditsToView(view, primaryDetFix.edits, opts.filePath);
+          };
+          if (opts.onQuickFix && !moreQfEl) {
+            moreQfEl = document.createElement('button');
+            moreQfEl.type = 'button';
+            moreQfEl.className = 'cm-ide-qdoc-act';
+            moreQfEl.textContent = 'More actions... (⌥⏎)';
+            moreQfEl.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
+            moreQfEl.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); opts.onQuickFix?.({ line: lineNo, column: char0 + 1, symbol: word || undefined }); });
+            qfBtnEl.after(moreQfEl);
+          }
+          if (!foot.isConnected && foot.childElementCount > 0) dom.appendChild(foot);
+        };
+
+        renderQuickFixButtons(null);
+
         if (opts.onDefinitionJump && doc.kind !== 'inspection') {
           const defBtn = document.createElement('button'); defBtn.type = 'button'; defBtn.className = 'cm-ide-qdoc-act'; defBtn.dataset.testid = 'ide-hover-def-btn'; defBtn.textContent = 'Definition (⌘B)';
-          defBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); opts.onDefinitionJump?.(doc.definedIn ? { path: doc.definedIn.path, line: doc.definedIn.line, column: 1, symbol: doc.symbol, originLine: lineNo, originColumn: char0 + 1 } : { line: lineNo, column: char0 + 1, symbol: doc.symbol, originLine: lineNo, originColumn: char0 + 1 }); });
+          defBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            opts.onDefinitionJump?.(liveDefinedIn
+              ? { path: liveDefinedIn.path, line: liveDefinedIn.line, column: 1, symbol: doc.symbol, originLine: lineNo, originColumn: char0 + 1 }
+              : { line: lineNo, column: char0 + 1, symbol: doc.symbol, originLine: lineNo, originColumn: char0 + 1 });
+          });
           foot.appendChild(defBtn);
         }
         if (opts.onFindUsages && doc.kind !== 'inspection') {
@@ -772,10 +833,24 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
           foot.appendChild(a);
         }
         if (foot.childElementCount > 0) dom.appendChild(foot);
+
+        // Hydrate definition location & LSP code actions asynchronously after immediate paint.
+        if (pooledDefPromise) {
+          void pooledDefPromise.then((d) => {
+            if (d && dom.isConnected) liveDefinedIn = { path: d.path, line: d.line };
+          });
+        }
+        if (lspFixesPromise) {
+          void lspFixesPromise.then((fixes) => {
+            if (!dom.isConnected || !fixes.length) return;
+            const preferred = fixes.find((f) => f.isPreferred) ?? fixes[0] ?? null;
+            if (preferred) renderQuickFixButtons(preferred);
+          });
+        }
         return { dom };
       },
     };
-  }, { hoverTime: 240 });
+  }, { hoverTime: 120 });
 
   return [quickDocTheme, tip];
 }

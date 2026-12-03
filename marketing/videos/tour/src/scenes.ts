@@ -11,8 +11,8 @@
 // half), and the Rooms clips from scripts/capture-rooms.mjs (or
 // scripts/reuse-rooms.mjs: the same footage, cropped clear of the published
 // movie's caption band — hence the Rooms coordinates below are in that crop)
-// → public/capture/rooms/ (the 20261128 edition has no Rooms chapter: its
-// footage predates the 0.7.0 sidebars).
+// → public/capture/rooms/ (this edition has no Rooms chapter: its
+// footage predates the 0.7.0+ sidebars).
 import type { ChapterSpec } from './types';
 
 const cap = (f: string) => `capture/${f}`;
@@ -27,13 +27,13 @@ export const SCENES: Record<string, ChapterSpec> = {
     id: 'home',
     group: 'Work',
     title: 'Home',
-    kicker: 'Your desktop for every agent',
+    kicker: 'Your desktop for every agent — ~60% leaner WebView memory',
     shots: [
       {
         kind: 'screen',
         src: cap('home.jpg'),
         beats: 5,
-        label: 'Live sessions, dashboards, usage and findings',
+        label: 'Live sessions, dashboards, usage and findings — lazy views',
         cam: [
           { b: 0, x: 0.5, y: 0.5, z: 1 },
           { b: 2, x: 0.45, y: 0.32, z: 1.3 },
@@ -75,7 +75,7 @@ export const SCENES: Record<string, ChapterSpec> = {
     ],
   },
 
-  // 6 bars = 24 beats — 0.7.0: one sidebar system on every page with a list
+  // 6 bars = 24 beats — one sidebar system on every page with a list
   sidebars: {
     id: 'sidebars',
     group: 'Shell',
@@ -313,16 +313,16 @@ export const SCENES: Record<string, ChapterSpec> = {
     id: 'ide',
     group: 'Build',
     title: 'IDE (Beta)',
-    kicker: 'Edit, run and debug, in one project',
+    kicker: 'Instant cold load, viewport-first hints, run and debug',
     shots: [
-      { kind: 'screen', src: cap('ide-projects.jpg'), beats: 4, label: 'Your projects, in the order you added them', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1 }, { b: 1, x: 0.25, y: 0.22, z: 1.8 }] },
-      { kind: 'screen', src: cap('ide-typing.jpg'), beats: 4, transition: 'whip', label: 'Type with the language server beside you', cam: [{ b: 0, x: 0.45, y: 0.4, z: 1.3 }, { b: 1, x: 0.4, y: 0.33, z: 1.75 }] },
+      { kind: 'screen', src: cap('ide-projects.jpg'), beats: 4, label: 'Instant cold load: your projects in order, zero startup wait', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1 }, { b: 1, x: 0.25, y: 0.22, z: 1.8 }] },
+      { kind: 'screen', src: cap('ide-typing.jpg'), beats: 4, transition: 'whip', label: 'Viewport-first inlay hints and semantic tokens beside you', cam: [{ b: 0, x: 0.45, y: 0.4, z: 1.3 }, { b: 1, x: 0.4, y: 0.33, z: 1.75 }] },
       { kind: 'screen', src: cap('ide-run.jpg'), beats: 4, transition: 'push', label: 'Run configurations: live output and a test tree', cam: [{ b: 0, x: 0.55, y: 0.5, z: 1.05 }, { b: 1, x: 0.45, y: 0.8, z: 1.45 }] },
       { kind: 'screen', src: cap('ide-debug.jpg'), beats: 4, transition: 'whip', label: 'A breakpoint hit: frames, variables, evaluate', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.1 }, { b: 1, x: 0.5, y: 0.72, z: 1.4 }] },
     ],
   },
 
-  // 4 bars = 16 beats — the 0.7.0 language families, and Trust project…
+  // 4 bars = 16 beats — the IDE language families, and Trust project…
   'ide-languages': {
     id: 'ide-languages',
     group: 'Build',
@@ -387,17 +387,17 @@ export const SCENES: Record<string, ChapterSpec> = {
     ],
   },
 
-  // 4 bars = 16 beats — the security scanner (Opengrep on acme-ledger)
+  // 4 bars = 16 beats — the security scanner suite (Opengrep, Trivy, gosec, Gitleaks, govulncheck, API Routes & OWASP ZAP DAST)
   security: {
     id: 'security',
     group: 'Build',
     title: 'Security scans',
-    kicker: 'Scans on your Mac, confined, findings where you work',
+    kicker: 'Opengrep, Trivy, gosec, Gitleaks, govulncheck & OWASP ZAP DAST',
     shots: [
-      { kind: 'screen', src: cap('sec-empty.jpg'), beats: 2, label: 'Security, from the IDE toolbar', cam: [{ b: 0, x: 0.5, y: 0.35, z: 1.4 }] },
-      { kind: 'screen', src: cap('sec-scanning.jpg'), beats: 2, transition: 'push', label: 'Opengrep runs on this Mac, on its own queue', cam: [{ b: 0, x: 0.5, y: 0.18, z: 1.8 }] },
-      { kind: 'screen', src: cap('sec-findings.jpg'), beats: 6, transition: 'whip', label: 'Findings by severity, file and line', cam: [{ b: 0, x: 0.5, y: 0.35, z: 1.2 }, { b: 1.5, x: 0.45, y: 0.3, z: 1.75 }] },
-      { kind: 'screen', src: cap('sec-problems.jpg'), beats: 6, transition: 'push', label: 'In Problems and in the editor gutter', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.05 }, { b: 1.5, x: 0.6, y: 0.75, z: 1.4 }] },
+      { kind: 'screen', src: cap('sec-empty.jpg'), beats: 2, label: 'Security suite & API Routes discovery, from the IDE toolbar', cam: [{ b: 0, x: 0.5, y: 0.35, z: 1.4 }] },
+      { kind: 'screen', src: cap('sec-scanning.jpg'), beats: 2, transition: 'push', label: 'Opengrep, Trivy, gosec, Gitleaks & govulncheck on your Mac', cam: [{ b: 0, x: 0.5, y: 0.18, z: 1.8 }] },
+      { kind: 'screen', src: cap('sec-findings.jpg'), beats: 6, transition: 'whip', label: 'SAST, secrets, dependencies & OWASP ZAP DAST by severity', cam: [{ b: 0, x: 0.5, y: 0.35, z: 1.2 }, { b: 1.5, x: 0.45, y: 0.3, z: 1.75 }] },
+      { kind: 'screen', src: cap('sec-problems.jpg'), beats: 6, transition: 'push', label: 'API Routes and findings in Problems and the editor gutter', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.05 }, { b: 1.5, x: 0.6, y: 0.75, z: 1.4 }] },
     ],
   },
 
@@ -448,15 +448,15 @@ export const SCENES: Record<string, ChapterSpec> = {
     ],
   },
 
-  // 3 bars = 12 beats — Git lands on History; uncommitted changes are its top row
+  // 3 bars = 12 beats — Git lands on History with repo tabs, Worktrees and always-visible Pull/Push
   git: {
     id: 'git',
     group: 'Build',
     title: 'Git and AI review',
-    kicker: 'History first, your changes on top, multi-lens review',
+    kicker: 'Repo tabs, Worktrees, always-visible Pull/Push & AI review',
     shots: [
-      { kind: 'screen', src: cap('git.jpg'), beats: 5, label: 'Git opens on History', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1 }, { b: 1.5, x: 0.4, y: 0.25, z: 1.4 }] },
-      { kind: 'screen', src: cap('git-wip.jpg'), beats: 3, transition: 'push', label: 'Stage, commit and draft the message', cam: [{ b: 0, x: 0.7, y: 0.4, z: 1.15 }, { b: 1, x: 0.78, y: 0.3, z: 1.5 }] },
+      { kind: 'screen', src: cap('git.jpg'), beats: 5, label: 'Repo tabs, History on top, and always-visible Pull / Push', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1 }, { b: 1.5, x: 0.4, y: 0.25, z: 1.4 }] },
+      { kind: 'screen', src: cap('git-wip.jpg'), beats: 3, transition: 'push', label: 'Worktrees, staging, commits and drafted messages', cam: [{ b: 0, x: 0.7, y: 0.4, z: 1.15 }, { b: 1, x: 0.78, y: 0.3, z: 1.5 }] },
       { kind: 'screen', src: cap('git-review.jpg'), beats: 4, transition: 'whip', label: 'Multi-agent review with tracked findings', cam: [{ b: 0, x: 0.5, y: 0.45, z: 1.05 }, { b: 1.5, x: 0.55, y: 0.3, z: 1.4 }] },
     ],
   },
@@ -466,9 +466,9 @@ export const SCENES: Record<string, ChapterSpec> = {
     id: 'product',
     group: 'Build',
     title: 'Product and Design Hall',
-    kicker: 'Stories and designs, one home',
+    kicker: 'Stories, Design Hall and 28 bundled Blender 3D skills',
     shots: [
-      { kind: 'screen', src: cap('design-lobby.jpg'), beats: 4, label: 'Design Hall: every design, grouped by story', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1 }, { b: 1.5, x: 0.45, y: 0.35, z: 1.25 }] },
+      { kind: 'screen', src: cap('design-lobby.jpg'), beats: 4, label: 'Design Hall: story designs plus 28 bundled Blender 3D skills', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1 }, { b: 1.5, x: 0.45, y: 0.35, z: 1.25 }] },
       { kind: 'screen', src: cap('design-compare.jpg'), beats: 4, transition: 'push', label: 'Compare versions, then restore or approve', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.05 }, { b: 1.5, x: 0.5, y: 0.45, z: 1.25 }] },
     ],
   },
@@ -542,7 +542,7 @@ export const SCENES: Record<string, ChapterSpec> = {
     ],
   },
 
-  // 8 bars = 32 beats — the final chorus: the phone, one header row (0.7.0),
+  // 8 bars = 32 beats — the final chorus: the phone, one header row (0.7.4),
   // then Phone access over a FICTIONAL tailnet (scripts/lib/stack.mjs)
   phone: {
     id: 'phone',
@@ -576,11 +576,11 @@ export const SCENES: Record<string, ChapterSpec> = {
     id: 'updates',
     group: 'Everywhere',
     title: 'Updates',
-    kicker: 'Check for Updates…, then restart when you choose',
+    kicker: 'Smart auto-updater: ~88 MB builds, supersedes stale staged releases',
     shots: [
       { kind: 'screen', src: cap('update-checking.jpg'), beats: 4, label: 'Otto ▸ Check for Updates…', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.2 }, { b: 1, x: 0.5, y: 0.5, z: 2.2 }] },
-      { kind: 'screen', src: cap('update-available.jpg'), beats: 6, transition: 'push', label: 'What is new in 0.7.0, then download', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.6 }, { b: 1, x: 0.5, y: 0.5, z: 2.4 }] },
-      { kind: 'screen', src: cap('update-staged.jpg'), beats: 6, transition: 'whip', label: 'Restart to finish: what keeps running comes first', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.6 }, { b: 1, x: 0.5, y: 0.48, z: 2.4 }] },
+      { kind: 'screen', src: cap('update-available.jpg'), beats: 6, transition: 'push', label: 'What is new in 0.7.4 (~88 MB), then download', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.6 }, { b: 1, x: 0.5, y: 0.5, z: 2.4 }] },
+      { kind: 'screen', src: cap('update-staged.jpg'), beats: 6, transition: 'whip', label: 'Supersedes stale staged releases; lists what keeps running', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.6 }, { b: 1, x: 0.5, y: 0.48, z: 2.4 }] },
     ],
   },
 

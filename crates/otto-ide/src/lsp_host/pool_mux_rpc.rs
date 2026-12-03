@@ -1,25 +1,171 @@
 //! JSON-RPC initialize enrichment, configuration replies, Go build-tag
 //! diagnostic rewriting, and fast-path client/server routing for [`super::Mux`].
 
-use std::borrow::Cow;
 use std::io::Read;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use serde::de::IgnoredAny;
-use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::super::{eslint, servers};
 use super::{Init, Mux};
 use crate::go_build_tags::is_gopls_build_tag_exclusion_msg;
 
-#[derive(Deserialize)]
-struct RpcEnvelopeProbe<'a> {
-    #[serde(borrow)]
-    method: Option<Cow<'a, str>>,
-    #[serde(default)]
-    id: Option<IgnoredAny>,
+struct TopLevelRpc<'a> {
+    method: Option<&'a str>,
+    id_span: Option<Range<usize>>,
+}
+
+#[inline]
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn skip_json_string(b: &[u8], mut i: usize) -> Option<usize> {
+    if b.get(i).copied() != Some(b'"') {
+        return None;
+    }
+    i += 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i = i.checked_add(2)?,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+#[inline]
+fn skip_json_value(b: &[u8], i: usize) -> Option<usize> {
+    let i = skip_ws(b, i);
+    let first = *b.get(i)?;
+    match first {
+        b'"' => skip_json_string(b, i),
+        b'{' | b'[' => {
+            let mut depth = 1usize;
+            let mut cur = i + 1;
+            while cur < b.len() && depth > 0 {
+                match b[cur] {
+                    b'"' => cur = skip_json_string(b, cur)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        cur += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        cur += 1;
+                    }
+                    _ => cur += 1,
+                }
+            }
+            (depth == 0).then_some(cur)
+        }
+        _ => {
+            let mut cur = i;
+            while cur < b.len()
+                && !matches!(b[cur], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+            {
+                cur += 1;
+            }
+            (cur > i).then_some(cur)
+        }
+    }
+}
+
+/// Zero-copy top-level JSON-RPC envelope scanner: locates top-level `"method"`
+/// and `"id"` value byte spans without allocating a `serde_json::Value` DOM.
+/// Returns `None` on malformed JSON, escaped keys/method names, or duplicate keys
+/// so callers fall back cleanly to `serde_json::from_str::<Value>`.
+fn scan_top_level_rpc(text: &str) -> Option<TopLevelRpc<'_>> {
+    let b = text.as_bytes();
+    let mut i = skip_ws(b, 0);
+    if b.get(i).copied() != Some(b'{') {
+        return None;
+    }
+    i = skip_ws(b, i + 1);
+    let mut method: Option<&str> = None;
+    let mut id_span: Option<Range<usize>> = None;
+    let mut saw_id = false;
+    let mut saw_method = false;
+
+    if b.get(i).copied() == Some(b'}') {
+        return Some(TopLevelRpc { method, id_span });
+    }
+
+    loop {
+        i = skip_ws(b, i);
+        let key_start = i;
+        let key_end = skip_json_string(b, key_start)?;
+        let key_inner = &text[key_start + 1..key_end - 1];
+        if key_inner.as_bytes().contains(&b'\\') {
+            return None;
+        }
+        i = skip_ws(b, key_end);
+        if b.get(i).copied() != Some(b':') {
+            return None;
+        }
+        let val_start = skip_ws(b, i + 1);
+        let val_end = skip_json_value(b, val_start)?;
+
+        if key_inner == "id" {
+            if saw_id {
+                return None;
+            }
+            saw_id = true;
+            let raw = &text[val_start..val_end];
+            if raw != "null" {
+                id_span = Some(val_start..val_end);
+            }
+        } else if key_inner == "method" {
+            if saw_method {
+                return None;
+            }
+            saw_method = true;
+            if b.get(val_start).copied() == Some(b'"') && val_end >= val_start + 2 {
+                let inner = &text[val_start + 1..val_end - 1];
+                if inner.as_bytes().contains(&b'\\') {
+                    return None;
+                }
+                method = Some(inner);
+            }
+        }
+
+        i = skip_ws(b, val_end);
+        match b.get(i).copied()? {
+            b',' => i += 1,
+            b'}' => return Some(TopLevelRpc { method, id_span }),
+            _ => return None,
+        }
+    }
+}
+
+#[inline]
+fn rewrite_json_span(text: &str, span: Range<usize>, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len() - (span.end - span.start) + replacement.len());
+    out.push_str(&text[..span.start]);
+    out.push_str(replacement);
+    out.push_str(&text[span.end..]);
+    out
+}
+
+#[inline]
+fn doc_open_fingerprint(msg: &Value) -> (Option<i64>, [u8; 32]) {
+    let version = msg
+        .pointer("/params/textDocument/version")
+        .and_then(Value::as_i64);
+    let text = msg
+        .pointer("/params/textDocument/text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+    (version, digest)
 }
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -44,11 +190,20 @@ pub(crate) fn default_gopls_settings(go_build_tags: &[String]) -> Value {
             "-**/dist",
             "-**/build",
             "-**/.svelte-kit",
-            "-**/__pycache__"
+            "-**/__pycache__",
+            "-**/vendor",
+            "-**/testdata",
+            "-**/.idea",
+            "-**/coverage"
         ],
         "completeUnimported": true,
+        // Scope workspace symbol queries to workspace packages for faster cold startup & lower RSS.
+        "symbolScope": "workspace",
         // gopls answers `textDocument/semanticTokens/full` only with this on (off by default).
+        // Skip string/number semantic tokens since CodeMirror's Lezer grammar already styles them.
         "semanticTokens": true,
+        "noSemanticString": true,
+        "noSemanticNumber": true,
         // `textDocument/inlayHint` answers nothing until a hint is switched on (the editor's
         // Inlay hints setting decides whether they are drawn).
         "hints": {
@@ -573,22 +728,40 @@ impl Mux {
         }
         self.touch();
 
-        // Fast-path high-frequency buffer notifications without constructing a Value DOM
+        // Zero-copy fast paths without constructing a `serde_json::Value` DOM
         // (enabled for root or remote SSH; non-root local sessions inspect every URI).
         if self.owner_is_root || self.key.ssh.is_some() {
-            if let Ok(probe) = serde_json::from_str::<RpcEnvelopeProbe<'_>>(text) {
-                if probe.id.is_none()
-                    && matches!(
-                        probe.method.as_deref(),
+            if let Some(rpc) = scan_top_level_rpc(text) {
+                match (rpc.method, rpc.id_span) {
+                    (
                         Some(
-                            "textDocument/didChange"
-                                | "textDocument/didSave"
-                                | "textDocument/willSave"
-                        )
-                    )
-                {
-                    self.to_server_raw(text);
-                    return;
+                            m @ ("textDocument/didChange"
+                            | "textDocument/didSave"
+                            | "textDocument/willSave"),
+                        ),
+                        None,
+                    ) => {
+                        if m == "textDocument/didChange" {
+                            self.doc_fingerprints.clear();
+                        }
+                        self.to_server_raw(text);
+                        return;
+                    }
+                    (Some(m), Some(id_span))
+                        if self.owner_is_root && m != "initialize" && m != "shutdown" =>
+                    {
+                        if let Ok(orig_id) = serde_json::from_str::<Value>(&text[id_span.clone()]) {
+                            if m == "workspace/executeCommand" {
+                                self.exec_client = Some(client);
+                            }
+                            let pool_id = self.alloc_id();
+                            self.pending.insert(pool_id, (client, orig_id));
+                            let rewritten = rewrite_json_span(text, id_span, &pool_id.to_string());
+                            self.queue_write(rewritten.into_bytes());
+                            return;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -689,7 +862,7 @@ impl Mux {
             (Some("workspace/didChangeConfiguration"), None) => {
                 let norm_lang = servers::normalize_lsp_lang(&self.key.lang);
                 if norm_lang == "go" {
-                    self.to_server(&json!({
+                    let payload = json!({
                         "jsonrpc": "2.0",
                         "method": "workspace/didChangeConfiguration",
                         "params": {
@@ -697,17 +870,25 @@ impl Mux {
                                 "gopls": default_gopls_settings(&self.go_build_tags)
                             }
                         }
-                    }));
+                    });
+                    if self.last_sent_config.as_ref() != Some(&payload) {
+                        self.last_sent_config = Some(payload.clone());
+                        self.to_server(&payload);
+                    }
                 } else if norm_lang == "python" && self.key.ssh.is_none() && self.owner_is_root {
                     let settings = match detect_local_python_path(&self.key.root) {
                         Some(py) => json!({ "python": { "pythonPath": py } }),
                         None => json!({}),
                     };
-                    self.to_server(&json!({
+                    let payload = json!({
                         "jsonrpc": "2.0",
                         "method": "workspace/didChangeConfiguration",
                         "params": { "settings": settings }
-                    }));
+                    });
+                    if self.last_sent_config.as_ref() != Some(&payload) {
+                        self.last_sent_config = Some(payload.clone());
+                        self.to_server(&payload);
+                    }
                 } else if norm_lang == "rust" && self.owner_is_root {
                     // The editor's changed rust-analyzer settings (Clippy on save): kept for
                     // the `workspace/configuration` the server asks next, and sent on only
@@ -718,7 +899,8 @@ impl Mux {
                         self.rust_settings = next.clone();
                         self.to_server_raw(text);
                     }
-                } else if self.owner_is_root {
+                } else if self.owner_is_root && self.last_sent_config.as_ref() != Some(&msg) {
+                    self.last_sent_config = Some(msg);
                     self.to_server_raw(text);
                 }
             }
@@ -727,6 +909,7 @@ impl Mux {
                     return;
                 };
                 let uri = uri.to_owned();
+                let fp = doc_open_fingerprint(&msg);
                 let newly = self
                     .clients
                     .get_mut(&client)
@@ -741,8 +924,13 @@ impl Mux {
                     self.docs.get(&uri).copied().unwrap_or(1)
                 };
                 if newly && holders == 1 {
+                    self.doc_fingerprints.insert(uri, fp);
                     self.to_server_raw(text);
+                } else if !newly && self.doc_fingerprints.get(&uri) == Some(&fp) {
+                    // Duplicate didOpen from the same client with identical text & version:
+                    // skip synthetic didClose + didOpen so gopls/LSP never reloads the file.
                 } else {
+                    self.doc_fingerprints.insert(uri.clone(), fp);
                     self.to_server(&json!({
                         "jsonrpc": "2.0",
                         "method": "textDocument/didClose",
@@ -778,7 +966,12 @@ impl Mux {
                     self.to_server(&msg);
                 }
             }
-            (Some(_), None) => self.to_server_raw(text),
+            (Some(m), None) => {
+                if m == "textDocument/didChange" {
+                    self.doc_fingerprints.clear();
+                }
+                self.to_server_raw(text);
+            }
             (None, Some(id)) => {
                 if self.server_reqs.remove(&id.to_string()).is_some() {
                     if !self.owner_is_root
@@ -800,17 +993,32 @@ impl Mux {
             return true;
         };
 
-        // Fast-path non-diagnostic server notifications without allocating a Value DOM.
-        if let Ok(probe) = serde_json::from_str::<RpcEnvelopeProbe<'_>>(text) {
-            if probe.id.is_none()
-                && probe.method.is_some()
-                && probe.method.as_deref() != Some("textDocument/publishDiagnostics")
-            {
-                let all: Vec<u64> = self.clients.keys().copied().collect();
-                for c in all {
-                    self.send_client(c, text.to_owned());
+        // Zero-copy fast paths for non-diagnostic notifications and passthrough responses
+        // (avoids allocating a full `serde_json::Value` DOM on 100KB+ semanticTokens/completion/inlayHint replies).
+        if let Some(rpc) = scan_top_level_rpc(text) {
+            match (rpc.method, rpc.id_span) {
+                (Some(m), None) if m != "textDocument/publishDiagnostics" => {
+                    let all: Vec<u64> = self.clients.keys().copied().collect();
+                    for c in all {
+                        self.send_client(c, text.to_owned());
+                    }
+                    return true;
                 }
-                return true;
+                (None, Some(id_span)) => {
+                    if let Ok(pid) = text[id_span.clone()].parse::<u64>() {
+                        let is_init =
+                            matches!(&self.init, Init::Pending { pool_id, .. } if *pool_id == pid);
+                        if !is_init {
+                            if let Some((c, orig)) = self.pending.remove(&pid) {
+                                let orig_str = orig.to_string();
+                                let rewritten = rewrite_json_span(text, id_span, &orig_str);
+                                self.send_client(c, rewritten);
+                            }
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 

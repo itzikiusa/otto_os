@@ -8,8 +8,12 @@ import { normalizeLocations } from './cm-ide-lsp-dive.ts';
 
 type RpcRequester = { request: (method: string, params: unknown) => Promise<unknown> };
 
+let marimoModCache: typeof import('@marimo-team/codemirror-languageserver') | null = null;
+let marimoModPromise: Promise<typeof import('@marimo-team/codemirror-languageserver')> | null = null;
+
 async function pluginOf(view: EditorView) {
-  return (await import('@marimo-team/codemirror-languageserver')).getLanguageServerPlugin(view);
+  const mod = marimoModCache ?? await (marimoModPromise ??= import('@marimo-team/codemirror-languageserver').then((m) => ((marimoModCache = m), m)));
+  return mod.getLanguageServerPlugin(view);
 }
 
 function rpcOf(client: object): RpcRequester | null {
@@ -58,11 +62,14 @@ export async function queryPooledLspCodeActions(view: EditorView, line: number):
     type RawAction = { title: string; kind?: string; isPreferred?: boolean; edit?: unknown };
     const raw = ((await plugin.requestCodeActions(view, { start: posToLsp(doc, ln.from), end: posToLsp(doc, ln.to) }, ['quickfix'])) ?? []) as RawAction[];
     // `resolveCodeAction` is private in the typings; it resolves only what lacks an edit.
+    // Parallelize resolution and cap at 3 candidates so hover/quick-fix never serializes N round-trips.
     const resolve = (plugin as unknown as { resolveCodeAction: (a: RawAction) => Promise<RawAction> }).resolveCodeAction.bind(plugin);
+    const candidates = raw
+      .filter((item) => !item.kind || item.kind.startsWith('quickfix'))
+      .slice(0, 3);
+    const resolved = await Promise.all(candidates.map((item) => resolve(item).catch(() => item)));
     const out: PooledLspQuickFix[] = [];
-    for (const item of raw) {
-      if (item.kind && !item.kind.startsWith('quickfix')) continue; // a server that ignores `only`
-      const action = await resolve(item);
+    for (const action of resolved) {
       const edits = workspaceEditToTextEdits(action.edit);
       if (edits.length) out.push({ title: action.title, kind: 'quickfix', isPreferred: Boolean(action.isPreferred), edits });
     }

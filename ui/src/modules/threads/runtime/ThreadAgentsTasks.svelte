@@ -5,6 +5,7 @@
   // Clicking any row drills down to inspect its prompt/command, live tool steps,
   // streaming stdout/stderr logs, final output, or open its child thread.
   import { tick, untrack } from 'svelte';
+  import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
   import type { IconName } from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -285,10 +286,20 @@
         {/if}
 
         {#if t.error}
-          <p class="tat-sec-label">Error</p>
+          <div class="tat-sec-row">
+            <p class="tat-sec-label">Error</p>
+            <button type="button" class="icon-btn tat-copy" aria-label="Copy error logs" title="Copy logs" onclick={() => void copyWithToast(t.error ?? '', 'Copied logs')}>
+              <Icon name="copy" size={12} />
+            </button>
+          </div>
           <pre class="tat-log is-error" dir="auto">{t.error}</pre>
         {:else if liveOut}
-          <p class="tat-sec-label">{t.kind === 'agent' ? 'Result' : 'Output'}</p>
+          <div class="tat-sec-row">
+            <p class="tat-sec-label">{t.kind === 'agent' ? 'Result' : 'Output'}</p>
+            <button type="button" class="icon-btn tat-copy" aria-label="Copy task logs" title="Copy logs" onclick={() => void copyWithToast(liveOut, 'Copied logs')}>
+              <Icon name="copy" size={12} />
+            </button>
+          </div>
           {#if t.kind === 'agent'}
             <div class="tat-md" dir="auto"><Markdown md={liveOut} /></div>
           {:else}
@@ -506,6 +517,22 @@
   .tat-act-btn:focus-visible {
     outline: 2px solid var(--accent-text);
     outline-offset: 1px;
+  }
+  .tat-sec-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-block-start: 4px;
+  }
+  .tat-sec-row .tat-sec-label {
+    margin: 0;
+  }
+  .tat-copy {
+    opacity: 0.7;
+  }
+  .tat-copy:hover {
+    opacity: 1;
   }
   .tat-sec-label {
     margin: 4px 0 0;

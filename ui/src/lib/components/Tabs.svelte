@@ -69,6 +69,7 @@
   let wrapTrailing = $state(false);
   let isRtl = false;
   let scrollRaf = 0;
+  let measureRaf = 0;
 
   /** Lightweight scroll-edge check: reads only scroll geometry (no getComputedStyle / child loop). */
   function updateFadeEdges(): void {
@@ -106,12 +107,20 @@
     }
   }
 
+  function scheduleMeasureWrap(): void {
+    if (measureRaf) return;
+    measureRaf = requestAnimationFrame(() => {
+      measureRaf = 0;
+      measureWrap();
+    });
+  }
+
   $effect(() => {
     void tabs; // re-observe when the tab set changes
     const root = rootEl;
     const list = listEl;
     if (!root || !list || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => measureWrap());
+    const ro = new ResizeObserver(() => scheduleMeasureWrap());
     ro.observe(root);
     ro.observe(list);
     for (const el of Array.from(list.children)) ro.observe(el);
@@ -120,6 +129,10 @@
       if (scrollRaf) {
         cancelAnimationFrame(scrollRaf);
         scrollRaf = 0;
+      }
+      if (measureRaf) {
+        cancelAnimationFrame(measureRaf);
+        measureRaf = 0;
       }
     };
   });
@@ -134,7 +147,7 @@
     queueMicrotask(() => {
       const on = list.querySelector<HTMLElement>('[aria-selected="true"]');
       on?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-      measureWrap();
+      scheduleMeasureWrap();
     });
   });
 
@@ -149,13 +162,13 @@
   /** The "more tabs" chevron: a touch screen has no wheel and no visible scrollbar. */
   function scrollOn(): void {
     const list = listEl;
-    if (list) list.scrollBy({ left: (getComputedStyle(list).direction === 'rtl' ? -1 : 1) * list.clientWidth * 0.8, behavior: scrollBehavior() });
+    if (list) list.scrollBy({ left: (isRtl ? -1 : 1) * list.clientWidth * 0.8, behavior: scrollBehavior() });
   }
   function onwheel(e: WheelEvent): void {
     const list = listEl;
     if (!list || list.scrollWidth <= list.clientWidth) return;
     if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-    list.scrollLeft += getComputedStyle(list).direction === 'rtl' ? -e.deltaY : e.deltaY;
+    list.scrollLeft += isRtl ? -e.deltaY : e.deltaY;
     e.preventDefault();
   }
 </script>

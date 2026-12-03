@@ -20,9 +20,12 @@
   import { vault } from './vault.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import { DetailOpen } from '../../lib/components/side/detailOpen.svelte';
@@ -172,6 +175,17 @@
   let cssW = 0;
   let cssH = 0;
   let cam = { x: 0, y: 0, k: 1 }; // screen = (world - cam) * k + center
+  let zoomPct = $state(100);
+  let matchCount = $state(0);
+  function syncZoom(): void { zoomPct = Math.max(1, Math.round(cam.k * 100)); }
+  function zoomBy(factor: number): void {
+    cam.k = Math.min(20, Math.max(0.02, cam.k * factor));
+    syncZoom();
+    invalidate();
+  }
+  function resetZoom100(): void { cam.k = 1; syncZoom(); invalidate(); }
+  function resetForces(): void { fCenter = 0.1; fRepel = 1; fLink = 1; fDist = 60; }
+  function resetDisplay(): void { nodeScale = 1; linkWidth = 1; labelZoom = 1.2; }
   let dirty = false;
   let raf = 0;
   let painting = false; // the canvas is mounted (between onMount and teardown)
@@ -712,10 +726,13 @@
     void dataRev;
     if (!f) {
       matched = null;
+      matchCount = 0;
     } else {
       const m = new Uint8Array(n);
-      for (let i = 0; i < n; i++) if (titles[i].toLowerCase().includes(f)) m[i] = 1;
+      let c = 0;
+      for (let i = 0; i < n; i++) if (titles[i].toLowerCase().includes(f)) { m[i] = 1; c++; }
       matched = m;
+      matchCount = c;
     }
     invalidate();
   });
@@ -921,16 +938,29 @@
     let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
     for (let i = 0; i < n; i++) {
       const x = pos[i * 2], y = pos[i * 2 + 1];
-      if (x < minx) minx = x;
-      if (x > maxx) maxx = x;
-      if (y < miny) miny = y;
-      if (y > maxy) maxy = y;
+      if (x < minx) minx = x; if (x > maxx) maxx = x;
+      if (y < miny) miny = y; if (y > maxy) maxy = y;
     }
     const bw = Math.max(maxx - minx, 1), bh = Math.max(maxy - miny, 1);
     cam.k = Math.min(4, Math.max(0.02, Math.min((cssW * 0.9) / bw, (cssH * 0.9) / bh)));
-    cam.x = (minx + maxx) / 2;
-    cam.y = (miny + maxy) / 2;
-    invalidate();
+    cam.x = (minx + maxx) / 2; cam.y = (miny + maxy) / 2;
+    syncZoom(); invalidate();
+  }
+
+  function fitMatches(): void {
+    if (!pos || !matched || matchCount === 0) return;
+    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (!matched[i]) continue;
+      const x = pos[i * 2], y = pos[i * 2 + 1];
+      if (x < minx) minx = x; if (x > maxx) maxx = x;
+      if (y < miny) miny = y; if (y > maxy) maxy = y;
+    }
+    if (!Number.isFinite(minx)) return;
+    const bw = Math.max(maxx - minx, 80), bh = Math.max(maxy - miny, 80);
+    cam.k = Math.min(4, Math.max(0.15, Math.min((cssW * 0.8) / bw, (cssH * 0.8) / bh)));
+    cam.x = (minx + maxx) / 2; cam.y = (miny + maxy) / 2;
+    syncZoom(); invalidate();
   }
 
   // ── Rendering (dirty flag + on-demand rAF, see invalidate()) ─────────────
@@ -1223,7 +1253,51 @@
     cam.k = Math.min(20, Math.max(0.02, cam.k * Math.exp(-e.deltaY * 0.0015)));
     cam.x = w.x - (p.x - cssW / 2) / cam.k;
     cam.y = w.y - (p.y - cssH / 2) / cam.k;
+    syncZoom();
     invalidate();
+  }
+
+  function onContextMenu(e: MouseEvent): void {
+    const p = localXY(e);
+    const w = toWorld(p.x, p.y);
+    const i = pick(w.x, w.y);
+    if (i < 0) return;
+    e.preventDefault();
+    const f = flagsArr[i];
+    const nodePath = paths[i];
+    const title = titles[i] || nodePath;
+    if (f & F_GROUP) {
+      ctxMenu.show(e, [{ label: `Expand ${title}`, icon: 'maximize', action: () => toggleGroup(title) }]);
+      return;
+    }
+    if (f & F_TAG) {
+      ctxMenu.show(e, [{ label: `Search ${title}`, icon: 'search', action: () => vault.searchTag(title.replace(/^#/, '')) }]);
+      return;
+    }
+    const isGhost = Boolean(f & F_GHOST);
+    const wiki = `[[${nodePath.replace(/\.md$/i, '')}]]`;
+    ctxMenu.show(e, [
+      ...(isGhost
+        ? [{ label: `Create “${title}”`, icon: 'plus' as const, action: () => void vault.createNote(nodePath.endsWith('.md') ? nodePath : `${nodePath}.md`, `# ${title}\n\n`) }]
+        : [
+            { label: 'Open', icon: 'note' as const, action: () => void vault.open(nodePath) },
+            { label: 'Open in new tab', icon: 'external' as const, action: () => void vault.open(nodePath, { newTab: true }) },
+          ]),
+      { label: 'Focus neighborhood', icon: 'target', action: () => { addAnchor(nodePath); panel.set(true); } },
+      { label: 'Unpin node', icon: 'pin', action: () => wpost({ t: 'release', i }) },
+      { separator: true },
+      { label: 'Copy wikilink', icon: 'link', action: () => void copyWithToast(wiki, 'wikilink') },
+    ]);
+  }
+
+  function onGraphKeydown(e: KeyboardEvent): void {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomBy(1.25); }
+    else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomBy(0.8); }
+    else if (e.key === '0') { e.preventDefault(); resetZoom100(); }
+    else if (e.key === 'f' || e.key === 'F') { e.preventDefault(); fit(); }
   }
 
   function onPointerLeave(): void {
@@ -1261,6 +1335,7 @@
     canvasEl.addEventListener('pointerup', onPointerUp);
     canvasEl.addEventListener('pointerleave', onPointerLeave);
     canvasEl.addEventListener('dblclick', onDblClick);
+    canvasEl.addEventListener('contextmenu', onContextMenu);
 
     painting = true;
     invalidate();
@@ -1277,6 +1352,7 @@
       canvasEl.removeEventListener('pointerup', onPointerUp);
       canvasEl.removeEventListener('pointerleave', onPointerLeave);
       canvasEl.removeEventListener('dblclick', onDblClick);
+      canvasEl.removeEventListener('contextmenu', onContextMenu);
       reqSeq++; // drop any in-flight fetch
       worker?.terminate();
       worker = null;
@@ -1284,8 +1360,8 @@
   });
 </script>
 
-<!-- The canvas is pointer-only; the labelled region tells assistive tech
-     what it shows and where the keyboard path is (tree / search). -->
+<svelte:window onkeydown={onGraphKeydown} />
+
 <div class="graph-row">
 <div
   class="graph-root"
@@ -1308,20 +1384,13 @@
       <LoadState what="the graph" variant="compact" error={errorMsg} empty={true} onretry={() => retryTick++} />
     </div>
   {:else if !loading && nodeCount === 0}
-    <div class="empty">
-      {#if local && !vault.notePath}Open a note to see its local graph
+    <div class="empty empty-error">
+      {#if local && !vault.notePath}
+        <EmptyState icon="share" title="No active note" body="Open a note to see its local neighborhood graph." />
       {:else if hasFocus && rawNodeCount > 0}
-        <span>
-          Nothing matches this focus — {rawNodeCount.toLocaleString()} nodes filtered out.
-          <button class="mini" onclick={resetFocus}>Reset focus</button>
-        </span>
+        <EmptyState icon="filter" title="Nothing matches this focus" body={`${rawNodeCount.toLocaleString()} nodes are filtered out.`} actionLabel="Reset focus" onaction={resetFocus} />
       {:else}
-        <span>
-          Nothing to graph — this vault is empty.
-          {#if onNewNote}
-            <button class="mini" onclick={onNewNote}>New note</button>
-          {/if}
-        </span>
+        <EmptyState icon="note" title="Nothing to graph yet" body="This vault has no notes to link together yet." actionLabel={onNewNote ? 'New note' : undefined} actionIcon={onNewNote ? 'plus' : undefined} onaction={onNewNote} />
       {/if}
     </div>
   {/if}
@@ -1347,6 +1416,15 @@
     {/if}
   </div>
 
+  {#if nodeCount > 0}
+    <div class="zoom-hud" role="group" aria-label="Graph zoom controls">
+      <button type="button" class="mini" aria-label="Zoom out" title="Zoom out (-)" onclick={() => zoomBy(0.8)}><Icon name="minus" size={12} /></button>
+      <button type="button" class="mini zoom-pct" title="Reset zoom to 100% (0)" onclick={resetZoom100}>{zoomPct}%</button>
+      <button type="button" class="mini" aria-label="Zoom in" title="Zoom in (+)" onclick={() => zoomBy(1.25)}><Icon name="plus" size={12} /></button>
+      <button type="button" class="mini" title="Fit graph to view (F)" onclick={fit}>Fit</button>
+    </div>
+  {/if}
+
   {#if !panel.open}
     <button class="mini panel-open" onclick={() => panel.set(true)} aria-label="Graph controls" title="Graph controls: filter, focus, forces, display (⌥⌘B)" data-testid="vault-graph-controls">
       <Icon name="filter" size={12} /> Controls
@@ -1369,7 +1447,22 @@
   testid="vault-graph-panel"
 >
     <div class="panel-body">
-      <input dir="ltr" class="filter" type="text" placeholder="Filter titles…" aria-label="Filter titles" bind:value={filter} />
+      <input
+        dir="ltr"
+        class="filter"
+        type="text"
+        placeholder="Filter titles… (Enter fits matches)"
+        aria-label="Filter titles"
+        bind:value={filter}
+        onkeydown={(e) => { if (e.key === 'Enter') fitMatches(); else if (e.key === 'Escape' && filter) filter = ''; }}
+      />
+      {#if filter.trim()}
+        <div class="match-bar">
+          <span>{matchCount} {matchCount === 1 ? 'match' : 'matches'}</span>
+          {#if matchCount > 0}<button type="button" class="link" onclick={fitMatches}>Fit matches</button>{/if}
+          <button type="button" class="link" onclick={() => (filter = '')}>Clear</button>
+        </div>
+      {/if}
 
       <div class="sec">
         Focus
@@ -1541,7 +1634,7 @@
         </label>
       {/if}
 
-      <div class="sec">Forces</div>
+      <div class="sec">Forces <button type="button" class="link" onclick={resetForces}>reset</button></div>
       <label class="row">
         <span>Center</span>
         <input type="range" min="0" max="1" step="0.01" bind:value={fCenter} />
@@ -1563,7 +1656,7 @@
         <span class="val">{fDist}</span>
       </label>
 
-      <div class="sec">Display</div>
+      <div class="sec">Display <button type="button" class="link" onclick={resetDisplay}>reset</button></div>
       <label class="row">
         <span>Node size</span>
         <input type="range" min="0.3" max="3" step="0.1" bind:value={nodeScale} />
@@ -1584,322 +1677,52 @@
 </div>
 
 <style>
-  .graph-row {
-    display: flex;
-    width: 100%;
-    height: 100%;
-    min-width: 0;
-    min-height: 0;
-  }
-  .panel-open {
-    position: absolute;
-    top: 8px;
-    inset-inline-end: 8px;
-    z-index: 3;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .graph-root {
-    position: relative;
-    flex: 1;
-    min-width: 0;
-    height: 100%;
-    overflow: hidden;
-    background: var(--bg);
-  }
-  canvas {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    touch-action: none; /* we own pan/zoom */
-    cursor: pointer;
-  }
-  canvas.grabbable {
-    cursor: grab;
-  }
-
-  .empty {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-dim);
-    font-size: var(--fs-m);
-    pointer-events: none;
-    padding: 20px;
-    text-align: center;
-  }
-  /* The error card's Retry must stay clickable (the overlay is otherwise inert). */
-  .empty-error {
-    pointer-events: auto;
-  }
-  .empty button {
-    pointer-events: auto; /* the overlay is inert; its escape hatch must not be */
-    margin-inline-start: 6px;
-  }
-
+  .graph-row { display: flex; width: 100%; height: 100%; min-width: 0; min-height: 0; }
+  .panel-open { position: absolute; top: 8px; inset-inline-end: 8px; z-index: 3; display: inline-flex; align-items: center; gap: 4px; }
+  .graph-root { position: relative; flex: 1; min-width: 0; height: 100%; overflow: hidden; background: var(--bg); }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: pointer; }
+  canvas.grabbable { cursor: grab; }
+  .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-dim); font-size: var(--fs-m); pointer-events: none; padding: 20px; text-align: center; }
+  .empty-error { pointer-events: auto; }
   .statusbar {
-    position: absolute;
-    inset-inline-start: 10px;
-    bottom: 10px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap; max-width: calc(100% - 20px); /* the "Showing N of M" note wraps on a phone */
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    /* Opaque over the live canvas: a blur would re-composite every frame. */
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    box-shadow: var(--shadow-card);
-    padding: 4px 8px;
+    position: absolute; inset-inline-start: 10px; bottom: 10px; display: flex; align-items: center; gap: 8px;
+    flex-wrap: wrap; max-width: calc(100% - 220px); font-size: var(--fs-xs); color: var(--text-dim);
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-m); box-shadow: var(--shadow-card); padding: 4px 8px;
   }
-  .mini {
-    font-size: var(--fs-xs);
-    padding: 2px 6px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text);
-    cursor: pointer;
+  .zoom-hud {
+    position: absolute; inset-inline-end: 10px; bottom: 10px; display: inline-flex; align-items: center; gap: 4px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-m); box-shadow: var(--shadow-card); padding: 4px; z-index: 3;
   }
-  .mini:hover {
-    border-color: var(--accent);
-  }
-
-  .graph-error-bar {
-    position: absolute;
-    top: 8px;
-    inset-inline-start: 10px;
-    max-width: calc(100% - 20px);
-    z-index: 3;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    box-shadow: var(--shadow-card);
-  }
-  .panel-body {
-    padding-block: 10px 12px;
-    padding-inline: 16px;
-    font-size: var(--fs-xs);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    /* THE scroller for the whole sidebar. min-height:0 is what actually lets it
-       shrink inside the flex column — without it a tall body overflows the
-       panel's max-height instead of scrolling, which is how the controls ended
-       up clipped off the bottom on a short window. */
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-  /* Children keep their natural height and let the BODY scroll. Without this the
-     flex column shrinks every section to fit — the facet lists collapsed to 0px
-     and their rows vanished entirely, which is the failure mode "make the panel
-     scroll" is meant to remove, not introduce. */
-  .panel-body > * {
-    flex-shrink: 0;
-  }
-  .filter {
-    width: 100%;
-    padding: 4px 6px;
-    font-size: var(--fs-xs);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-  }
-  .sec {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 6px;
-    margin-top: 6px;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--text-dim);
-    /* Now that the panel is one long scroller, pin the section label so you can
-       always tell which group the rows under the pointer belong to. Needs an
-       opaque background or rows would show through as it sticks. */
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    padding-block: 2px;
-    background: var(--surface);
-  }
-  .sec.sub {
-    margin-top: 8px;
-    opacity: 0.85;
-  }
-  .link {
-    padding: 0;
-    border: none;
-    background: none;
-    color: var(--accent-text);
-    font-size: var(--fs-xs);
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    cursor: pointer;
-  }
-  .hint {
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    line-height: 1.35;
-  }
-
-  /* Facet lists are data-driven and long (40 services, 1k+ tags). They each used
-     to own a 148px scroller, so a short window showed three postage-stamp
-     viewports stacked up — each clipping a row mid-height, with the real controls
-     squeezed below. The PANEL is now the single scroller; this cap exists only so
-     a 1k-tag list can't bury Forces/Display, and is high enough that ordinary
-     lists never scroll internally at all. */
-  .facets {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    max-height: 340px;
-    overflow-y: auto;
-    overscroll-behavior: contain; /* don't chain a list's scroll into the panel */
-    padding-inline-end: 2px;
-  }
-  .fl {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .fc {
-    flex: 0 0 auto;
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
-    font-size: var(--fs-xs);
-  }
-
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 2px;
-  }
-  /* Label ellipsizes in its own span; the × icon stays whole (ellipsis on
-     the button itself would clip the icon, not the text). */
-  /* A removable filter token (button) — not a status pill. */
-  .ftoken {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    max-width: 100%;
-    padding: 1px 6px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text);
-    font-size: var(--fs-xs);
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .ftoken-t {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .ftoken:hover {
-    border-color: var(--accent);
-  }
-
-  .typeahead {
-    position: relative;
-  }
-  .hits {
-    list-style: none;
-    margin: 2px 0 0;
-    padding: 0;
-    max-height: 150px;
-    overflow-y: auto;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-  }
-  .hits button {
-    display: block;
-    width: 100%;
-    padding: 2px 6px;
-    border: none;
-    background: none;
-    color: var(--text);
-    font-size: var(--fs-xs);
-    text-align: start;
-    cursor: pointer;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .hits button:hover {
-    background: var(--accent-soft-strong);
-  }
-  .chk {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-  }
-  .chk input {
-    margin: 0;
-  }
-  .row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .row > span:first-child {
-    flex: 0 0 62px;
-    color: var(--text-dim);
-  }
-  .row input[type='range'] {
-    flex: 1;
-    min-width: 0;
-  }
-  .row select {
-    flex: 1;
-    font-size: var(--fs-xs);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    padding: 2px 4px;
-  }
-  .val {
-    flex: 0 0 30px;
-    text-align: end;
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .tooltip {
-    position: absolute;
-    max-width: 260px;
-    padding: 2px 8px;
-    font-size: var(--fs-xs);
-    color: var(--text);
-    background: color-mix(in srgb, var(--surface) 94%, transparent);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    box-shadow: var(--glass-shadow);
-    pointer-events: none;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    z-index: 2;
-  }
-  .tmeta {
-    margin-inline-start: 6px;
-    color: var(--text-dim);
-  }
+  .zoom-pct { min-width: 44px; font-variant-numeric: tabular-nums; }
+  .match-bar { display: flex; align-items: center; gap: 8px; font-size: var(--fs-xs); color: var(--text-dim); padding-block: 2px; }
+  .mini { font-size: var(--fs-xs); padding: 2px 6px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .mini:hover { border-color: var(--accent); }
+  .graph-error-bar { position: absolute; top: 8px; inset-inline-start: 10px; max-width: calc(100% - 20px); z-index: 3; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-m); box-shadow: var(--shadow-card); }
+  .panel-body { padding-block: 10px 12px; padding-inline: 16px; font-size: var(--fs-xs); display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .panel-body > * { flex-shrink: 0; }
+  .filter { width: 100%; padding: 4px 6px; font-size: var(--fs-xs); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); }
+  .sec { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; margin-top: 6px; font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-dim); position: sticky; top: 0; z-index: 1; padding-block: 2px; background: var(--surface); }
+  .sec.sub { margin-top: 8px; opacity: 0.85; }
+  .link { padding: 0; border: none; background: none; color: var(--accent-text); font-size: var(--fs-xs); letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer; }
+  .hint { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.35; }
+  .facets { display: flex; flex-direction: column; gap: 2px; max-height: 340px; overflow-y: auto; overscroll-behavior: contain; padding-inline-end: 2px; }
+  .fl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fc { flex: 0 0 auto; color: var(--text-dim); font-variant-numeric: tabular-nums; font-size: var(--fs-xs); }
+  .chips { display: flex; flex-wrap: wrap; gap: 2px; }
+  .ftoken { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 1px 6px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text); font-size: var(--fs-xs); cursor: pointer; white-space: nowrap; }
+  .ftoken-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .ftoken:hover { border-color: var(--accent); }
+  .typeahead { position: relative; }
+  .hits { list-style: none; margin: 2px 0 0; padding: 0; max-height: 150px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); }
+  .hits button { display: block; width: 100%; padding: 2px 6px; border: none; background: none; color: var(--text); font-size: var(--fs-xs); text-align: start; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hits button:hover { background: var(--accent-soft-strong); }
+  .chk { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .chk input { margin: 0; }
+  .row { display: flex; align-items: center; gap: 6px; }
+  .row > span:first-child { flex: 0 0 62px; color: var(--text-dim); }
+  .row input[type='range'] { flex: 1; min-width: 0; }
+  .row select { flex: 1; font-size: var(--fs-xs); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); padding: 2px 4px; }
+  .val { flex: 0 0 30px; text-align: end; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .tooltip { position: absolute; max-width: 260px; padding: 2px 8px; font-size: var(--fs-xs); color: var(--text); background: color-mix(in srgb, var(--surface) 94%, transparent); border: 1px solid var(--border); border-radius: var(--radius-s); box-shadow: var(--glass-shadow); pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; z-index: 2; }
+  .tmeta { margin-inline-start: 6px; color: var(--text-dim); }
 </style>

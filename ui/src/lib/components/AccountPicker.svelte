@@ -113,5 +113,5 @@
   select, input { width: auto; min-width: 0; max-width: 100%; }
   p { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
   .error { color: var(--danger); }
-  .login-terminal { height: 260px; max-height: 45vh; min-width: 0; overflow: hidden; }
+  .login-terminal { height: 260px; max-height: 260px; min-width: 0; overflow: hidden; }
 </style>

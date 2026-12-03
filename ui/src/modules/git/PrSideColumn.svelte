@@ -6,6 +6,8 @@
   import type { PrChecksResp, PrCommit, PrDetail } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
   import DetailsCard from '../../lib/components/DetailsCard.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
   import { openExternal } from '../../lib/external';
   import { rel } from '../../lib/stores/now.svelte';
   import PrAvatar from './PrAvatar.svelte';
@@ -16,6 +18,9 @@
   interface Props {
     pr: PrDetail;
     checks: PrChecksResp | null;
+    checksLoading?: boolean;
+    checksError?: string | null;
+    onrefreshchecks?: () => void;
     commits: PrCommit[] | null;
     providerName: string;
     /** With these, an open PR's reviewers can be edited (PrReviewersEdit). */
@@ -33,10 +38,25 @@
     /** Preview deployments found in the checks: open one in Otto Browser. */
     onpreview?: (e: MouseEvent) => void;
   }
-  let { pr, checks, commits, providerName, repoId, where, onreviewerschanged, ontimeline, onreview, oncheckout, checkingOut = false, onpreview }: Props = $props();
+  let { pr, checks, checksLoading = false, checksError = null, onrefreshchecks, commits, providerName, repoId, where, onreviewerschanged, ontimeline, onreview, oncheckout, checkingOut = false, onpreview }: Props = $props();
   let editing = $state(false);
   const canEdit = $derived(!!repoId && !!onreviewerschanged && pr.state === 'open');
   const glyph = (s: string) => (s === 'success' ? 'check' : s === 'failure' ? 'x' : s === 'pending' ? 'clock' : 'dot') as 'check' | 'x' | 'clock' | 'dot';
+
+  /** Order CI checks failing → pending → passed → neutral/skipped so problems surface first. */
+  function checkRank(state: string): number {
+    if (state === 'failure') return 0;
+    if (state === 'pending') return 1;
+    if (state === 'success') return 2;
+    return 3;
+  }
+  const sortedChecks = $derived.by(() =>
+    checks ? [...checks.checks].sort((a, b) => checkRank(a.state) - checkRank(b.state)) : [],
+  );
+  function copyHeadSha(e: MouseEvent, sha: string): void {
+    const val = e.shiftKey ? sha : sha.slice(0, 8);
+    void copyWithToast(val, e.shiftKey ? 'Full head SHA' : 'Head SHA');
+  }
 </script>
 
 <DetailsCard label="Pull request details" testid="pr-details-card">
@@ -97,19 +117,39 @@
       {/each}
     {/each}
   </section>
-  {#if checks && checks.checks.length > 0}
+  {#if (checks && checks.checks.length > 0) || checksError || onrefreshchecks}
     <section>
-      <h3 class="h">Checks <span class="dim">{checks.ci.passed}/{checks.ci.total}</span></h3>
-      {#each checks.checks as c, i (i)}
-        <div class="sc-row">
-          <span class="ck ck-{c.state}" aria-hidden="true"><Icon name={glyph(c.state)} size={12} /></span>
-          {#if c.url}
-            <button class="sc-link ell" onclick={() => openExternal(c.url)} title="{c.name}: {c.state}">{c.name}</button>
-          {:else}
-            <span class="ell" title="{c.name}: {c.state}">{c.name}</span>
-          {/if}
-        </div>
-      {/each}
+      <h3 class="h h-row">
+        <span>Checks {#if checks && checks.checks.length > 0}<span class="dim">{checks.ci.passed}/{checks.ci.total}</span>{/if}</span>
+        {#if onrefreshchecks}
+          <button
+            type="button"
+            class="sc-edit"
+            disabled={checksLoading}
+            aria-label="Refresh CI checks"
+            title="Refresh CI checks"
+            onclick={onrefreshchecks}
+          ><Icon name="refresh" size={12} /></button>
+        {/if}
+      </h3>
+      {#if checksError}
+        <LoadState variant="compact" what="CI checks" error={checksError} loading={checksLoading} empty onretry={onrefreshchecks} />
+      {:else if sortedChecks.length > 0}
+        {#each sortedChecks as c, i (i)}
+          <div class="sc-row">
+            <span class="ck ck-{c.state}" aria-hidden="true"><Icon name={glyph(c.state)} size={12} /></span>
+            {#if c.url}
+              <button class="sc-link ell" onclick={() => openExternal(c.url)} title="{c.name}: {c.state}">{c.name}</button>
+            {:else}
+              <span class="ell" title="{c.name}: {c.state}">{c.name}</span>
+            {/if}
+          </div>
+        {/each}
+      {:else if checksLoading}
+        <p class="dim none">Checking CI…</p>
+      {:else}
+        <p class="dim none">No checks reported.</p>
+      {/if}
     </section>
   {/if}
   <PrMergeChecks {pr} />
@@ -124,7 +164,18 @@
     <dl class="dl">
       <dt>Provider</dt><dd>{providerName}</dd>
       {#if commits}<dt>Commits</dt><dd>{commits.length}</dd>{/if}
-      {#if pr.head_sha}<dt>Head</dt><dd class="mono">{pr.head_sha.slice(0, 8)}</dd>{/if}
+      {#if pr.head_sha}
+        <dt>Head</dt>
+        <dd>
+          <button
+            type="button"
+            class="sc-link mono"
+            title="Copy {pr.head_sha.slice(0, 8)} (Shift-click to copy full SHA {pr.head_sha})"
+            aria-label="Copy head SHA {pr.head_sha.slice(0, 8)}"
+            onclick={(e) => copyHeadSha(e, pr.head_sha!)}
+          >{pr.head_sha.slice(0, 8)}</button>
+        </dd>
+      {/if}
       {#if pr.created_at}<dt>Opened</dt><dd title={new Date(pr.created_at).toLocaleString()}>{rel(pr.created_at)}</dd>{/if}
     </dl>
   </section>

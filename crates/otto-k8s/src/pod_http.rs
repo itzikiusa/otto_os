@@ -684,6 +684,18 @@ fn failed(pod: String, started: Instant, via: &'static str, error: String) -> Po
 
 type ForwardResp = (u16, BTreeMap<String, String>, Vec<u8>, bool);
 
+fn forward_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("k8s pod_http reqwest client")
+    })
+}
+
 async fn forward_request(k: &Kubectl, v: &Validated, pod: &str) -> Result<ForwardResp> {
     let target = ScrapeTarget {
         namespace: v.namespace.clone(),
@@ -692,11 +704,7 @@ async fn forward_request(k: &Kubectl, v: &Validated, pod: &str) -> Result<Forwar
     };
     let (mut child, local) = spawn_forward(k, &target).await?;
     let res = async {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| Error::Internal(format!("http client: {e}")))?;
+        let client = forward_http_client();
         let method = reqwest::Method::from_bytes(v.method.as_str().as_bytes())
             .map_err(|e| Error::Invalid(format!("method: {e}")))?;
         let mut rb = client

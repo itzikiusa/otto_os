@@ -3,9 +3,11 @@
 // threads store so either caller drives the same pane state.
 import { canSwitchSessionSurface, openSessionSurface } from '../../lib/sessionSurface';
 import type { Session } from '../../lib/api/types';
+import { copyWithToast } from '../../lib/clipboard';
 import { confirmer } from '../../lib/confirm.svelte';
 import type { MenuItem } from '../../lib/contextmenu.svelte';
-import { transcript } from '../../lib/stores/transcript.svelte';
+import { fetchTranscript, transcript } from '../../lib/stores/transcript.svelte';
+import { toasts } from '../../lib/toast.svelte';
 import { ws } from '../../lib/stores/workspace.svelte';
 import { toastError } from '../../lib/toastError';
 import { delegatedParentId, isPlainShellSession } from './threadsHelpers';
@@ -56,6 +58,28 @@ export function relatedThreadsItem(id: string): MenuItem {
   return { label: RELATED_LABEL, icon: 'people', action: () => relatedPopover.open(id) };
 }
 
+export async function copyLegacyThreadTranscript(s: Session): Promise<void> {
+  try {
+    const t = await fetchTranscript({ sessionId: s.id }, { limit: 200 });
+    if (t.unavailable_reason || !t.turns.length) {
+      toasts.info('No transcript available', 'This thread has no readable turns yet.');
+      return;
+    }
+    const lines: string[] = [`# ${t.title ?? s.title}`, ''];
+    for (const turn of t.turns) {
+      const text = turn.blocks
+        .filter((b): b is Extract<typeof b, { kind: 'text' }> => b.kind === 'text')
+        .map((b) => b.md.trim())
+        .filter(Boolean)
+        .join('\n\n');
+      if (text) lines.push(turn.role === 'user' ? '## User' : '## Assistant', '', text, '');
+    }
+    await copyWithToast(lines.join('\n').trim(), 'Copied transcript');
+  } catch (e) {
+    toastError('Couldn’t copy transcript', e);
+  }
+}
+
 export function buildThreadMenu(s: Session): MenuItem[] {
   const id = s.id;
   const parentId = delegatedParentId(s);
@@ -63,11 +87,15 @@ export function buildThreadMenu(s: Session): MenuItem[] {
   const cwd = (s.cwd ?? '').trim().replace(/\/+$/, '');
   return [
     ...(cwd && cwd !== '~'
-      ? [{ label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, id) }]
+      ? [
+          { label: 'New thread in same folder', icon: 'plus' as const, action: () => threads.startNewThread({ workspaceId: s.workspace_id, cwd }) },
+          { label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, id) },
+        ]
       : []),
     ...(ws.myRole !== 'viewer' && canSwitchSessionSurface(s) ? [{ label: 'Open in Terminal', icon: 'terminal', title: 'Continue with the same agent in Agents', action: () => void openSessionSurface(s, 'agents') }] : []),
     { label: 'Rename thread…', icon: 'edit', action: () => void promptRenameThread(s) },
     { label: threads.isPinned(id) ? 'Unpin thread' : 'Pin thread', icon: 'star', action: () => threads.togglePin(id) },
+    ...(!shell ? [{ label: 'Copy transcript', icon: 'copy' as const, action: () => void copyLegacyThreadTranscript(s) }] : []),
     ...(!shell
       ? [
           { label: 'Search conversation…', icon: 'search', hint: '⌘F', action: () => threads.requestSearch(id) },
@@ -138,8 +166,12 @@ export function buildSidebarLegacyThreadMenu(
       },
     },
     ...(cwd && cwd !== '~'
-      ? [{ label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, s.id) }]
+      ? [
+          { label: 'New thread in same folder', icon: 'plus' as const, action: () => { threads.startNewThread({ workspaceId: s.workspace_id, cwd }); opts.onselect?.(); } },
+          { label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, s.id) },
+        ]
       : []),
+    ...(!isPlainShellSession(s) ? [{ label: 'Copy transcript', icon: 'copy' as const, action: () => void copyLegacyThreadTranscript(s) }] : []),
     ...(!s.archived ? legacyReviveItem(s) : []),
     ...(!s.archived
       ? [

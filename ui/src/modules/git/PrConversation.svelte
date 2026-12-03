@@ -4,11 +4,15 @@
   // composer. The draft is the parent's (bound), so its leave-guard sees it.
   // Edit / delete / reactions come down from PrDetail via pr-comment-ctx.
   import type { PrComment } from '../../lib/api/types';
+  import Icon from '../../lib/components/Icon.svelte';
   import { scrollBehavior } from '../../lib/motion';
   import CommentThread from './CommentThread.svelte';
+  import { isComposerSubmitKey } from './gitUiHelpers';
 
   interface Props {
     comments: PrComment[];
+    inlineComments?: PrComment[];
+    onjumpfile?: (path: string, line?: number | null) => void;
     number: number;
     repoLabel: string;
     providerName: string;
@@ -20,10 +24,19 @@
     onreply: (parentId: string, body: string) => Promise<void>;
     onresolve: (threadId: string, resolved: boolean) => Promise<void>;
   }
-  let { comments, number, repoLabel, providerName, reactionsSupported, draft = $bindable(), posting, onpost, onreply, onresolve }: Props = $props();
+  let { comments, inlineComments = [], onjumpfile, number, repoLabel, providerName, reactionsSupported, draft = $bindable(), posting, onpost, onreply, onresolve }: Props = $props();
   const noReactions = $derived(
     reactionsSupported === false ? `${providerName === 'Bitbucket' ? 'Bitbucket Cloud' : providerName} has no reactions` : null,
   );
+  const unresolvedInline = $derived(inlineComments.filter((c) => !c.resolved));
+  let inlineOpen = $state(false);
+
+  function onDraftKey(e: KeyboardEvent): void {
+    if (isComposerSubmitKey(e)) {
+      e.preventDefault();
+      if (!posting && draft.trim() !== '') onpost();
+    }
+  }
 
   function scrollIntoViewOnFocus(e: FocusEvent): void {
     const el = e.currentTarget as HTMLElement;
@@ -34,6 +47,33 @@
 <section class="prd-comments">
   <h3 class="prd-h">Conversation <span class="dim">{comments.length}</span></h3>
   {#if noReactions}<p class="dim prd-note" data-testid="pr-no-reactions">{noReactions}</p>{/if}
+  {#if unresolvedInline.length > 0}
+    <div class="card pc-inline">
+      <button
+        type="button"
+        class="pc-inline-toggle"
+        aria-expanded={inlineOpen}
+        onclick={() => (inlineOpen = !inlineOpen)}
+      >
+        <Icon name={inlineOpen ? 'chevronDown' : 'chevronRight'} size={12} />
+        <span>Unresolved inline threads ({unresolvedInline.length})</span>
+      </button>
+      {#if inlineOpen}
+        <div class="pc-inline-list">
+          {#each unresolvedInline as c (c.id)}
+            <div class="pc-inline-item">
+              <CommentThread
+                comment={c}
+                {onreply}
+                {onresolve}
+                onjump={c.path && onjumpfile ? () => onjumpfile(c.path!, c.line) : undefined}
+              />
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
   {#each comments as c (c.id)}
     <div class="card prd-thread">
       <CommentThread comment={c} {onreply} {onresolve} />
@@ -42,10 +82,10 @@
     <p class="dim prd-none">No comments yet.</p>
   {/each}
   <div class="new-comment card">
-    <textarea dir="auto" class="input" rows="3" bind:value={draft} disabled={posting} aria-label="New comment" placeholder="Leave a comment…" onfocus={scrollIntoViewOnFocus}></textarea>
+    <textarea dir="auto" class="input" rows="3" bind:value={draft} disabled={posting} aria-label="New comment" placeholder="Leave a comment… (⌘↵ to post)" onkeydown={onDraftKey} onfocus={scrollIntoViewOnFocus}></textarea>
     <div class="row prd-compose-foot">
       <span class="hint dim pc-hint">Posts to PR #{number} on {repoLabel} · visible to the author and reviewers</span>
-      <button class="btn small pc-post" disabled={posting || draft.trim() === ''} onclick={onpost}>
+      <button class="btn small pc-post" disabled={posting || draft.trim() === ''} title="Post comment (⌘↵)" onclick={onpost}>
         {posting ? 'Posting…' : 'Post comment'}
       </button>
     </div>
@@ -62,6 +102,23 @@
     color: var(--text-dim);
   }
   .prd-note { margin: 0 0 8px; font-size: var(--fs-xs); }
+  .pc-inline { margin-bottom: 10px; padding: 6px 12px; }
+  .pc-inline-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 4px 0;
+    border: none;
+    background: none;
+    color: var(--text);
+    font-size: var(--fs-s);
+    font-weight: 600;
+    cursor: pointer;
+    text-align: start;
+  }
+  .pc-inline-list { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; }
+  .pc-inline-item + .pc-inline-item { border-top: 1px solid var(--separator); }
   .prd-thread { padding: 4px 14px 8px; margin-bottom: 8px; }
   .prd-none { font-size: var(--fs-s); margin: 0 0 8px; }
   .new-comment { padding: 12px; }

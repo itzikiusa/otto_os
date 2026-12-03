@@ -1,6 +1,8 @@
 <script lang="ts">
   import Icon from '../../lib/components/Icon.svelte';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte'; // xterm stays out of page:threads until a terminal shows
+  import { startMouseDrag } from '../../lib/dragCursor';
+  import { paneResizer, RESIZE_TITLE } from '../../lib/paneResizer';
   import TerminalAddToChat from './TerminalAddToChat.svelte';
 
   interface Props {
@@ -14,14 +16,60 @@
   let selection = $state('');
 
   let tall = $state(false);
+  let customHeight = $state<number | null>(null);
+  const effectiveHeight = $derived(customHeight ?? (tall ? 360 : 220));
+  const clampH = (px: number): number => Math.max(120, Math.min(520, Math.round(px)));
+
+  function startResize(e: MouseEvent): void {
+    if (e.button !== 0) return;
+    const startY = e.clientY;
+    const startH = effectiveHeight;
+    let raf = 0;
+    let next = startH;
+    startMouseDrag(e, {
+      cursor: 'row-resize',
+      onMove: (ev) => {
+        next = clampH(startH + (startY - ev.clientY));
+        if (!raf) {
+          raf = requestAnimationFrame(() => {
+            raf = 0;
+            customHeight = next;
+          });
+        }
+      },
+      onEnd: () => {
+        if (raf) cancelAnimationFrame(raf);
+        customHeight = next;
+      },
+    });
+  }
 </script>
 
 <section
   class="tt-drawer otto-force-dark"
   class:tall
+  style:block-size={customHeight !== null ? `${customHeight}px` : undefined}
   aria-label="Terminal for {title}"
   data-testid="thread-terminal-drawer-{sessionId}"
 >
+  <div
+    class="tt-resize"
+    role="separator"
+    aria-orientation="horizontal"
+    aria-label="Resize terminal drawer"
+    title={RESIZE_TITLE}
+    use:paneResizer={{
+      value: effectiveHeight,
+      min: 120,
+      max: 520,
+      step: 16,
+      bigStep: 48,
+      onChange: (v) => (customHeight = clampH(v)),
+      onReset: () => { customHeight = null; tall = false; },
+      onDragStart: startResize,
+      text: (v) => `${Math.round(v)}px`,
+    }}
+  ></div>
   <header class="tt-bar">
     <div class="tt-title">
       <Icon name="terminal" size={12} />
@@ -34,7 +82,7 @@
         class="icon-btn"
         aria-label={tall ? 'Restore terminal height' : 'Expand terminal height'}
         title={tall ? 'Restore height' : 'Expand height'}
-        onclick={() => (tall = !tall)}
+        onclick={() => { customHeight = null; tall = !tall; }}
       >
         <Icon name={tall ? 'minimize' : 'maximize'} size={12} />
       </button>
@@ -68,6 +116,20 @@
   }
   .tt-drawer.tall {
     block-size: 360px;
+  }
+  .tt-resize {
+    flex: none;
+    block-size: 6px;
+    margin-block-start: -2px;
+    cursor: row-resize;
+    touch-action: none;
+    position: relative;
+    z-index: var(--z-sticky);
+  }
+  .tt-resize:hover,
+  .tt-resize:focus-visible {
+    background: var(--accent-soft);
+    outline: none;
   }
   .tt-bar {
     display: flex;

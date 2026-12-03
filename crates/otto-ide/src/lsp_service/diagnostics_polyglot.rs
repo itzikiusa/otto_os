@@ -548,22 +548,41 @@ fn find_simple_unused_imports(path: &str, lang: &str, content: &str) -> Vec<IdeD
         }
     }
 
-    static RE_ID: OnceLock<Regex> = OnceLock::new();
-    let id_re = RE_ID.get_or_init(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap());
+    if imports.is_empty() {
+        return Vec::new();
+    }
+
     let import_lns: HashSet<u32> = imports.iter().map(|(l, _)| *l).collect();
-    let mut used = HashSet::new();
+    let mut unused_syms: HashSet<&str> = imports.iter().map(|(_, s)| s.as_str()).collect();
     for (idx, &raw) in lines.iter().enumerate() {
         if import_lns.contains(&((idx + 1) as u32)) {
             continue;
         }
-        for cap in id_re.captures_iter(raw) {
-            used.insert(cap[1].to_string());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    unused_syms.remove(&raw[start..i]);
+                    if unused_syms.is_empty() {
+                        return Vec::new();
+                    }
+                }
+            } else {
+                i += 1;
+            }
         }
     }
 
-    let mut out = Vec::new();
-    for (ln, sym) in imports {
-        if !used.contains(&sym) {
+    let mut out = Vec::with_capacity(unused_syms.len());
+    for &(ln, ref sym) in &imports {
+        if unused_syms.contains(sym.as_str()) {
             let del_edit = make_delete_line_edit(path, &lines, ln);
             out.push(IdeDiagnostic {
                 line: ln,

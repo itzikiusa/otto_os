@@ -43,15 +43,25 @@ pub async fn restart_impact(
     // Session titles, phones and rooms of every user: root's own person only.
     crate::auth::require_root(&auth.effective_user)?;
     crate::auth::require_human(&auth)?;
-    let mut items = ctx.manager.restart_impact().await;
-    items.extend(ctx.agent_runtime.restart_impact().await);
+    let (mut items, rt_items, ctr_items, room_items, phone_items) = tokio::join!(
+        ctx.manager.restart_impact(),
+        ctx.agent_runtime.restart_impact(),
+        ctx.containers.restart_impact(),
+        ctx.rooms.restart_impact(),
+        otto_phone::restart_impact(&ctx.pool),
+    );
+    items.extend(rt_items);
     items.extend(ctx.ide.restart_impact());
-    items.extend(ctx.containers.restart_impact().await);
+    items.extend(ctr_items);
     items.extend(ctx.brokers.restart_impact());
-    items.extend(ctx.rooms.restart_impact().await);
-    let live = ctx.browser.live_if_started();
-    items.extend(live.map(|l| l.restart_impact()).unwrap_or_default());
-    items.extend(otto_phone::restart_impact(&ctx.pool).await);
+    items.extend(room_items);
+    items.extend(
+        ctx.browser
+            .live_if_started()
+            .map(|l| l.restart_impact())
+            .unwrap_or_default(),
+    );
+    items.extend(phone_items);
     items.extend(ctx.db_explorer.restart_impact());
     let docs = ctx.vault_docs_runs.lock().map_or(0, |r| {
         r.values().filter(|e| e.run.finished_at.is_none()).count()
@@ -93,11 +103,27 @@ async fn caller_authenticated(ctx: &ServerCtx, headers: &axum::http::HeaderMap) 
 /// reachable by anyone through the tunnel's public hostname). Before
 /// onboarding there is no account to protect, so the first-run screen still
 /// sees the tool checks.
+async fn has_any_users(pool: &otto_state::DbPool) -> otto_core::Result<bool> {
+    static KNOWN: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    let set = KNOWN.get_or_init(Default::default);
+    if set.read().is_ok_and(|g| g.contains(&pool.id())) {
+        return Ok(true);
+    }
+    let has = UsersRepo::new(pool.clone()).count().await? > 0;
+    if has {
+        if let Ok(mut g) = set.write() {
+            g.insert(pool.id());
+        }
+    }
+    Ok(has)
+}
+
 pub async fn meta(
     State(ctx): State<ServerCtx>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<Json<MetaResp>> {
-    let needs_onboarding = UsersRepo::new(ctx.pool.clone()).count().await? == 0;
+    let needs_onboarding = !has_any_users(&ctx.pool).await?;
     if !needs_onboarding && !caller_authenticated(&ctx, &headers).await {
         return Ok(Json(MetaResp {
             version: ctx.version.clone(),
@@ -108,37 +134,26 @@ pub async fn meta(
     }
 
     let settings = SettingsRepo::new(ctx.pool.clone());
-    let network_listener = settings
-        .get("network_listener")
-        .await?
+    let (net_val, def_val) = tokio::try_join!(
+        settings.get_cached("network_listener", Duration::from_secs(5)),
+        settings.get_cached(
+            otto_state::settings::DEFAULT_PROVIDER_KEY,
+            Duration::from_secs(5)
+        ),
+    )?;
+    let network_listener = net_val
         .and_then(|v| v.get("enabled").and_then(Value::as_bool))
         .unwrap_or(false);
-
-    // The live registry (builtins + custom overrides) is the single source
-    // of truth for the provider list.
     let providers = ctx.manager.providers().names();
-    // Per-provider: whether the CLI accepts a model flag (its spec carries a
-    // `model_args` template). Pickers hide the model control when false, so a
-    // pinned model is never silently dropped.
     let model_flags = providers
         .iter()
         .map(|p| (p.clone(), ctx.manager.providers().supports_model(p)))
         .collect();
-
-    // The configured default agent (a provider name). Used by the UI to
-    // preselect a provider for new sessions, and mirrors the value channel
-    // replies fall back to. Stored as a bare JSON string; empty => unset.
-    // A default that names a now-DISABLED provider is reported as unset, so the
-    // UI never labels an excluded provider as the default (and doesn't disagree
-    // with what the daemon would actually spawn).
-    let default_provider = settings
-        .get(otto_state::settings::DEFAULT_PROVIDER_KEY)
-        .await?
+    let default_provider = def_val
         .as_ref()
         .and_then(Value::as_str)
         .map(str::to_string)
-        .filter(|s| !s.is_empty())
-        .filter(|s| providers.iter().any(|p| p == s));
+        .filter(|s| !s.is_empty() && providers.iter().any(|p| p == s));
 
     // Probe the configured executable, not merely a provider's display name.
     // This makes custom providers and builtin command overrides first-class in
@@ -237,14 +252,20 @@ pub async fn resolve_walkthrough(
 /// HEAD `url` without following redirects; return its `Location` (only when
 /// it is an https URL) or `url` itself for a non-redirect answer.
 async fn resolve_one_hop(url: &str) -> Result<String, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
     otto_netguard::check_url(url).await?;
-    // Guarded resolver: dial only the vetted address (no DNS rebinding).
-    let client = otto_netguard::guarded_client_builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("otto-walkthroughs")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = CLIENT
+        .get_or_init(|| {
+            otto_netguard::guarded_client_builder()
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("otto-walkthroughs")
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
     let resp = client.head(url).send().await.map_err(|e| e.to_string())?;
     if resp.status().is_redirection() {
         let loc = resp

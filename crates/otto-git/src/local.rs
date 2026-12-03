@@ -1585,19 +1585,7 @@ impl LocalGit {
     /// `rebase -r` can hold a MERGE_HEAD mid-rebase, and "rebase" is the label
     /// whose abort/continue actually applies then.
     pub async fn op_in_progress(&self) -> Option<&'static str> {
-        let gd = self.git_dir().await?;
-        for (file, op) in [
-            ("rebase-merge", "rebase"),
-            ("rebase-apply", "rebase"),
-            ("MERGE_HEAD", "merge"),
-            ("CHERRY_PICK_HEAD", "cherry_pick"),
-            ("REVERT_HEAD", "revert"),
-        ] {
-            if tokio::fs::metadata(gd.join(file)).await.is_ok() {
-                return Some(op);
-            }
-        }
-        None
+        crate::plumbing::op_in_progress_fs(self.repo_path.clone()).await
     }
 
     /// True when a `merge --squash` left its staged result pending (the state
@@ -1622,11 +1610,19 @@ impl LocalGit {
         Ok(crate::parse::parse_branches(&out))
     }
 
-    /// The checked-out branch name; `"HEAD"` when detached. `symbolic-ref`
-    /// first: `rev-parse --abbrev-ref HEAD` dies on an UNBORN branch (a fresh
-    /// repo before its first commit), which broke branch delete and the push
-    /// `--set-upstream` fallback there.
+    fn uses_default_git(&self) -> bool {
+        self.git_bin == Path::new("git")
+    }
+
+    /// The checked-out branch name; `"HEAD"` when detached. Uses in-process
+    /// `libgit2` plumbing first (zero subprocess spawn on SHA-1 repos), falling
+    /// back to `git symbolic-ref` + `git rev-parse` for SHA-256 repos.
     pub async fn current_branch(&self) -> Result<String> {
+        if self.uses_default_git() {
+            if let Ok(branch) = crate::plumbing::current_branch(self.repo_path.clone()).await {
+                return Ok(branch);
+            }
+        }
         if let Some(name) = self.symbolic_head().await {
             return Ok(name);
         }
@@ -1637,9 +1633,13 @@ impl LocalGit {
     }
 
     /// The branch HEAD points at (born or unborn); `None` when detached.
-    /// Raw spawn: a detached HEAD exits 1, which is an answer, not a failure
-    /// worth a warning in the daemon log.
+    /// Uses in-process `libgit2` plumbing first, falling back to `git symbolic-ref`.
     async fn symbolic_head(&self) -> Option<String> {
+        if self.uses_default_git() {
+            if let Ok(res) = crate::plumbing::symbolic_head(self.repo_path.clone()).await {
+                return res;
+            }
+        }
         match self
             .run_raw_class(
                 &["symbolic-ref", "-q", "--short", "HEAD"],
@@ -1657,6 +1657,13 @@ impl LocalGit {
     /// Loops to capture the launch HEAD as the diff base for the loop's branch.
     pub async fn rev_parse(&self, reference: &str) -> Result<String> {
         Self::guard_ref(reference)?;
+        if self.uses_default_git() {
+            if let Some(oid) =
+                crate::plumbing::rev_parse(self.repo_path.clone(), reference.to_string()).await
+            {
+                return Ok(oid);
+            }
+        }
         let out = self.run_read(&["rev-parse", reference]).await?;
         Ok(out.trim().to_string())
     }
@@ -1689,6 +1696,13 @@ impl LocalGit {
         if Self::guard_ref(branch).is_err() {
             return false;
         }
+        if self.uses_default_git() {
+            if let Some(exists) =
+                crate::plumbing::branch_exists(self.repo_path.clone(), branch.to_string()).await
+            {
+                return exists;
+            }
+        }
         let refname = format!("refs/heads/{branch}");
         let args = ["rev-parse", "--verify", "--quiet", &refname];
         matches!(
@@ -1702,6 +1716,13 @@ impl LocalGit {
     /// run input) from being parsed as a flag — here and, because callers only
     /// diff refs this verified, downstream in `git diff` too.
     pub(crate) async fn verify_commit_ref(&self, r: &str) -> bool {
+        if self.uses_default_git() {
+            if let Some(ok) =
+                crate::plumbing::verify_commit_ref(self.repo_path.clone(), r.to_string()).await
+            {
+                return ok;
+            }
+        }
         let spec = format!("{r}^{{commit}}");
         let args = [
             "rev-parse",

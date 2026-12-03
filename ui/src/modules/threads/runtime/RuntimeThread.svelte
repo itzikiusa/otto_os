@@ -10,6 +10,7 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { enterSends, isTouchFirst } from '../../../lib/enterSends';
   import { isMacPlatform } from '../../../lib/keys';
+  import { confirmer } from '../../../lib/confirm.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { PATH_LINK_CTX } from '../../../lib/pathLinks/open';
@@ -25,6 +26,7 @@
   import { ui } from '../../../lib/stores/ui.svelte';
   import { uiControl } from '../../../lib/stores/uiControl.svelte';
   import { toastError } from '../../../lib/toastError';
+  import { loadErrorText } from '../../../lib/loadError';
   import { EmojiAssistView } from '../../../lib/components/emojiAssistLazy.svelte';
   import { sharedAgentTasks } from './agentTasks';
   import { askFromComposer, askTargets } from './askTargets.svelte';
@@ -181,9 +183,10 @@
 
   let scroller = $state<HTMLDivElement | null>(null);
   let streamEl = $state<HTMLDivElement | null>(null);
-  let followRef = $state<{ releaseBottom: () => void } | null>(null);
+  let followRef = $state<{ releaseBottom: () => void; jumpToLatest: () => void } | null>(null);
   let composerBoxEl = $state<HTMLDivElement | null>(null);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
+  let failedSend = $state<{ text: string; delivery?: PromptDelivery; sent: RuntimeDraftContent; usedExternal: boolean } | null>(null);
 
   const running = $derived((p ? isRunning(p) : false) || draft.sending || (draft.awaitSeq !== null && (p?.lastSequence ?? 0) < draft.awaitSeq));
   const outcome = $derived.by(() => {
@@ -275,14 +278,19 @@
       if (usedExternal && typeof onExternalContextConsumed === 'function') onExternalContextConsumed();
       draft.flushSave();
       draft.startError = null;
+      if (typeof failedSend !== 'undefined') failedSend = null;
       if (typeof freshStopBg !== 'undefined') freshStopBg = '';
     } catch (e) {
       if (typeof optimisticMessage !== 'undefined') optimisticMessage = null;
       if (!runtimeDrafts.owns(ownerId, draft)) return;
       if (optimistic && typeof restoreOptimisticDraft === 'function') restoreOptimisticDraft(draft, sent);
+      if (typeof failedSend !== 'undefined') failedSend = { text: t, delivery, sent, usedExternal };
       if (e instanceof ApiError && (e.status === 400 || e.status === 409 || e.status === 413)) {
         draft.startError = typeof sendRefusal === 'function' ? sendRefusal(e.status, e.message) : e.message;
-      } else toastError('Couldn’t send message', e);
+      } else {
+        draft.startError = typeof loadErrorText === 'function' ? loadErrorText(e) : String(e);
+        toastError('Couldn’t send message', e);
+      }
     } finally {
       draft.sending = false;
       if (typeof freshStopBg !== 'undefined' && freshStopBg === 'next') freshStopBg = 'tried';
@@ -436,20 +444,38 @@
   const focusComposer = (): void => {
     composerEl?.focus({ preventScroll: true });
   };
-  /** ⌘. stops the turn from anywhere in this pane (the composer handles its own keys). */
+  /** ⌘. stops the turn; ⌘↓ jumps to the latest message from anywhere in this pane. */
   function onWindowKey(e: KeyboardEvent): void {
-    if (readOnly) return;
     const pane = scroller?.parentElement;
     const here = !!pane && (pane.contains(document.activeElement) || (focused && document.activeElement === document.body));
-    if (here && running && !ui.overlayOpen && isStopChord(e)) {
+    if (!here || ui.overlayOpen) return;
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === 'ArrowDown' && !(e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement)) {
+      e.preventDefault();
+      followRef?.jumpToLatest();
+      return;
+    }
+    if (!readOnly && running && isStopChord(e)) {
       e.preventDefault();
       void stop();
     }
   }
-  /** The dock's "Show": the request's row in the timeline. */
+  /** The dock's "Show": expand the window if needed, then scroll to the request row. */
   function jumpTo(requestId: string): void {
     followRef?.releaseBottom();
-    scroller?.querySelector(`[data-testid="runtime-approval-${CSS.escape(requestId)}"]`)?.scrollIntoView({ block: 'center' });
+    if (rowCap < rows.length) rowCap = rows.length;
+    void tick().then(() => {
+      scroller?.querySelector(`[data-testid="runtime-approval-${CSS.escape(requestId)}"]`)?.scrollIntoView({ block: 'center' });
+    });
+  }
+  function handleCompact(cmd: string): void {
+    if (draft.text.trim()) {
+      void confirmer.ask(`Your composer already has text. Replace it with /${cmd}?`, { title: 'Replace unsent draft?', confirmLabel: 'Replace draft' }).then((ok) => {
+        if (ok) { draft.text = `/${cmd}`; focusComposer(); }
+      });
+      return;
+    }
+    draft.text = `/${cmd}`;
+    focusComposer();
   }
 
   $effect(() => {
@@ -534,7 +560,12 @@
     <RuntimeBannerStack blocks={banners} limit={failure?.cause === 'usage_limit' ? { sessionId, provider, detail: failure.detail, draft, onfocus: focusComposer, retryText: outcome?.retryText ?? '', retryAttachments: outcome?.retryAttachments } : null}>
       {#snippet block(key: string)}
         {#if key === 'error' && sessionError}
-          <p class="rt-banner" dir="auto" use:announceShown={{ text: sessionError, assertive: true }}><Icon name="warning" size={13} />{sessionError}</p>
+          <div class="rt-banner" dir="auto" use:announceShown={{ text: sessionError, assertive: true }}>
+            <Icon name="warning" size={13} /><span class="rt-banner-text">{sessionError}</span>
+            {#if failedSend && !draft.sending}
+              <button type="button" class="btn small ghost" onclick={() => { const f = failedSend!; failedSend = null; void send(f.text, f.delivery, f.sent, f.usedExternal, true); }}>Resend</button>
+            {/if}
+          </div>
           <RuntimeFreshStop show={draft.freshContext && background.some((b) => b.stopId) && freshStopBg === ''} count={background.length} onstop={() => { freshStopBg = 'next'; submit(); }} />
         {:else if key === 'ui'}
           <RuntimeUiControl {sessionId} />
@@ -649,7 +680,7 @@
         {/if}
         <span class="rt-grow"></span>
         {#if !agentChat}
-          <RuntimeModelControl {provider} {session} {draft} efforts={caps.efforts ?? []} disabled={closed || !session} testId={testIds?.model ?? 'runtime-model'} oncompact={(c) => { draft.text = `/${c}`; focusComposer(); }} />
+          <RuntimeModelControl {provider} {session} {draft} efforts={caps.efforts ?? []} disabled={closed || !session} testId={testIds?.model ?? 'runtime-model'} oncompact={handleCompact} />
         {/if}
         <RuntimeComposerActions
           action={primaryAction({ running, canSend: canSendOrQueue, pref: threadPrefs.midTurn, canSteer: !!caps.steer })}
@@ -663,6 +694,7 @@
           sendTestId={testIds?.send ?? 'runtime-send'}
           onstop={() => void stop()}
           onsend={() => submit(midTurn(false))}
+          onalt={() => submit(midTurn(true))}
         />
       </div>
     </div>
@@ -706,88 +738,36 @@
   .rt.compact .rt-col, .rt.compact .rt-dock { padding-inline: 8px; }
   .rt.compact .rt-col { padding-block: 8px 12px; }
   .rt.compact .rt-dock { padding-block-end: 8px; }
-  .rt-col {
-    display: flex;
-    flex-direction: column;
-    padding-block: 16px 24px;
-  }
-  .rt-dock {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding-block: 0 12px;
-  }
+  .rt-col { display: flow-root; padding-block: 16px 24px; }
+  .rt-dock { display: flex; flex-direction: column; gap: 6px; padding-block: 0 12px; }
   .rt-banner {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 0;
-    padding: 6px 10px;
-    border-radius: var(--radius-m);
-    background: var(--danger-soft);
-    color: var(--danger);
-    font-size: var(--fs-s);
-    overflow-wrap: anywhere;
+    display: flex; align-items: center; gap: 6px; margin: 0; padding: 6px 10px;
+    border-radius: var(--radius-m); background: var(--danger-soft); color: var(--danger);
+    font-size: var(--fs-s); overflow-wrap: anywhere;
   }
-  /* The composer: one card in the reading column, reading-size input two
-     rows tall that grows to 40 % of the pane; its bottom row holds "+",
-     only the non-default chips, the model and the one primary button. */
+  .rt-banner-text { flex: 1; min-inline-size: 0; }
   .rt-composer {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-3);
-    padding-block: var(--sp-4) var(--sp-3);
-    padding-inline: var(--sp-5) var(--sp-3);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-l);
-    background: var(--surface);
-    box-shadow: var(--shadow-card);
-    flex-shrink: 0;
+    position: relative; display: flex; flex-direction: column; gap: var(--sp-3);
+    padding-block: var(--sp-4) var(--sp-3); padding-inline: var(--sp-5) var(--sp-3);
+    border: 1px solid var(--border); border-radius: var(--radius-l);
+    background: var(--surface); box-shadow: var(--shadow-card); flex-shrink: 0;
   }
-  .rt-composer.rt-folded { flex-direction: row; align-items: center; padding-block: var(--sp-2); } /* waiting on the person: one row */
+  .rt-composer.rt-folded { flex-direction: row; align-items: center; padding-block: var(--sp-2); }
   .rt-composer.rt-folded textarea { flex: 1; min-inline-size: 0; } .rt-folded .rt-foot > :global(:not(:first-child):not(:last-child)) { display: none; }
-  /* Files dragged over the pane (composerDrop.ts): a calm ring, no overlay. */
   .rt-composer:global([data-drop]) { border-color: var(--accent-line-strong); background: var(--accent-faint); }
-  /* A visible focus ring (the shared accent line), not just a border shade. */
-  .rt-composer:focus-within {
-    border-color: var(--accent-line);
-    box-shadow: 0 0 0 1px var(--accent-line);
-  }
+  .rt-composer:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 1px var(--accent-line); }
   .rt-composer textarea {
-    inline-size: 100%;
-    min-block-size: calc(2lh);
-    max-block-size: 40cqb;
-    resize: none;
-    border: 0;
-    padding: 0;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-l);
-    line-height: 1.6;
-    unicode-bidi: plaintext;
-    text-align: start;
-    outline: none;
-    field-sizing: content;
+    inline-size: 100%; min-block-size: calc(2lh); max-block-size: 40cqb; resize: none;
+    border: 0; padding: 0; background: transparent; color: var(--text); font: inherit;
+    font-size: var(--fs-l); line-height: 1.6; unicode-bidi: plaintext; text-align: start;
+    outline: none; field-sizing: content;
   }
-  /* A short pane (a phone on its side with the keyboard up): one row, so the conversation keeps its lines. */
   @container (max-block-size: 420px) {
     .rt-composer { gap: var(--sp-1); padding-block: var(--sp-2) var(--sp-1); }
     .rt-composer textarea { min-block-size: 1lh; } .rt-composer textarea:placeholder-shown { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .rt-dock { padding-block-end: var(--sp-2); }
   }
-  .rt-foot {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    min-inline-size: 0;
-    margin-inline-start: calc(-1 * var(--sp-2));
-  }
+  .rt-foot { display: flex; align-items: center; gap: var(--sp-2); min-inline-size: 0; margin-inline-start: calc(-1 * var(--sp-2)); }
   .rt-grow { flex: 1; min-inline-size: 0; }
-  /* A-9: a narrow embed (PR dock, 280–360 px) keeps its chips readable: the
-     row wraps rather than cutting a chip to "…". */
-  @container (max-inline-size: 380px) {
-    .rt-foot { flex-wrap: wrap; row-gap: 4px; }
-  }
+  @container (max-inline-size: 380px) { .rt-foot { flex-wrap: wrap; row-gap: 4px; } }
 </style>

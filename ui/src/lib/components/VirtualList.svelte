@@ -87,11 +87,13 @@
   // The pinned row's element as last painted (read before the DOM updates).
   let paintedPinRow: Element | null | undefined = null;
   $effect.pre(() => {
+    if (pinnedIndex < 0) return;
     void pinOut;
     const active = document.activeElement;
     pinHadFocus = !!active && !!paintedPinRow?.isConnected && paintedPinRow.contains(active);
   });
   $effect(() => {
+    if (pinnedIndex < 0) return;
     const out = pinOut;
     const at = pinnedIndex - start;
     const rowEl = untrack(() => (out ? pinEl?.firstElementChild : winEl?.children[at]));
@@ -105,9 +107,21 @@
     target?.focus({ preventScroll: true });
   });
 
+  let scrollRaf = 0;
   function onScroll(e: Event): void {
-    scrollTop = (e.currentTarget as HTMLElement).scrollTop;
+    const el = e.currentTarget as HTMLElement;
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      scrollTop = el.scrollTop;
+    });
   }
+  $effect(() => () => {
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
+  });
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (Only -1 is accepted to opt out of the browser scroll-container tab stop.) -->
@@ -130,6 +144,7 @@
   .vlist {
     overflow: auto;
     position: relative;
+    contain: layout style;
   }
   .vlist-sizer {
     position: relative;

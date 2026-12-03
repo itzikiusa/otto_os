@@ -71,21 +71,19 @@ pub struct RawRuntimeEntityRow {
 /// The last two read the latest `turn` entity (by sequence: one turn runs at a
 /// time, so the last one written is the latest) and its `<turn>:error` item —
 /// `RuntimeSession::last_turn_status` / `last_error_class` of a cold thread.
-/// Leaves out engine threads (`ENGINE_THREAD_SOURCES`, bound by
-/// [`bind_engine_sources`]): a person's lists never show a workflow step's or a
-/// review's threads, so they cannot push the person's own out of the window.
+/// Leaves out engine threads (`ENGINE_THREAD_SOURCES`): a person's lists never
+/// show a workflow step's or a review's threads, so they cannot push the
+/// person's own out of the window. Uses the exact literal predicate of the
+/// partial index `idx_agent_runtime_sessions_user_active` (migration 0247) so
+/// SQLite's planner proves the partial index applies (bound `?` parameters
+/// disable partial-index matching).
 macro_rules! not_engine {
     () => {
-        "AND (json_extract(meta, '$.source') IS NULL \
-         OR json_extract(meta, '$.source') NOT IN (?, ?, ?))"
+        "AND (meta IS NULL \
+         OR NOT json_valid(meta) \
+         OR json_extract(meta, '$.source') IS NULL \
+         OR json_extract(meta, '$.source') NOT IN ('workflow', 'review', 'review_summarizer'))"
     };
-}
-
-fn bind_engine_sources<'q>(
-    q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
-    let [a, b, c] = otto_core::agent_runtime::ENGINE_THREAD_SOURCES;
-    q.bind(a).bind(b).bind(c)
 }
 
 macro_rules! session_cols {
@@ -303,7 +301,35 @@ impl AgentRuntimeRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("create runtime session"))?;
-        self.get(&new.id).await
+        let now_ts = ts(&now)?;
+        Ok(RuntimeSessionRecord {
+            session: RuntimeSession {
+                id: new.id,
+                workspace_id: new.workspace_id,
+                provider: new.provider,
+                title: new.title,
+                cwd: new.cwd,
+                model: new.model,
+                effort: None,
+                native_thread_id: None,
+                status: RuntimeSessionStatus::Dormant,
+                access_mode: new.access_mode,
+                created_by: new.created_by,
+                created_at: now_ts,
+                last_active_at: now_ts,
+                last_sequence: 0,
+                parent_id: new.parent_id,
+                ui_control: None,
+                background_tasks: Vec::new(),
+                capabilities: RuntimeCapabilities::for_provider(new.provider),
+                title_auto: false,
+                meta: new.meta,
+                last_turn_status: None,
+                last_error_class: None,
+            },
+            closed: false,
+            seq_reserved: 0,
+        })
     }
 
     pub async fn get(&self, id: &Id) -> Result<RuntimeSessionRecord> {
@@ -326,21 +352,35 @@ impl AgentRuntimeRepo {
         workspace_id: &Id,
         owner: Option<&Id>,
     ) -> Result<Vec<RuntimeSessionRecord>> {
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            session_cols!(),
-            " FROM agent_runtime_sessions WHERE workspace_id = ? \
-             AND (? IS NULL OR created_by = ?) ",
-            not_engine!(),
-            " ORDER BY last_active_at DESC LIMIT 500"
-        ))
-        .bind(workspace_id)
-        .bind(owner)
-        .bind(owner);
-        let rows = bind_engine_sources(rows)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list runtime sessions"))?;
+        let rows = match owner {
+            Some(owner) => {
+                sqlx::query(concat!(
+                    "SELECT ",
+                    session_cols!(),
+                    " FROM agent_runtime_sessions WHERE workspace_id = ? \
+                     AND created_by = ? ",
+                    not_engine!(),
+                    " ORDER BY last_active_at DESC LIMIT 500"
+                ))
+                .bind(workspace_id)
+                .bind(owner)
+                .fetch_all(&self.pool)
+                .await
+            }
+            None => {
+                sqlx::query(concat!(
+                    "SELECT ",
+                    session_cols!(),
+                    " FROM agent_runtime_sessions WHERE workspace_id = ? ",
+                    not_engine!(),
+                    " ORDER BY last_active_at DESC LIMIT 500"
+                ))
+                .bind(workspace_id)
+                .fetch_all(&self.pool)
+                .await
+            }
+        }
+        .map_err(dberr("list runtime sessions"))?;
         Ok(listable(&rows))
     }
 
@@ -348,19 +388,32 @@ impl AgentRuntimeRepo {
     /// one creator. The cross-workspace Threads list (`GET /runtime-sessions`):
     /// the caller drops the rows of workspaces it may not view.
     pub async fn list_all(&self, owner: Option<&Id>) -> Result<Vec<RuntimeSessionRecord>> {
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            session_cols!(),
-            " FROM agent_runtime_sessions WHERE (? IS NULL OR created_by = ?) ",
-            not_engine!(),
-            " ORDER BY last_active_at DESC LIMIT 500"
-        ))
-        .bind(owner)
-        .bind(owner);
-        let rows = bind_engine_sources(rows)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list runtime sessions"))?;
+        let rows = match owner {
+            Some(owner) => {
+                sqlx::query(concat!(
+                    "SELECT ",
+                    session_cols!(),
+                    " FROM agent_runtime_sessions WHERE created_by = ? ",
+                    not_engine!(),
+                    " ORDER BY last_active_at DESC LIMIT 500"
+                ))
+                .bind(owner)
+                .fetch_all(&self.pool)
+                .await
+            }
+            None => {
+                sqlx::query(concat!(
+                    "SELECT ",
+                    session_cols!(),
+                    " FROM agent_runtime_sessions WHERE 1=1 ",
+                    not_engine!(),
+                    " ORDER BY last_active_at DESC LIMIT 500"
+                ))
+                .fetch_all(&self.pool)
+                .await
+            }
+        }
+        .map_err(dberr("list runtime sessions"))?;
         Ok(listable(&rows))
     }
 
@@ -384,11 +437,14 @@ impl AgentRuntimeRepo {
 
     /// Closed threads whose `meta.retain_until` (RFC 3339) is before `now`,
     /// at most `limit`: the retention sweep deletes them.
+    /// Predicate matches `idx_agent_runtime_sessions_retain_due` (migration 0248).
     pub async fn retained_due(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<Id>> {
         let rows = sqlx::query(
             "SELECT id FROM agent_runtime_sessions WHERE closed = 1 \
+             AND json_valid(meta) \
              AND json_extract(meta, '$.retain_until') IS NOT NULL \
-             AND json_extract(meta, '$.retain_until') < ? LIMIT ?",
+             AND (CASE WHEN json_valid(meta) THEN json_extract(meta, '$.retain_until') END) < ? \
+             LIMIT ?",
         )
         .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .bind(limit)
@@ -1293,6 +1349,60 @@ mod tests {
             plan.iter()
                 .any(|d| d.contains("idx_agent_runtime_sessions_ws_active")),
             "{plan:?}"
+        );
+    }
+
+    /// Cross-workspace `list_all` uses the partial index
+    /// `idx_agent_runtime_sessions_user_active` (migration 0247) without a temp
+    /// B-tree sort, and `retained_due` seeks `idx_agent_runtime_sessions_retain_due`
+    /// (migration 0248). Also guards that `not_engine!()` stays in sync with
+    /// `ENGINE_THREAD_SOURCES`.
+    #[tokio::test]
+    async fn partial_indexes_are_used_by_list_all_and_retained_due() {
+        assert_eq!(
+            otto_core::agent_runtime::ENGINE_THREAD_SOURCES,
+            ["workflow", "review", "review_summarizer"]
+        );
+        let pool = mem_pool().await;
+        let plan: Vec<String> = sqlx::query(concat!(
+            "EXPLAIN QUERY PLAN SELECT ",
+            session_cols!(),
+            " FROM agent_runtime_sessions WHERE 1=1 ",
+            not_engine!(),
+            " ORDER BY last_active_at DESC LIMIT 500"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<String, _>("detail"))
+        .collect();
+        let sorts = plan.iter().filter(|d| d.contains("TEMP B-TREE")).count();
+        assert_eq!(sorts, 0, "{plan:?}");
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_agent_runtime_sessions_user_active")),
+            "{plan:?}"
+        );
+
+        let retain_plan: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT id FROM agent_runtime_sessions WHERE closed = 1 \
+             AND json_valid(meta) \
+             AND json_extract(meta, '$.retain_until') IS NOT NULL \
+             AND (CASE WHEN json_valid(meta) THEN json_extract(meta, '$.retain_until') END) < '2030-01-01T00:00:00Z' \
+             LIMIT 100",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<String, _>("detail"))
+        .collect();
+        assert!(
+            retain_plan
+                .iter()
+                .any(|d| d.contains("idx_agent_runtime_sessions_retain_due")),
+            "{retain_plan:?}"
         );
     }
 

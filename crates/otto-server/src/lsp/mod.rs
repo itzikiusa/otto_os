@@ -139,15 +139,21 @@ async fn lsp_ws(
     }
 
     let user = auth.effective_user.clone();
+    let telemetry = st.ctx.telemetry.clone();
+    let t0 = std::time::Instant::now();
     let prepared = match prepare_lsp_ws_session(&st.ctx, &user, q).await {
         Ok(s) => s,
         Err(err) => return ws_problem(err.status, err.code, &err.message),
     };
-
+    if let Some(svc) = telemetry.as_ref().filter(|s| s.enabled()) {
+        svc.record(otto_telemetry::SpanRecord::new(
+            "lsp.ws.prepare",
+            "ide",
+            t0.elapsed().as_secs_f64() * 1000.0,
+        ));
+    }
     let pool = Arc::clone(&st.pool);
-    ws.on_upgrade(move |socket| async move {
-        serve_lsp(socket, pool, prepared).await;
-    })
+    ws.on_upgrade(move |socket| async move { serve_lsp(socket, pool, prepared, telemetry).await })
 }
 
 /// Authorize `root` against live workspace RBAC (`Editor` for writes, `Viewer`
@@ -223,7 +229,13 @@ pub async fn ide_local_root_authorized(
     .map_err(|e| otto_core::Error::Internal(format!("ide root check: {e}")))
 }
 
-async fn serve_lsp(mut socket: WebSocket, pool: Arc<pool::LspPool>, prepared: PreparedLspSession) {
+async fn serve_lsp(
+    mut socket: WebSocket,
+    pool: Arc<pool::LspPool>,
+    prepared: PreparedLspSession,
+    telemetry: Option<Arc<otto_telemetry::TelemetryService>>,
+) {
+    let t0 = std::time::Instant::now();
     let (mut attached, attached_notice) = match attach_lsp_ws_session(pool, prepared).await {
         Ok(pair) => pair,
         Err(Some(err_json)) => {
@@ -232,6 +244,13 @@ async fn serve_lsp(mut socket: WebSocket, pool: Arc<pool::LspPool>, prepared: Pr
         }
         Err(None) => return,
     };
+    if let Some(svc) = telemetry.as_ref().filter(|s| s.enabled()) {
+        svc.record(otto_telemetry::SpanRecord::new(
+            "lsp.ws.attach",
+            "ide",
+            t0.elapsed().as_secs_f64() * 1000.0,
+        ));
+    }
 
     if socket
         .send(Message::Text(attached_notice.into()))

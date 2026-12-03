@@ -92,6 +92,27 @@ export function toBase64(data: string | Uint8Array): string {
   return btoa(bin);
 }
 
+/** Async base64 encoder backed by `FileReader.readAsDataURL` so multi-MB
+ *  attachment uploads never block the main thread with a `String.fromCharCode`
+ *  + `btoa` loop. Falls back to `toBase64` where `FileReader` is unavailable. */
+export async function toBase64Async(data: string | Uint8Array): Promise<string> {
+  if (typeof FileReader === 'undefined' || typeof Blob === 'undefined') return toBase64(data);
+  const blob =
+    typeof data === 'string'
+      ? new Blob([data], { type: 'application/octet-stream' })
+      : new Blob([data as Uint8Array<ArrayBuffer>], { type: 'application/octet-stream' });
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Couldn’t encode attachment'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 /** The workspace a story's agent routes live under (api-contracts-4-01): the
  *  story's own creating `workspace_id`, NOT the current workspace. The list is
  *  a global library, but `analyze` / `rewrite` / `testcases/generate` /
@@ -905,7 +926,7 @@ class ProductStore {
       this.saveState = { ...this.saveState, [aid]: 'saving' };
       try {
         const body: SaveAttachmentContentReq = {
-          data_b64: toBase64(pending.data),
+          data_b64: await toBase64Async(pending.data),
           base_updated_at: this.contentBase.get(aid) ?? null,
         };
         const att = await api.put<ProductAttachment>(

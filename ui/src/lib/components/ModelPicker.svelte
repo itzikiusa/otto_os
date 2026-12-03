@@ -55,6 +55,7 @@
   // (= empty) as the baseline. Renders NOTHING for a provider whose spec has
   // no model-flag template (`/meta.model_flags`) — a model the CLI would drop
   // is never offered.
+  import { tick } from 'svelte';
   import { api } from '../api/client';
   import { providerSupportsModel } from '../providers';
 
@@ -89,6 +90,7 @@
   // Whether the user explicitly chose "Custom…" (keeps the text input open
   // even while it's empty).
   let customMode = $state(false);
+  let customInputEl = $state<HTMLInputElement | null>(null);
 
   $effect(() => {
     catalogPromise ??= api
@@ -118,6 +120,7 @@
     if (v === CUSTOM) {
       customMode = true;
       onchange('');
+      void tick().then(() => customInputEl?.focus());
     } else {
       customMode = false;
       onchange(v);
@@ -142,6 +145,7 @@
       {/if}
       {#if showText}
         <input dir="ltr"
+          bind:this={customInputEl}
           id={models.length === 0 ? id : undefined}
           aria-label={models.length > 0 ? 'Custom model id' : undefined}
           class="input mono"

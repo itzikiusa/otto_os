@@ -47,6 +47,17 @@ enum Touch {
     Rescan,
 }
 
+enum TouchedAction {
+    Unchanged,
+    FullScan,
+    Targeted {
+        changed_notes: Vec<String>,
+        changed_files: Vec<(String, i64, i64)>,
+        removed_notes: Vec<String>,
+        removed_files: Vec<String>,
+    },
+}
+
 /// Record dropped paths after a full queue.
 fn request_rescan(tx: &tokio::sync::mpsc::Sender<Touch>, overflow: &AtomicBool) {
     overflow.store(true, Ordering::Release);
@@ -239,14 +250,149 @@ impl VaultEngine {
             if !rescan && paths.is_empty() {
                 continue;
             }
-            if rescan
-                || paths.len() > MAX_CHECKED_PATHS
-                || e.touched_paths_differ(id, &root, paths).await
-            {
+            if rescan || paths.len() > MAX_CHECKED_PATHS {
                 #[cfg(test)]
                 e.watch_kicks.fetch_add(1, Ordering::Relaxed);
                 e.kick_scan(id);
+                continue;
             }
+            match e.classify_touched_paths(id, &root, paths).await {
+                TouchedAction::Unchanged => {}
+                TouchedAction::FullScan => {
+                    #[cfg(test)]
+                    e.watch_kicks.fetch_add(1, Ordering::Relaxed);
+                    e.kick_scan(id);
+                }
+                TouchedAction::Targeted {
+                    changed_notes,
+                    changed_files,
+                    removed_notes,
+                    removed_files,
+                } => {
+                    #[cfg(test)]
+                    e.watch_kicks.fetch_add(1, Ordering::Relaxed);
+                    match e
+                        .reconcile_paths(
+                            id,
+                            &root,
+                            changed_notes,
+                            changed_files,
+                            removed_notes,
+                            removed_files,
+                        )
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => e.kick_scan(id),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Classify watcher-reported paths into either no-op, targeted file
+    /// reconciliation (no directory walk), or full-scan fallback (directories,
+    /// ambiguous renames, unindexed parent folders, or symlinks).
+    async fn classify_touched_paths(
+        &self,
+        id: i64,
+        root: &Path,
+        paths: HashSet<String>,
+    ) -> TouchedAction {
+        let sigs = match self
+            .store()
+            .sigs_for(id, paths.iter().map(String::as_str))
+            .await
+        {
+            Ok(sigs) => sigs,
+            Err(_) => return TouchedAction::FullScan,
+        };
+        let root_owned = root.to_path_buf();
+        let filter_protected = !otto_core::secret_paths::protected_set().in_protected_dir(root);
+        let probe = tokio::task::spawn_blocking(move || {
+            let mut changed_notes = Vec::new();
+            let mut changed_files = Vec::new();
+            let mut removed_notes = Vec::new();
+            let mut removed_files = Vec::new();
+            let mut new_parents = Vec::new();
+            for rel in &paths {
+                let indexed = sigs.get(rel);
+                let full = root_owned.join(rel);
+                match std::fs::symlink_metadata(&full) {
+                    Ok(meta) if meta.is_dir() => return None,
+                    Ok(meta) if meta.is_file() => {
+                        if filter_protected && otto_core::secret_paths::is_denied_file(&full) {
+                            if indexed.is_some() {
+                                return None;
+                            }
+                            continue;
+                        }
+                        let size = meta.len() as i64;
+                        let mtime = crate::prepare::mtime(&meta);
+                        let differs = indexed.is_none_or(|&(s, m)| s != size || m != mtime);
+                        if differs {
+                            if let Some((parent, _)) = rel.rsplit_once('/') {
+                                if indexed.is_none() {
+                                    new_parents.push(parent.to_string());
+                                }
+                            }
+                            if rel.to_lowercase().ends_with(".md") {
+                                changed_notes.push(rel.clone());
+                            } else {
+                                changed_files.push((rel.clone(), size, mtime));
+                            }
+                        }
+                    }
+                    // Symlinks / FIFOs: if indexed, fall back to full scan to prune safely.
+                    Ok(_) => {
+                        if indexed.is_some() {
+                            return None;
+                        }
+                    }
+                    Err(_) if indexed.is_some() => {
+                        if rel.to_lowercase().ends_with(".md") {
+                            removed_notes.push(rel.clone());
+                        } else {
+                            removed_files.push(rel.clone());
+                        }
+                    }
+                    // Unindexed path disappeared: could be a deleted directory or rename.
+                    Err(_) => return None,
+                }
+            }
+            Some((
+                changed_notes,
+                changed_files,
+                removed_notes,
+                removed_files,
+                new_parents,
+            ))
+        })
+        .await;
+        let Ok(Some((changed_notes, changed_files, removed_notes, removed_files, new_parents))) =
+            probe
+        else {
+            return TouchedAction::FullScan;
+        };
+        if !new_parents.is_empty() {
+            let state = self.index_state(id);
+            let indexed_dirs = state.disk_dirs.lock().unwrap();
+            if new_parents.iter().any(|p| !indexed_dirs.contains(p)) {
+                return TouchedAction::FullScan;
+            }
+        }
+        if changed_notes.is_empty()
+            && changed_files.is_empty()
+            && removed_notes.is_empty()
+            && removed_files.is_empty()
+        {
+            return TouchedAction::Unchanged;
+        }
+        TouchedAction::Targeted {
+            changed_notes,
+            changed_files,
+            removed_notes,
+            removed_files,
         }
     }
 
@@ -255,6 +401,7 @@ impl VaultEngine {
     /// indexed, or it appeared unindexed. A directory counts only when the
     /// last complete walk disagrees about its existence (including empty
     /// folders) — FSEvents reports a folder move once, not per descendant.
+    #[cfg(test)]
     async fn touched_paths_differ(&self, id: i64, root: &Path, paths: HashSet<String>) -> bool {
         let sigs = match self
             .store()

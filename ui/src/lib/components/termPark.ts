@@ -29,11 +29,17 @@ export const PARK_TTL_MS = 5 * 60 * 1000;
 /** Scrollback kept by a parked xterm: the daemon emulator's depth
  *  (otto-pty EMULATOR_SCROLLBACK_LINES), i.e. no less than a re-attach. */
 export const PARK_SCROLLBACK = 4000;
-/** Estimated xterm heap per buffer cell (Terminal.svelte `parkedBytes`). */
+/** Estimated xterm heap per buffer cell (legacy default for unit tests). */
 export const PARK_CELL_BYTES = 12;
-/** Estimated heap the whole lot may hold (perf 01 N2): ~5 worst-case
- *  (4000 × 200) engines, or all PARK_CAP typical ones. */
+/** Estimated heap the whole lot may hold (legacy default for unit tests). */
 export const PARK_BUDGET_BYTES = 48 * 1024 * 1024;
+/** Production runtime parking bounds used by Terminal.svelte: tighter count,
+ *  realistic ~48 B/cell xterm heap accounting, 1000-line parked scrollback,
+ *  and a 32 MiB total budget so parked terminals cannot bloat WebView RAM. */
+export const RUNTIME_PARK_CAP = 6;
+export const RUNTIME_PARK_SCROLLBACK = 1000;
+export const RUNTIME_PARK_CELL_BYTES = 48;
+export const RUNTIME_PARK_BUDGET_BYTES = 32 * 1024 * 1024;
 
 type TimerId = ReturnType<typeof setTimeout>;
 
@@ -125,9 +131,15 @@ export class TermPark<T> {
       if (!victim) break;
       this.evict(victim);
     }
+    this.enforceBudget(key);
+  }
+
+  /** Re-measure parked entries and evict lowest-priority / oldest ones past
+   *  `budget` (keeping `excludeKey` / at least one entry). */
+  enforceBudget(excludeKey = ''): void {
     let total = this.bytes;
     while (total > this.budget && this.slots.size > 1) {
-      const victim = this.victimKey(key);
+      const victim = this.victimKey(excludeKey);
       if (!victim) break;
       total -= this.sizeOf(this.slots.get(victim)!.value);
       this.evict(victim);

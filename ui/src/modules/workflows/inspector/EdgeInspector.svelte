@@ -25,6 +25,22 @@
   const isYes = $derived(/^(output\.)?result == true$/.test(normalized));
   const isNo = $derived(/^(output\.)?result == false$/.test(normalized));
 
+  const fieldChips = $derived.by(() => {
+    switch (source?.kind) {
+      case 'condition':
+      case 'check':
+        return ['result == true', 'result == false'];
+      case 'script':
+        return ['exit_code == 0', 'exit_code != 0'];
+      case 'review_run':
+        return ['outcome == "approve"', 'outcome != "approve"', 'blocking.length == 0'];
+      case 'human_approval':
+        return ['approved == true', 'approved == false'];
+      default:
+        return ['output.ok == true', 'output.status == "done"', 'result == true'];
+    }
+  });
+
   function setCondition(value: string): void {
     const trimmed = value.trim();
     onedit((e) => {
@@ -66,6 +82,11 @@
       oninput={(e) => setCondition(e.currentTarget.value)}
     />
     <p class="ei-hint">Evaluated against the source step’s output (for example <code>result == true</code>).</p>
+    <div class="ei-chips" role="group" aria-label="Quick output fields">
+      {#each fieldChips as chip (chip)}
+        <button type="button" class="ei-chip" class:on={normalized === chip} aria-pressed={normalized === chip} onclick={() => setCondition(chip)}>{chip}</button>
+      {/each}
+    </div>
   </div>
 
   <div class="ei-foot">
@@ -150,6 +171,30 @@
     margin: 0;
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  .ei-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-1);
+  }
+  .ei-chip {
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .ei-chip:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
+  .ei-chip.on {
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   .ei-foot {
     padding-block-start: var(--sp-3);

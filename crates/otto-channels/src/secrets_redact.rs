@@ -63,18 +63,23 @@ const SENSITIVE_KEY_PARTS: &[&str] = &[
 /// Redact likely secrets from `text`, preserving whitespace and layout.
 pub fn redact_secrets(text: &str, keep_emails: bool) -> String {
     let collapsed = collapse_pem(text);
-    let mut out = String::with_capacity(collapsed.len());
-    let mut word = String::new();
+    let s = collapsed.as_ref();
+    let mut out = String::with_capacity(s.len());
     let mut st = ScanState::default();
-    for ch in collapsed.chars() {
+    let mut word_start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
         if ch.is_whitespace() {
-            flush_word(&mut word, &mut out, &mut st, keep_emails);
+            if let Some(start) = word_start.take() {
+                flush_word(&s[start..idx], &mut out, &mut st, keep_emails);
+            }
             out.push(ch);
-        } else {
-            word.push(ch);
+        } else if word_start.is_none() {
+            word_start = Some(idx);
         }
     }
-    flush_word(&mut word, &mut out, &mut st, keep_emails);
+    if let Some(start) = word_start {
+        flush_word(&s[start..], &mut out, &mut st, keep_emails);
+    }
     out
 }
 
@@ -97,26 +102,30 @@ fn is_sensitive_key(key_lower: &str) -> bool {
     SENSITIVE_KEY_PARTS.iter().any(|p| key_lower.contains(p))
 }
 
-fn is_auth_scheme(val_lower: &str) -> bool {
-    matches!(val_lower, "bearer" | "basic")
+fn is_auth_scheme(val: &str) -> bool {
+    val.eq_ignore_ascii_case("bearer") || val.eq_ignore_ascii_case("basic")
 }
 
-fn is_literal_non_secret(val_lower: &str) -> bool {
-    matches!(val_lower, "null" | "true" | "false" | "none" | "~")
+fn is_literal_non_secret(val: &str) -> bool {
+    val.eq_ignore_ascii_case("null")
+        || val.eq_ignore_ascii_case("true")
+        || val.eq_ignore_ascii_case("false")
+        || val.eq_ignore_ascii_case("none")
+        || val == "~"
 }
 
 /// True for a compact header+scheme token like `Authorization:Bearer` (no space
 /// after `:`) whose FOLLOWING word is the credential.
 fn is_auth_header_scheme(w: &str) -> bool {
-    if w.contains("://") {
-        return false;
-    }
     let Some(colon) = w.find(':') else {
         return false;
     };
-    let key = trim_wrap(&w[..colon]).to_ascii_lowercase();
-    let val = trim_wrap(&w[colon + 1..]).to_ascii_lowercase();
-    key == "authorization" && is_auth_scheme(&val)
+    if w.contains("://") {
+        return false;
+    }
+    let key = trim_wrap(&w[..colon]);
+    let val = trim_wrap(&w[colon + 1..]);
+    key.eq_ignore_ascii_case("authorization") && is_auth_scheme(val)
 }
 
 /// Quotes/brackets/punctuation that commonly wrap a token.
@@ -160,22 +169,29 @@ fn replace_inner(word: &str, inner: &str) -> String {
     )
 }
 
-fn flush_word(word: &mut String, out: &mut String, st: &mut ScanState, keep_emails: bool) {
-    if word.is_empty() {
+fn flush_word(w: &str, out: &mut String, st: &mut ScanState, keep_emails: bool) {
+    if w.is_empty() {
         return;
     }
-    let w = word.as_str();
     let core = trim_wrap(w);
-    let lower = core.to_ascii_lowercase();
     let ends_colon = w.ends_with(':');
     let (was_strong, was_weak, was_sensitive_colon, was_user) =
         (st.strong, st.weak, st.sensitive_colon, st.user_flag);
-    st.strong = STRONG_FLAGS.contains(&lower.as_str());
-    st.weak = WEAK_TRIGGERS.contains(&lower.as_str()) || is_auth_header_scheme(w);
-    st.sensitive_colon = ends_colon && !core.contains("://") && is_sensitive_key(&lower);
-    st.user_flag = lower == "-u" || lower == "--user";
-    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    if base.starts_with("mysql") || base.starts_with("mariadb") {
+    st.strong = core.starts_with("--") && STRONG_FLAGS.iter().any(|f| core.eq_ignore_ascii_case(f));
+    st.weak =
+        WEAK_TRIGGERS.iter().any(|t| core.eq_ignore_ascii_case(t)) || is_auth_header_scheme(w);
+    st.sensitive_colon =
+        ends_colon && !core.contains("://") && is_sensitive_key(&core.to_ascii_lowercase());
+    st.user_flag = core.eq_ignore_ascii_case("-u") || core.eq_ignore_ascii_case("--user");
+    let base = core.rsplit('/').next().unwrap_or(core);
+    let base_b = base.as_bytes();
+    if base_b
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"mysql"))
+        || base_b
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"mariadb"))
+    {
         st.saw_mysql = true;
     }
 
@@ -183,12 +199,11 @@ fn flush_word(word: &mut String, out: &mut String, st: &mut ScanState, keep_emai
     // itself a trigger, not the secret. Similarly, a nested YAML key
     // (`credentials:\n  password: …`) ending in `:` is a key, not a value.
     let after_weak = was_weak && !st.weak;
-    let after_sensitive_colon = was_sensitive_colon
-        && !ends_colon
-        && !is_auth_scheme(&lower)
-        && !is_literal_non_secret(&lower);
+    let after_sensitive_colon =
+        was_sensitive_colon && !ends_colon && !is_auth_scheme(core) && !is_literal_non_secret(core);
     match redact_word(
         w,
+        core,
         keep_emails,
         was_strong,
         after_weak,
@@ -199,12 +214,40 @@ fn flush_word(word: &mut String, out: &mut String, st: &mut ScanState, keep_emai
         Some(r) => out.push_str(&r),
         None => out.push_str(w),
     }
-    word.clear();
+}
+
+/// Fast-path prefilter for [`otto_core::redact::redact_text`] on a single
+/// whitespace-delimited word. Every token shape recognized by `otto_core`
+/// either carries `=` (KEY=VALUE), `@` (email), or is at least 20 bytes long
+/// and contains a secret delimiter/digit or one of the fixed uppercase prefixes
+/// (`AKIA`, `ASIA`, `AIza`, `eyJ`). Plain ASCII prose words skip the full
+/// redactor and its per-word allocations completely.
+#[inline]
+fn may_contain_core_secret(w: &str, keep_emails: bool) -> bool {
+    let bytes = w.as_bytes();
+    if bytes.contains(&b'=') {
+        return true;
+    }
+    if !keep_emails && bytes.contains(&b'@') {
+        return true;
+    }
+    if bytes.len() < 20 {
+        return false;
+    }
+    if bytes
+        .iter()
+        .any(|&b| b.is_ascii_digit() || matches!(b, b':' | b'-' | b'_' | b'/' | b'+' | b'.' | b'@'))
+    {
+        return true;
+    }
+    w.contains("AKIA") || w.contains("ASIA") || w.contains("AIza") || w.contains("eyJ")
 }
 
 /// The redacted form of one whitespace-delimited word, or `None` to keep it.
+#[allow(clippy::too_many_arguments)]
 fn redact_word(
     w: &str,
+    core: &str,
     keep_emails: bool,
     after_strong: bool,
     after_weak: bool,
@@ -212,7 +255,6 @@ fn redact_word(
     after_user: bool,
     saw_mysql: bool,
 ) -> Option<String> {
-    let core = trim_wrap(w);
     if core.is_empty() {
         return None;
     }
@@ -243,6 +285,9 @@ fn redact_word(
     // seen, so `ssh -p2222` / `git log -p` elsewhere stay readable.
     if saw_mysql && core.starts_with("-p") && !core.starts_with("--") && core.len() > 2 {
         return Some(replace_inner(w, &core[2..]));
+    }
+    if !may_contain_core_secret(w, keep_emails) {
+        return None;
     }
     let r = otto_core::redact::redact_text(w);
     let only_email = !r.hits.is_empty() && r.hits.iter().all(|h| h.kind == "email");
@@ -372,17 +417,12 @@ fn redact_url(w: &str) -> Option<String> {
     if !w.contains("://") && !w.contains('?') {
         return None;
     }
-    let mut cur = w.to_string();
-    let mut changed = false;
-    if let Some(r) = redact_url_userinfo(&cur) {
-        cur = r;
-        changed = true;
+    let first = redact_url_userinfo(w);
+    let cur = first.as_deref().unwrap_or(w);
+    match redact_url_query(cur) {
+        Some(second) => Some(second),
+        None => first,
     }
-    if let Some(r) = redact_url_query(&cur) {
-        cur = r;
-        changed = true;
-    }
-    changed.then_some(cur)
 }
 
 /// Redact all sensitive `k=v` parameters in a URL's `?query` (and `#fragment`
@@ -433,9 +473,13 @@ fn redact_url_userinfo(w: &str) -> Option<String> {
 
 /// Collapse `-----BEGIN …----- … -----END …-----` blocks (keys, certs),
 /// including truncated blocks whose `-----END` line was cut off.
-fn collapse_pem(input: &str) -> String {
+fn collapse_pem(input: &str) -> std::borrow::Cow<'_, str> {
+    let Some(first) = input.find("-----BEGIN") else {
+        return std::borrow::Cow::Borrowed(input);
+    };
     let mut s = String::with_capacity(input.len());
-    let mut rest = input;
+    s.push_str(&input[..first]);
+    let mut rest = &input[first..];
     while let Some(start) = rest.find("-----BEGIN") {
         s.push_str(&rest[..start]);
         let tail = &rest[start..];
@@ -456,7 +500,7 @@ fn collapse_pem(input: &str) -> String {
         }
     }
     s.push_str(rest);
-    s
+    std::borrow::Cow::Owned(s)
 }
 
 #[cfg(test)]

@@ -76,26 +76,61 @@ function parseDeclLine(lineText: string): ParsedDeclLine | null {
   return null;
 }
 
+const IMPL_STRUCT_GLOBAL_RE = /^([ \t]*)(?:type\s+([A-Za-z_]\w*)\s+struct\b|(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_]\w*)\b|(?:export\s+)?(?:(?:public|abstract|final)\s+)*class\s+([A-Za-z_]\w*)\b)[^\n]*/gm;
+
 export function detectInlineRefactorHints(
   docText: string,
   baselineText: string | null | undefined,
   language?: string,
+  visibleLineRange?: { fromLine: number; toLine: number },
 ): IdeInlineRefactorHint[] {
-  const docLines = docText.split(/\r\n?|\n/);
-  if (docLines.length === 0 || docLines.length > MAX_CODEVISION_LINES) return [];
-  const baseLines = baselineText != null && baselineText !== docText
-    ? baselineText.split(/\r\n?|\n/)
-    : null;
-  const hints: IdeInlineRefactorHint[] = [];
-  let implCount = 0;
+  if (!docText) return [];
+  const hasDiff = baselineText != null && baselineText !== docText;
   const langLower = (language ?? '').toLowerCase();
   const supportsImplHint = (!langLower || ['go', 'rust', 'typescript', 'java', 'kotlin'].includes(langLower))
     && DECLARES_INTERFACE_RE.test(docText);
 
+  // Clean file with no declared interface: zero line-splitting, zero regex scans.
+  if (!hasDiff && !supportsImplHint) return [];
+
+  // Clean file WITH declared interface: scan struct/class declarations via single global regex (no 4,000-line split).
+  if (!hasDiff) {
+    const hints: IdeInlineRefactorHint[] = [];
+    let implCount = 0;
+    let lineNo = 1;
+    let lastPos = 0;
+    IMPL_STRUCT_GLOBAL_RE.lastIndex = 0;
+    for (let m: RegExpExecArray | null; (m = IMPL_STRUCT_GLOBAL_RE.exec(docText)) !== null && implCount < 24; ) {
+      for (let p = lastPos; p < m.index; p++) {
+        if (docText.charCodeAt(p) === 10) lineNo++;
+      }
+      lastPos = m.index;
+      if (lineNo > MAX_CODEVISION_LINES) break;
+      if (visibleLineRange && (lineNo < visibleLineRange.fromLine || lineNo > visibleLineRange.toLine)) continue;
+      const sym = m[2] || m[3] || m[4];
+      if (sym && !/\bimplements\b/.test(m[0])) {
+        implCount += 1;
+        hints.push({
+          kind: 'implement-interface',
+          line: lineNo,
+          column: (m[1]?.length ?? 0) + 1,
+          symbol: sym,
+        });
+      }
+    }
+    return hints;
+  }
+
+  const docLines = docText.split(/\r\n?|\n/);
+  if (docLines.length === 0 || docLines.length > MAX_CODEVISION_LINES) return [];
+  const baseLines = baselineText.split(/\r\n?|\n/);
+  const hints: IdeInlineRefactorHint[] = [];
+  let implCount = 0;
+
   for (let i = 0; i < docLines.length; i++) {
     const lineText = docLines[i];
     const lineNo = i + 1;
-    if (baseLines && i < baseLines.length + 4) {
+    if (i < baseLines.length + 4 && lineText !== baseLines[i]) {
       const curDecl = parseDeclLine(lineText);
       if (curDecl) {
         let matchedBase: ParsedDeclLine | null = null;
@@ -125,7 +160,7 @@ export function detectInlineRefactorHints(
       }
     }
 
-    if (supportsImplHint && implCount < 24) {
+    if (supportsImplHint && implCount < 24 && (!visibleLineRange || (lineNo >= visibleLineRange.fromLine && lineNo <= visibleLineRange.toLine))) {
       const m = IMPL_STRUCT_RE.exec(lineText);
       const sym = m?.[2] || m?.[3] || m?.[4];
       if (sym && !/\bimplements\b/.test(lineText)) {

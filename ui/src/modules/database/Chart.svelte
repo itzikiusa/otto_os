@@ -92,7 +92,47 @@
   // ── Geometry helpers (viewBox 0..W x 0..H) ─────────────────────────────────
   const W = 300;
   const H = 160;
-  const PAD = { l: 4, r: 4, t: 8, b: 18 };
+  const PAD = { l: 34, r: 8, t: 10, b: 22 };
+
+  // Interactive hover readout (index into resolved.labels / pieSlices).
+  let hoveredIdx = $state<number | null>(null);
+  function onChartPointerMove(e: PointerEvent): void {
+    const svg = e.currentTarget as SVGSVGElement;
+    const n = resolved?.labels.length ?? 0;
+    if (n === 0) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const vbX = ((e.clientX - rect.left) / rect.width) * W;
+    const frac = Math.max(0, Math.min(1, (vbX - PAD.l) / Math.max(1, W - PAD.l - PAD.r)));
+    hoveredIdx = viz === 'bar'
+      ? Math.min(n - 1, Math.floor(frac * n))
+      : Math.round(frac * Math.max(0, n - 1));
+  }
+  const hoverReadout = $derived.by(() => {
+    if (hoveredIdx === null || !resolved) return null;
+    if (viz === 'pie') {
+      const s = pieSlices[hoveredIdx];
+      return s ? `${s.label}: ${s.pct}%` : null;
+    }
+    const label = resolved.labels[hoveredIdx];
+    if (label === undefined) return null;
+    const vals = resolved.series
+      .map((sr) => {
+        const v = sr.values[hoveredIdx!];
+        return `${resolved.series.length > 1 ? `${sr.name}: ` : ''}${Number.isNaN(v) ? '—' : fmtNum(v)}`;
+      })
+      .join(' · ');
+    return `${label} — ${vals}`;
+  });
+  function shortAxisLabel(s: string): string {
+    return s.length > 14 ? `${s.slice(0, 13)}…` : s;
+  }
+  function shortAxisNum(n: number): string {
+    const abs = Math.abs(n);
+    if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (abs >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return Number.isInteger(n) ? String(n) : n.toFixed(1);
+  }
 
   // Real value domain across all series — negatives supported, NaN ignored.
   // Always spans 0 so bars keep a baseline; a flat/empty domain widens by 1 so
@@ -187,22 +227,62 @@
   <div class="chart-empty">No chartable data</div>
 {:else if viz === 'pie'}
   <div class="pie-wrap">
-    <svg viewBox="0 0 160 160" class="pie-svg" preserveAspectRatio="xMidYMid meet">
+    <svg viewBox="0 0 160 160" class="pie-svg" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Pie chart" onpointerleave={() => (hoveredIdx = null)}>
       {#each pieSlices as s, i (i)}
-        <path d={s.d} fill={s.color} stroke="var(--surface)" stroke-width="1" />
+        <path
+          role="presentation"
+          d={s.d}
+          fill={s.color}
+          stroke="var(--surface)"
+          stroke-width="1"
+          opacity={hoveredIdx !== null && hoveredIdx !== i ? 0.55 : 1}
+          onpointerenter={() => (hoveredIdx = i)}
+        ><title>{s.label}: {s.pct}%</title></path>
       {/each}
     </svg>
     <ul class="legend">
       {#each pieSlices as s, i (i)}
-        <li><span class="sw" style="background:{s.color}"></span>{s.label} <span class="dim">{s.pct}%</span></li>
+        <li class:hovered={hoveredIdx === i} onpointerenter={() => (hoveredIdx = i)} onpointerleave={() => (hoveredIdx = null)}>
+          <span class="sw" style="background:{s.color}"></span>{s.label} <span class="dim">{s.pct}%</span>
+        </li>
       {/each}
     </ul>
   </div>
 {:else}
   <div class="svg-wrap">
-    <svg viewBox="0 0 {W} {H}" class="chart-svg" preserveAspectRatio="none">
+    {#if hoverReadout}
+      <div class="chart-tooltip mono">{hoverReadout}</div>
+    {/if}
+    <svg
+      viewBox="0 0 {W} {H}"
+      class="chart-svg"
+      preserveAspectRatio="xMidYMid meet"
+      role="img"
+      aria-label="{viz} chart"
+      onpointermove={onChartPointerMove}
+      onpointerleave={() => (hoveredIdx = null)}
+    >
+      <!-- Y-axis min / max labels -->
+      <text x={PAD.l - 4} y={PAD.t + 4} text-anchor="end" class="axis-lbl">{shortAxisNum(domain.hi)}</text>
+      <text x={PAD.l - 4} y={H - PAD.b} text-anchor="end" class="axis-lbl">{shortAxisNum(domain.lo)}</text>
+      <!-- X-axis start / middle / end labels -->
+      {#if resolved.labels.length > 0}
+        <text x={PAD.l} y={H - 4} text-anchor="start" class="axis-lbl">{shortAxisLabel(resolved.labels[0])}</text>
+        {#if resolved.labels.length > 2}
+          <text x={(PAD.l + W - PAD.r) / 2} y={H - 4} text-anchor="middle" class="axis-lbl">{shortAxisLabel(resolved.labels[Math.floor(resolved.labels.length / 2)])}</text>
+        {/if}
+        {#if resolved.labels.length > 1}
+          <text x={W - PAD.r} y={H - 4} text-anchor="end" class="axis-lbl">{shortAxisLabel(resolved.labels[resolved.labels.length - 1])}</text>
+        {/if}
+      {/if}
       <!-- baseline (the zero line — sits mid-chart when values go negative) -->
       <line x1={PAD.l} y1={y0} x2={W - PAD.r} y2={y0} stroke="var(--border)" stroke-width="0.75" />
+      {#if hoveredIdx !== null && resolved.labels.length > 0}
+        {@const hx = viz === 'bar'
+          ? PAD.l + (hoveredIdx + 0.5) * ((W - PAD.l - PAD.r) / Math.max(resolved.labels.length, 1))
+          : x(hoveredIdx, resolved.labels.length)}
+        <line x1={hx} y1={PAD.t} x2={hx} y2={H - PAD.b} stroke="var(--border-strong)" stroke-width="0.75" stroke-dasharray="2 2" />
+      {/if}
       {#if viz === 'bar'}
         {@const n = resolved.labels.length}
         {@const groupW = (W - PAD.l - PAD.r) / Math.max(n, 1)}
@@ -216,6 +296,7 @@
               width={Math.max(barW - 1, 1).toFixed(1)}
               height={Math.abs(y0 - vy).toFixed(1)}
               fill={COLORS[si % COLORS.length]}
+              opacity={hoveredIdx !== null && hoveredIdx !== i ? 0.55 : 1}
               rx="1"
             />
           {/each}
@@ -282,11 +363,37 @@
     font-size: var(--fs-s);
   }
   .svg-wrap {
+    position: relative;
     width: 100%;
     height: 100%;
     display: flex;
     flex-direction: column;
     min-height: 0;
+  }
+  .chart-tooltip {
+    position: absolute;
+    top: var(--sp-1);
+    inset-inline-end: var(--sp-2);
+    z-index: 2;
+    padding: var(--sp-1) var(--sp-2);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    pointer-events: none;
+    max-width: 85%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .axis-lbl {
+    fill: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-family: var(--font-mono);
+  }
+  .legend li.hovered {
+    font-weight: 600;
   }
   .chart-svg {
     width: 100%;

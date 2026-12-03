@@ -43,11 +43,20 @@
   }
   let { repoId, refs, currentBranch, inWorktree, preselect = [], initialTab = 'local', onclose, ondone }: Props = $props();
 
+  const branchKey = (b: Pick<RefBranch, 'remote' | 'name'>): string => `${b.remote ? 'remote' : 'local'}:${b.name}`;
+
   type Tab = 'local' | 'remote';
   let tab = $state<Tab>(untrack(() => initialTab));
   let filter = $state('');
   let alsoRemote = $state(false);
-  let picked = $state(untrack(() => new Set<string>(preselect)));
+  let picked = $state(
+    untrack(
+      () =>
+        new Set<string>(
+          preselect.map((n) => (n.startsWith('local:') || n.startsWith('remote:') ? n : `${initialTab}:${n}`)),
+        ),
+    ),
+  );
   let busy = $state(false);
   let results = $state<BranchDeleteResult[] | null>(null);
   /** What each row of `results` sent (the daemon answers in item order) — a
@@ -55,36 +64,51 @@
   let sent = $state.raw<BranchDeleteItem[]>([]);
 
   const ctx = $derived<ProtectContext>({ current: currentBranch, base: refs.base_branch ?? null, inWorktree });
+  const remoteNames = $derived(new Set(refs.remote.map((b) => b.name)));
+  const isGone = (b: RefBranch): boolean => !b.remote && !!b.upstream && !remoteNames.has(b.upstream);
   const rows = $derived(tab === 'local' ? refs.local : refs.remote);
   const visible = $derived(
     rows.filter((b) => !filter.trim() || b.name.toLowerCase().includes(filter.trim().toLowerCase())),
   );
   const selectable = $derived(visible.filter((b) => protectionReason(b, ctx) === null));
+  const mergedSelectable = $derived(
+    selectable.filter((b) => b.merged_into_base || (b.merged_into?.length ?? 0) > 0),
+  );
+  const goneSelectable = $derived(selectable.filter(isGone));
   const allBranches = $derived([...refs.local, ...refs.remote]);
-  const selected = $derived(allBranches.filter((b) => picked.has(b.name) && protectionReason(b, ctx) === null));
+  const selected = $derived(allBranches.filter((b) => picked.has(branchKey(b)) && protectionReason(b, ctx) === null));
   const selLocal = $derived(selected.filter((b) => !b.remote));
   const selRemote = $derived(selected.filter((b) => b.remote));
   const withUpstream = $derived(selLocal.filter((b) => !!b.upstream).length);
-  const allVisiblePicked = $derived(selectable.length > 0 && selectable.every((b) => picked.has(b.name)));
+  const allVisiblePicked = $derived(selectable.length > 0 && selectable.every((b) => picked.has(branchKey(b))));
 
-  function toggle(name: string): void {
+  function toggle(key: string): void {
     const next = new Set(picked);
-    if (next.has(name)) next.delete(name);
-    else next.add(name);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
     picked = next;
   }
   function toggleAllVisible(): void {
     const next = new Set(picked);
     for (const b of selectable) {
-      if (allVisiblePicked) next.delete(b.name);
-      else next.add(b.name);
+      const k = branchKey(b);
+      if (allVisiblePicked) next.delete(k);
+      else next.add(k);
     }
     picked = next;
   }
   function selectMerged(): void {
     const next = new Set(picked);
-    for (const b of selectable) if (b.merged_into_base || (b.merged_into?.length ?? 0) > 0) next.add(b.name);
+    for (const b of mergedSelectable) next.add(branchKey(b));
     picked = next;
+  }
+  function selectGone(): void {
+    const next = new Set(picked);
+    for (const b of goneSelectable) next.add(branchKey(b));
+    picked = next;
+  }
+  function clearSelection(): void {
+    picked = new Set();
   }
 
   async function send(items: BranchDeleteItem[]): Promise<BranchDeleteResult[] | null> {
@@ -198,19 +222,49 @@
       </div>
       <div class="bar small">
         <label class="chk"><input type="checkbox" checked={allVisiblePicked} disabled={selectable.length === 0} onchange={toggleAllVisible} /> Select all shown</label>
-        <button class="btn small ghost" onclick={selectMerged} disabled={selectable.length === 0} title="Tick every shown branch already contained in an integration branch">Select merged</button>
+        <div class="quick-picks">
+          <button
+            type="button"
+            class="btn small ghost"
+            onclick={selectMerged}
+            disabled={mergedSelectable.length === 0}
+            title="Tick every shown branch already contained in an integration branch"
+          >Select merged ({mergedSelectable.length})</button>
+          {#if tab === 'local'}
+            <button
+              type="button"
+              class="btn small ghost"
+              onclick={selectGone}
+              disabled={goneSelectable.length === 0}
+              title="Tick every shown local branch whose upstream remote branch is gone"
+            >Select gone ({goneSelectable.length})</button>
+          {/if}
+          {#if selected.length > 0}
+            <button
+              type="button"
+              class="btn small ghost"
+              onclick={clearSelection}
+              title="Clear all selected branches"
+            >Clear ({selected.length})</button>
+          {/if}
+        </div>
       </div>
       <div class="list" role="list">
-        {#each visible as b (b.name)}
+        {#each visible as b (branchKey(b))}
+          {@const key = branchKey(b)}
           {@const why = protectionReason(b, ctx)}
           {@const mark = badge(b)}
+          {@const gone = isGone(b)}
           <label class="bc-row" class:locked={!!why} role="listitem" title={why ? `${b.name} — ${why}, can’t be deleted here` : b.name}>
-            <input type="checkbox" checked={!why && picked.has(b.name)} disabled={!!why || busy} onchange={() => toggle(b.name)} aria-label={`Select ${b.name}`} />
+            <input type="checkbox" checked={!why && picked.has(key)} disabled={!!why || busy} onchange={() => toggle(key)} aria-label={`Select ${b.remote ? 'remote ' : 'local '}${b.name}`} />
             <span class="mono name">{b.name}</span>
             {#if why}
               <span class="tag dim"><Icon name="lock" size={12} />{why}</span>
             {:else if mark}
               <span class="tag" class:warn={mark === 'unmerged'} class:ok={mark !== 'unmerged'}>{mark}</span>
+            {/if}
+            {#if gone}
+              <span class="tag warn" title="Upstream {b.upstream} no longer exists on the remote">gone</span>
             {/if}
             {#if !b.remote && ((b.ahead ?? 0) > 0 || (b.behind ?? 0) > 0)}
               <span class="tag dim">{#if (b.ahead ?? 0) > 0}↑{b.ahead}{/if}{#if (b.behind ?? 0) > 0} ↓{b.behind}{/if}</span>
@@ -266,6 +320,12 @@
   .bar.small {
     font-size: var(--fs-xs);
     justify-content: space-between;
+  }
+  .quick-picks {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    flex-wrap: wrap;
   }
   .filter {
     flex: 1;

@@ -36,6 +36,7 @@ impl IngestionJournal {
             .synchronous(SqliteSynchronous::Full);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .test_before_acquire(false)
             .connect_with(options)
             .await?;
         // Additive, idempotent schema in its OWN DB, not otto-state's migration
@@ -178,6 +179,46 @@ impl IngestionJournal {
         Ok(n as u64)
     }
 
+    /// Read up to `limit` queued JSON rows in sequence order as a single
+    /// newline-delimited payload ready for ClickHouse `JSONEachRow` without
+    /// round-tripping through `serde_json` decode + re-encode. Returns
+    /// `(max_sequence, row_count, ndjson)` or `None` when empty.
+    pub async fn pending_raw(
+        &self,
+        limit: u32,
+    ) -> Result<Option<(i64, usize, String)>, sqlx::Error> {
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT sequence, payload FROM outbox ORDER BY sequence LIMIT ?")
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?;
+        let Some((max_seq, _)) = rows.last() else {
+            return Ok(None);
+        };
+        let max_seq = *max_seq;
+        let count = rows.len();
+        let cap: usize = rows.iter().map(|(_, p)| p.len() + 1).sum();
+        let mut ndjson = String::with_capacity(cap);
+        for (i, (_, payload)) in rows.into_iter().enumerate() {
+            if i > 0 {
+                ndjson.push('\n');
+            }
+            ndjson.push_str(&payload);
+        }
+        Ok(Some((max_seq, count, ndjson)))
+    }
+
+    /// Delete every outbox row up to and including `max_sequence` in a single
+    /// primary-key range delete (matching `pending_raw`'s `ORDER BY sequence`).
+    pub async fn ack_upto(&self, max_sequence: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM outbox WHERE sequence <= ?")
+            .bind(max_sequence)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub async fn pending(&self, limit: u32) -> Result<Vec<DurableEvent>, sqlx::Error> {
         let rows: Vec<String> =
             sqlx::query_scalar("SELECT payload FROM outbox ORDER BY sequence LIMIT ?")
@@ -189,6 +230,7 @@ impl IngestionJournal {
             .collect()
     }
 
+    #[cfg(test)]
     pub async fn ack(&self, rows: &[DurableEvent]) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         for row in rows {

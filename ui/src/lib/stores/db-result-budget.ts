@@ -13,9 +13,9 @@
 // Pure module (no runes) so it unit-tests under `node --test`.
 
 /** Default total budget across every resident result (estimated bytes). */
-export const DEFAULT_RESULT_BUDGET = 384 * 1024 * 1024;
+export const DEFAULT_RESULT_BUDGET = 96 * 1024 * 1024;
 /** Results smaller than this are never worth releasing (re-running costs more). */
-export const MIN_RELEASE_BYTES = 1024 * 1024;
+export const MIN_RELEASE_BYTES = 128 * 1024;
 /** Per-device override (MB), for big-memory machines and the e2e specs. */
 export const BUDGET_STORAGE_KEY = 'otto.db.resultBudgetMB';
 
@@ -45,7 +45,8 @@ function cellBytes(v: unknown): number {
   }
 }
 
-/** Estimated JS heap a result holds: sampled rows, extrapolated (+ batch sets). */
+/** Estimated JS heap a result holds: sampled rows, extrapolated (+ batch sets),
+ *  plus any derived `grid-view-cache` scan/filter/sort structures attached to it. */
 export function estimateResultBytes(r: ResultLike | null | undefined): number {
   if (!r) return 0;
   let total = 0;
@@ -61,9 +62,44 @@ export function estimateResultBytes(r: ResultLike | null | undefined): number {
       for (const v of row) bytes += cellBytes(v);
     }
     total += Math.round((bytes / sampled) * n);
+    total += gridCacheHooks.bytesOf(rows);
   }
   for (const m of r.more_results ?? []) total += estimateResultBytes(m);
   return total;
+}
+
+/** Optional hooks registered by `modules/database/grid-view-cache.ts` so `lib/`
+ *  accounts for and lazily evicts inactive grid-view caches without a static
+ *  `lib/ → modules/` import edge. */
+const gridCacheHooks = {
+  bytesOf: (_rows: unknown[][]): number => 0,
+  scheduleEvict: (_rows: unknown[][]): void => {},
+  cancelEvict: (_rows: unknown[][]): void => {},
+  evictNow: (_rows: unknown[][]): void => {},
+};
+
+export function registerGridCacheHooks(hooks: {
+  bytesOf: (rows: unknown[][]) => number;
+  scheduleEvict: (rows: unknown[][]) => void;
+  cancelEvict: (rows: unknown[][]) => void;
+  evictNow: (rows: unknown[][]) => void;
+}): void {
+  gridCacheHooks.bytesOf = hooks.bytesOf;
+  gridCacheHooks.scheduleEvict = hooks.scheduleEvict;
+  gridCacheHooks.cancelEvict = hooks.cancelEvict;
+  gridCacheHooks.evictNow = hooks.evictNow;
+}
+
+export function scheduleInactiveGridCacheEvict(rows: unknown[][] | null | undefined): void {
+  if (rows && rows.length > 0) gridCacheHooks.scheduleEvict(rows);
+}
+
+export function cancelInactiveGridCacheEvict(rows: unknown[][] | null | undefined): void {
+  if (rows && rows.length > 0) gridCacheHooks.cancelEvict(rows);
+}
+
+export function evictGridCacheNow(rows: unknown[][] | null | undefined): void {
+  if (rows && rows.length > 0) gridCacheHooks.evictNow(rows);
 }
 
 interface Entry {

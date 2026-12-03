@@ -1,12 +1,11 @@
 <script lang="ts">
   // The Navigator's footer: ONE row — the account chip (name, role; click =
-  // the account menu with Sign out) and Help, Customize sidebar and Settings
-  // as icon buttons. A staged update adds "Restart to update to <v>" by the
-  // chip. The update row and (touch) the Light / Full switch sit above it
-  // only while they apply; `extras` is the phone drawer's rows
-  // (PhoneNavDrawer). While customizing, the row is Reset + Done instead.
+  // enriched account & quick appearance menu) and Help, Customize sidebar and
+  // Settings as icon buttons. A staged update adds "Restart to update to <v>"
+  // by the chip. While customizing, the row is Reset (confirmed) + Done.
   import type { Snippet } from 'svelte';
   import Icon from '../lib/components/Icon.svelte';
+  import { confirmer } from '../lib/confirm.svelte';
   import { ctxMenu } from '../lib/contextmenu.svelte';
   import { router } from '../lib/router.svelte';
   import { auth } from '../lib/stores/auth.svelte';
@@ -20,8 +19,34 @@
   const name = $derived(auth.me?.display_name ?? '');
   const role = $derived(auth.isRoot ? 'root' : (ws.workspaces.find((w) => w.id === ws.currentId)?.my_role ?? auth.me?.username ?? ''));
 
+  function openShortcuts(): void {
+    queueMicrotask(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }));
+    });
+  }
+
   function account(e: MouseEvent): void {
-    ctxMenu.show(e, [{ label: 'Sign out', icon: 'logout', action: () => auth.logout() }]);
+    const identity = role && role !== name ? `${name || 'Account'} · ${role}` : (name || 'Account');
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      { label: identity, icon: 'user', disabled: true },
+      { separator: true },
+      { label: 'Light', checked: ui.scheme === 'light', action: () => ui.setScheme('light') },
+      { label: 'Dark', checked: ui.scheme === 'dark', action: () => ui.setScheme('dark') },
+      { label: 'Auto', checked: ui.scheme === 'auto', action: () => ui.setScheme('auto') },
+      { separator: true },
+      { label: 'Shortcuts', icon: 'command', hint: '?', action: openShortcuts },
+      { label: 'Settings', icon: 'gear', hint: '⌘,', action: () => router.openModule('settings') },
+      { separator: true },
+      { label: 'Sign out', icon: 'logout', action: () => auth.logout() },
+    ]);
+  }
+
+  async function confirmReset(): Promise<void> {
+    const ok = await confirmer.ask(
+      'This restores the default module order, section order, and visibility, and clears your Favorites.',
+      { title: 'Reset sidebar to default?', confirmLabel: 'Reset sidebar', danger: true },
+    );
+    if (ok) ui.resetSidebar();
   }
 </script>
 
@@ -33,15 +58,15 @@
     <!-- Customizing: a button row, not a nav row — "Done" drawn as the
          selected page read as if it were one. -->
     <div class="edit-foot">
-      <button class="btn small" onclick={() => ui.resetSidebar()} data-testid="sidebar-reset" title="Restore the default order, sections and visibility, and clear Favorites">
+      <button type="button" class="btn small" onclick={() => void confirmReset()} data-testid="sidebar-reset" title="Restore the default order, sections and visibility, and clear Favorites">
         <Icon name="refresh" size={12} /> Reset to default
       </button>
       <span class="foot-grow"></span>
-      <button class="btn small primary" onclick={() => ui.toggleSidebarEdit()} title="Finish customizing the sidebar" data-testid="sidebar-edit-toggle">Done</button>
+      <button type="button" class="btn small primary" onclick={() => ui.toggleSidebarEdit()} title="Finish customizing the sidebar" data-testid="sidebar-edit-toggle">Done</button>
     </div>
   {:else}
     <div class="foot-row">
-      <button class="me" aria-haspopup="menu" onclick={account} title={`${name} — account`} aria-label={`Account: ${name}, ${role}`} data-testid="nav-account">
+      <button type="button" class="me" aria-haspopup="menu" onclick={account} title={`${name} — account`} aria-label={`Account: ${name}, ${role}`} data-testid="nav-account">
         <span class="avatar" aria-hidden="true">{(name || '?').slice(0, 1).toUpperCase()}</span>
         <span class="me-t">
           <span class="me-n">{name}</span>
@@ -50,6 +75,7 @@
       </button>
       <UpdateRestart />
       <button
+        type="button"
         class="foot-btn"
         class:on={router.module === 'walkthroughs'}
         aria-current={router.module === 'walkthroughs' ? 'page' : undefined}
@@ -59,10 +85,11 @@
       >
         <Icon name="help" size={16} />
       </button>
-      <button class="foot-btn" onclick={() => ui.toggleSidebarEdit()} title="Customize sidebar" aria-label="Customize sidebar" data-testid="sidebar-edit-toggle">
+      <button type="button" class="foot-btn" onclick={() => ui.toggleSidebarEdit()} title="Customize sidebar" aria-label="Customize sidebar" data-testid="sidebar-edit-toggle">
         <Icon name="sliders" size={16} />
       </button>
       <button
+        type="button"
         class="foot-btn"
         class:on={router.module === 'settings'}
         aria-current={router.module === 'settings' ? 'page' : undefined}

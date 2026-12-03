@@ -24,7 +24,7 @@
           "end": 3.85
         },
         {
-          "text": "Otto: every coding agent, one native Mac app.",
+          "text": "Otto 0.7.4: every coding agent, one compact ~88 MB native Mac app.",
           "start": 4,
           "end": 7.85
         }
@@ -41,7 +41,7 @@
       "frames": 120,
       "lines": [
         {
-          "text": "Home shows live sessions, dashboards, usage and findings.",
+          "text": "Home shows live sessions, dashboards, usage and findings, with lazy views for ~60% leaner WebView memory.",
           "start": 8.25,
           "end": 11.85
         }
@@ -195,8 +195,13 @@
       "frames": 240,
       "lines": [
         {
-          "text": "The IDE: your projects in order, a language server beside you, a test run and a breakpoint hit.",
+          "text": "The IDE opens instantly on cold load, with viewport-first inlay hints and semantic tokens.",
           "start": 64.25,
+          "end": 67.85
+        },
+        {
+          "text": "Your projects in order, run configurations with live test trees, and a breakpoint hit.",
+          "start": 68,
           "end": 71.85
         }
       ]
@@ -273,12 +278,12 @@
       "frames": 240,
       "lines": [
         {
-          "text": "Security scans the project on your Mac, confined: Opengrep for the code, Trivy for dependencies and secrets.",
+          "text": "Security runs confined on your Mac: Opengrep, Trivy, gosec, Gitleaks and govulncheck.",
           "start": 96.25,
           "end": 99.85
         },
         {
-          "text": "Findings show by severity, in Problems and in the editor gutter.",
+          "text": "Discover API Routes, run OWASP ZAP DAST, and triage findings in Problems and the editor gutter.",
           "start": 100,
           "end": 103.85
         }
@@ -334,8 +339,13 @@
       "frames": 180,
       "lines": [
         {
-          "text": "Git opens on History, your changes on top. Multi-agent review turns findings into tracked fixes.",
+          "text": "Git opens on History with repo tabs, Worktrees and always-visible Pull and Push.",
           "start": 116.25,
+          "end": 119.85
+        },
+        {
+          "text": "Multi-agent review turns findings into tracked fixes.",
+          "start": 120,
           "end": 121.85
         }
       ]
@@ -351,7 +361,7 @@
       "frames": 120,
       "lines": [
         {
-          "text": "A story’s designs, with versions, compare and pinned comments, in Design Hall.",
+          "text": "Design Hall pairs story versions and compare with 28 bundled Blender 3D skills in Product.",
           "start": 122.25,
           "end": 125.85
         }
@@ -468,12 +478,12 @@
       "frames": 240,
       "lines": [
         {
-          "text": "Check for Updates… shows what is new in 0.7.0 and downloads it.",
+          "text": "Check for Updates… downloads the compact ~88 MB 0.7.4 build and supersedes any stale staged release.",
           "start": 160.25,
           "end": 163.85
         },
         {
-          "text": "Restart to finish: Otto lists what keeps running first.",
+          "text": "Restart when ready: Otto lists what keeps running first.",
           "start": 164,
           "end": 167.85
         }

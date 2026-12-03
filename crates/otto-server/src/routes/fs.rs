@@ -33,6 +33,13 @@ pub(crate) mod sandbox {
     pub(crate) use otto_core::secret_paths::{is_denied_dir, is_denied_file};
 }
 
+fn is_missing_err(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
 /// Keep OS errors actionable, rather than turning denied access into "not found".
 fn filesystem_error(action: &str, path: &std::path::Path, error: std::io::Error) -> ApiError {
     let message = format!("cannot {action} {}: {error}", path.display());
@@ -40,7 +47,9 @@ fn filesystem_error(action: &str, path: &std::path::Path, error: std::io::Error)
         std::io::ErrorKind::PermissionDenied => {
             Error::Forbidden(format!("OS permission denied: {message}"))
         }
-        std::io::ErrorKind::NotFound => Error::NotFound(message),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            Error::NotFound(message)
+        }
         _ => Error::Invalid(message),
     })
 }
@@ -317,26 +326,21 @@ fn browse_sync_with(
     // Parent: None at filesystem root ("/").
     let parent = canonical.parent().map(|p| p.to_string_lossy().into_owned());
 
-    // Return all accessible directory/file entries; the picker controls hidden names.
+    const MAX_BROWSE_ENTRIES: usize = 5_000;
     let mut dirs: Vec<FsEntry> = Vec::new();
     let mut files: Vec<FsEntry> = Vec::new();
-
     let read_dir = std::fs::read_dir(&canonical)
         .map_err(|e| filesystem_error("list directory", &canonical, e))?;
 
     for entry_res in read_dir {
         browse_canceled(cancel)?;
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy().into_owned();
-
+        if dirs.len() + files.len() >= MAX_BROWSE_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry_res else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
         let entry_path = entry.path();
         let file_type = match entry.file_type() {
-            // Follow directory/file symlinks just as the OS does on open. Broken
-            // links, inaccessible targets and special files are not selectable.
             Ok(ft) if ft.is_symlink() => match std::fs::metadata(&entry_path) {
                 Ok(metadata) => metadata.file_type(),
                 Err(_) => continue,
@@ -345,9 +349,19 @@ fn browse_sync_with(
             Err(_) => continue,
         };
         let entry_path_str = entry_path.to_string_lossy().into_owned();
-
         if file_type.is_dir() {
-            let is_git_repo = entry_path.join(".git").is_dir();
+            let skip_git = matches!(
+                name.as_str(),
+                "node_modules"
+                    | "target"
+                    | ".git"
+                    | ".hg"
+                    | ".svn"
+                    | "dist"
+                    | "build"
+                    | "__pycache__"
+            );
+            let is_git_repo = !skip_git && entry_path.join(".git").is_dir();
             dirs.push(FsEntry {
                 name,
                 path: entry_path_str,
@@ -382,29 +396,61 @@ fn browse_sync_with(
     })
 }
 
+fn stat_admission() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static ADMISSION: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    ADMISSION
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8)))
+        .clone()
+}
+
 /// `GET /api/v1/fs/stat?path=<abs-or-~-path>[&allow_missing=1]` — see [`FsStat`].
-/// A missing path is 404 (like `/fs/browse`) unless `allow_missing=true|1`,
-/// in which case it returns `200 OK` with `{ exists: false, ... }`.
+/// A missing path (or `ENOTDIR` when traversing through a file) is 404 unless
+/// `allow_missing=true|1`, which returns `200 OK` with `{ exists: false, ... }`.
 pub async fn stat(
     CurrentUser(user): CurrentUser,
     Query(params): Query<StatParams>,
 ) -> ApiResult<Json<FsStat>> {
     let restricted = !user.is_root;
     let allow_missing = matches!(params.allow_missing.as_deref(), Some("1" | "true"));
-    // Its own pool: a stat never waits behind (or starves) picker listings.
-    static ADMISSION: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::OnceLock::new();
-    let admission = ADMISSION
-        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8)))
-        .clone();
-    filesystem_work(admission, std::time::Duration::from_secs(5), move |_| {
-        let verified = if restricted {
-            non_root_fs_denied(&params.path)?
-        } else {
-            None
-        };
-        stat_sync_with(&params.path, verified, allow_missing)
-    })
+    filesystem_work(
+        stat_admission(),
+        std::time::Duration::from_secs(5),
+        move |_| {
+            let verified = if restricted {
+                non_root_fs_denied(&params.path)?
+            } else {
+                None
+            };
+            stat_sync_with(&params.path, verified, allow_missing)
+        },
+    )
+    .await
+    .map(Json)
+}
+
+pub use otto_core::path_resolve::{FsResolveRequest, FsResolveResponse, FsResolveResult};
+
+/// `POST /api/v1/fs/resolve` — batched path verification for terminal/chat links.
+pub async fn resolve(
+    CurrentUser(user): CurrentUser,
+    Json(req): Json<FsResolveRequest>,
+) -> ApiResult<Json<FsResolveResponse>> {
+    if req.candidates.len() > otto_core::path_resolve::MAX_RESOLVE_CANDIDATES {
+        return Err(ApiError(Error::Invalid(
+            "at most 128 candidates per request".into(),
+        )));
+    }
+    let restricted = !user.is_root;
+    filesystem_work(
+        stat_admission(),
+        std::time::Duration::from_secs(5),
+        move |_| {
+            Ok(otto_core::path_resolve::resolve_candidates_blocking(
+                req, restricted,
+            ))
+        },
+    )
     .await
     .map(Json)
 }
@@ -437,7 +483,7 @@ fn stat_sync_with(
             let target = std::path::Path::new(&expanded);
             match target.canonicalize() {
                 Ok(c) => c,
-                Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if allow_missing && is_missing_err(&e) => {
                     return Ok(missing_stat(target));
                 }
                 Err(e) => return Err(filesystem_error("access", target, e)),
@@ -446,7 +492,7 @@ fn stat_sync_with(
     };
     let metadata = match std::fs::metadata(&canonical) {
         Ok(m) => m,
-        Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if allow_missing && is_missing_err(&e) => {
             return Ok(missing_stat(&canonical));
         }
         Err(e) => return Err(filesystem_error("access", &canonical, e)),
@@ -1583,5 +1629,50 @@ mod tests {
             .0,
             otto_core::Error::Forbidden(_)
         ));
+    }
+
+    #[test]
+    fn stat_enotdir_and_batch_resolve_handle_files_git_roots_and_diff_prefixes() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        std::fs::create_dir_all(repo.path().join("ui/src/lib")).unwrap();
+        std::fs::create_dir_all(repo.path().join("crates/foo")).unwrap();
+        let icon = repo.path().join("ui/src/lib/Icon.svelte");
+        let rust_f = repo.path().join("crates/foo/lib.rs");
+        std::fs::write(&icon, "<svg/>").unwrap();
+        std::fs::write(&rust_f, "pub fn x() {}").unwrap();
+
+        // ENOTDIR: traversing through a regular file returns exists=false when allow_missing=true.
+        let bad_child = format!("{}/VirtualList", icon.display());
+        let st = super::stat_sync_with(&bad_child, None, true).expect("allow_missing ENOTDIR");
+        assert!(!st.exists && !st.is_dir);
+
+        // Batch resolve from nested cwd (`ui/src`): enclosing `.git` root + `a/`/`b/` strip.
+        let resp = otto_core::path_resolve::resolve_candidates_blocking(
+            super::FsResolveRequest {
+                candidates: vec![
+                    "lib/Icon.svelte".into(),
+                    "crates/foo/lib.rs".into(),
+                    "a/crates/foo/lib.rs".into(),
+                    "b/ui/src/lib/Icon.svelte".into(),
+                    "lib/Icon.svelte/VirtualList".into(),
+                    "PRAGMA/WAL/statement-cache".into(),
+                    "lib/Icon.svelte/".into(),
+                    "lib/".into(),
+                ],
+                cwd: Some(repo.path().join("ui/src").to_string_lossy().into_owned()),
+                roots: vec![],
+            },
+            false,
+        );
+        assert_eq!(resp.results.len(), 8);
+        assert!(resp.results[0].exists && !resp.results[0].is_dir);
+        assert!(resp.results[1].exists && !resp.results[1].is_dir);
+        assert!(resp.results[2].exists && resp.results[2].path == resp.results[1].path);
+        assert!(resp.results[3].exists && resp.results[3].path == resp.results[0].path);
+        assert!(!resp.results[4].exists);
+        assert!(!resp.results[5].exists);
+        assert!(!resp.results[6].exists, "trailing slash must reject a file");
+        assert!(resp.results[7].exists && resp.results[7].is_dir);
     }
 }

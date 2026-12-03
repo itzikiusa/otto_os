@@ -9,12 +9,15 @@
   // sessions that need them. The app bar still returns by itself while the daemon is
   // disconnected (StatusBar.svelte).
   import { IDE_LSP_LINK_EVENT, recentLspLinks, retryLspNow, type IdeLspLinkDetail } from '../../../lib/components/cm-ide-lsp-reconnect';
+  import { IDE_PREFS_EVENT, readIdePreferences, writeIdePreferences } from '../../../lib/components/cm-ide-prefs';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
   import { router } from '../../../lib/router.svelte';
   import { agentRunsWorking } from '../../../lib/stores/agentRunsWorking.svelte';
   import { git } from '../../../lib/stores/git.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
+  import { toasts } from '../../../lib/toast.svelte';
   import { ideGit } from '../git/ideGitController.svelte';
   import { ide } from '../ideStore.svelte';
   import { isJenkinsProjectFile } from '../jenkins/ideJenkinsModel';
@@ -25,13 +28,19 @@
   } from './ideStatusModel';
 
   let lspRecords = $state<IdeLspRecord[]>(recentLspLinks().reduce(applyIdeLspLink, [] as IdeLspRecord[]));
+  let editorPrefs = $state(readIdePreferences());
   $effect(() => {
     const onLink = (e: Event): void => {
       const d = (e as CustomEvent<IdeLspLinkDetail>).detail;
       if (d?.rootPath) lspRecords = applyIdeLspLink(lspRecords, d);
     };
+    const onPrefs = (): void => { editorPrefs = readIdePreferences(); };
     window.addEventListener(IDE_LSP_LINK_EVENT, onLink);
-    return () => window.removeEventListener(IDE_LSP_LINK_EVENT, onLink);
+    window.addEventListener(IDE_PREFS_EVENT, onPrefs);
+    return () => {
+      window.removeEventListener(IDE_LSP_LINK_EVENT, onLink);
+      window.removeEventListener(IDE_PREFS_EVENT, onPrefs);
+    };
   });
 
   const working = $derived(ws.workingCount + agentRunsWorking.count);
@@ -41,12 +50,24 @@
   }
 
   const tab = $derived(ide.activeTab);
-  const branch = $derived.by((): string | null => {
+  const repoStatus = $derived.by(() => {
     const path = ide.activePath ?? ide.target.root;
     if (!path) return null;
     const repo = ideGit.findKnownRepoForPath(path);
-    return repo ? (git.statusById[repo.id]?.branch ?? null) : null;
+    return repo ? (git.statusById[repo.id] ?? null) : null;
   });
+  const branch = $derived(repoStatus?.branch ?? null);
+  const gitDirtyCount = $derived(repoStatus?.changes?.length ?? 0);
+  const gitAhead = $derived(repoStatus?.ahead ?? 0);
+  const gitBehind = $derived(repoStatus?.behind ?? 0);
+
+  const selectedChars = $derived.by(() => {
+    const sels = ide.cursorInfo.selections ?? [];
+    let total = 0;
+    for (let i = 0; i < sels.length; i++) total += Math.abs(sels[i].head - sels[i].anchor);
+    return total;
+  });
+
   const counts = $derived(ideProblemCounts([...ide.problems, ...projectSecurity.problems]));
   const langSection = $derived(tab ? ideLanguageSettingsSection(tab.path, tab.language) : null);
   const eol = $derived(tab ? ideEolLabel(tab) : null);
@@ -75,14 +96,75 @@
     void import('../git/ideGitQuickMenu').then((m) => m.gitOpenBranchesMenu(path, anchor));
   }
 
-  function onLsp(): void {
-    if ((lsp?.action === 'retry' || lsp?.action === 'trust') && tab) {
-      const lang = ideLspLangFor(tab.path, tab.language) ?? '';
-      const rec = ideLspRecordFor(lspRecords, lang, tab.path);
-      if (rec && lsp.action === 'trust') { void import('./ideLspTrustAction.svelte').then((m) => m.ideLspTrust.trust(lang, rec.rootPath)); return; }
-      if (rec) { retryLspNow(rec.rootPath); return; }
+  function openEolMenu(e: MouseEvent): void {
+    if (!tab) return;
+    const disabled = tab.readOnly || !ide.canEditCollab;
+    const setEol = (next: '\n' | '\r\n'): void => {
+      if (!tab || disabled) return;
+      tab.eol = next;
+      tab.diskEols = undefined;
+      tab.dirty = true;
+      toasts.info(`Line endings set to ${next === '\r\n' ? 'CRLF' : 'LF'} (save to write)`);
+    };
+    ctxMenu.showAt(
+      e.currentTarget as HTMLElement,
+      [
+        { label: 'LF (\\n)', checked: tab.eol === '\n' && !tab.diskEols?.length, disabled, action: () => setEol('\n') },
+        { label: 'CRLF (\\r\\n)', checked: tab.eol === '\r\n' && !tab.diskEols?.length, disabled, action: () => setEol('\r\n') },
+      ],
+      { align: 'end' },
+    );
+  }
+
+  function openIndentMenu(e: MouseEvent): void {
+    const sizes = [2, 4, 8];
+    const items: MenuItem[] = sizes.map((n) => ({
+      label: `Indent: ${n} spaces`,
+      checked: editorPrefs.tabSize === n,
+      action: () => {
+        writeIdePreferences({ tabSize: n });
+        editorPrefs = readIdePreferences();
+      },
+    }));
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
+  }
+
+  function toggleWrap(): void {
+    writeIdePreferences({ wordWrap: !editorPrefs.wordWrap });
+    editorPrefs = readIdePreferences();
+  }
+
+  function onLsp(e: MouseEvent): void {
+    const anchor = e.currentTarget as HTMLElement;
+    if (!tab || !lsp) {
+      ide.openSettings('plugins');
+      return;
     }
-    ide.openSettings('plugins');
+    const lang = ideLspLangFor(tab.path, tab.language) ?? '';
+    const rec = ideLspRecordFor(lspRecords, lang, tab.path);
+    const trusted = ideLspTrustedAt(ide.projectEnv?.env_vars, lang, rec, ide.target.root);
+    const items: MenuItem[] = [];
+    if (rec) {
+      items.push({
+        label: `Restart ${lsp.label.replace(/\s+(restarting…|disconnected|unavailable|needs trust)$/, '')}`,
+        icon: 'refresh',
+        action: () => retryLspNow(rec.rootPath),
+      });
+    }
+    if (rec && (lsp.action === 'trust' || trusted === false)) {
+      items.push({
+        label: 'Trust project…',
+        icon: 'shield',
+        action: () => void import('./ideLspTrustAction.svelte').then((m) => m.ideLspTrust.trust(lang, rec.rootPath)),
+      });
+    }
+    if (items.length > 0) items.push({ separator: true });
+    items.push({
+      label: 'Plugins & Language Servers…',
+      icon: 'plug',
+      action: () => ide.openSettings('plugins'),
+    });
+    ctxMenu.showAt(anchor, items, { align: 'end' });
   }
 </script>
 
@@ -100,7 +182,14 @@
     {/if}
     {#if branch}
       <button type="button" class="st-item" title="Branches — check out or create" aria-haspopup="menu" onclick={openBranches} data-testid="ide-status-branch">
-        <Icon name="branch" size={12} /><span class="st-text">{branch}</span>
+        <Icon name="branch" size={12} />
+        <span class="st-text">{branch}</span>
+        {#if gitDirtyCount > 0}<span class="st-git-dirty" title={`${plural(gitDirtyCount, 'uncommitted change')}`}>*</span>{/if}
+        {#if gitAhead > 0 || gitBehind > 0}
+          <span class="st-git-sync mono" title={`${gitAhead} ahead, ${gitBehind} behind`}>
+            {#if gitAhead > 0}↑{gitAhead}{/if}{#if gitBehind > 0}↓{gitBehind}{/if}
+          </span>
+        {/if}
       </button>
     {/if}
     <button
@@ -123,21 +212,35 @@
   {#if tab}
     <div class="st-group end">
       <button type="button" class="st-item mono" title="Go to line (⌘G)" onclick={() => openGoToLine()} data-testid="ide-status-cursor" dir="ltr">
-        Ln {ide.cursorInfo.line}, Col {ide.cursorInfo.col}{#if ide.cursorInfo.cursors > 1}<span class="st-dim"> · {plural(ide.cursorInfo.cursors, 'cursor')}</span>{/if}
+        Ln {ide.cursorInfo.line}, Col {ide.cursorInfo.col}{#if selectedChars > 0}<span class="st-dim"> ({selectedChars} selected)</span>{/if}{#if ide.cursorInfo.cursors > 1}<span class="st-dim"> · {plural(ide.cursorInfo.cursors, 'cursor')}</span>{/if}
       </button>
+      <button type="button" class="st-item" title="Indentation width — click to change" aria-haspopup="menu" onclick={openIndentMenu} data-testid="ide-status-indent">
+        Spaces: {editorPrefs.tabSize}
+      </button>
+      <button
+        type="button"
+        class="st-item st-wrap-pill"
+        class:is-on={editorPrefs.wordWrap}
+        aria-pressed={editorPrefs.wordWrap}
+        title={editorPrefs.wordWrap ? 'Soft wrap enabled — click to disable' : 'Soft wrap disabled — click to enable'}
+        onclick={toggleWrap}
+        data-testid="ide-status-wrap"
+      >Wrap</button>
       {#if langSection}
         <button type="button" class="st-item" title="Language settings" onclick={() => ide.openSettings(langSection)} data-testid="ide-status-language">{ideLanguageLabel(tab.path, tab.language)}</button>
       {:else}
         <span class="st-item static" data-testid="ide-status-language">{ideLanguageLabel(tab.path, tab.language)}</span>
       {/if}
-      {#if eol}<span class="st-item static" title="Line endings as read from disk; kept on save" data-testid="ide-status-eol">{eol}</span>{/if}
+      {#if eol}
+        <button type="button" class="st-item" title="Line endings — click to convert LF / CRLF" aria-haspopup="menu" onclick={openEolMenu} data-testid="ide-status-eol">{eol}</button>
+      {/if}
       {#if jenkinsChip}
         <button type="button" class="st-item" title={jenkinsChip.title} aria-haspopup="menu" onclick={openJenkins} data-testid="ide-status-jenkins" data-tone={jenkinsChip.tone}>
           <span class="st-dot {jenkinsChip.tone}" aria-hidden="true"></span><span class="st-text">{jenkinsChip.label}</span><span aria-hidden="true">▾</span>
         </button>
       {/if}
       {#if lsp}
-        <button type="button" class="st-item" title={lsp.title} onclick={onLsp} data-testid="ide-status-lsp" data-tone={lsp.tone}>
+        <button type="button" class="st-item" title={lsp.title} aria-haspopup="menu" onclick={onLsp} data-testid="ide-status-lsp" data-tone={lsp.tone}>
           <span class="st-dot {lsp.tone}" aria-hidden="true"></span><span class="st-text">{lsp.label}</span>
         </button>
       {/if}
@@ -175,4 +278,7 @@
   .st-dot.ok { background: var(--success); }
   .st-dot.busy { background: var(--warning); }
   .st-dot.bad { background: var(--danger); }
+  .st-git-dirty { color: var(--warning); font-weight: 600; }
+  .st-git-sync { color: var(--accent-text); font-size: var(--fs-xs); }
+  .st-wrap-pill.is-on { background: var(--accent-soft); color: var(--accent-text); }
 </style>

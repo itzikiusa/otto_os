@@ -1,17 +1,26 @@
 // Pure filtering and pagination-preserving merge helpers for RunsInbox.
 import { headline, runContext, runTitle, type InboxRun } from './runWords.ts';
 
+export type RunStatusFilter = 'all' | 'failed' | 'running' | 'succeeded' | 'canceled';
+
 export interface InboxFilterState {
   q: string;
-  onlyFailed: boolean;
+  onlyFailed?: boolean;
+  statusFilter?: RunStatusFilter;
   workflowFilter: string | null;
 }
 
-/** Apply workflow, failed-only, and free-text query filters to any InboxRun
+/** Apply workflow, status, and free-text query filters to any InboxRun
  *  (both live active runs and finished recent runs). */
 export function matchesRunFilter(run: InboxRun, filter: InboxFilterState): boolean {
   if (filter.workflowFilter && run.workflowId !== filter.workflowFilter) return false;
-  if (filter.onlyFailed && run.state !== 'failed' && run.status !== 'error') return false;
+  const st = filter.statusFilter ?? (filter.onlyFailed ? 'failed' : 'all');
+  if (st === 'failed' && run.state !== 'failed' && run.status !== 'error') return false;
+  if (st === 'succeeded' && run.state !== 'succeeded' && run.status !== 'success') return false;
+  if (st === 'canceled' && run.state !== 'canceled' && run.status !== 'canceled') return false;
+  if (st === 'running' && !['running', 'waiting', 'queued', 'needs_you', 'paused', 'blocked', 'exhausted'].includes(run.state)) {
+    return false;
+  }
   const q = filter.q.trim().toLowerCase();
   if (!q) return true;
   const fields = [

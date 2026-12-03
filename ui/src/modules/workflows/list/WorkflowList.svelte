@@ -1,15 +1,11 @@
 <script lang="ts">
-  // The Workflows tab (ux.md §8): the definitions in the reading column, each
-  // row its last run's word (else when it ended) and a dim line; goals
-  // (Goal Loops folded in) in their own fold. Right-click / long-press: the
-  // row menu the page hands in. A filter above the list once it is long.
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import InboxFold from '../../../lib/components/InboxFold.svelte';
   import InboxRow from '../../../lib/components/InboxRow.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
-  import { now as clockNow } from '../../../lib/stores/now.svelte';
+  import { nowMinute } from '../../../lib/stores/now.svelte';
   import type { Workflow } from '../../../lib/api/types';
   import { splitGoals, workflowRow } from './workflowRows';
 
@@ -21,16 +17,29 @@
     onopen: (wf: Workflow) => void;
     onrun?: (wf: Workflow) => void;
     menu: (wf: Workflow) => MenuItem[];
-    /** The empty state's primary (absent on a phone). */
     onnew?: () => void;
   }
   let { workflows, loading, error, onretry, onopen, onrun, menu, onnew }: Props = $props();
 
   let query = $state('');
+  let sortMode = $state<'last-run' | 'name'>('last-run');
   let goalsOpen = $state(false);
-  const now = $derived(clockNow());
-  const shown = $derived(query.trim() ? workflows.filter((w) => w.name.toLowerCase().includes(query.trim().toLowerCase())) : workflows);
+  const now = $derived(nowMinute());
+  const shown = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    const filtered = q ? workflows.filter((w) => w.name.toLowerCase().includes(q) || (w.description ?? '').toLowerCase().includes(q)) : [...workflows];
+    if (sortMode === 'name') {
+      return [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return [...filtered].sort((a, b) => {
+      const ta = a.last_run?.ended_at ?? a.updated_at ?? '';
+      const tb = b.last_run?.ended_at ?? b.updated_at ?? '';
+      return tb.localeCompare(ta) || a.name.localeCompare(b.name);
+    });
+  });
   const split = $derived(splitGoals(shown));
+  // Auto-expand Goals when a search query matches goals.
+  const goalsExpanded = $derived(goalsOpen || (Boolean(query.trim()) && split.goals.length > 0));
 
   function openMenu(e: MouseEvent, wf: Workflow): void {
     e.preventDefault();
@@ -58,68 +67,57 @@
     {#snippet emptyView()}
       <EmptyState variant="page" icon="workbench" title="No workflows yet" body="A workflow chains agent steps, checks and messages into one run." actionLabel={onnew ? 'New workflow' : undefined} onaction={onnew} headingLevel={2} />
     {/snippet}
-    {#if workflows.length > 8}
-      <span class="search">
-        <Icon name="search" size={13} />
-        <input type="search" dir="auto" bind:value={query} placeholder="Filter workflows…" aria-label="Filter workflows" />
-      </span>
+    {#if workflows.length > 4}
+      <div class="wf-bar">
+        <span class="search">
+          <Icon name="search" size={13} />
+          <input
+            type="search"
+            dir="auto"
+            bind:value={query}
+            placeholder="Filter workflows…"
+            aria-label="Filter workflows"
+            onkeydown={(e) => { if (e.key === 'Escape' && query) { e.preventDefault(); query = ''; } }}
+          />
+        </span>
+        {#if query}
+          <button type="button" class="btn small ghost" onclick={() => (query = '')}>Clear</button>
+        {/if}
+        <div class="segmented" role="group" aria-label="Sort workflows">
+          <button type="button" class:active={sortMode === 'last-run'} aria-pressed={sortMode === 'last-run'} onclick={() => (sortMode = 'last-run')}>Last run</button>
+          <button type="button" class:active={sortMode === 'name'} aria-pressed={sortMode === 'name'} onclick={() => (sortMode = 'name')}>Name A–Z</button>
+        </div>
+      </div>
     {/if}
     <InboxFold label="Workflows" count={split.workflows.length}>
       {#each split.workflows as wf (wf.id)}{@render row(wf)}{/each}
-      {#if !split.workflows.length}<p class="none">{query.trim() ? `No workflows match “${query.trim()}”.` : 'Only goals so far.'}</p>{/if}
+      {#if !split.workflows.length}
+        <p class="none">
+          {query.trim() ? `No workflows match “${query.trim()}”.` : 'Only goals so far.'}
+          {#if query.trim()}<button type="button" class="btn small ghost" onclick={() => (query = '')}>Clear filter</button>{/if}
+        </p>
+      {/if}
     </InboxFold>
     {#if split.goals.length}
-      <InboxFold label="Goals" count={split.goals.length} expanded={goalsOpen} ontoggle={() => (goalsOpen = !goalsOpen)} testid="wf-goals-fold">
-        {#if goalsOpen}{#each split.goals as wf (wf.id)}{@render row(wf)}{/each}{/if}
+      <InboxFold label="Goals" count={split.goals.length} expanded={goalsExpanded} ontoggle={() => (goalsOpen = !goalsOpen)} testid="wf-goals-fold">
+        {#if goalsExpanded}{#each split.goals as wf (wf.id)}{@render row(wf)}{/each}{/if}
       </InboxFold>
     {/if}
   </LoadState>
 </div>
 
 <style>
-  .wf-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-6);
-    padding-block: var(--sp-6);
-  }
+  .wf-list { display: flex; flex-direction: column; gap: var(--sp-6); padding-block: var(--sp-6); }
+  .wf-bar { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
   .search {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    block-size: 32px;
-    padding-inline: var(--sp-4);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    color: var(--text-dim);
+    flex: 1; min-inline-size: 180px; display: flex; align-items: center; gap: var(--sp-3); block-size: 32px;
+    padding-inline: var(--sp-4); border: 1px solid var(--border-strong); border-radius: var(--radius-m); background: var(--surface); color: var(--text-dim);
   }
-  .search:focus-within {
-    border-color: var(--accent-line);
-    box-shadow: 0 0 0 2px var(--accent-soft);
-  }
-  .search input {
-    flex: 1;
-    min-inline-size: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-m);
-    outline: none;
-  }
-  .none {
-    margin: 0;
-    padding: var(--sp-5);
-    color: var(--text-dim);
-    font-size: var(--fs-m);
-  }
+  .search:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .search input { flex: 1; min-inline-size: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-m); outline: none; }
+  .none { margin: 0; padding: var(--sp-5); color: var(--text-dim); font-size: var(--fs-m); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   @media (max-width: 640px) {
-    .wf-list {
-      padding-inline: var(--sp-4);
-    }
-    .search {
-      block-size: 40px;
-    }
+    .wf-list { padding-inline: var(--sp-4); }
+    .search { block-size: 40px; }
   }
 </style>

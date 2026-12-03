@@ -14,8 +14,11 @@
   // (the ONE restart control: the Terminal's own "Restart session" overlay
   // button is not enabled here) and "Diagnose with an agent…".
   import LazyMount from '../../lib/components/LazyMount.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
+  import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { PRIMARY_SCROLLBACK } from '../../lib/components/termFlow';
+  import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import type { Connection, SessionStatus, TestConnectionResp } from '../../lib/api/types';
   import type { SshTab } from '../../lib/stores/database/model';
   import SshExitPanel from './SshExitPanel.svelte';
@@ -28,19 +31,49 @@
     conn: Connection | null;
     onreconnect: () => void;
     onedit?: (c: Connection) => void;
+    onsftp?: () => void;
   }
-  let { tab, conn, onreconnect, onedit }: Props = $props();
+  let { tab, conn, onreconnect, onedit, onsftp }: Props = $props();
 
   const TerminalLazy = lazyComponent(() => import('../../lib/components/Terminal.svelte'));
 
   const sessionId = $derived(tab.sessionId);
-  const exited = $derived(sshTabs.liveness(sessionId) === 'exited');
+  const liveness = $derived(sshTabs.liveness(sessionId));
+  const exited = $derived(liveness === 'exited');
+  const canSftp = $derived(
+    !!conn && conn.kind === 'ssh' && resourceAccess.can('connection', conn.id, 'sftp_read', 'connections', 'view'),
+  );
+  const userHost = $derived.by(() => {
+    const p = (conn?.params ?? {}) as Record<string, unknown>;
+    const host = p.host ? String(p.host) : '';
+    const user = p.user ? String(p.user) : '';
+    const port = p.port != null && String(p.port) !== '' && String(p.port) !== '22' ? `:${p.port}` : '';
+    if (!host) return tab.name;
+    return `${user ? `${user}@` : ''}${host}${port}`;
+  });
   // Bound to the session it reports for, so a frame can never be filed
   // under the tab the pane switched to.
   const onstatus = $derived((s: SessionStatus) => sshTabs.report(sessionId, s));
 </script>
 
 <div class="ssh-pane">
+  <div class="ssh-bar" data-testid="ssh-utility-bar">
+    <span class="ssh-dot" class:is-live={!exited} class:is-exited={exited} aria-hidden="true"></span>
+    {#if conn && (conn.environment !== 'dev' || conn.read_only)}
+      <EnvBadge env={conn.environment} readOnly={conn.read_only} />
+    {/if}
+    <span class="ssh-target mono ellipsis" title={userHost}>{userHost}</span>
+    <span class="ssh-status-word">{exited ? 'Ended' : 'Connected'}</span>
+    <span class="ssh-grow"></span>
+    {#if canSftp && conn && onsftp}
+      <button type="button" class="btn small ghost" onclick={onsftp} title="Browse remote files (SFTP)">
+        <Icon name="folder" size={12} /> SFTP
+      </button>
+    {/if}
+    <button type="button" class="btn small ghost" onclick={onreconnect} title="Reconnect session">
+      <Icon name="refresh" size={12} /> Reconnect
+    </button>
+  </div>
   <div class="term-pane">
     <LazyMount
       lazy={TerminalLazy}
@@ -66,6 +99,47 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
+  }
+  .ssh-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    block-size: 28px;
+    padding-inline: var(--sp-4);
+    border-block-end: 1px solid var(--border);
+    background: var(--surface);
+    font-size: var(--fs-xs);
+    flex-shrink: 0;
+    min-width: 0;
+  }
+  .ssh-dot {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--status-idle);
+  }
+  .ssh-dot.is-live {
+    background: var(--status-working);
+  }
+  .ssh-dot.is-exited {
+    background: var(--status-exited);
+  }
+  .ssh-target {
+    color: var(--text);
+    min-width: 0;
+  }
+  .ssh-status-word {
+    color: var(--text-dim);
+    flex-shrink: 0;
+  }
+  .ssh-grow {
+    flex: 1;
+  }
+  .ellipsis {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   /* The terminal fills the workbench body below the tab strip. */
   .term-pane {

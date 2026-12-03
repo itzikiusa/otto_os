@@ -43,7 +43,7 @@ pub(crate) fn rank(
         .take(c.suggestion_limit as usize)
         .map(|(op, self_ms)| Suggestion {
         id:id("latency",&op.component,&op.name),kind:"latency".into(),component:op.component.clone(),name:op.name.clone(),
-        count:op.count,p50_ms:op.p50_ms,p95_ms:op.p95_ms,max_ms:op.max_ms,total_ms:op.total_ms,self_ms,threshold_ms:c.slow_threshold_ms,
+        count:op.count,p50_ms:op.p50_ms,p95_ms:op.p95_ms,p99_ms:op.p99_ms,max_ms:op.max_ms,total_ms:op.total_ms,self_ms,threshold_ms:c.slow_threshold_ms,
         window_hours:c.analysis_window_hours,observed_at:now,
         action:format!("Open the slow trace for {} and compare queue, request and child-operation durations. Measure CPU with a native profile before attributing this latency to computation.",op.name),
         trace_id:op.trace_id.clone(),dismissed:false,peak_cpu_percent:None,peak_rss_mb:None,

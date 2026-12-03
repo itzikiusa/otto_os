@@ -60,6 +60,25 @@ export function stepNavForward(
   return { target, backStack: nextBack, forwardStack: nextFwd };
 }
 
+/** Jump directly to index `idx` in a navigation history stack (`back` or `forward`). */
+export function jumpNavStack(
+  sourceStack: readonly string[],
+  otherStack: readonly string[],
+  currentPath: string | null,
+  idx: number,
+  maxSize = NAV_HISTORY_MAX,
+): { target: string; sourceStack: string[]; otherStack: string[] } | null {
+  if (idx < 0 || idx >= sourceStack.length) return null;
+  const target = sourceStack[idx];
+  const skipped = sourceStack.slice(idx + 1).reverse();
+  const cur = currentPath && currentPath !== target ? [currentPath] : [];
+  return {
+    target,
+    sourceStack: sourceStack.slice(0, idx),
+    otherStack: [...otherStack, ...cur, ...skipped].slice(-maxSize),
+  };
+}
+
 /** Record an opened note path at the front of the recent-notes list (deduped, bounded). */
 export function recordRecentPath(
   recentPaths: readonly string[],

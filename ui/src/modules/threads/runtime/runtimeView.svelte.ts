@@ -39,6 +39,34 @@ export const TAIL_MAX_LINES = 10_000;
 /** Number of closed/background thread projections retained in LRU memory so
  *  switching threads or modules renders instantaneously and catches up incrementally. */
 export const MAX_CACHED_PROJECTIONS = 10;
+/** Hard byte ceiling across all parked projections so heavy conversations
+ *  cannot pin tens of megabytes of WebView RAM while off-screen. */
+export const MAX_PARKED_PROJECTION_BYTES = 24 * 1024 * 1024;
+/** Count cap once parked projections hold substantial real payload (>256 KiB). */
+const HEAVY_PARKED_CAP = 5;
+const HEAVY_PARKED_THRESHOLD_BYTES = 256 * 1024;
+
+function estimateProjectionBytes(p: RuntimeProjection): number {
+  let bytes = 512 + (p.turns?.length ?? 0) * 128 + (p.requests?.length ?? 0) * 192 + (p.plans?.length ?? 0) * 256;
+  const items = p.items ?? [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i] as unknown as Record<string, unknown>;
+    if (!it) continue;
+    bytes += 160;
+    if (typeof it.text === 'string') bytes += it.text.length * 2;
+    if (typeof it.output === 'string') bytes += it.output.length * 2;
+    if (typeof it.diff_str === 'string') bytes += it.diff_str.length * 2;
+    if (typeof it.input === 'string') bytes += it.input.length * 2;
+    if (typeof it.error === 'string') bytes += it.error.length * 2;
+    if (typeof it.prompt === 'string') bytes += it.prompt.length * 2;
+  }
+  if (p.output) {
+    for (const out of Object.values(p.output)) {
+      if (typeof out === 'string') bytes += out.length * 2;
+    }
+  }
+  return bytes;
+}
 
 function defaultTailTurns(): number {
   if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0 && window.innerWidth < 768) {
@@ -135,7 +163,13 @@ function projectionRecord(): Record<string, RuntimeProjection> {
       return true;
     },
     deleteProperty: (_t, k) => {
-      if (typeof k === 'string' && boxes.has(k)) box(k).v = undefined;
+      if (typeof k === 'string') {
+        const b = boxes.get(k);
+        if (b) {
+          b.v = undefined;
+          boxes.delete(k);
+        }
+      }
       return true;
     },
     has: (_t, k) => live(k),
@@ -168,8 +202,9 @@ export class RuntimeViews {
 
   private views = new Map<string, View>();
   /** LRU cache of recently closed views: retains projection + scroll state while
-   *  timers/pollers are stopped; oldest entries beyond MAX_CACHED_PROJECTIONS are evicted. */
-  private parked = new Map<string, { projection: RuntimeProjection; scrollTop: number | null; atBottom: boolean }>();
+   *  timers/pollers are stopped; evicted by count and MAX_PARKED_PROJECTION_BYTES. */
+  private parked = new Map<string, { projection: RuntimeProjection; bytes: number; scrollTop: number | null; atBottom: boolean }>();
+  private parkedBytes = 0;
   private scrollTops = new Map<string, number>();
   private scrollAtBottom = new Map<string, boolean>();
   private inFlightItems = new Map<string, Promise<TurnItem | null>>();
@@ -212,7 +247,11 @@ export class RuntimeViews {
 
   /** Drop a projection from the LRU cache (e.g. when a thread is deleted). */
   evict(id: string): void {
-    this.parked.delete(id);
+    const old = this.parked.get(id);
+    if (old) {
+      this.parkedBytes = Math.max(0, this.parkedBytes - old.bytes);
+      this.parked.delete(id);
+    }
     this.scrollTops.delete(id);
     this.scrollAtBottom.delete(id);
     if (!this.views.has(id)) delete this.projections[id];
@@ -248,6 +287,7 @@ export class RuntimeViews {
     else {
       const cached = this.parked.get(id);
       if (cached) {
+        this.parkedBytes = Math.max(0, this.parkedBytes - cached.bytes);
         this.parked.delete(id);
         if (!this.projections[id]) this.projections[id] = cached.projection;
       }
@@ -285,15 +325,28 @@ export class RuntimeViews {
       this.views.delete(id);
       const proj = this.projections[id];
       if (proj && !runtimeThreads.removed(id) && !this.unavailable[id]) {
-        this.parked.delete(id);
+        const prevParked = this.parked.get(id);
+        if (prevParked) {
+          this.parkedBytes = Math.max(0, this.parkedBytes - prevParked.bytes);
+          this.parked.delete(id);
+        }
+        const bytes = estimateProjectionBytes(proj);
         this.parked.set(id, {
           projection: proj,
+          bytes,
           scrollTop: this.scrollTops.get(id) ?? null,
           atBottom: this.scrollAtBottom.get(id) ?? true,
         });
-        while (this.parked.size > MAX_CACHED_PROJECTIONS) {
+        this.parkedBytes += bytes;
+        while (
+          this.parked.size > MAX_CACHED_PROJECTIONS ||
+          (this.parked.size > 1 && this.parkedBytes > MAX_PARKED_PROJECTION_BYTES) ||
+          (this.parked.size > HEAVY_PARKED_CAP && this.parkedBytes > HEAVY_PARKED_THRESHOLD_BYTES)
+        ) {
           const oldest = this.parked.keys().next().value;
-          if (!oldest) break;
+          if (!oldest || oldest === id) break;
+          const victim = this.parked.get(oldest);
+          if (victim) this.parkedBytes = Math.max(0, this.parkedBytes - victim.bytes);
           this.parked.delete(oldest);
           if (!this.views.has(oldest)) {
             delete this.projections[oldest];
@@ -302,6 +355,8 @@ export class RuntimeViews {
           }
         }
       } else {
+        const prevParked = this.parked.get(id);
+        if (prevParked) this.parkedBytes = Math.max(0, this.parkedBytes - prevParked.bytes);
         this.parked.delete(id);
         this.scrollTops.delete(id);
         this.scrollAtBottom.delete(id);

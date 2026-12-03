@@ -140,3 +140,46 @@ export function kindOfStatus(status: string | null | undefined): FileChange['kin
   if (status === 'renamed' || status === 'copied') return 'renamed';
   return 'modified';
 }
+
+export interface WipChangeBuckets {
+  conflicted: FileChange[];
+  unstaged: FileChange[];
+  untracked: FileChange[];
+  staged: FileChange[];
+  partial: Set<string>;
+  draftable: boolean;
+  folders: number;
+  paths: Set<string>;
+}
+
+/** Single-pass classification over `status.changes`: replaces 7 separate
+ *  `.filter()` / `.some()` / `.map()` loops with ONE pass. */
+export function bucketChanges(changes: readonly FileChange[]): WipChangeBuckets {
+  const conflicted: FileChange[] = [];
+  const unstaged: FileChange[] = [];
+  const untracked: FileChange[] = [];
+  const staged: FileChange[] = [];
+  const partial = new Set<string>();
+  const folderSet = new Set<string>();
+  const paths = new Set<string>();
+  let draftable = false;
+  for (let i = 0; i < changes.length; i++) {
+    const c = changes[i];
+    paths.add(c.path);
+    const slash = c.path.lastIndexOf('/');
+    folderSet.add(slash > 0 ? c.path.slice(0, slash) : '');
+    if (c.staged || c.kind !== 'untracked') draftable = true;
+    if (c.kind === 'conflicted') {
+      conflicted.push(c);
+      continue;
+    }
+    if (c.kind === 'untracked') {
+      untracked.push(c);
+      continue;
+    }
+    if (c.unstaged) unstaged.push(c);
+    if (c.staged) staged.push(c);
+    if (c.staged && c.unstaged) partial.add(c.path);
+  }
+  return { conflicted, unstaged, untracked, staged, partial, draftable, folders: folderSet.size, paths };
+}

@@ -26,16 +26,9 @@ export function scanDetailChanged(previous: SecurityScanSummary | undefined, nex
     return true;
   }
   if ((previous?.count ?? 0) !== (next?.count ?? 0)) return true;
-  const prevP = previous?.progress;
-  const nextP = next?.progress;
-  if (!prevP && !nextP) return false;
-  if (!prevP || !nextP) return true;
-  return prevP.stage !== nextP.stage
-    || prevP.completed_steps !== nextP.completed_steps
-    || prevP.total_steps !== nextP.total_steps
-    || prevP.roots_completed !== nextP.roots_completed
-    || prevP.findings_so_far !== nextP.findings_so_far
-    || prevP.message !== nextP.message;
+  const prevFindings = previous?.progress?.findings_so_far ?? null;
+  const nextFindings = next?.progress?.findings_so_far ?? null;
+  return prevFindings !== nextFindings;
 }
 
 export async function latestSecurityDiagnostics(id: string, signal: AbortSignal): Promise<IdeDiagnostic[]> {

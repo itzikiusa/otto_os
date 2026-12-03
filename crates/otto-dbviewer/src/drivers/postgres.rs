@@ -506,13 +506,16 @@ impl Driver for PostgresDriver {
 
         let pool = self.pool(cfg).await?;
 
-        // All independent catalog reads (plus opt-in reltuples) run concurrently
-        // on the 6-connection pool instead of sequential round-trips.
+        // Consolidated catalog reads: `cols_q` piggybacks `c.reltuples::float8`
+        // (no separate `reltuples_q`) and `indexes_of` piggybacks standalone
+        // DDL index defs (no separate `table_idx_q`), cutting max concurrent
+        // slots from 8 down to 5 so everything fits inside the 6-connection pool.
         let cols_q = sqlx::query_as::<_, PgColumnRow>(
             "SELECT a.attname AS name, \
                     pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
                     (NOT a.attnotnull) AS nullable, \
-                    pg_get_expr(ad.adbin, ad.adrelid) AS col_default \
+                    pg_get_expr(ad.adbin, ad.adrelid) AS col_default, \
+                    c.reltuples::float8 AS reltuples \
              FROM pg_catalog.pg_attribute a \
              JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -523,18 +526,40 @@ impl Driver for PostgresDriver {
         .bind(&schema)
         .bind(&name)
         .fetch_all(&pool);
-        // Primary-key columns (in key order).
-        let pk_q = sqlx::query_scalar::<_, String>(
-            "SELECT a.attname FROM pg_catalog.pg_constraint con \
-             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey) \
-             WHERE con.contype = 'p' AND n.nspname = $1 AND c.relname = $2 \
-             ORDER BY array_position(con.conkey, a.attnum)",
-        )
-        .bind(&schema)
-        .bind(&name)
-        .fetch_all(&pool);
+        let is_plain_view = is_view && path.get("matview").is_none();
+        // Primary-key columns (in key order). Views have no PK constraints.
+        let pk_q = async {
+            if is_view {
+                Ok(Vec::new())
+            } else {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT a.attname FROM pg_catalog.pg_constraint con \
+                     JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey) \
+                     WHERE con.contype = 'p' AND n.nspname = $1 AND c.relname = $2 \
+                     ORDER BY array_position(con.conkey, a.attnum)",
+                )
+                .bind(&schema)
+                .bind(&name)
+                .fetch_all(&pool)
+                .await
+            }
+        };
+        let indexes_q = async {
+            if is_plain_view {
+                Ok((Vec::new(), Vec::new()))
+            } else {
+                self.indexes_of(&pool, &schema, &name).await
+            }
+        };
+        let fks_q = async {
+            if is_view {
+                Ok(Vec::new())
+            } else {
+                self.foreign_keys_of(&pool, &schema, &name).await
+            }
+        };
         let view_ddl = async {
             if is_view {
                 self.view_ddl(&pool, &schema, &name, path.get("matview").is_some())
@@ -561,57 +586,16 @@ impl Driver for PostgresDriver {
                 .unwrap_or_default()
             }
         };
-        let table_idx_q = async {
-            if is_view {
-                Vec::new()
-            } else {
-                sqlx::query_as::<_, (String,)>(
-                    "SELECT pg_get_indexdef(ix.indexrelid) \
-                     FROM pg_catalog.pg_index ix \
-                     JOIN pg_catalog.pg_class tc ON tc.oid = ix.indrelid \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace \
-                     WHERE n.nspname = $1 AND tc.relname = $2 \
-                       AND NOT ix.indisprimary \
-                       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con \
-                                       WHERE con.conindid = ix.indexrelid)",
-                )
-                .bind(&schema)
-                .bind(&name)
-                .fetch_all(&pool)
-                .await
-                .unwrap_or_default()
-            }
-        };
-        let reltuples_q = async {
-            if approx_row_count && !is_view {
-                sqlx::query_scalar::<_, f64>(
-                    // `reltuples` is a `real`: as f64 it would never decode.
-                    "SELECT c.reltuples::float8 FROM pg_catalog.pg_class c \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                     WHERE n.nspname = $1 AND c.relname = $2",
-                )
-                .bind(&schema)
-                .bind(&name)
-                .fetch_optional(&pool)
-                .await
-                .unwrap_or(None)
-            } else {
-                None
-            }
-        };
-        let (col_rows, primary_key, indexes, foreign_keys, view_ddl, table_cons, table_idx, est) = tokio::join!(
-            cols_q,
-            pk_q,
-            self.indexes_of(&pool, &schema, &name),
-            self.foreign_keys_of(&pool, &schema, &name),
-            view_ddl,
-            table_cons_q,
-            table_idx_q,
-            reltuples_q,
-        );
+        let (col_rows, primary_key, idx_res, foreign_keys, view_ddl, table_cons) =
+            tokio::join!(cols_q, pk_q, indexes_q, fks_q, view_ddl, table_cons_q,);
         let col_rows = col_rows.map_err(types::upstream)?;
+        let est = if approx_row_count && !is_view {
+            col_rows.first().and_then(|c| c.reltuples)
+        } else {
+            None
+        };
         let primary_key = primary_key.unwrap_or_default();
-        let indexes = indexes.unwrap_or_default();
+        let (indexes, table_idx) = idx_res.unwrap_or_default();
         let foreign_keys = foreign_keys.unwrap_or_default();
 
         let columns: Vec<ColumnDef> = col_rows
@@ -701,28 +685,41 @@ impl Driver for PostgresDriver {
         max_tables: usize,
     ) -> Result<Option<types::SchemaGraph>> {
         let pool = self.pool(cfg).await?;
+        let rel_limit = (max_tables as i64).saturating_add(1);
+        let kept_limit = max_tables as i64;
         // Same objects and order as the lazy tree's folders: tables
         // (incl. partitioned), then views, then materialized views; by name.
+        // Push `LIMIT` into all 3 catalog queries so large schemas only join
+        // columns and constraints for the kept tables.
         let rels_q = sqlx::query_as::<_, (String, String)>(
             "SELECT c.relname, c.relkind::text FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m') \
              ORDER BY CASE WHEN c.relkind IN ('r','p') THEN 0 WHEN c.relkind = 'v' THEN 1 ELSE 2 END, \
-                      c.relname",
+                      c.relname \
+             LIMIT $2",
         )
         .bind(schema)
+        .bind(rel_limit)
         .fetch_all(&pool);
         let cols_q = sqlx::query_as::<_, (String, String, String, bool)>(
-            "SELECT c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), \
+            "WITH top_rels AS ( \
+               SELECT c.oid, c.relname FROM pg_catalog.pg_class c \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+               WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m') \
+               ORDER BY CASE WHEN c.relkind IN ('r','p') THEN 0 WHEN c.relkind = 'v' THEN 1 ELSE 2 END, \
+                        c.relname \
+               LIMIT $2 \
+             ) \
+             SELECT r.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), \
                     (NOT a.attnotnull) \
-             FROM pg_catalog.pg_attribute a \
-             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m') \
-               AND a.attnum > 0 AND NOT a.attisdropped \
-             ORDER BY c.relname, a.attnum",
+             FROM top_rels r \
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid \
+             WHERE a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY r.relname, a.attnum",
         )
         .bind(schema)
+        .bind(kept_limit)
         .fetch_all(&pool);
         #[allow(clippy::type_complexity)]
         let cons_q = sqlx::query_as::<
@@ -737,21 +734,29 @@ impl Driver for PostgresDriver {
                 Option<String>,
             ),
         >(
-            "SELECT c.relname, con.conname, con.contype::text, att.attname, \
+            "WITH top_rels AS ( \
+               SELECT c.oid, c.relname FROM pg_catalog.pg_class c \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+               WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m') \
+               ORDER BY CASE WHEN c.relkind IN ('r','p') THEN 0 WHEN c.relkind = 'v' THEN 1 ELSE 2 END, \
+                        c.relname \
+               LIMIT $2 \
+             ) \
+             SELECT r.relname, con.conname, con.contype::text, att.attname, \
                     fn.nspname, fc.relname, fatt.attname \
-             FROM pg_catalog.pg_constraint con \
-             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             FROM top_rels r \
+             JOIN pg_catalog.pg_constraint con ON con.conrelid = r.oid \
              JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) ON true \
              JOIN pg_catalog.pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = k.attnum \
              LEFT JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid \
              LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
              LEFT JOIN LATERAL unnest(con.confkey) WITH ORDINALITY AS fk(attnum, ord) ON fk.ord = k.ord \
              LEFT JOIN pg_catalog.pg_attribute fatt ON fatt.attrelid = con.confrelid AND fatt.attnum = fk.attnum \
-             WHERE con.contype IN ('p','f') AND n.nspname = $1 \
-             ORDER BY c.relname, con.conname, k.ord",
+             WHERE con.contype IN ('p','f') \
+             ORDER BY r.relname, con.conname, k.ord",
         )
         .bind(schema)
+        .bind(kept_limit)
         .fetch_all(&pool);
         let (rels, cols, cons) =
             tokio::try_join!(rels_q, cols_q, cons_q).map_err(types::upstream)?;
@@ -1220,11 +1225,14 @@ impl PostgresDriver {
         pool: &sqlx::PgPool,
         schema: &str,
         table: &str,
-    ) -> Result<Vec<IndexDef>> {
+    ) -> Result<(Vec<IndexDef>, Vec<(String,)>)> {
         let rows: Vec<PgIndexRow> = sqlx::query_as(
             "SELECT ic.relname AS name, ix.indisunique AS is_unique, am.amname AS method, \
                     pg_catalog.pg_get_indexdef(ix.indexrelid) AS def, \
-                    a.attname AS col, k.ord::int AS ord \
+                    a.attname AS col, k.ord::int AS ord, \
+                    (NOT ix.indisprimary \
+                     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con \
+                                     WHERE con.conindid = ix.indexrelid)) AS is_standalone \
              FROM pg_catalog.pg_index ix \
              JOIN pg_catalog.pg_class ic ON ic.oid = ix.indexrelid \
              JOIN pg_catalog.pg_class tc ON tc.oid = ix.indrelid \
@@ -1244,9 +1252,15 @@ impl PostgresDriver {
 
         let mut order: Vec<String> = Vec::new();
         let mut by_name: HashMap<String, IndexDef> = HashMap::new();
+        let mut standalone_defs: Vec<(String,)> = Vec::new();
         for r in rows {
             let entry = by_name.entry(r.name.clone()).or_insert_with(|| {
                 order.push(r.name.clone());
+                if r.is_standalone {
+                    if let Some(def) = &r.def {
+                        standalone_defs.push((def.clone(),));
+                    }
+                }
                 IndexDef {
                     name: r.name.clone(),
                     columns: Vec::new(),
@@ -1260,10 +1274,11 @@ impl PostgresDriver {
                 entry.columns.push(col);
             }
         }
-        Ok(order
+        let indexes = order
             .into_iter()
             .filter_map(|n| by_name.remove(&n))
-            .collect())
+            .collect();
+        Ok((indexes, standalone_defs))
     }
 
     async fn foreign_keys_of(
@@ -2510,6 +2525,7 @@ struct PgColumnRow {
     data_type: String,
     nullable: bool,
     col_default: Option<String>,
+    reltuples: Option<f64>,
 }
 
 impl<'r> sqlx::FromRow<'r, PgRow> for PgColumnRow {
@@ -2519,6 +2535,7 @@ impl<'r> sqlx::FromRow<'r, PgRow> for PgColumnRow {
             data_type: row.try_get("data_type")?,
             nullable: row.try_get("nullable")?,
             col_default: row.try_get("col_default")?,
+            reltuples: row.try_get("reltuples").ok(),
         })
     }
 }
@@ -2531,6 +2548,7 @@ struct PgIndexRow {
     col: Option<String>,
     #[allow(dead_code)]
     ord: Option<i32>,
+    is_standalone: bool,
 }
 
 impl<'r> sqlx::FromRow<'r, PgRow> for PgIndexRow {
@@ -2542,6 +2560,7 @@ impl<'r> sqlx::FromRow<'r, PgRow> for PgIndexRow {
             def: row.try_get("def")?,
             col: row.try_get("col")?,
             ord: row.try_get("ord")?,
+            is_standalone: row.try_get("is_standalone").unwrap_or(false),
         })
     }
 }

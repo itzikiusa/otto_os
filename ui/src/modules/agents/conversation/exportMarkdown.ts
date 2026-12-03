@@ -22,6 +22,31 @@ export async function copyLoadedTranscriptMarkdown(opts: ExportTranscriptOptions
   return copyWithToast(md, 'transcript (Markdown)');
 }
 
+/** Download already-loaded turns as a `.md` file. */
+export function downloadLoadedTranscriptMarkdown(opts: ExportTranscriptOptions): boolean {
+  const md = formatTranscriptMarkdown(opts);
+  if (!md) {
+    toasts.info('Nothing to export yet', 'This session has no transcript turns yet.');
+    return false;
+  }
+  const slug = (opts.title || 'transcript')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60) || 'transcript';
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${slug}.md`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toasts.info('Exported', `${slug}.md`);
+  return true;
+}
+
 /** Fetch a session's transcript and copy it as clean Markdown (used from SessionView). */
 export async function copySessionTranscriptMarkdown(
   sessionId: string,

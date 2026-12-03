@@ -546,6 +546,54 @@ impl AgentRuntime {
         {
             return self.replay(id, after_sequence).await;
         }
+        // Closed historical threads not currently in `self.inner.live` can be
+        // sliced straight from SQLite without retaining a permanent `Live`
+        // entry or spawning a background `persister` task.
+        if !self.inner.live.contains_key(id) {
+            let rec = self.inner.repo.get(id).await?;
+            if rec.closed && !self.inner.live.contains_key(id) {
+                let last_sequence = rec.seq_reserved.max(rec.session.last_sequence);
+                if before_turn_ordinal.is_none() && after_sequence >= last_sequence {
+                    return Ok(RuntimeReplay::Events {
+                        events: Vec::new(),
+                        last_sequence,
+                    });
+                }
+                return otto_telemetry::context::measure_result("threads.snapshot_cold", async {
+                    let raw_rows = self.inner.repo.raw_entities(id).await?;
+                    let snap = tokio::task::spawn_blocking(move || {
+                        let proj = Projection::load_raw(raw_rows);
+                        if let Some(before) = before_turn_ordinal {
+                            proj.snapshot_before_with_lines(
+                                before,
+                                limit_turns.unwrap_or(20),
+                                compact,
+                                max_lines,
+                            )
+                        } else {
+                            match (tail_turns, max_lines) {
+                                (Some(n), _) if n > 0 => {
+                                    proj.snapshot_tail_with_lines(n, compact, max_lines)
+                                }
+                                (None, Some(_)) => proj.snapshot_tail_with_lines(
+                                    MAX_TAIL_TURNS,
+                                    compact,
+                                    max_lines,
+                                ),
+                                _ => proj.snapshot_compact(compact),
+                            }
+                        }
+                    })
+                    .await
+                    .map_err(|e| otto_core::Error::Internal(format!("cold snapshot join: {e}")))?;
+                    Ok(RuntimeReplay::Snapshot {
+                        snapshot_sequence: last_sequence,
+                        snapshot: Box::new(snap),
+                    })
+                })
+                .await;
+            }
+        }
         let live = self.live(id).await?;
         if let Some(before) = before_turn_ordinal {
             let res = otto_telemetry::context::measure_result("threads.snapshot_slice", async {

@@ -16,15 +16,30 @@ export const LSP_COMPLETION_CAP = 150;
  */
 export function filterLspCompletionItems(items: readonly RawLspCompletionItem[], prefix: string): { items: RawLspCompletionItem[]; truncated: boolean } {
   const want = prefix.toLowerCase();
-  const matches = want
-    ? items.filter((it) => {
-        const text = (it.filterText ?? it.label).toLowerCase();
-        let i = 0;
-        for (const ch of text) if (ch === want[i] && ++i === want.length) return true;
-        return false;
-      })
-    : [...items];
-  return { items: matches.slice(0, LSP_COMPLETION_CAP), truncated: matches.length > LSP_COMPLETION_CAP };
+  if (!want) {
+    return {
+      items: items.slice(0, LSP_COMPLETION_CAP),
+      truncated: items.length > LSP_COMPLETION_CAP,
+    };
+  }
+  const out: RawLspCompletionItem[] = [];
+  const wantLen = want.length;
+  for (let idx = 0; idx < items.length; idx++) {
+    const it = items[idx];
+    const text = (it.filterText ?? it.label).toLowerCase();
+    let i = 0;
+    for (let j = 0; j < text.length; j++) {
+      if (text.charCodeAt(j) === want.charCodeAt(i) && ++i === wantLen) {
+        if (out.length < LSP_COMPLETION_CAP) {
+          out.push(it);
+        } else {
+          return { items: out, truncated: true };
+        }
+        break;
+      }
+    }
+  }
+  return { items: out, truncated: false };
 }
 
 /**

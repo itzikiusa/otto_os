@@ -68,7 +68,11 @@
 </div>
 
 <style>
-  .pr-row { min-width: 0; }
+  .pr-row {
+    min-width: 0;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 56px;
+  }
   .pr-row.picked :global(.tr-row) { --tr-tint: var(--accent-soft); }
   .pr-num { flex: none; font-variant-numeric: tabular-nums; }
   .pr-stat { flex: none; font-variant-numeric: tabular-nums; }

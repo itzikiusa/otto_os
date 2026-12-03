@@ -4377,7 +4377,7 @@ mod tests {
     /// tools (otto_steer_production, otto_redraw_production_item,
     /// otto_revert_production, otto_rebuild_production_scene) and project_id on
     /// otto_create_production (hidden from narrow sessions).
-    const TOOLS_LIST_BYTE_BUDGET: usize = 112_500; // +otto_thread_answer, +otto_jenkins_* (6 reads, ~2.1 KB)
+    const TOOLS_LIST_BYTE_BUDGET: usize = 113_500; // +otto_thread_answer, +otto_jenkins_* (6 reads, ~2.1 KB), +otto_update_pr
     /// A review-type session (R2 per-source scoping): 52_595 after slim-app cleanup.
     /// 56_895 with otto_request_secret (a thread's private secret card).
     const NARROW_TOOLS_LIST_BYTE_BUDGET: usize = 57_400; // +otto_thread_* (incl. thread_answer), +otto_personal_agent_*, +otto_request_secret

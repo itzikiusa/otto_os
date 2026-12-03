@@ -5,6 +5,7 @@
   // sentence first) in ⋯-less form as the quiet second action, Clear, and
   // every note (any file) one tap away.
   import { plural } from '../../lib/plural';
+  import { toasts } from '../../lib/toast.svelte';
   import DiffNoteCard from './DiffNoteCard.svelte';
   import type { ReviewNote } from './runtime/reviewNotes';
 
@@ -15,13 +16,24 @@
     ondraft?: () => void;
     sending?: boolean;
     onclear: () => void;
+    onrestore?: (snapshot: readonly ReviewNote[]) => void;
     onedit: (id: string, comment: string) => void;
     onresolve: (id: string, resolved: boolean) => void;
     ondelete: (id: string) => void;
   }
-  let { notes, onsend, ondraft, sending = false, onclear, onedit, onresolve, ondelete }: Props = $props();
+  let { notes, onsend, ondraft, sending = false, onclear, onrestore, onedit, onresolve, ondelete }: Props = $props();
   let open = $state(false);
   const drafts = $derived(notes.filter((n) => n.state === 'draft').length);
+
+  function handleClear(): void {
+    const snapshot = notes.map((n) => ({ ...n }));
+    onclear();
+    if (snapshot.length > 0 && onrestore) {
+      toasts.push('info', `Cleared ${plural(snapshot.length, 'review note')}`, undefined, 7000, {
+        action: { label: 'Undo', run: () => onrestore(snapshot) },
+      });
+    }
+  }
 </script>
 
 {#if notes.length}
@@ -32,7 +44,7 @@
         <span class="drb-count">{drafts ? plural(drafts, 'note') : `${plural(notes.length, 'note')} sent`}</span>
       </button>
       <span class="drb-grow"></span>
-      <button type="button" class="btn small ghost" data-testid="diff-review-clear" onclick={onclear}>Clear</button>
+      <button type="button" class="btn small ghost" data-testid="diff-review-clear" onclick={handleClear}>Clear</button>
       {#if ondraft}<button type="button" class="btn small ghost" data-testid="diff-review-draft" disabled={!drafts || sending} title="Put the notes in this thread’s message, to add a sentence before sending" onclick={ondraft}>Add to message</button>{/if}
       <button type="button" class="btn small primary" data-testid="diff-review-send" disabled={!drafts || sending} title="Send the notes to this thread’s agent now (queued while it works)" onclick={onsend}>{sending ? 'Sending…' : 'Send to agent'}</button>
     </div>
@@ -86,7 +98,7 @@
     flex: 1;
   }
   .drb-list {
-    max-block-size: 40vh;
+    max-block-size: 280px;
     overflow-y: auto;
     padding-block-end: var(--sp-2);
   }

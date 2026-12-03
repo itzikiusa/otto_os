@@ -405,13 +405,27 @@ pub(crate) fn read_sealed(
 // Store
 // ---------------------------------------------------------------------------
 
+struct CachedMap {
+    stamp: Option<(std::time::SystemTime, u64)>,
+    map: BTreeMap<String, String>,
+}
+
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 /// [`SecretStore`] over `secrets.enc`. Reads when the file doesn't exist yet
 /// answer "absent" without touching the Keychain, so a fresh install with no
 /// secrets never prompts; the master key is created on the first `put`.
+///
+/// The decrypted map is cached in memory keyed by the file's `(mtime, len)`
+/// and updated/invalidated on every write so repeated reads avoid re-reading
+/// and decrypting `secrets.enc`.
 pub struct EncryptedFileStore {
     path: PathBuf,
     key: Arc<MasterKeyCell>,
-    lock: Mutex<()>,
+    cache: Mutex<Option<CachedMap>>,
 }
 
 impl EncryptedFileStore {
@@ -419,7 +433,7 @@ impl EncryptedFileStore {
         Self {
             path: dir.join(ENCRYPTED_FILE),
             key,
-            lock: Mutex::new(()),
+            cache: Mutex::new(None),
         }
     }
 
@@ -427,8 +441,18 @@ impl EncryptedFileStore {
         &self.path
     }
 
-    fn load(&self, key: &MasterKey) -> Result<BTreeMap<String, String>> {
-        Ok(read_sealed(&self.path, key)?.unwrap_or_default())
+    fn load_cached<'a>(
+        &self,
+        key: &MasterKey,
+        cache: &'a mut Option<CachedMap>,
+    ) -> Result<&'a mut BTreeMap<String, String>> {
+        let stamp = file_stamp(&self.path);
+        let hit = stamp.is_some() && cache.as_ref().is_some_and(|c| c.stamp == stamp);
+        if !hit {
+            let map = read_sealed(&self.path, key)?.unwrap_or_default();
+            *cache = Some(CachedMap { stamp, map });
+        }
+        Ok(&mut cache.as_mut().expect("cache populated").map)
     }
 
     /// Recovery for an orphaned store: when `secrets.enc` can't be opened —
@@ -440,14 +464,15 @@ impl EncryptedFileStore {
     pub fn set_aside_unreadable(&self) -> Result<Option<PathBuf>> {
         let readable = match self.key.fetch(false) {
             Ok(mk) => {
-                let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+                let _g = self.cache.lock().unwrap_or_else(|p| p.into_inner());
                 read_sealed(&self.path, &mk).is_ok()
             }
             Err(KeyError::Missing) => false,
             Err(e) => return Err(e.into()),
         };
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         if !self.path.exists() {
+            *cache = None;
             return Ok(None);
         }
         if readable {
@@ -464,6 +489,7 @@ impl EncryptedFileStore {
             .with_file_name(format!("{ENCRYPTED_FILE}.orphaned-{secs}"));
         std::fs::rename(&self.path, &aside)
             .map_err(|e| Error::Internal(format!("secrets.enc set aside: {e}")))?;
+        *cache = None;
         Ok(Some(aside))
     }
 }
@@ -480,31 +506,53 @@ impl SecretStore for EncryptedFileStore {
         // wrong key" with no way back (S7-11). Refuse with `Missing` instead;
         // [`Self::set_aside_unreadable`] is the explicit recovery.
         let mk = self.key.fetch(!self.path.exists())?;
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut map = self.load(&mk)?;
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.load_cached(&mk, &mut cache)?.clone();
         map.insert(key.to_string(), value.to_string());
-        write_atomic(&self.path, &seal(&mk, &map)?)
+        let sealed = seal(&mk, &map)?;
+        if let Err(e) = write_atomic(&self.path, &sealed) {
+            *cache = None;
+            return Err(e);
+        }
+        *cache = Some(CachedMap {
+            stamp: file_stamp(&self.path),
+            map,
+        });
+        Ok(())
     }
 
     fn get(&self, key: &str) -> Result<Option<String>> {
         if !self.path.exists() {
+            *self.cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
             return Ok(None);
         }
         let mk = self.key.fetch(false)?;
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        Ok(self.load(&mk)?.remove(key))
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(self.load_cached(&mk, &mut cache)?.get(key).cloned())
     }
 
     fn delete(&self, key: &str) -> Result<()> {
         if !self.path.exists() {
+            *self.cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
             return Ok(());
         }
         let mk = self.key.fetch(false)?;
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut map = self.load(&mk)?;
-        if map.remove(key).is_some() {
-            write_atomic(&self.path, &seal(&mk, &map)?)?;
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let current = self.load_cached(&mk, &mut cache)?;
+        if !current.contains_key(key) {
+            return Ok(());
         }
+        let mut map = current.clone();
+        map.remove(key);
+        let sealed = seal(&mk, &map)?;
+        if let Err(e) = write_atomic(&self.path, &sealed) {
+            *cache = None;
+            return Err(e);
+        }
+        *cache = Some(CachedMap {
+            stamp: file_stamp(&self.path),
+            map,
+        });
         Ok(())
     }
 }

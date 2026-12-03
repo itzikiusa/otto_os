@@ -6,6 +6,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import Skeleton from '../../../lib/components/Skeleton.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import { announceShown } from '../../../lib/announce.svelte';
   import DiffViewer from '../DiffViewer.svelte';
   import { splitPath } from './wipTree';
 
@@ -18,6 +19,7 @@
     diff: DiffResp | null;
     loading: boolean;
     error: string | null;
+    refreshError?: string | null;
     repoId: string;
     loadFile: ComponentProps<typeof DiffViewer>['loadFile'];
     wip: ComponentProps<typeof DiffViewer>['wip'];
@@ -27,7 +29,7 @@
      *  all out so single hunks can be staged. */
     onpickhunks?: () => void;
   }
-  let { path, id, both, stagedView = $bindable(), diff, loading, error, repoId, loadFile, wip, onretry, onclose, onpickhunks }: Props = $props();
+  let { path, id, both, stagedView = $bindable(), diff, loading, error, refreshError = null, repoId, loadFile, wip, onretry, onclose, onpickhunks }: Props = $props();
   const parts = $derived(splitPath(path));
 </script>
 
@@ -44,6 +46,14 @@
     {/if}
     <button class="icon-btn wp-close" onclick={onclose} title="Close diff" aria-label="Close diff"><Icon name="x" size={14} /></button>
   </div>
+  {#if refreshError}
+    <div class="wp-diff-stale" use:announceShown={{ text: `Couldn’t refresh this diff: ${refreshError}`, assertive: false }}>
+      <Icon name="warning" size={12} />
+      <span title={refreshError}>Couldn’t refresh this diff</span>
+      <span class="grow"></span>
+      <button type="button" class="btn small ghost" onclick={onretry}>Retry</button><!-- ui-guards: allow -->
+    </div>
+  {/if}
   {#if onpickhunks}
     <p class="wp-hunks-hint">Every file is included. <button type="button" class="btn small ghost" onclick={onpickhunks}>Pick hunks</button> to commit only parts of a file.</p>
   {/if}
@@ -106,6 +116,21 @@
   .wp-diff :global(.diff-toolbar) {
     flex-wrap: wrap;
     row-gap: 6px;
+  }
+  .wp-diff-stale {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-block: 4px;
+    padding-inline: 12px 8px;
+    background: var(--warning-soft);
+    color: var(--text);
+    font-size: var(--fs-s);
+    border-block-end: 1px solid var(--border);
+  }
+  .wp-diff-stale > :global(svg) {
+    color: var(--warning);
+    flex-shrink: 0;
   }
   .wp-hunks-hint {
     margin: 0;

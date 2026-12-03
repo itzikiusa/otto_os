@@ -25,12 +25,17 @@
     ProduceReq, StartPosition, TopicDetail, ValueFormat } from '../../lib/api/types';
   import { ws } from '../../lib/stores/workspace.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
+  import JsonTree from '../../lib/components/JsonTree.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { brokersTopicPort } from '../../lib/uiCommands/brokers';
-  import ContextPacketDialog from '../../lib/components/ContextPacketDialog.svelte';
   import ConsumeScanNote from './ConsumeScanNote.svelte';
   import { buildKcatSnippet } from './cliSnippet';
   import { buildProducePrefill, mergePartitionRanges, offsetPct, rangePct, type ReplayPrefill } from './messagePrefill';
+  import type { TopicJumpTarget } from './types';
+
+  const ContextPacketDialogLazy = lazyComponent(() => import('../../lib/components/ContextPacketDialog.svelte'));
 
   // ── Send-to-agent dialog (B2a) ─────────────────────────────────────────────
   let sendToAgentOpen = $state(false);
@@ -40,8 +45,10 @@
     topic: string;
     ondeleted: () => void;
     onreplayfrom?: (prefill: ReplayPrefill) => void;
+    /** Cross-tab jump from Consumer Groups to a specific partition & offset. */
+    jumpTarget?: TopicJumpTarget | null;
   }
-  let { cluster, topic, ondeleted, onreplayfrom }: Props = $props();
+  let { cluster, topic, ondeleted, onreplayfrom, jumpTarget = null }: Props = $props();
 
   const guarded = $derived(cluster.read_only || cluster.environment === 'prod');
 
@@ -54,8 +61,10 @@
   ];
   let tab = $state<Tab>('messages');
 
-  let detail = $state<TopicDetail | null>(null);
+  // Raw: topic detail (hundreds of partitions / configs) is replaced wholesale.
+  let detail = $state.raw<TopicDetail | null>(null);
   let detailErr = $state<string | null>(null);
+  let detailLoading = $state(false);
 
   // ---- consume state ----
   let startMode = $state<'latest' | 'beginning' | 'offset' | 'timestamp'>('latest');
@@ -74,7 +83,10 @@
   // replaced wholesale on every peek or tail tick.
   let result = $state.raw<ConsumeResp | null>(null);
   let selected = $state.raw<KafkaMessage | null>(null);
-  let rawView = $state(false);
+  type InspectorView = 'pretty' | 'tree' | 'raw' | 'hex';
+  let viewMode = $state<InspectorView>('pretty');
+  type TsMode = 'local' | 'utc' | 'epoch';
+  let tsMode = $state<TsMode>('local');
   // The message Detail pane: inline beside the list while there is room, a
   // sheet otherwise (always on a phone). ⌥⌘B reopens the last message.
   let msgSheet = $state(false);
@@ -85,6 +97,9 @@
   // visible slice between two spacer rows. The partition ranges are indexed
   // once per result so each visible row's position bar is an O(1) lookup.
   const messages = $derived(result?.messages ?? []);
+  const selectedIdx = $derived(
+    selected ? messages.findIndex((m) => m.partition === selected!.partition && m.offset === selected!.offset) : -1,
+  );
   const rangeByPartition = $derived(new Map((result?.partitions ?? []).map((r) => [r.partition, r])));
   const tw = new TableWindow();
   const win = $derived(tw.range(messages.length));
@@ -93,6 +108,105 @@
     void win;
     tw.measure(msgListEl);
   });
+
+  // Partitions tab: skew math + TableWindow virtualization.
+  const partitionsList = $derived(detail?.partitions ?? []);
+  const maxPartCount = $derived(partitionsList.reduce((m, p) => (p.message_count > m ? p.message_count : m), 1));
+  const avgPartCount = $derived(
+    partitionsList.length > 0
+      ? partitionsList.reduce((s, p) => s + p.message_count, 0) / partitionsList.length
+      : 0,
+  );
+  const partsTw = new TableWindow();
+  const partsWin = $derived(partsTw.range(partitionsList.length));
+  let partsEl = $state<HTMLDivElement>();
+  $effect(() => {
+    void partsWin;
+    partsTw.measure(partsEl);
+  });
+
+  // Config tab: filter + overridden-only toggle + TableWindow virtualization.
+  let cfgQuery = $state('');
+  let cfgOverriddenOnly = $state(false);
+  const filteredConfigs = $derived.by(() => {
+    const list = detail?.configs ?? [];
+    const q = cfgQuery.trim().toLowerCase();
+    return list.filter((c) => {
+      if (cfgOverriddenOnly && c.is_default) return false;
+      if (q && !c.name.toLowerCase().includes(q) && !(c.value ?? '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+  });
+  const cfgTw = new TableWindow();
+  const cfgWin = $derived(cfgTw.range(filteredConfigs.length));
+  let cfgEl = $state<HTMLDivElement>();
+  $effect(() => {
+    void cfgWin;
+    cfgTw.measure(cfgEl);
+  });
+  $effect(() => {
+    void cfgQuery;
+    void cfgOverriddenOnly;
+    cfgTw.reset(cfgEl);
+  });
+
+  // Parsed JSON + pretty / hex views for the selected message value.
+  const selectedJson = $derived.by<{ ok: true; value: unknown; pretty: string } | { ok: false }>(() => {
+    const txt = selected?.value?.text;
+    if (!txt) return { ok: false };
+    try {
+      const value = JSON.parse(txt);
+      return { ok: true, value, pretty: JSON.stringify(value, null, 2) };
+    } catch {
+      return { ok: false };
+    }
+  });
+
+  function formatHexDump(m: KafkaMessage): string {
+    const val = m.value;
+    if (!val) return '∅ (null / tombstone)';
+    let bytes: Uint8Array;
+    if (val.raw_base64) {
+      try {
+        const bin = atob(val.raw_base64);
+        bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      } catch {
+        bytes = new TextEncoder().encode(val.text);
+      }
+    } else {
+      bytes = new TextEncoder().encode(val.text);
+    }
+    if (bytes.length === 0) return '(0 bytes)';
+    const maxBytes = Math.min(bytes.length, 4096);
+    const lines: string[] = [];
+    for (let off = 0; off < maxBytes; off += 16) {
+      const addr = off.toString(16).padStart(6, '0');
+      const hexParts: string[] = [];
+      let ascii = '';
+      for (let j = 0; j < 16; j++) {
+        if (off + j < maxBytes) {
+          const b = bytes[off + j];
+          hexParts.push(b.toString(16).padStart(2, '0'));
+          ascii += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+        } else {
+          hexParts.push('  ');
+          ascii += ' ';
+        }
+      }
+      lines.push(`${addr}  ${hexParts.slice(0, 8).join(' ')}  ${hexParts.slice(8).join(' ')}  |${ascii}|`);
+    }
+    if (bytes.length > maxBytes) {
+      lines.push(`… (${bytes.length - maxBytes} more bytes truncated in hex view)`);
+    }
+    return lines.join('\n');
+  }
+
+  function stepMessage(delta: -1 | 1) {
+    if (messages.length === 0) return;
+    const nextIdx = selectedIdx < 0 ? 0 : Math.min(messages.length - 1, Math.max(0, selectedIdx + delta));
+    if (nextIdx !== selectedIdx) selectMessage(messages[nextIdx]);
+  }
   // ⌘F over every peeked message ROW (what the table shows — the value lives
   // in the inspector), not just the mounted slice.
   $effect(() =>
@@ -121,7 +235,13 @@
   /** Open a message; fetch its full value when the list only holds a preview. */
   function messageMenu(m: KafkaMessage): MenuItem[] {
     const items: MenuItem[] = [];
-    if (m.value?.raw_base64) items.push({ label: rawView ? 'Show decoded' : 'Show raw', icon: 'code', action: () => (rawView = !rawView) });
+    if (m.value?.raw_base64) {
+      items.push({
+        label: viewMode === 'raw' ? 'Show decoded' : 'Show raw',
+        icon: 'code',
+        action: () => (viewMode = viewMode === 'raw' ? 'pretty' : 'raw'),
+      });
+    }
     items.push({ label: 'Copy as kcat', icon: 'terminal', action: () => copyKcat(m) });
     items.push({
       label: 'Edit & Produce copy…',
@@ -145,7 +265,6 @@
 
   function selectMessage(m: KafkaMessage) {
     selected = m;
-    rawView = false;
     fullErr = null;
     fullCtl?.abort();
     fullCtl = null;
@@ -188,13 +307,15 @@
   }
 
   // Keep the full row as a pointer target without changing table semantics.
-  // The offset button supplies the same action for keyboard/assistive input.
+  // O(1) lookup via `data-row-idx` instead of linear scan over up to 5000 rows.
   function inspectRow(event: PointerEvent) {
     if (event.button !== 0 || !(event.target instanceof Element) || event.target.closest('button')) return;
     // Finishing a text drag should leave the selection available to copy.
     if (window.getSelection()?.isCollapsed === false) return;
-    const row = event.target.closest<HTMLTableRowElement>('tr[data-message-key]');
-    const message = result?.messages.find((m) => `${m.partition}-${m.offset}` === row?.dataset.messageKey);
+    const row = event.target.closest<HTMLTableRowElement>('tr[data-row-idx]');
+    if (!row) return;
+    const idx = Number(row.dataset.rowIdx);
+    const message = Number.isInteger(idx) ? messages[idx] : undefined;
     if (message && message !== selected) selectMessage(message);
   }
 
@@ -208,6 +329,9 @@
   // new messages, doubling to 15 s while the topic is idle (each tick is a
   // consume through the daemon, possibly over an SSH tunnel).
   let autoPoll = $state(false);
+  let tailPaused = $state(false);
+  let pausedBuffer = $state.raw<KafkaMessage[]>([]);
+  let pausedPartitions = $state.raw<ConsumeResp['partitions']>([]);
   const TAIL_MIN_MS = 3000;
   const TAIL_MAX_MS = 15_000;
   /** Messages the last tail tick appended (inline badge — no per-tick toast). */
@@ -218,13 +342,33 @@
    *  `tailAdded` alone can't tell a failed tick from an empty one). */
   let tailSeq = 0;
 
+  function resumeLiveTail() {
+    tailPaused = false;
+    if (pausedBuffer.length > 0) {
+      const prev = result;
+      result = {
+        messages: capRing([...(prev?.messages ?? []), ...pausedBuffer]),
+        partitions: mergePartitionRanges(prev?.partitions ?? [], pausedPartitions),
+        truncated: prev?.truncated ?? false,
+        masked: prev?.masked ?? false,
+      };
+      tailAdded = pausedBuffer.length;
+      pausedBuffer = [];
+      pausedPartitions = [];
+    }
+  }
+
   // ---- produce state ----
+  type ProduceKeyMode = 'absent' | 'value' | 'empty';
+  type ProduceValueMode = 'payload' | 'empty' | 'tombstone';
+  let pKeyMode = $state<ProduceKeyMode>('absent');
   let pKey = $state('');
+  let pValueMode = $state<ProduceValueMode>('payload');
   let pValue = $state('');
   let pPartition = $state<number | ''>('');
-  let pTombstone = $state(false);
   let pKeyBase64 = $state(false);
   let pValueBase64 = $state(false);
+  let pKeepInputs = $state(false);
   // Extra headers for produce: list of {key, value} pairs.
   let pHeaders = $state<{ key: string; value: string }[]>([]);
   let producing = $state(false);
@@ -233,6 +377,134 @@
   let produceError = $state<string | null>(null);
   let pKeyEl = $state<HTMLInputElement>();
   let pValueEl = $state<HTMLTextAreaElement>();
+
+  // Saved produce templates in localStorage (scoped per cluster + topic).
+  interface ProduceTemplate {
+    name: string;
+    keyMode: ProduceKeyMode;
+    key: string;
+    keyBase64: boolean;
+    valueMode: ProduceValueMode;
+    value: string;
+    valueBase64: boolean;
+    partition: number | '';
+    headers: MessageHeader[];
+  }
+  const tplStorageKey = $derived(`otto.kafka.produceTemplates.${cluster.id}.${topic}`);
+  let templates = $state<ProduceTemplate[]>([]);
+  $effect(() => {
+    const key = tplStorageKey;
+    try {
+      const raw = localStorage.getItem(key);
+      templates = raw ? (JSON.parse(raw) as ProduceTemplate[]) : [];
+    } catch {
+      templates = [];
+    }
+  });
+  function persistTemplates(next: ProduceTemplate[]) {
+    templates = next;
+    try {
+      localStorage.setItem(tplStorageKey, JSON.stringify(next));
+    } catch {
+      // storage quota / private mode
+    }
+  }
+  async function saveProduceTemplate() {
+    const name = await confirmer.promptText('Template name', {
+      title: 'Save produce template',
+      confirmLabel: 'Save',
+      placeholder: 'e.g. Order created event',
+    });
+    if (!name?.trim()) return;
+    const trimmed = name.trim();
+    const entry: ProduceTemplate = {
+      name: trimmed,
+      keyMode: pKeyMode,
+      key: pKey,
+      keyBase64: pKeyBase64,
+      valueMode: pValueMode,
+      value: pValue,
+      valueBase64: pValueBase64,
+      partition: pPartition,
+      headers: pHeaders.map((h) => ({ key: h.key, value: h.value })),
+    };
+    const next = [...templates.filter((t) => t.name !== trimmed), entry];
+    persistTemplates(next);
+    toasts.success(`Saved template "${trimmed}"`);
+  }
+  function applyProduceTemplate(tpl: ProduceTemplate) {
+    pKeyMode = tpl.keyMode;
+    pKey = tpl.key;
+    pKeyBase64 = tpl.keyBase64;
+    pValueMode = tpl.valueMode;
+    pValue = tpl.value;
+    pValueBase64 = tpl.valueBase64;
+    pPartition = tpl.partition;
+    pHeaders = tpl.headers.map((h) => ({ key: h.key, value: h.value }));
+    pValueErr = null;
+    produceError = null;
+  }
+  function openTemplatesMenu(e: MouseEvent) {
+    const items: MenuItem[] = [
+      { label: 'Save current as template…', icon: 'plus', action: () => void saveProduceTemplate() },
+    ];
+    if (templates.length > 0) {
+      items.push({ separator: true });
+      for (const tpl of templates) {
+        items.push({
+          label: tpl.name,
+          icon: 'file',
+          action: () => applyProduceTemplate(tpl),
+        });
+      }
+      items.push({ separator: true });
+      for (const tpl of templates) {
+        items.push({
+          label: `Delete "${tpl.name}"`,
+          icon: 'trash',
+          danger: true,
+          action: () => persistTemplates(templates.filter((t) => t.name !== tpl.name)),
+        });
+      }
+    }
+    ctxMenu.show(e, items);
+  }
+
+  // Live JSON syntax validity for produce value (when in payload mode & not base64).
+  const produceJsonState = $derived.by<'none' | 'valid' | 'invalid'>(() => {
+    if (pValueMode !== 'payload' || pValueBase64) return 'none';
+    const t = pValue.trim();
+    if (!t) return 'none';
+    if (!t.startsWith('{') && !t.startsWith('[') && !t.startsWith('"')) {
+      try {
+        JSON.parse(t);
+        return 'valid';
+      } catch {
+        return 'none';
+      }
+    }
+    try {
+      JSON.parse(t);
+      return 'valid';
+    } catch {
+      return 'invalid';
+    }
+  });
+  function formatProduceJson() {
+    if (pValueMode !== 'payload' || pValueBase64 || !pValue.trim()) return;
+    try {
+      pValue = JSON.stringify(JSON.parse(pValue), null, 2);
+      pValueErr = null;
+    } catch (e) {
+      pValueErr = e instanceof Error ? `Invalid JSON: ${e.message}` : 'Invalid JSON';
+    }
+  }
+  function onProduceKeydown(e: KeyboardEvent) {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (!cluster.read_only && !producing) void produce();
+    }
+  }
 
   // Agent UI control (lib/uiCommands/brokers.ts): the agent's peek runs in
   // THIS form (the user sees the options and the grid), and a produce is
@@ -256,13 +528,16 @@
       showProduce(o) {
         tab = 'produce';
         pKey = o.key ?? '';
+        pKeyMode = o.key != null ? (o.key === '' ? 'empty' : 'value') : 'absent';
         pValue = o.value;
+        pValueMode = o.value === '' ? 'tombstone' : 'payload';
         pPartition = o.partition ?? '';
-        pTombstone = false;
       },
       produced() {
         pValue = '';
         pKey = '';
+        pKeyMode = 'absent';
+        pValueMode = 'payload';
         loadDetail(true);
       },
     }),
@@ -278,13 +553,16 @@
   function loadDetail(keep = false) {
     if (!keep) detail = null;
     detailErr = null;
+    detailLoading = true;
     void api
       .get<TopicDetail>(`/brokers/clusters/${cluster.id}/topics/${encodeURIComponent(topic)}`)
       .then((d) => (detail = d))
-      .catch((e) => (detailErr = loadErrorText(e)));
+      .catch((e) => (detailErr = loadErrorText(e)))
+      .finally(() => (detailLoading = false));
   }
 
   let openingPeek: Promise<void> | null = null;
+  let lastAppliedJumpSeq = 0;
   $effect(() => {
     void topic; // re-run when topic changes
     result = null;
@@ -293,21 +571,47 @@
     lastReq = null;
     tab = 'messages';
     autoPoll = false;
+    tailPaused = false;
+    pausedBuffer = [];
+    pausedPartitions = [];
     tailError = null;
     tailLastSuccess = null;
     tailOffsets = new Map();
-    loadDetail(); openingPeek = untrack(() => consume()); // open on the newest messages
+    const jt = untrack(() => jumpTarget);
+    if (jt && jt.topic === topic && jt.seq !== lastAppliedJumpSeq) {
+      lastAppliedJumpSeq = jt.seq;
+      partition = jt.partition;
+      startMode = 'offset';
+      startOffset = jt.offset;
+    }
+    loadDetail();
+    openingPeek = untrack(() => consume()); // open on the newest messages
+  });
+
+  // Handle subsequent jump targets arriving while the same topic is already open.
+  $effect(() => {
+    if (jumpTarget && jumpTarget.topic === topic && jumpTarget.seq !== lastAppliedJumpSeq) {
+      lastAppliedJumpSeq = jumpTarget.seq;
+      tab = 'messages';
+      partition = jumpTarget.partition;
+      startMode = 'offset';
+      startOffset = jumpTarget.offset;
+      autoPoll = false;
+      void untrack(() => consume());
+    }
   });
 
   // Incremental live-tail: on each tick, request only messages past the max
   // offset seen per partition (forward consume). New messages are appended to
-  // the existing result; the ring buffer is capped at TAIL_CAP so memory is
-  // bounded. The first tick after enabling autoPoll does a normal peek to seed
-  // the offsets; subsequent ticks send `start: { type: 'offset', offset: … }`
-  // per partition (one call per partition that has a known cursor, falling back
-  // to a single all-partition call when no cursor is set yet).
+  // the existing result (or buffered while paused); the ring buffer is capped
+  // at TAIL_CAP so memory is bounded.
   $effect(() => {
-    if (!autoPoll) return;
+    if (!autoPoll) {
+      tailPaused = false;
+      pausedBuffer = [];
+      pausedPartitions = [];
+      return;
+    }
     // Seed on enable, then chained ticks (paused while hidden, stopped on leave).
     untrack(() => void consumeWithTail(false));
     const cadence = adaptiveCadence({ min: TAIL_MIN_MS, max: TAIL_MAX_MS });
@@ -330,7 +634,31 @@
 
   function fmtTs(ms: number | null): string {
     if (ms === null) return '—';
+    if (tsMode === 'epoch') return String(ms);
+    if (tsMode === 'utc') return new Date(ms).toISOString().replace('T', ' ').replace('Z', ' UTC');
     return new Date(ms).toLocaleString();
+  }
+
+  function applyTsPreset(minutesAgo: number) {
+    const d = new Date(Date.now() - minutesAgo * 60_000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    startTs = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    void consume();
+  }
+
+  function onConsumeInputKeydown(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      void consume();
+    }
+  }
+
+  function peekPartition(partId: number) {
+    partition = partId;
+    startMode = 'latest';
+    autoPoll = false;
+    tab = 'messages';
+    void consume();
   }
 
   const consumeError = $derived(
@@ -349,11 +677,22 @@
     return { type: 'latest' };
   }
 
-  /** Update tailOffsets from a batch of returned messages. */
-  function updateTailOffsets(msgs: KafkaMessage[]) {
+  /** Update tailOffsets from a batch of returned messages (and optional high watermarks when not truncated). */
+  function updateTailOffsets(
+    msgs: KafkaMessage[],
+    partitions?: ConsumeResp['partitions'],
+    advanceEmptyToHigh = false,
+  ) {
     for (const m of msgs) {
       const prev = tailOffsets.get(m.partition) ?? -1;
       if (m.offset > prev) tailOffsets.set(m.partition, m.offset);
+    }
+    if (advanceEmptyToHigh && partitions) {
+      for (const p of partitions) {
+        const latestExisting = p.high - 1;
+        const prev = tailOffsets.get(p.partition) ?? -1;
+        if (latestExisting > prev) tailOffsets.set(p.partition, latestExisting);
+      }
     }
     // Trigger reactivity: reassign the map reference.
     tailOffsets = new Map(tailOffsets);
@@ -368,24 +707,24 @@
    * Consume messages.
    *
    * When `incremental` is true and tailOffsets has entries, issue per-partition
-   * requests from (maxOffset + 1) and append new messages instead of replacing.
-   * When tailOffsets is empty (first tick) or incremental is false, do a
-   * normal full peek and seed the offsets.
+   * requests from (maxOffset + 1) and append new messages instead of replacing,
+   * preserving the applied key/value filters.
    */
   async function consumeWithTail(incremental: boolean) {
     const owner = consumeUrl();
     const hasCursors = tailOffsets.size > 0;
 
     if (!incremental || !hasCursors) {
-      // Seed pass: normal peek, then seed offsets from what comes back.
+      // Seed pass: normal peek, then seed offsets from what comes back (including high watermarks so filtered empty seeds still establish cursors).
       await consume();
-      if (owner === consumeUrl() && result && !tailError) updateTailOffsets(result.messages);
+      if (owner === consumeUrl() && result && !tailError) {
+        updateTailOffsets(result.messages, result.partitions, !result.truncated);
+      }
       return;
     }
 
     // Incremental pass: ONE request for every partition with a known cursor,
-    // each resuming just past its last seen offset (was one sequential request
-    // per partition — 100 partitions × a peek each per tick).
+    // honoring the applied key & value filters.
     consuming = true;
     try {
       const parts = partition !== '' ? [Number(partition)] : [...tailOffsets.keys()];
@@ -394,13 +733,17 @@
         return cursor === undefined ? [] : [{ partition: p, offset: cursor + 1 }];
       });
       if (starts.length === 0) return;
+      const appliedKeyFilter = lastReq?.key_filter ?? (keyFilter.trim() || null);
+      const appliedValueFilter = lastReq?.value_filter ?? (valueFilter.trim() || null);
+      const reqLimit = Math.min(5000, 50 * starts.length);
       const req: ConsumeReq = {
         start_offsets: starts,
-        limit: Math.min(5000, 50 * starts.length),
+        limit: reqLimit,
         decode,
         preview: true,
+        key_filter: appliedKeyFilter,
+        value_filter: appliedValueFilter,
         ...(maskPayloads ? { mask: true } : {}),
-        // No filters on tail increments — they were applied on the seed.
       };
       let r: ConsumeResp;
       try {
@@ -414,18 +757,24 @@
       if (owner !== consumeUrl()) return;
       tailError = null;
       tailLastSuccess = Date.now();
+      // Advance cursors even when filters match 0 rows so non-matching messages aren't re-scanned.
+      updateTailOffsets(r.messages, r.partitions, r.messages.length < reqLimit);
       tailAdded = r.messages.length;
       if (r.messages.length > 0) {
         tailSeq += 1;
-        updateTailOffsets(r.messages);
-        const prev = result;
-        result = {
-          messages: capRing([...(prev?.messages ?? []), ...r.messages]),
-          partitions: mergePartitionRanges(prev?.partitions ?? [], r.partitions),
-          truncated: prev?.truncated ?? false,
-          // A mixed buffer must never claim every payload was masked.
-          masked: (prev?.masked ?? r.masked) === true && r.masked === true,
-        };
+        if (tailPaused) {
+          pausedBuffer = capRing([...pausedBuffer, ...r.messages]);
+          pausedPartitions = mergePartitionRanges(pausedPartitions, r.partitions);
+        } else {
+          const prev = result;
+          result = {
+            messages: capRing([...(prev?.messages ?? []), ...r.messages]),
+            partitions: mergePartitionRanges(prev?.partitions ?? [], r.partitions),
+            truncated: prev?.truncated ?? false,
+            // A mixed buffer must never claim every payload was masked.
+            masked: (prev?.masked ?? r.masked) === true && r.masked === true,
+          };
+        }
       }
     } finally {
       consuming = false;
@@ -451,12 +800,11 @@
     };
     consuming = true;
     const prev = selected;
-    selected = null;
-    fullCtl?.abort();
     tailAdded = 0;
     try {
       const next = await api.post<ConsumeResp>(owner, req);
       if (owner !== consumeUrl()) return;
+      fullCtl?.abort();
       result = next;
       tailError = null;
       tailLastSuccess = Date.now();
@@ -466,16 +814,18 @@
       tailOffsets = new Map();
       // Never land on an empty "Pick a message" pane when there are messages
       // (layout.md): keep the previous message if it is still in range, else
-      // open the first — only while the Detail pane sits inline (a sheet would
-      // cover the list the person is about to read).
+      // open the first — only while the Detail pane sits inline.
       if (!msgSheet && next.messages.length) {
         const keep = prev && next.messages.find((m) => m.partition === prev.partition && m.offset === prev.offset);
         selectMessage(keep ?? next.messages[0]);
+      } else if (next.messages.length === 0) {
+        selected = null;
       }
       // An empty range renders inline ("No messages in the selected range.");
       // no toast for what is already on screen.
     } catch (e) {
       if (owner !== consumeUrl()) return;
+      // Keep the previously inspected message visible when a peek fails.
       tailError = loadErrorText(e);
       if (!autoPoll) toasts.error("Couldn’t read messages", tailError);
     } finally {
@@ -493,53 +843,74 @@
   async function produce() {
     if (producing) return;
     produceError = null;
-    if (!pTombstone && !pValue) {
-      pValueErr = 'Enter a value, or tick Tombstone to send a null value.';
+    if (pValueMode === 'payload' && !pValue) {
+      pValueErr = 'Enter a value, or switch to Empty (0 bytes) or Tombstone (null).';
       return;
     }
     pValueErr = null;
+
+    // Freeze the exact outgoing payload & summary BEFORE opening any confirm dialog
+    // so concurrent edits while the dialog is open cannot alter what gets sent.
+    const frozenUrl = `/brokers/clusters/${cluster.id}/topics/${encodeURIComponent(topic)}/produce`;
+    const frozenHeaders: MessageHeader[] = pHeaders
+      .filter((h) => h.key.trim())
+      .map((h) => ({ key: h.key, value: h.value }));
+    const frozenKey = pKeyMode === 'absent' ? null : pKeyMode === 'empty' ? '' : pKey;
+    const frozenKeyBase64 = pKeyMode === 'value' ? pKeyBase64 : false;
+    // Backend contract: empty text + value_base64=false -> tombstone (None);
+    // empty text + value_base64=true -> present 0-byte payload (Some([])).
+    const frozenValue = pValueMode === 'payload' ? pValue : '';
+    const frozenValueBase64 =
+      pValueMode === 'tombstone' ? false : pValueMode === 'empty' ? true : pValueBase64;
+    const frozenReq: ProduceReq = {
+      partition: pPartition === '' ? null : Number(pPartition),
+      key: frozenKey,
+      value: frozenValue,
+      headers: frozenHeaders.length ? frozenHeaders : undefined,
+      key_base64: frozenKeyBase64,
+      value_base64: frozenValueBase64,
+      confirm: guarded,
+    };
+
     if (guarded) {
-      // Key, value size and partition: what a produce actually sends.
-      const valueBytes = pTombstone
-        ? null
-        : pValueBase64
-          ? Math.floor((pValue.length * 3) / 4)
-          : new TextEncoder().encode(pValue).length;
+      const valueDesc =
+        pValueMode === 'tombstone'
+          ? 'null (tombstone)'
+          : pValueMode === 'empty'
+            ? '0 B (present empty)'
+            : formatBytes(
+                frozenValueBase64
+                  ? Math.floor((frozenValue.length * 3) / 4)
+                  : new TextEncoder().encode(frozenValue).length,
+              );
+      const keyDesc =
+        pKeyMode === 'absent' ? '(absent / null)' : pKeyMode === 'empty' ? '(empty 0 B)' : frozenKey;
       const ok = await confirmProd({
         env: cluster.environment,
         verb: 'Produce',
         title: cluster.environment === 'prod' ? 'Produce to production?' : 'Produce to guarded cluster?',
         where: `Topic ${topic} · ${cluster.name}${cluster.read_only ? ' (read-only cluster)' : ''}`,
         what: [
-          `Key: ${pKey || '(none)'}`,
-          `Value: ${valueBytes === null ? 'null (tombstone)' : formatBytes(valueBytes)}`,
-          `Partition: ${pPartition === '' ? 'chosen by the producer' : pPartition}`,
+          `Key: ${keyDesc}`,
+          `Value: ${valueDesc}`,
+          `Partition: ${frozenReq.partition === null ? 'chosen by the producer' : frozenReq.partition}`,
         ].join(' · '),
         danger: true,
       });
       if (!ok) return;
     }
-    const headers: MessageHeader[] = pHeaders.filter((h) => h.key.trim());
-    const req: ProduceReq = {
-      partition: pPartition === '' ? null : Number(pPartition),
-      key: pKey || null,
-      value: pTombstone ? '' : pValue,
-      headers: headers.length ? headers : undefined,
-      key_base64: pKeyBase64,
-      value_base64: pTombstone ? false : pValueBase64,
-      confirm: guarded,
-    };
+
     producing = true;
     try {
-      const r = await api.post<{ partition: number; offset: number }>(
-        `/brokers/clusters/${cluster.id}/topics/${encodeURIComponent(topic)}/produce`,
-        req,
-      );
+      const r = await api.post<{ partition: number; offset: number }>(frozenUrl, frozenReq);
       toasts.success(`Produced to partition ${r.partition} @ offset ${r.offset}`);
-      pValue = '';
-      pKey = '';
-      pTombstone = false;
-      pHeaders = [];
+      if (!pKeepInputs) {
+        pValue = '';
+        pKey = '';
+        pKeyMode = 'absent';
+        pValueMode = 'payload';
+        pHeaders = [];
+      }
       loadDetail(true);
     } catch (e) {
       produceError = loadErrorText(e);
@@ -688,16 +1059,21 @@
     const pre = buildProducePrefill(src);
     pKey = pre.key;
     pKeyBase64 = pre.keyBase64;
+    pKeyMode = src.key === null ? 'absent' : pre.key === '' && !pre.keyBase64 ? 'empty' : 'value';
     pValue = pre.value;
     pValueBase64 = pre.valueBase64;
-    pTombstone = pre.tombstone;
+    pValueMode = pre.tombstone
+      ? 'tombstone'
+      : pre.value === '' && !pre.valueBase64
+        ? 'empty'
+        : 'payload';
     pPartition = pre.partition;
     pHeaders = pre.headers;
     pValueErr = null;
     produceError = null;
     tab = 'produce';
     await tick();
-    if (pTombstone) pKeyEl?.focus();
+    if (pValueMode !== 'payload') pKeyEl?.focus();
     else pValueEl?.focus();
   }
 
@@ -734,16 +1110,55 @@
   const tailActive = $derived(autoPoll && tailOffsets.size > 0 && !tailError);
   $effect(() => { if (tailActive) announce('Live tail active — appending new messages.'); });
   $effect(() => { if (selected?.value?.truncated && fullErr) announce(`${fullErr} Showing the first 2 KiB.`, { assertive: true }); });
+  function onWindowKeydown(e: KeyboardEvent) {
+    if (tab === 'produce') {
+      onProduceKeydown(e);
+      return;
+    }
+    if (tab === 'messages' && selected) {
+      if (e.target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+      if (e.key === 'ArrowUp' && e.altKey) {
+        e.preventDefault();
+        stepMessage(-1);
+      } else if (e.key === 'ArrowDown' && e.altKey) {
+        e.preventDefault();
+        stepMessage(1);
+      }
+    }
+  }
 </script>
+
+<svelte:window onkeydown={onWindowKeydown} />
 
 <div class="td">
   <header>
     <div class="title">
       <Icon name="box" size={14} />
       <span class="name" title={topic}>{topic}</span>
+      <button
+        type="button"
+        class="icon-btn"
+        onclick={() => void copyWithToast(topic, 'topic name')}
+        aria-label="Copy topic name"
+        title="Copy topic name"
+      >
+        <Icon name="copy" size={12} />
+      </button>
       {#if detail}<span class="muted">· {detail.partitions.length}p · {detail.message_count.toLocaleString()} msgs</span>{/if}
     </div>
-    <button class="btn small danger" onclick={deleteTopic} disabled={cluster.read_only} title={cluster.read_only ? 'Read-only cluster — deleting topics is disabled' : undefined}>Delete topic</button>
+    <div class="head-actions">
+      <button
+        type="button"
+        class="icon-btn"
+        onclick={() => loadDetail(true)}
+        disabled={detailLoading}
+        aria-label="Refresh topic metadata"
+        title="Refresh topic metadata"
+      >
+        <Icon name="refresh" size={13} />
+      </button>
+      <button type="button" class="btn small danger" onclick={deleteTopic} disabled={cluster.read_only} title={cluster.read_only ? 'Read-only cluster — deleting topics is disabled' : undefined}>Delete topic</button>
+    </div>
   </header>
 
   <!-- The topic's main view switch: a real tablist (S19-302), so VoiceOver
@@ -766,18 +1181,23 @@
         <option value="timestamp">From time</option>
       </select>
       {#if startMode === 'offset'}
-        <input class="sm" type="number" bind:value={startOffset} placeholder="offset" aria-label="Start offset" />
+        <input class="sm" type="number" bind:value={startOffset} placeholder="offset" aria-label="Start offset" onkeydown={onConsumeInputKeydown} />
       {/if}
       {#if startMode === 'timestamp'}
-        <input class="sm" type="datetime-local" bind:value={startTs} aria-label="Start time" />
+        <input class="sm ts-input" type="datetime-local" bind:value={startTs} aria-label="Start time" onkeydown={onConsumeInputKeydown} />
+        <div class="ts-presets" role="group" aria-label="Time presets">
+          <button type="button" class="chip-btn" onclick={() => applyTsPreset(15)} title="15 minutes ago">-15m</button>
+          <button type="button" class="chip-btn" onclick={() => applyTsPreset(60)} title="1 hour ago">-1h</button>
+          <button type="button" class="chip-btn" onclick={() => applyTsPreset(1440)} title="24 hours ago">-24h</button>
+        </div>
       {/if}
       <select bind:value={partition} aria-label="Partition" title="Partition">
         <option value="">All partitions</option>
-        {#each detail?.partitions ?? [] as p (p.id)}
+        {#each partitionsList as p (p.id)}
           <option value={p.id}>P{p.id}</option>
         {/each}
       </select>
-      <input class="sm" type="number" bind:value={limit} min="1" max="5000" title="Max messages" aria-label="Max messages" />
+      <input class="sm" type="number" bind:value={limit} min="1" max="5000" title="Max messages" aria-label="Max messages" onkeydown={onConsumeInputKeydown} />
       <select bind:value={decode} title="Decode value as" aria-label="Decode value as">
         <option value="auto">Auto</option>
         <option value="json">JSON</option>
@@ -788,17 +1208,38 @@
         <option value="base64">Base64</option>
       </select>
       <div class="filter-group">
-        <input dir="ltr" class="grow" bind:value={keyFilter} placeholder="filter key…" aria-label="Filter by key" title="Server-side key filter (case-insensitive substring)" />
+        <input dir="ltr" class="grow" bind:value={keyFilter} placeholder="filter key…" aria-label="Filter by key" title="Server-side key filter (case-insensitive substring). Press Enter to peek." onkeydown={onConsumeInputKeydown} />
         {#if keyFilter.trim() || valueFilter.trim()}
           <label class="chk-small" title="Search from the oldest message (up to 50,000 scanned) instead of only the latest">
             <input type="checkbox" bind:checked={keyFromBeginning} /> From start
           </label>
         {/if}
       </div>
-      <input dir="ltr" class="grow" bind:value={valueFilter} placeholder="filter value…" aria-label="Filter by value" />
+      <input dir="ltr" class="grow" bind:value={valueFilter} placeholder="filter value…" aria-label="Filter by value" title="Server-side value filter. Press Enter to peek." onkeydown={onConsumeInputKeydown} />
+      <div class="seg" role="group" aria-label="Timestamp format">
+        <button type="button" class="seg-btn" class:active={tsMode === 'local'} aria-pressed={tsMode === 'local'} onclick={() => (tsMode = 'local')}>Local</button>
+        <button type="button" class="seg-btn" class:active={tsMode === 'utc'} aria-pressed={tsMode === 'utc'} onclick={() => (tsMode = 'utc')}>UTC</button>
+        <button type="button" class="seg-btn" class:active={tsMode === 'epoch'} aria-pressed={tsMode === 'epoch'} onclick={() => (tsMode = 'epoch')}>Epoch</button>
+      </div>
       <label class="auto" class:on={autoPoll} title="Append new messages every 3 s, backing off to 15 s while none arrive (incremental, capped at {TAIL_CAP})">
         <input type="checkbox" bind:checked={autoPoll} disabled={!!consumeError && !autoPoll} /> Live
       </label>
+      {#if autoPoll}
+        <button
+          type="button"
+          class="btn small"
+          class:paused-btn={tailPaused}
+          onclick={() => (tailPaused ? resumeLiveTail() : (tailPaused = true))}
+          title={tailPaused ? 'Resume live tail and merge buffered messages' : 'Pause live tail (buffer incoming messages)'}
+        >
+          <Icon name={tailPaused ? 'play' : 'pause'} size={12} />
+          {#if tailPaused}
+            Paused{pausedBuffer.length > 0 ? ` (+${pausedBuffer.length} buffered)` : ''}
+          {:else}
+            Pause
+          {/if}
+        </button>
+      {/if}
       <label
         class="auto"
         class:on={maskPayloads}
@@ -807,23 +1248,23 @@
         <input type="checkbox" bind:checked={maskPayloads} />
         <Icon name="lock" size={12} /> Mask
       </label>
-      <button class="btn primary small" onclick={() => consume()} disabled={consuming || !!consumeError}>
+      <button type="button" class="btn primary small" onclick={() => consume()} disabled={consuming || !!consumeError}>
         {consuming ? 'Reading…' : 'Peek'}
       </button>
-      <button class="btn small" onclick={() => copyKcat()} title="Copy kcat consume command for this topic">
+      <button type="button" class="btn small" onclick={() => copyKcat()} title="Copy kcat consume command for this topic">
         <Icon name="terminal" size={12} /> Copy as kcat
       </button>
       {#if result && result.messages.length > 0}
-        <button class="btn small" onclick={() => exportMessages('json')} disabled={exporting} title="Export all as JSON">
+        <button type="button" class="btn small" onclick={() => exportMessages('json')} disabled={exporting} title="Export all as JSON">
           <Icon name="download" size={12} /> JSON
         </button>
-        <button class="btn small" onclick={() => exportMessages('csv')} disabled={exporting} title="Export all as CSV">
+        <button type="button" class="btn small" onclick={() => exportMessages('csv')} disabled={exporting} title="Export all as CSV">
           <Icon name="download" size={12} /> CSV
         </button>
       {/if}
     </div>
 
-    {#if consumeError}<p class="field-err">{consumeError}</p>{/if}
+    {#if consumeError}<p class="field-err pad-err">{consumeError}</p>{/if}
 
     <div class="msg-layout">
       <div
@@ -839,15 +1280,16 @@
           </thead>
           <tbody onpointerup={inspectRow}>
             {#if win.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="6" style="height:{win.top}px"></td></tr>{/if}
-            {#each messages.slice(win.start, win.end) as m (m.partition + '-' + m.offset)}
+            {#each messages.slice(win.start, win.end) as m, i (m.partition + '-' + m.offset)}
               {@const pct = rangePct(m, rangeByPartition.get(m.partition))}
               <tr
                 class:sel={selKey === `${m.partition}-${m.offset}`}
                 data-message-key={`${m.partition}-${m.offset}`}
+                data-row-idx={win.start + i}
                 oncontextmenu={(e) => openMessageMenu(e, m)}
               >
                 <td>{m.partition}</td>
-                <td class="mono"><button class="message-open" aria-label={`Inspect partition ${m.partition} offset ${m.offset}`} title={`Inspect partition ${m.partition} offset ${m.offset}`} aria-pressed={selKey === `${m.partition}-${m.offset}`} onclick={() => selectMessage(m)}>{m.offset}</button></td>
+                <td class="mono"><button type="button" class="message-open" aria-label={`Inspect partition ${m.partition} offset ${m.offset}`} title={`Inspect partition ${m.partition} offset ${m.offset}`} aria-pressed={selKey === `${m.partition}-${m.offset}`} onclick={() => selectMessage(m)}>{m.offset}</button></td>
                 <td class="pos-cell">
                   {#if pct !== null}
                     <div class="pos-bar-wrap" title="offset {m.offset} — {pct.toFixed(1)}% through partition">
@@ -884,6 +1326,10 @@
             empty
             onretry={() => consumeWithTail(true)}
           />
+        {:else if autoPoll && tailPaused}
+          <p class="muted pad small tail-note">
+            Live tail paused{pausedBuffer.length > 0 ? ` — ${pausedBuffer.length} buffered` : ''}.
+          </p>
         {:else if autoPoll && tailOffsets.size > 0}
           <p class="muted pad small tail-note">
             Live tail active — appending new messages (cap {TAIL_CAP}){tailAdded > 0 ? ` · +${tailAdded} new` : ''}.
@@ -904,34 +1350,112 @@
         testid="message-detail"
       >
         {#snippet action()}
+          {#if messages.length > 1 && selectedIdx >= 0}
+            <div class="stepper" role="group" aria-label="Step messages">
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => stepMessage(-1)}
+                disabled={selectedIdx <= 0}
+                aria-label="Previous message"
+                title="Previous message (↑)"
+              >
+                <Icon name="chevronUp" size={13} />
+              </button>
+              <span class="step-pos mono">{selectedIdx + 1}/{messages.length}</span>
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => stepMessage(1)}
+                disabled={selectedIdx >= messages.length - 1}
+                aria-label="Next message"
+                title="Next message (↓)"
+              >
+                <Icon name="chevronDown" size={13} />
+              </button>
+            </div>
+          {/if}
           <button type="button" class="icon-btn" onclick={copySelectedAsJson} disabled={!!selected?.value?.truncated} aria-label="Copy message as JSON" title="Copy message as JSON">
             <Icon name="copy" size={14} />
           </button>
         {/snippet}
         {#if selected}
+          {@const msg = selected}
           <div class="msg-detail">
             <div class="md-head">
-              <span class="muted">{fmtTs(selected.timestamp_ms)}</span>
-              {#if selected.value?.format}
-                <Badge tone="accent" label={`${selected.value.format}${selected.value.schema_id != null ? ` #${selected.value.schema_id}` : ''}`} />
+              {#if msg.timestamp_ms !== null}
+                <button
+                  type="button"
+                  class="ts-copy mono"
+                  onclick={() => void copyWithToast(fmtTs(msg.timestamp_ms), 'timestamp')}
+                  title="Click to copy timestamp ({tsMode.toUpperCase()})"
+                >
+                  {fmtTs(msg.timestamp_ms)}
+                  <Icon name="copy" size={12} />
+                </button>
+              {:else}
+                <span class="muted">—</span>
               {/if}
-              {#if selected.headers.length > 0}
-                <Badge label={plural(selected.headers.length, 'header')} />
+              {#if msg.value?.format}
+                <Badge tone="accent" label={`${msg.value.format}${msg.value.schema_id != null ? ` #${msg.value.schema_id}` : ''}`} />
+              {/if}
+              {#if msg.headers.length > 0}
+                <Badge label={plural(msg.headers.length, 'header')} />
               {/if}
               {#if result}
-                {@const pct = offsetPct(selected, result.partitions)}
+                {@const pct = offsetPct(msg, result.partitions)}
                 {#if pct !== null}
                   <Badge label={`${pct.toFixed(1)}%`} title="Offset position within partition watermarks" />
                 {/if}
               {/if}
-              {#if rawView}<Badge variant="outline" label="Raw" />{/if}
             </div>
-            {#if selected.key}
-              <h5>Key <span class="muted">({selected.key.format})</span></h5>
-              <pre class="payload key">{selected.key.text || '∅'}</pre>
+
+            {#if msg.key}
+              <div class="sec-bar">
+                <h5>Key <span class="muted">({msg.key.format})</span></h5>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  onclick={() => void copyWithToast(msg.key?.text ?? '', 'key')}
+                  aria-label="Copy key"
+                  title="Copy key"
+                >
+                  <Icon name="copy" size={12} />
+                </button>
+              </div>
+              <pre class="payload key">{msg.key.text || '∅'}</pre>
             {/if}
-            <h5>Value</h5>{#if selected.value?.notice}<p class="muted small schema-notice">{selected.value.notice}</p>{/if}
-            {#if selected.value?.truncated}
+
+            <div class="sec-bar">
+              <h5>Value</h5>
+              <div class="seg" role="group" aria-label="Value view mode">
+                <button type="button" class="seg-btn" class:active={viewMode === 'pretty'} aria-pressed={viewMode === 'pretty'} onclick={() => (viewMode = 'pretty')}>Pretty</button>
+                <button type="button" class="seg-btn" class:active={viewMode === 'tree'} aria-pressed={viewMode === 'tree'} disabled={!selectedJson.ok} title={selectedJson.ok ? 'Interactive JSON tree' : 'Value is not JSON'} onclick={() => (viewMode = 'tree')}>Tree</button>
+                <button type="button" class="seg-btn" class:active={viewMode === 'raw'} aria-pressed={viewMode === 'raw'} onclick={() => (viewMode = 'raw')}>Raw</button>
+                <button type="button" class="seg-btn" class:active={viewMode === 'hex'} aria-pressed={viewMode === 'hex'} onclick={() => (viewMode = 'hex')}>Hex</button>
+              </div>
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() =>
+                  void copyWithToast(
+                    viewMode === 'raw'
+                      ? (msg.value?.raw_base64 ?? msg.value?.text ?? '')
+                      : viewMode === 'hex'
+                        ? formatHexDump(msg)
+                        : selectedJson.ok
+                          ? selectedJson.pretty
+                          : (msg.value?.text ?? ''),
+                    'value',
+                  )}
+                aria-label="Copy value"
+                title="Copy value"
+              >
+                <Icon name="copy" size={12} />
+              </button>
+            </div>
+            {#if msg.value?.notice}<p class="muted small schema-notice">{msg.value.notice}</p>{/if}
+            {#if msg.value?.truncated}
               {#if fullErr && !fullLoading}
                 <LoadState
                   variant="compact"
@@ -947,15 +1471,53 @@
                 </p>
               {/if}
             {/if}
-            <pre class="payload">{rawView
-                ? (selected.value?.raw_base64 ?? '')
-                : (selected.value?.text ?? '∅')}</pre>
-            {#if selected.headers.length > 0}
-              <h5>Headers</h5>
+            {#if viewMode === 'tree' && selectedJson.ok}
+              <div class="payload tree-box" dir="ltr">
+                <JsonTree value={selectedJson.value} />
+              </div>
+            {:else if viewMode === 'hex'}
+              <pre class="payload" dir="ltr">{formatHexDump(msg)}</pre>
+            {:else if viewMode === 'raw'}
+              <pre class="payload" dir="ltr">{msg.value?.raw_base64 ?? msg.value?.text ?? '∅'}</pre>
+            {:else}
+              <pre class="payload" dir="ltr">{selectedJson.ok ? selectedJson.pretty : (msg.value?.text ?? '∅')}</pre>
+            {/if}
+
+            {#if msg.headers.length > 0}
+              <div class="sec-bar">
+                <h5>Headers</h5>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  onclick={() =>
+                    void copyWithToast(
+                      JSON.stringify(Object.fromEntries(msg.headers.map((h) => [h.key, h.value])), null, 2),
+                      'headers',
+                    )}
+                  aria-label="Copy all headers as JSON"
+                  title="Copy all headers as JSON"
+                >
+                  <Icon name="copy" size={12} />
+                </button>
+              </div>
               <table class="headers">
                 <tbody>
-                  {#each selected.headers as h, i (i)}
-                    <tr><td class="mono">{h.key}</td><td>{h.value}</td></tr>
+                  {#each msg.headers as h, i (i)}
+                    <tr>
+                      <td class="mono">{h.key}</td>
+                      <td>{h.value}</td>
+                      <td class="hdr-act">
+                        <button
+                          type="button"
+                          class="icon-btn"
+                          onclick={() => void copyWithToast(`${h.key}: ${h.value}`, `header ${h.key}`)}
+                          aria-label="Copy header {h.key}"
+                          title="Copy header"
+                        >
+                          <Icon name="copy" size={12} />
+                        </button>
+                      </td>
+                    </tr>
                   {/each}
                 </tbody>
               </table>
@@ -968,71 +1530,228 @@
     {#if !detail && !detailErr}
       <div class="pad"><Skeleton rows={4} label="partitions" /></div>
     {:else if detail}
-    <table class="grid">
-      <thead>
-        <tr><th>Partition</th><th>Leader</th><th>Replicas</th><th>ISR</th><th>Low</th><th>High</th><th>Messages</th></tr>
-      </thead>
-      <tbody>
-        {#each detail?.partitions ?? [] as p (p.id)}
-          <tr>
-            <td>{p.id}</td>
-            <td>{p.leader}</td>
-            <td class="mono">{p.replicas.join(', ')}</td>
-            <td class="mono">{p.isr.join(', ')}</td>
-            <td class="muted">{p.low}</td>
-            <td class="muted">{p.high}</td>
-            <td>{p.message_count.toLocaleString()}</td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+      <div
+        class="tw-table-wrap"
+        class:windowed={partsTw.active(partitionsList.length)}
+        bind:this={partsEl}
+        bind:clientHeight={partsTw.viewH}
+        onscroll={partsTw.onscroll}
+      >
+        <table class="grid full">
+          <thead>
+            <tr>
+              <th>Partition</th>
+              <th>Leader</th>
+              <th>Replicas</th>
+              <th>ISR</th>
+              <th>Low</th>
+              <th>High</th>
+              <th>Messages</th>
+              <th class="skew-col">Skew</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {#if partsWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="9" style="height:{partsWin.top}px"></td></tr>{/if}
+            {#each partitionsList.slice(partsWin.start, partsWin.end) as p (p.id)}
+              {@const underRep = p.isr.length < p.replicas.length}
+              {@const offline = p.isr.length === 0 && p.replicas.length > 0}
+              {@const skewed = partitionsList.length > 1 && avgPartCount > 0 && p.message_count > avgPartCount * 2}
+              <tr>
+                <td class="mono">P{p.id}</td>
+                <td>{p.leader}</td>
+                <td class="mono">{p.replicas.join(', ')}</td>
+                <td class="mono">
+                  <span class="isr-cell">
+                    {p.isr.join(', ')}
+                    {#if offline}
+                      <Badge tone="bad" label="Offline" title="No in-sync replicas" />
+                    {:else if underRep}
+                      <Badge tone="warn" label="Under-rep" title="ISR ({p.isr.length}) < replicas ({p.replicas.length})" />
+                    {/if}
+                  </span>
+                </td>
+                <td class="muted mono">{p.low.toLocaleString()}</td>
+                <td class="muted mono">{p.high.toLocaleString()}</td>
+                <td class="mono">{p.message_count.toLocaleString()}</td>
+                <td class="skew-col">
+                  <div
+                    class="skew-bar-wrap"
+                    title="{p.message_count.toLocaleString()} msgs ({maxPartCount > 0 ? Math.round((p.message_count / maxPartCount) * 100) : 0}% of max partition)"
+                  >
+                    <div
+                      class="skew-bar"
+                      class:skew-warn={skewed}
+                      style="width: {maxPartCount > 0 ? Math.max(p.message_count > 0 ? 4 : 0, Math.round((p.message_count / maxPartCount) * 100)) : 0}%"
+                    ></div>
+                  </div>
+                </td>
+                <td class="part-act">
+                  <button
+                    type="button"
+                    class="btn small"
+                    onclick={() => peekPartition(p.id)}
+                    title="Peek latest messages in partition {p.id}"
+                  >Peek</button>
+                </td>
+              </tr>
+            {/each}
+            {#if partsWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="9" style="height:{partsWin.bottom}px"></td></tr>{/if}
+          </tbody>
+        </table>
+      </div>
     {/if}
   {:else if tab === 'config'}
     <div class="cfg-set">
       <input dir="ltr" class="grow" bind:value={cfgName} placeholder="retention.ms" aria-label="Config name" />
       <input dir="ltr" class="grow" bind:value={cfgValue} placeholder="604800000" aria-label="Config value" />
-      <button class="btn small" onclick={setConfig} disabled={cluster.read_only || cfgSaving || !cfgName.trim()} title={cluster.read_only ? 'Read-only cluster — config changes are disabled' : cfgName.trim() ? `Set ${cfgName.trim()}` : 'Enter a config name first'}>{cfgSaving ? 'Setting…' : 'Set'}</button>
+      <button type="button" class="btn small" onclick={setConfig} disabled={cluster.read_only || cfgSaving || !cfgName.trim()} title={cluster.read_only ? 'Read-only cluster — config changes are disabled' : cfgName.trim() ? `Set ${cfgName.trim()}` : 'Enter a config name first'}>{cfgSaving ? 'Setting…' : 'Set'}</button>
+    </div>
+    <div class="cfg-filter">
+      <input
+        dir="ltr"
+        type="search"
+        class="cfg-search"
+        bind:value={cfgQuery}
+        placeholder="Filter config entries…"
+        aria-label="Filter topic configs"
+      />
+      <label class="chk-opt">
+        <input type="checkbox" bind:checked={cfgOverriddenOnly} />
+        Overridden only
+      </label>
+      <span class="muted small">{filteredConfigs.length} / {detail?.configs.length ?? 0}</span>
     </div>
     {#if !detail && !detailErr}
       <div class="pad"><Skeleton rows={6} label="config" /></div>
     {:else if detail}
-    <table class="grid">
-      <thead><tr><th>Name</th><th>Value</th><th>Source</th></tr></thead>
-      <tbody>
-        {#each detail?.configs ?? [] as c (c.name)}
-          <tr class:overridden={!c.is_default}>
-            <td class="mono">{c.name}</td>
-            <td>{c.is_sensitive ? '••••••' : (c.value ?? '')}</td>
-            <td class="muted small">{c.source}</td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+      <div
+        class="tw-table-wrap"
+        class:windowed={cfgTw.active(filteredConfigs.length)}
+        bind:this={cfgEl}
+        bind:clientHeight={cfgTw.viewH}
+        onscroll={cfgTw.onscroll}
+      >
+        <table class="grid full">
+          <thead><tr><th>Name</th><th>Value</th><th>Source</th></tr></thead>
+          <tbody>
+            {#if cfgWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style="height:{cfgWin.top}px"></td></tr>{/if}
+            {#each filteredConfigs.slice(cfgWin.start, cfgWin.end) as c (c.name)}
+              <tr
+                class="cfg-row"
+                class:overridden={!c.is_default}
+                tabindex="0"
+                title="Click to load into the config editor above"
+                onclick={() => {
+                  cfgName = c.name;
+                  cfgValue = c.is_sensitive ? '' : (c.value ?? '');
+                }}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    cfgName = c.name;
+                    cfgValue = c.is_sensitive ? '' : (c.value ?? '');
+                  }
+                }}
+              >
+                <td class="mono">{c.name}</td>
+                <td>{c.is_sensitive ? '••••••' : (c.value ?? '')}</td>
+                <td class="muted small">{c.source}</td>
+              </tr>
+            {/each}
+            {#if cfgWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style="height:{cfgWin.bottom}px"></td></tr>{/if}
+          </tbody>
+        </table>
+        {#if filteredConfigs.length === 0}
+          <p class="muted pad">No config entries match the current filter.</p>
+        {/if}
+      </div>
     {/if}
   {:else if tab === 'produce'}
     <div class="produce">
-      <div class="produce-opts">
-        <label class="chk-opt"><input type="checkbox" bind:checked={pTombstone} /> Tombstone (null value)</label>
-        <label class="chk-opt"><input type="checkbox" bind:checked={pKeyBase64} /> Key is Base64</label>
-        {#if !pTombstone}
-          <label class="chk-opt"><input type="checkbox" bind:checked={pValueBase64} /> Value is Base64</label>
-        {/if}
+      <div class="produce-top">
+        <div class="produce-opts">
+          <div class="mode-group">
+            <span class="dim-label">Key</span>
+            <div class="seg" role="group" aria-label="Key mode">
+              <button type="button" class="seg-btn" class:active={pKeyMode === 'absent'} aria-pressed={pKeyMode === 'absent'} onclick={() => (pKeyMode = 'absent')} title="Omit key (null)">Absent</button>
+              <button type="button" class="seg-btn" class:active={pKeyMode === 'value'} aria-pressed={pKeyMode === 'value'} onclick={() => (pKeyMode = 'value')} title="Send string or base64 key">Value</button>
+              <button type="button" class="seg-btn" class:active={pKeyMode === 'empty'} aria-pressed={pKeyMode === 'empty'} onclick={() => (pKeyMode = 'empty')} title="Send present 0-byte key">Empty</button>
+            </div>
+          </div>
+          <div class="mode-group">
+            <span class="dim-label">Value</span>
+            <div class="seg" role="group" aria-label="Value mode">
+              <button type="button" class="seg-btn" class:active={pValueMode === 'payload'} aria-pressed={pValueMode === 'payload'} onclick={() => (pValueMode = 'payload')}>Payload</button>
+              <button type="button" class="seg-btn" class:active={pValueMode === 'empty'} aria-pressed={pValueMode === 'empty'} onclick={() => { pValueMode = 'empty'; pValueErr = null; }} title="Present zero-byte payload (not a tombstone)">Empty (0 B)</button>
+              <button type="button" class="seg-btn" class:active={pValueMode === 'tombstone'} aria-pressed={pValueMode === 'tombstone'} onclick={() => { pValueMode = 'tombstone'; pValueErr = null; }} title="Null value (Kafka delete marker)">Tombstone</button>
+            </div>
+          </div>
+          {#if pKeyMode === 'value'}
+            <label class="chk-opt"><input type="checkbox" bind:checked={pKeyBase64} /> Key Base64</label>
+          {/if}
+          {#if pValueMode === 'payload'}
+            <label class="chk-opt"><input type="checkbox" bind:checked={pValueBase64} /> Value Base64</label>
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="btn small"
+          onclick={openTemplatesMenu}
+          title="Save or load local produce templates for this topic"
+        >
+          Templates ({templates.length}) ▾
+        </button>
       </div>
-      <label class="field">
-        <span>Key (optional){pKeyBase64 ? ' — base64' : ''}</span>
-        <input dir="auto" bind:this={pKeyEl} bind:value={pKey} placeholder={pKeyBase64 ? 'base64-encoded bytes' : 'string key'} />
-      </label>
+
+      {#if pKeyMode === 'value'}
+        <label class="field">
+          <span>Key{pKeyBase64 ? ' — base64' : ''}</span>
+          <input dir="auto" bind:this={pKeyEl} bind:value={pKey} placeholder={pKeyBase64 ? 'base64-encoded bytes' : 'string key'} />
+        </label>
+      {:else}
+        <div class="field">
+          <span>Key</span>
+          <div class="mode-note">
+            {pKeyMode === 'absent' ? 'Absent (null key — partitioner picks partition)' : 'Present empty key (0 bytes)'}
+          </div>
+        </div>
+      {/if}
+
       <label class="field">
         <span>Partition (optional)</span>
         <select bind:value={pPartition}>
           <option value="">Auto</option>
-          {#each detail?.partitions ?? [] as p (p.id)}<option value={p.id}>P{p.id}</option>{/each}
+          {#each partitionsList as p (p.id)}<option value={p.id}>P{p.id}</option>{/each}
         </select>
       </label>
-      {#if !pTombstone}
-        <label class="field grow">
-          <span>Value{pValueBase64 ? ' — base64' : ''}</span>
-          <textarea dir="ltr"
+
+      {#if pValueMode === 'payload'}
+        <div class="field grow">
+          <div class="val-head">
+            <label for="td-produce-val">Value{pValueBase64 ? ' — base64' : ''}</label>
+            <div class="val-tools">
+              {#if produceJsonState === 'valid'}
+                <Badge tone="ok" label="Valid JSON" />
+              {:else if produceJsonState === 'invalid'}
+                <Badge tone="bad" label="Invalid JSON" />
+              {/if}
+              {#if !pValueBase64}
+                <button
+                  type="button"
+                  class="btn small"
+                  onclick={formatProduceJson}
+                  disabled={!pValue.trim()}
+                  title="Format JSON payload"
+                >
+                  <Icon name="format" size={12} /> Format JSON
+                </button>
+              {/if}
+            </div>
+          </div>
+          <textarea
+            id="td-produce-val"
+            dir="ltr"
             bind:this={pValueEl}
             bind:value={pValue}
             rows="6"
@@ -1041,18 +1760,28 @@
             oninput={() => (pValueErr = null)}
           ></textarea>
           {#if pValueErr}<span class="field-err">{pValueErr}</span>{/if}
-        </label>
+        </div>
+      {:else}
+        <div class="mode-note">
+          {#if pValueMode === 'tombstone'}
+            Tombstone: sends a <strong>null</strong> value (used by log compaction to delete the key).
+          {:else}
+            Present empty payload: sends <strong>0 bytes</strong> (not a tombstone).
+          {/if}
+        </div>
       {/if}
+
       <div class="headers-section">
         <div class="headers-title">
           <span class="dim-label">Headers</span>
-          <button class="btn small" onclick={addHeader}><Icon name="plus" size={12} /> Add</button>
+          <button type="button" class="btn small" onclick={addHeader}><Icon name="plus" size={12} /> Add</button>
         </div>
         {#each pHeaders as h, i (i)}
           <div class="header-row">
             <input dir="ltr" bind:value={h.key} placeholder="key" class="header-key" aria-label="Header {i + 1} key" />
             <input dir="ltr" bind:value={h.value} placeholder="value" class="header-val" aria-label="Header {i + 1} value" />
             <button
+              type="button"
               class="icon-btn danger-tiny"
               onclick={() => removeHeader(i)}
               aria-label="Remove header {i + 1}"
@@ -1065,10 +1794,25 @@
       </div>
       {#if produceError}<p class="field-err">{produceError}</p>{/if}
       <div class="produce-actions">
-        <button class="btn primary" onclick={produce} disabled={cluster.read_only || producing} title={cluster.read_only ? 'Read-only cluster — producing is disabled' : undefined}>
-          {producing ? 'Producing…' : pTombstone ? 'Produce tombstone' : 'Produce message'}
+        <button
+          type="button"
+          class="btn primary"
+          onclick={produce}
+          disabled={cluster.read_only || producing}
+          title={cluster.read_only ? 'Read-only cluster — producing is disabled' : 'Produce message (⌘↵)'}
+        >
+          {producing
+            ? 'Producing…'
+            : pValueMode === 'tombstone'
+              ? 'Produce tombstone'
+              : pValueMode === 'empty'
+                ? 'Produce empty message'
+                : 'Produce message'}
         </button>
-        <button class="btn small" onclick={() => copyKcat(undefined, 'produce')} title="Copy kcat produce command for this topic">
+        <label class="chk-opt" title="Keep key, value, and headers after sending so you can tweak and send again">
+          <input type="checkbox" bind:checked={pKeepInputs} /> Keep inputs after send
+        </label>
+        <button type="button" class="btn small" onclick={() => copyKcat(undefined, 'produce')} title="Copy kcat produce command for this topic">
           <Icon name="terminal" size={12} /> Copy as kcat
         </button>
       </div>
@@ -1078,21 +1822,27 @@
 </div>
 
 {#if sendToAgentOpen && selected && ws.current}
-  <ContextPacketDialog
-    workspaceId={ws.current.id}
-    sessionId={ws.targetAgentId}
-    kind="broker"
-    payload={{
-      cluster: cluster.name,
-      topic,
-      partition: selected.partition,
-      offset: selected.offset,
-      key: selected.key?.text ?? null,
-      value: selected.value?.text ?? null,
-      headers: selected.headers,
-      timestamp_ms: selected.timestamp_ms,
+  <LazyMount
+    lazy={ContextPacketDialogLazy}
+    what="agent dialog"
+    quiet
+    onerror={() => (sendToAgentOpen = false)}
+    props={{
+      workspaceId: ws.current.id,
+      sessionId: ws.targetAgentId,
+      kind: 'broker',
+      payload: {
+        cluster: cluster.name,
+        topic,
+        partition: selected.partition,
+        offset: selected.offset,
+        key: selected.key?.text ?? null,
+        value: selected.value?.text ?? null,
+        headers: selected.headers,
+        timestamp_ms: selected.timestamp_ms,
+      },
+      onclose: () => (sendToAgentOpen = false),
     }}
-    onclose={() => (sendToAgentOpen = false)}
   />
 {/if}
 
@@ -1108,9 +1858,9 @@
   }
   header .title {
     display: flex;
-    align-items: baseline;
-    gap: 8px;
-    /* Long topic names truncate instead of shoving "Delete topic" off-screen. */
+    align-items: center;
+    gap: 6px;
+    /* Long topic names truncate instead of shoving actions off-screen. */
     min-width: 0;
   }
   header .title > :global(svg), header .title > .muted { flex: none; white-space: nowrap; }
@@ -1122,7 +1872,12 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  header > .btn { flex: none; }
+  .head-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
   .subtabs { padding: 0 12px; border-bottom: 1px solid var(--border); }
   .tpanel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
   .consume-bar {
@@ -1136,6 +1891,7 @@
   .consume-bar select,
   .consume-bar input,
   .cfg-set input,
+  .cfg-search,
   .header-key,
   .header-val {
     padding: 4px 6px;
@@ -1146,6 +1902,54 @@
     font-size: var(--fs-s);
   }
   .sm { width: 110px; }
+  .ts-input { width: 175px; }
+  .ts-presets {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .chip-btn {
+    padding: 2px 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .chip-btn:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    overflow: hidden;
+  }
+  .seg-btn {
+    padding: 2px 8px;
+    border: none;
+    border-inline-end: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .seg-btn:last-child { border-inline-end: none; }
+  .seg-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+  .seg-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+  .seg-btn:disabled { opacity: var(--disabled-opacity); cursor: not-allowed; }
+  .paused-btn {
+    border-color: var(--warning);
+    color: var(--warning);
+    background: var(--warning-soft);
+  }
   .filter-group { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 100px; }
   .filter-group input:not([type='checkbox']) { flex: 1; }
   .chk-small,
@@ -1161,12 +1965,50 @@
   .auto.on { color: var(--accent-text); }
   .masked-note { color: var(--accent-text); font-weight: 600; }
   .grow { flex: 1; min-width: 100px; }
+  .pad-err { margin: 4px 12px; font-size: var(--fs-xs); color: var(--danger); }
   /* A guaranteed height so the list/detail never shrink to a sliver on a short
      viewport (a phone in landscape): the detail overflows into the brokers tab
      body, which scrolls, instead of compressing behind the header. */
   .msg-layout { display: flex; flex: 1; min-height: 180px; }
   .msg-list { flex: 1; min-width: 0; overflow: auto; }
   .msg-detail { padding: 12px 14px; }
+  .stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .step-pos {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    padding: 0 4px;
+  }
+  .ts-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    padding: 2px 6px;
+    cursor: pointer;
+  }
+  .ts-copy:hover {
+    color: var(--text);
+    background: var(--hover);
+    border-color: var(--border);
+  }
+  .sec-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 12px 0 4px;
+  }
+  .sec-bar h5 {
+    margin: 0;
+    margin-inline-end: auto;
+  }
   table { width: 100%; border-collapse: collapse; font-size: var(--fs-m); }
   th {
     text-align: start;
@@ -1193,8 +2035,8 @@
     text-underline-offset: 3px;
   }
   .msg-list tbody tr { cursor: pointer; }
-  .msg-list tbody tr.tw-spacer { cursor: default; }
-  .msg-list tbody tr.tw-spacer td { padding: 0; border: 0; }
+  tr.tw-spacer { cursor: default; }
+  tr.tw-spacer td { padding: 0; border: 0; }
   .msg-list tbody tr:not(.tw-spacer):hover { background: color-mix(in srgb, var(--text-dim) 8%, transparent); }
   .msg-list tbody tr.sel { background: var(--accent-soft); }
   .key { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
@@ -1209,9 +2051,49 @@
   }
   .pos-bar { height: 100%; background: var(--accent); border-radius: var(--radius-s); min-width: 2px; }
   .tail-note { padding-top: 4px; padding-bottom: 6px; color: var(--accent-text); opacity: 0.75; }
-  .grid.grid, table.grid { margin: 0; }
-  table.grid { overflow: auto; display: block; }
-  table.grid tr.overridden td { color: var(--text); }
+  .tw-table-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+  }
+  table.grid.full {
+    width: 100%;
+    display: table;
+  }
+  .isr-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .skew-col { width: 100px; }
+  .skew-bar-wrap {
+    width: 88px;
+    height: 7px;
+    background: color-mix(in srgb, var(--text-dim) 16%, transparent);
+    border-radius: var(--radius-s);
+    overflow: hidden;
+  }
+  .skew-bar {
+    height: 100%;
+    background: var(--accent);
+    border-radius: var(--radius-s);
+  }
+  .skew-bar.skew-warn { background: var(--warning); }
+  .part-act { text-align: end; width: 64px; }
+  .cfg-filter {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .cfg-search {
+    width: 220px;
+  }
+  tr.cfg-row { cursor: pointer; }
+  tr.cfg-row:hover { background: var(--hover); }
+  tr.cfg-row.overridden td { color: var(--text); font-weight: 500; }
   .md-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
   h5 {
     margin: 12px 0 4px;
@@ -1233,12 +2115,45 @@
     max-height: 40vh;
     overflow: auto;
   }
+  .payload.tree-box { white-space: normal; }
   .payload.key { max-height: 120px; }
   table.headers td { border: none; padding-block: 2px; padding-inline: 0 8px; font-size: var(--fs-s); }
+  table.headers td.hdr-act { width: 28px; text-align: end; padding-inline-end: 0; }
   .cfg-set { display: flex; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
   .produce { display: flex; flex-direction: column; gap: 10px; padding: 14px; overflow: auto; }
-  .produce-opts { display: flex; gap: 14px; flex-wrap: wrap; padding: 6px 0; }
-  .produce-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .produce-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .produce-opts { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; padding: 4px 0; }
+  .mode-group { display: inline-flex; align-items: center; gap: 6px; }
+  .mode-note {
+    padding: 6px 10px;
+    border-radius: var(--radius-s);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .val-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .val-head label {
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .val-tools {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .produce-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .chk-opt {
     display: flex;
     align-items: center;

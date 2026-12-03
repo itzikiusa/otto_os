@@ -43,18 +43,24 @@ export function attachDebugSessionStream(
 }
 
 export async function refreshWatchValues(host: DebugAndEnvHost): Promise<void> {
-  if (!host.activeDebug || host.activeDebug.state !== 'paused' || host.watches.length === 0) return;
-  const updated: IdeWatch[] = [];
-  for (const w of host.watches) {
-    try {
-      const resp = await api.bg.post<{ result: string; var_type?: string }>(
-        `/ide/debug/sessions/${encodeURIComponent(host.activeDebug.id)}/evaluate`,
-        { expression: w.expression, frame_id: host.activeDebug.active_frame_id ?? undefined, context: 'watch' },
-      );
-      updated.push({ ...w, value: resp.result, var_type: resp.var_type, error: null });
-    } catch (e) { updated.push({ ...w, value: '', error: loadErrorText(e) }); }
-  }
-  host.watches = updated;
+  const dbg = host.activeDebug;
+  if (!dbg || dbg.state !== 'paused' || host.watches.length === 0) return;
+  const sessionId = encodeURIComponent(dbg.id);
+  const frameId = dbg.active_frame_id ?? undefined;
+  const updated = await Promise.all(
+    host.watches.map(async (w): Promise<IdeWatch> => {
+      try {
+        const resp = await api.bg.post<{ result: string; var_type?: string }>(
+          `/ide/debug/sessions/${sessionId}/evaluate`,
+          { expression: w.expression, frame_id: frameId, context: 'watch' },
+        );
+        return { ...w, value: resp.result, var_type: resp.var_type, error: null };
+      } catch (e) {
+        return { ...w, value: '', error: loadErrorText(e) };
+      }
+    }),
+  );
+  if (host.activeDebug?.id === dbg.id) host.watches = updated;
 }
 
 export function normalizeIncomingDebugSnapshot(

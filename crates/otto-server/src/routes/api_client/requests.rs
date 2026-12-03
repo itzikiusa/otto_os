@@ -159,20 +159,36 @@ pub async fn update_request(
     // markers sent back unchanged keep their stored values. A person's save
     // binds them to the saved url; an agent's keeps the recorded one.
     let own_ref = api_secrets::request_ref(&id);
-    let previous_blob = api_secrets::load_blob_checked_async(&ctx.secrets, &own_ref).await?;
-    let auth_row = if let Some(incoming) = merged_auth_for_update(&req.auth) {
-        let (auth_row, blob) = api_secrets::split_auth_secrets_for_save(
-            &normalize_json_object(incoming),
-            &own_ref,
-            &previous_blob,
-            &req.url,
-            author.is_none(),
-        )
-        .map_err(|m| ApiError(Error::Invalid(m)))?;
-        api_secrets::store_blob_async(&ctx.secrets, &own_ref, &blob).await?;
-        auth_row
-    } else {
-        existing.auth.clone()
+    let is_none_auth = |v: &Value| {
+        v.as_object().is_none_or(|m| {
+            m.is_empty() || (m.len() == 1 && m.get("type").and_then(Value::as_str) == Some("none"))
+        })
+    };
+    let mut rollback_blob = None;
+    let auth_row = match merged_auth_for_update(&req.auth) {
+        None => existing.auth.clone(),
+        Some(incoming) => {
+            let normalized = normalize_json_object(incoming);
+            if is_none_auth(&normalized) && is_none_auth(&existing.auth) {
+                normalized
+            } else {
+                let previous_blob =
+                    api_secrets::load_blob_checked_async(&ctx.secrets, &own_ref).await?;
+                let (auth_row, blob) = api_secrets::split_auth_secrets_for_save(
+                    &normalized,
+                    &own_ref,
+                    &previous_blob,
+                    &req.url,
+                    author.is_none(),
+                )
+                .map_err(|m| ApiError(Error::Invalid(m)))?;
+                if blob != previous_blob {
+                    api_secrets::store_blob_async(&ctx.secrets, &own_ref, &blob).await?;
+                    rollback_blob = Some(previous_blob);
+                }
+                auth_row
+            }
+        }
     };
 
     req.auth = auth_row.clone();
@@ -181,7 +197,9 @@ pub async fn update_request(
     let updated = match repo.update_request(&id, new).await {
         Ok(updated) => updated,
         Err(error) => {
-            api_secrets::store_blob_async(&ctx.secrets, &own_ref, &previous_blob).await?;
+            if let Some(prev) = rollback_blob {
+                api_secrets::store_blob_async(&ctx.secrets, &own_ref, &prev).await?;
+            }
             return Err(error.into());
         }
     };

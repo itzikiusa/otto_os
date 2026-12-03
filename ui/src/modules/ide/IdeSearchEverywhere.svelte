@@ -19,12 +19,12 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { ide, ideBasename, type IdeSearchItem } from './ideStore.svelte';
   import { pushIdeNavLocation } from './editor/ideEditorStoreBridge.svelte';
-  import { highlightMatchSegments } from './search/ideFindInPathModel';
+  import { compileHighlightRegex, highlightMatchSegmentsWithRegex } from './search/ideFindInPathModel';
   import { ideFindInPath } from './search/ideFindInPathState.svelte';
   import { quickOpenRequest } from './search/ideQuickOpen.svelte';
   import {
+    compileFileMask,
     dropTextHitsShownAsSymbols,
-    matchesFileMask,
     parentFolderOf,
     parseQuickOpenQuery,
     recentFileRows,
@@ -64,6 +64,9 @@
   let replaceMode = $state<'preview' | 'apply' | null>(null);
   let selectedIdx = $state(0);
   let showAllRows = $state(false);
+  let showAllPreviews = $state(false);
+  let settledQueryKey = $state('');
+  let pendingSearch = $state(false);
   let resultsEl = $state<HTMLDivElement | undefined>(undefined);
   let inputEl = $state<HTMLInputElement | undefined>(undefined);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -72,6 +75,19 @@
   let syncedInitTab: QuickOpenTab = 'all';
   let syncedReplaceMode = false;
   let syncedSeq = -1;
+
+  $effect(() => {
+    const onSeed = (e: Event): void => {
+      const q = (e as CustomEvent<{ query?: string }>).detail?.query;
+      if (typeof q === 'string' && q.length > 0) {
+        query = q;
+        selectedIdx = 0;
+        triggerSearch(0);
+      }
+    };
+    window.addEventListener('otto:ide-search-seed', onSeed);
+    return () => window.removeEventListener('otto:ide-search-seed', onSeed);
+  });
 
   function loadFindInPathState(): void {
     query = ideFindInPath.query;
@@ -124,9 +140,25 @@
     void [query, replacement, caseSensitive, wholeWord, regex, fileGlob, effectiveScopePath];
     persistFindInPathState();
     ide.replacePreview = null;
+    showAllPreviews = false;
   });
 
   const parsed = $derived(parseQuickOpenQuery(tab, query));
+  const compiledFileMask = $derived(tab === 'text' ? compileFileMask(fileGlob) : null);
+  const hlQueryText = $derived(tab === 'text' ? query : parsed.cleanQuery);
+  const highlightRe = $derived(
+    compileHighlightRegex(hlQueryText, {
+      caseSensitive: tab === 'text' && caseSensitive,
+      regex: tab === 'text' && regex,
+      wholeWord: tab === 'text' && wholeWord,
+    }),
+  );
+  const replaceHighlightRe = $derived(
+    replaceOpen && replacement.length > 0 ? compileHighlightRegex(replacement, { caseSensitive }) : null,
+  );
+  const currentSearchKey = $derived(
+    `${tab}:${tab === 'text' ? query : parsed.cleanQuery.trim()}:${caseSensitive}:${wholeWord}:${regex}:${fileGlob}:${effectiveScopePath ?? ''}`,
+  );
 
   // Register as an open overlay: the native browser webview hides, and the IDE's own
   // window keys stand down (except the ones that retarget this picker).
@@ -217,9 +249,10 @@
       return out;
     }
     const hits = tab === 'all' ? dropTextHitsShownAsSymbols(ide.searchResults) : ide.searchResults;
+    const mask = compiledFileMask;
     let prevPath = '';
     for (const item of hits) {
-      if (tab === 'text' && !matchesFileMask(ideBasename(item.path), ide.relativePath(ide.resolvePath(item.path)), fileGlob)) continue;
+      if (mask && !mask(ideBasename(item.path), ide.relativePath(ide.resolvePath(item.path)))) continue;
       const groupStart = tab === 'text' && item.path !== prevPath;
       prevPath = item.path;
       out.push({ kind: 'hit', item, groupStart });
@@ -266,18 +299,27 @@
   }
 
   function triggerSearch(delayMs = 120): void {
-    if (debounceTimer) clearTimeout(debounceTimer);
+    if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     const effectiveQ = tab === 'text' ? query : parsed.cleanQuery.trim();
+    const keySnapshot = currentSearchKey;
     if (tab === 'actions' || effectiveQ.length === 0) {
       cancelWorkspaceSearch();
+      pendingSearch = false;
+      settledQueryKey = keySnapshot;
       ide.searchLoading = false;
       ide.searchResults = [];
       if (tab === 'text') ideFindInPath.recordResults([], false);
       return;
     }
     const mode = tab === 'all' ? 'all' : tab;
+    pendingSearch = true;
     const run = () => {
+      debounceTimer = null;
       void ide.searchWorkspace(effectiveQ, mode, buildSearchOpts()).then(() => {
+        if (currentSearchKey === keySnapshot) {
+          settledQueryKey = keySnapshot;
+          pendingSearch = false;
+        }
         if (mode === 'text' && tab === 'text') {
           ideFindInPath.recordResults(ide.searchResults, ide.searchTruncated);
         }
@@ -324,6 +366,7 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (visibleRows.length > 0) {
@@ -338,6 +381,11 @@
       }
     } else if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
+      const needsServerSettle = tab !== 'actions' && !parsed.lineOnly && hasActiveQuery(tab, query);
+      if (needsServerSettle && (debounceTimer !== null || pendingSearch || settledQueryKey !== currentSearchKey)) {
+        triggerSearch(0);
+        return;
+      }
       activateRow(visibleRows[selectedIdx], { inSplit: e.metaKey || e.ctrlKey || e.altKey });
     }
   }
@@ -453,6 +501,22 @@
         onkeydown={onKeydown}
         data-testid="ide-search-input"
       />
+      {#if query.length > 0}
+        <button
+          type="button"
+          class="icon-btn se-clear-btn"
+          aria-label="Clear search query"
+          title="Clear search query"
+          onclick={() => {
+            query = '';
+            onQueryInput();
+            inputEl?.focus();
+          }}
+          data-testid="ide-search-clear"
+        >
+          <Icon name="x" size={12} />
+        </button>
+      {/if}
       {#if tab === 'text'}
         <div class="se-opts" data-testid="ide-se-find-options">
           <button type="button" class="btn small ghost se-opt" aria-label="Match case" title="Match case" aria-pressed={caseSensitive} onclick={() => { caseSensitive = !caseSensitive; triggerSearch(0); }} data-testid="ide-se-case-btn">Aa</button>
@@ -505,20 +569,47 @@
         </form>
 
         {#if ide.replacePreview}
+          {@const allPreviews = ide.replacePreview.previews}
+          {@const shownPreviews = showAllPreviews ? allPreviews : allPreviews.slice(0, 12)}
           <div class="se-preview-box">
             <div class="se-preview-head">
               Preview: {plural(ide.replacePreview.replacements, 'occurrence')} in {plural(ide.replacePreview.files_changed, 'file')}
             </div>
-            {#each ide.replacePreview.previews.slice(0, 12) as p (p.path)}
+            {#each shownPreviews as p (p.path)}
               <div class="se-preview-item" dir="ltr">
                 <div class="se-preview-top">
-                  <span class="se-preview-file">{ide.relativePath(ide.resolvePath(p.path))} ({plural(p.count, 'match', 'matches')})</span>
+                  <button
+                    type="button"
+                    class="se-preview-file-btn"
+                    title="Open {ide.relativePath(ide.resolvePath(p.path))}"
+                    onclick={() => {
+                      const target = ide.resolvePath(p.path);
+                      close();
+                      void ide.openFile(target, { preview: false });
+                    }}
+                  >
+                    <Icon name="file" size={12} />
+                    <span class="se-preview-file">{ide.relativePath(ide.resolvePath(p.path))} ({plural(p.count, 'match', 'matches')})</span>
+                  </button>
                   <button type="button" class="btn small ghost" disabled={ide.replaceLoading} onclick={() => void replaceSingleFile(p.path)}>Replace file</button>
                 </div>
-                <div class="se-diff-before">- {p.sample_before}</div>
-                <div class="se-diff-after">+ {p.sample_after}</div>
+                <div class="se-diff-before">
+                  - {#each highlightMatchSegmentsWithRegex(p.sample_before, highlightRe) as seg, si (si)}
+                    {#if seg.hit}<mark class="se-diff-hl-del">{seg.text}</mark>{:else}{seg.text}{/if}
+                  {/each}
+                </div>
+                <div class="se-diff-after">
+                  + {#each highlightMatchSegmentsWithRegex(p.sample_after, replaceHighlightRe) as seg, si (si)}
+                    {#if seg.hit}<mark class="se-diff-hl-add">{seg.text}</mark>{:else}{seg.text}{/if}
+                  {/each}
+                </div>
               </div>
             {/each}
+            {#if !showAllPreviews && allPreviews.length > 12}
+              <button type="button" class="btn small ghost se-preview-more" onclick={() => (showAllPreviews = true)}>
+                Show +{allPreviews.length - 12} more files ({allPreviews.length} total)
+              </button>
+            {/if}
           </div>
         {/if}
       {/if}
@@ -588,11 +679,10 @@
                 </span>
               {:else}
                 {@const mainText = row.item.kind === 'file' ? ideBasename(row.item.path) : row.item.preview}
-                {@const hlQuery = tab === 'text' ? query : parsed.cleanQuery}
                 <Icon name={row.item.kind === 'file' ? 'file' : row.item.kind === 'symbol' ? 'function' : 'search'} size={13} />
                 <span class="se-hit-body" dir="ltr">
                   <span class="se-main mono">
-                    {#each highlightMatchSegments(mainText, hlQuery, { caseSensitive: tab === 'text' && caseSensitive, regex: tab === 'text' && regex, wholeWord: tab === 'text' && wholeWord }) as seg, si (si)}
+                    {#each highlightMatchSegmentsWithRegex(mainText, highlightRe) as seg, si (si)}
                       {#if seg.hit}<mark class="se-hl">{seg.text}</mark>{:else}{seg.text}{/if}
                     {/each}
                   </span>
@@ -666,9 +756,18 @@
   .se-preview-head { font-weight: 600; color: var(--text); }
   .se-preview-item { font-family: var(--font-mono); font-size: var(--fs-xs); border-block-start: 1px solid var(--border); padding-block-start: var(--sp-2); }
   .se-preview-top { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); }
-  .se-preview-file { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .se-preview-file-btn {
+    display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; padding: 0; border: 0;
+    background: transparent; color: var(--text-dim); font-family: inherit; font-size: inherit; cursor: pointer;
+  }
+  .se-preview-file-btn:hover { color: var(--accent-text); text-decoration: underline; }
+  .se-preview-file { color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .se-diff-before { color: var(--danger); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .se-diff-after { color: var(--success); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .se-diff-hl-del { background: var(--danger-soft); color: var(--danger); border-radius: var(--radius-s); padding-inline: 1px; }
+  .se-diff-hl-add { background: var(--success-soft); color: var(--success); border-radius: var(--radius-s); padding-inline: 1px; }
+  .se-preview-more { align-self: flex-start; }
+  .se-clear-btn { flex-shrink: 0; }
   .se-results { flex: 1 1 auto; min-block-size: 0; overflow-y: auto; border-block-start: 1px solid var(--border); padding-block-start: var(--sp-3); }
   .se-list { display: flex; flex-direction: column; gap: var(--sp-1); }
   .se-truncated { margin: 0; padding: var(--sp-2) 10px; font-size: var(--fs-xs); color: var(--text-dim); }

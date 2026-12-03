@@ -7,6 +7,7 @@
   import type { SessionNetwork } from '../../lib/api/types';
   import NetworkProfilePicker from './NetworkProfilePicker.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
   let { sessionId, workspaceId, selectedProfileId = '', editable = false, manageEditable = false, defaultOpen = false, onchange }: {
     sessionId: string; workspaceId: string; selectedProfileId?: string; editable?: boolean; manageEditable?: boolean;
     /** Start expanded (opened on purpose from the session's ⋯ menu). */
@@ -59,10 +60,20 @@
   const networkError = $derived(network?.error ?? '');
   $effect(() => { if (networkError) announce(`${networkError} Restart the session to rebuild its forwards.`, { assertive: true }); });
   $effect(() => { if (error) announce(error, { assertive: true }); });
+  const healthDotClass = $derived(
+    error || network?.status === 'error'
+      ? 'is-err'
+      : network?.restart_required
+        ? 'is-warn'
+        : network?.status === 'connected'
+          ? 'is-ok'
+          : 'is-idle',
+  );
 </script>
 <details class="network" bind:open data-testid="network-status">
   <summary aria-expanded={open}>
     <span class="chev" class:open aria-hidden="true"><Icon name="chevronRight" size={12} /></span>
+    <span class="health-dot {healthDotClass}" aria-hidden="true"></span>
     <span class="sum-text">Network: {network?.profile_name || (selectedProfileId ? 'selected profile' : 'none')} · {network ? (STATUS_LABEL[network.status] ?? network.status) : 'Checking…'}{#if network?.restart_required}{' · '}<span class="warn">Restart required</span>{/if}</span>
   </summary>
   <div class="contents">
@@ -70,10 +81,24 @@
     {#if network?.error}<p class="error">{network.error} Restart the session to rebuild its forwards.</p>{/if}
     {#if network?.restart_required}<p>Restart required to apply the selected profile or its latest settings.</p>{/if}
     {#each network?.endpoints ?? [] as endpoint (endpoint.name)}
-      <div class="endpoint"><strong>{endpoint.name}</strong><code>{endpoint.host}:{endpoint.port} → {endpoint.remote_host}:{endpoint.remote_port}</code>
-        <code>OTTO_TUNNEL_{endpoint.name.toUpperCase()}_HOST={endpoint.host}</code><code>OTTO_TUNNEL_{endpoint.name.toUpperCase()}_PORT={endpoint.port}</code>
-        {#if endpoint.host_env}<code>{endpoint.host_env}={endpoint.host}</code>{/if}
-        {#if endpoint.port_env}<code>{endpoint.port_env}={endpoint.port}</code>{/if}
+      {@const localAddr = `${endpoint.host}:${endpoint.port}`}
+      {@const envExports = [
+        `export OTTO_TUNNEL_${endpoint.name.toUpperCase()}_HOST=${endpoint.host}`,
+        `export OTTO_TUNNEL_${endpoint.name.toUpperCase()}_PORT=${endpoint.port}`,
+        ...(endpoint.host_env ? [`export ${endpoint.host_env}=${endpoint.host}`] : []),
+        ...(endpoint.port_env ? [`export ${endpoint.port_env}=${endpoint.port}`] : []),
+      ].join('\n')}
+      <div class="endpoint">
+        <div class="ep-head">
+          <strong>{endpoint.name}</strong>
+          <button type="button" class="icon-btn" onclick={() => void copyWithToast(localAddr, `${endpoint.name} address`)} aria-label="Copy {localAddr}" title="Copy {localAddr}"><Icon name="copy" size={12} /></button>
+          <button type="button" class="btn small ghost" onclick={() => void copyWithToast(envExports, `${endpoint.name} env exports`)} title="Copy export statements">Copy env</button>
+        </div>
+        <div class="ep-line"><code>{localAddr} → {endpoint.remote_host}:{endpoint.remote_port}</code></div>
+        <div class="ep-line"><code>OTTO_TUNNEL_{endpoint.name.toUpperCase()}_HOST={endpoint.host}</code></div>
+        <div class="ep-line"><code>OTTO_TUNNEL_{endpoint.name.toUpperCase()}_PORT={endpoint.port}</code></div>
+        {#if endpoint.host_env}<div class="ep-line"><code>{endpoint.host_env}={endpoint.host}</code></div>{/if}
+        {#if endpoint.port_env}<div class="ep-line"><code>{endpoint.port_env}={endpoint.port}</code></div>{/if}
       </div>
     {/each}
     {#if error}<p class="error">{error}</p>{/if}
@@ -95,6 +120,12 @@
      open must turn the mirrored glyph the other way to point down. */
   :global([dir='rtl']) .chev.open { transform: rotate(-90deg); }
   .sum-text { min-width: 0; overflow-wrap: anywhere; }
+  .health-dot { inline-size: 7px; block-size: 7px; border-radius: 50%; flex-shrink: 0; background: var(--status-idle); }
+  .health-dot.is-ok { background: var(--status-working); }
+  .health-dot.is-warn { background: var(--status-warn); }
+  .health-dot.is-err { background: var(--status-exited); }
+  .ep-head { display: flex; align-items: center; gap: var(--sp-1); }
+  .ep-line { display: flex; align-items: center; gap: var(--sp-1); }
   .warn { color: var(--warning); }
   @media (prefers-reduced-motion: reduce) { .chev { transition: none; } }
   .contents { max-height: 40vh; overflow: auto; padding: 4px 8px; } .endpoint { display: grid; gap: 2px; margin-block: 8px; }

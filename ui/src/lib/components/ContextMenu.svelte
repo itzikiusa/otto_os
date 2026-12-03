@@ -14,6 +14,7 @@
   // trigger on close (see ctxMenu.close()).
   import { tick, untrack } from 'svelte';
   import Icon, { asIcon } from './Icon.svelte';
+  import { announceShown } from '../announce.svelte';
   import { ctxMenu, type MenuItem } from '../contextmenu.svelte';
   import { backCloses } from '../backCloses';
 
@@ -41,6 +42,41 @@
   let subX = $state(0);
   let subY = $state(0);
   let subReady = $state(false);
+  let subRaf = 0;
+  let subCloseTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const SUB_CLOSE_GRACE_MS = 180;
+  const TYPEAHEAD_RESET_MS = 650;
+  let typeBuf = '';
+  let typeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function cancelSubTimers(): void {
+    if (subRaf) {
+      cancelAnimationFrame(subRaf);
+      subRaf = 0;
+    }
+    if (subCloseTimer) {
+      clearTimeout(subCloseTimer);
+      subCloseTimer = null;
+    }
+  }
+
+  function resetTypeAhead(): void {
+    typeBuf = '';
+    if (typeTimer) {
+      clearTimeout(typeTimer);
+      typeTimer = null;
+    }
+  }
+
+  function scheduleCloseSubmenu(): void {
+    if (openSubIndex < 0) return;
+    if (subCloseTimer) clearTimeout(subCloseTimer);
+    subCloseTimer = setTimeout(() => {
+      subCloseTimer = null;
+      closeSubmenu(false);
+    }, SUB_CLOSE_GRACE_MS);
+  }
 
   const isRtl = (): boolean => document.documentElement.dir === 'rtl';
 
@@ -70,6 +106,7 @@
   }
 
   function openSubmenuAt(index: number, rowEl: HTMLElement | null, focusFirst = false): void {
+    cancelSubTimers();
     const item = view.items[index];
     if (!hasChildren(item) || !rowEl) {
       openSubIndex = -1;
@@ -82,17 +119,20 @@
       subReady = false;
       openSubIndex = index;
     }
-    requestAnimationFrame(async () => {
+    subRaf = requestAnimationFrame(async () => {
+      subRaf = 0;
+      if (!ctxMenu.open || openSubIndex !== index) return;
       placeSub();
       subReady = true;
       if (focusFirst) {
         await tick();
-        focusSubAt(0);
+        if (ctxMenu.open && openSubIndex === index) focusSubAt(0);
       }
     });
   }
 
   function closeSubmenu(refocusParent = false): void {
+    cancelSubTimers();
     const prevIdx = openSubIndex;
     openSubIndex = -1;
     subAnchorRect = null;
@@ -133,18 +173,29 @@
 
   $effect(() => {
     if (!ctxMenu.open) {
+      cancelSubTimers();
+      resetTypeAhead();
       openSubIndex = -1;
       subAnchorRect = null;
       subReady = false;
       return;
     }
     void ctxMenu.seq; // re-run for a menu re-opened in the same tick
+    cancelSubTimers();
+    resetTypeAhead();
     ready = false;
     showAll = false; // every open starts capped
     openSubIndex = -1;
     subAnchorRect = null;
     subReady = false;
     maxH = Math.max(80, Math.round(window.visualViewport?.height ?? window.innerHeight) - PAD * 2);
+    // Attach window listeners ONLY while open (zero cost when closed).
+    const onResize = () => {
+      place();
+      if (openSubIndex >= 0) placeSub();
+    };
+    window.addEventListener('keydown', onWindowKey, true);
+    window.addEventListener('resize', onResize);
     // Defer one frame so the menu has rendered and can be measured.
     const raf = requestAnimationFrame(async () => {
       place();
@@ -153,7 +204,13 @@
       if (ctxMenu.filter) searchEl?.focus({ preventScroll: true });
       else focusAt(0);
     });
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      cancelSubTimers();
+      resetTypeAhead();
+      window.removeEventListener('keydown', onWindowKey, true);
+      window.removeEventListener('resize', onResize);
+    };
   });
 
   // ── Roving focus ───────────────────────────────────────────────────────────
@@ -184,12 +241,35 @@
   function typeAhead(ch: string, root: HTMLElement | null = menuEl): void {
     const els = itemEls(root);
     if (!els.length) return;
-    const start = els.indexOf(document.activeElement as HTMLButtonElement);
-    for (let k = 1; k <= els.length; k++) {
-      const el = els[(start + k) % els.length];
-      if ((el.textContent ?? '').trim().toLowerCase().startsWith(ch)) {
+    if (typeTimer) clearTimeout(typeTimer);
+    typeTimer = setTimeout(() => {
+      typeBuf = '';
+      typeTimer = null;
+    }, TYPEAHEAD_RESET_MS);
+    const repeatSameChar = typeBuf.length === 1 && typeBuf === ch;
+    const prefix = repeatSameChar ? ch : typeBuf + ch;
+    typeBuf = repeatSameChar ? ch : prefix;
+    const cur = els.indexOf(document.activeElement as HTMLButtonElement);
+    const startOffset = repeatSameChar || cur < 0 ? 1 : 0;
+    const base = cur < 0 ? -1 : cur;
+    for (let k = startOffset; k < els.length + startOffset; k++) {
+      const el = els[(base + k + els.length) % els.length];
+      if ((el.textContent ?? '').trim().toLowerCase().startsWith(prefix)) {
         el.focus({ preventScroll: true });
+        el.scrollIntoView({ block: 'nearest' });
         return;
+      }
+    }
+    // Fallback to single char if multi-char prefix missed.
+    if (prefix.length > 1) {
+      typeBuf = ch;
+      for (let k = 1; k <= els.length; k++) {
+        const el = els[(base + k + els.length) % els.length];
+        if ((el.textContent ?? '').trim().toLowerCase().startsWith(ch)) {
+          el.focus({ preventScroll: true });
+          el.scrollIntoView({ block: 'nearest' });
+          return;
+        }
       }
     }
   }
@@ -199,7 +279,7 @@
   // search box) the menu owns the navigation keys, and the underlying pane
   // does not also react to them.
   function onWindowKey(e: KeyboardEvent): void {
-    if (!ctxMenu.open) return;
+    if (!ctxMenu.open || e.isComposing || e.keyCode === 229) return;
     const inSearch = !!searchEl && document.activeElement === searchEl;
     const inSub = !!subEl && subEl.contains(document.activeElement);
     const activeRoot = inSub ? subEl : menuEl;
@@ -347,7 +427,18 @@
     }
     if (more) more.label = `Show all ${shown + hidden}`;
     const tidied = tidy(out);
-    return { items: tidied, hidden, moreAt: more ? tidied.indexOf(more) : -1 };
+    return { items: tidied, hidden, moreAt: more ? tidied.indexOf(more) : -1, matchedCount: shown + hidden };
+  });
+
+  const noFilterMatches = $derived(ctxMenu.filter && ctxMenu.query.trim() !== '' && (view.matchedCount ?? 1) === 0);
+
+  // Re-clamp position whenever filter results change height.
+  $effect(() => {
+    if (!ctxMenu.open || !ctxMenu.filter || !ready) return;
+    void ctxMenu.query;
+    void tick().then(() => {
+      if (ctxMenu.open) place();
+    });
   });
 
   /** "Show all N": lift the cap in place, re-clamp the taller menu, and put
@@ -371,21 +462,13 @@
 
   /** Enter in the search box activates the first matched list item. */
   function onSearchKey(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key !== 'Enter') return;
     e.preventDefault();
     const first = view.items.find((it) => !it.pinned && !it.separator && it.label && !it.disabled && it.action);
     if (first) clickItem(first);
   }
 </script>
-
-<svelte:window
-  onkeydowncapture={onWindowKey}
-  onresize={() => {
-    if (!ctxMenu.open) return;
-    place();
-    if (openSubIndex >= 0) placeSub();
-  }}
-/>
 
 {#if ctxMenu.open}
   <!-- Backdrop: transparent, full-screen, closes menu on any interaction -->
@@ -411,7 +494,7 @@
     {#if ctxMenu.filter}
       <div class="ctx-search">
         <Icon name="search" size={12} />
-        <input dir="ltr"
+        <input dir="auto"
           bind:this={searchEl}
           class="ctx-search-input"
           type="text"
@@ -422,6 +505,12 @@
           onkeydown={onSearchKey}
           oninput={() => { if (openSubIndex >= 0) closeSubmenu(false); }}
         />
+        {#if ctxMenu.query}
+          <button type="button" class="ctx-search-clear" aria-label="Clear filter" title="Clear filter"
+            onclick={() => { ctxMenu.query = ''; searchEl?.focus({ preventScroll: true }); }}>
+            <Icon name="x" size={12} />
+          </button>
+        {/if}
       </div>
     {/if}
     {#each view.items as item, i (i)}
@@ -446,7 +535,7 @@
           onmouseenter={(e) => {
             titleIfClipped(e, item);
             if (itemHasSub) openSubmenuAt(i, e.currentTarget, false);
-            else if (openSubIndex >= 0) closeSubmenu(false);
+            else if (openSubIndex >= 0) scheduleCloseSubmenu();
           }}
           onmousemove={(e) => {
             // Pointer and keyboard share one highlight: hovering moves focus
@@ -476,6 +565,9 @@
         </button>
       {/if}
     {/each}
+    {#if noFilterMatches}
+      <div class="ctx-empty" use:announceShown={'No matching items'}>No matching items</div>
+    {/if}
   </div>
 
   {#if activeSubItems.length > 0}
@@ -487,6 +579,12 @@
       role="menu"
       aria-label={view.items[openSubIndex]?.label ?? 'Submenu'}
       tabindex="-1"
+      onmouseenter={() => {
+        if (subCloseTimer) {
+          clearTimeout(subCloseTimer);
+          subCloseTimer = null;
+        }
+      }}
     >
       {#each activeSubItems as subItem, si (si)}
         {#if subItem.separator || !subItem.label}
@@ -582,146 +680,36 @@
     flex-shrink: 0;
   }
 
-  /* Hover and keyboard focus are one highlight (hover moves focus). */
   .ctx-item:hover:not(.disabled),
   .ctx-item:focus:not(.disabled),
-  .ctx-item.has-open-sub:not(.disabled) {
-    background: var(--hover);
-  }
-  .ctx-item:focus-visible {
-    box-shadow: inset 0 0 0 2px var(--accent-text);
-  }
-  .ctx-chevron {
-    display: inline-flex;
-    align-items: center;
-    flex-shrink: 0;
-    margin-inline-start: 10px;
-    color: var(--text-dim);
-  }
-
-  .ctx-item.danger {
-    color: var(--danger);
-  }
-
+  .ctx-item.has-open-sub:not(.disabled) { background: var(--hover); }
+  .ctx-item:focus-visible { box-shadow: inset 0 0 0 2px var(--accent-text); }
+  .ctx-chevron { display: inline-flex; align-items: center; flex-shrink: 0; margin-inline-start: 10px; color: var(--text-dim); }
+  .ctx-item.danger { color: var(--danger); }
   .ctx-item.danger:hover:not(.disabled),
-  .ctx-item.danger:focus:not(.disabled) {
-    background: var(--danger-soft);
-  }
-
-  .ctx-item.disabled {
-    opacity: var(--disabled-opacity);
-    cursor: default;
-  }
-
-  .ctx-icon {
-    display: flex;
-    align-items: center;
-    color: var(--text-dim);
-    flex-shrink: 0;
-  }
-  .ctx-check {
-    color: var(--accent-text);
-  }
-  /* Over a conversation on a touch screen the menu is a surface, not glass:
-     text behind a translucent menu showed through its rows (vibrancy is for
-     chrome only). */
+  .ctx-item.danger:focus:not(.disabled) { background: var(--danger-soft); }
+  .ctx-item.disabled { opacity: var(--disabled-opacity); cursor: default; }
+  .ctx-icon { display: flex; align-items: center; color: var(--text-dim); flex-shrink: 0; }
+  .ctx-check { color: var(--accent-text); }
   @media (pointer: coarse), (max-width: 1024px) {
-    .ctx-menu {
-      background: var(--surface);
-      backdrop-filter: none;
-      -webkit-backdrop-filter: none;
-      max-width: min(300px, calc(100vw - 16px));
-    }
+    .ctx-menu { background: var(--surface); backdrop-filter: none; -webkit-backdrop-filter: none; max-width: min(300px, calc(100vw - 16px)); }
   }
   @media (pointer: coarse) {
-    /* No keyboard shortcuts on touch (a path hint stays). */
-    .ctx-keys {
-      display: none;
-    }
-    .ctx-item {
-      min-height: 40px;
-      padding-block: 6px;
-      padding-inline: 10px 12px;
-    }
+    .ctx-keys { display: none; }
+    .ctx-item { min-height: 40px; padding-block: 6px; padding-inline: 10px 12px; }
   }
-
-  .ctx-item.danger .ctx-icon {
-    color: var(--danger);
-  }
-
-  .ctx-icon-gap {
-    width: 13px;
-    flex-shrink: 0;
-  }
-
-  /* The label gives way first (its large shrink factor) but keeps at least 40%
-     of the row; only then does a long hint (a path) ellipsise. Before, the hint
-     never shrank and squeezed long labels to a one-letter stub. */
-  .ctx-label {
-    flex: 1 1000 auto;
-    min-inline-size: 40%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  /* Trailing shortcut / qualifier: shrinks (with an ellipsis) only after the
-     label reached its floor, so a shortcut beside a long label stays whole. */
-  .ctx-hint {
-    flex: 0 1 auto;
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    margin-inline-start: 12px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    white-space: nowrap;
-  }
-  .ctx-item.disabled .ctx-hint {
-    opacity: 1;
-  }
-  .ctx-sep {
-    height: 1px;
-    background: var(--border);
-    margin: 4px;
-    flex-shrink: 0;
-  }
-
-  /* Filterable-menu search row — sticky so it stays visible while the list
-     below scrolls (the menu itself is the scroll container). */
-  .ctx-search {
-    position: sticky;
-    top: -4px; /* cancel the menu's 4px padding so it hugs the top edge */
-    z-index: 1;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: -4px -4px 4px;
-    padding: 8px 12px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    color: var(--text-dim);
-    flex-shrink: 0;
-  }
-  .ctx-search-input {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    font-size: var(--fs-m);
-    outline: none;
-  }
-  /* The search field is borderless in its row; the row shows the focus. */
-  .ctx-search:focus-within {
-    box-shadow: inset 0 -2px 0 var(--accent-text);
-  }
-  /* "Show all N" — a quiet row: dim, the same height as its neighbours. */
-  .ctx-item.ctx-more {
-    color: var(--text-dim);
-  }
-  /* Rows scrolled into view clear the sticky search row. */
-  .ctx-menu.ctx-filterable {
-    scroll-padding-block-start: 40px;
-  }
+  .ctx-item.danger .ctx-icon { color: var(--danger); }
+  .ctx-icon-gap { width: 13px; flex-shrink: 0; }
+  .ctx-label { flex: 1 1000 auto; min-inline-size: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ctx-hint { flex: 0 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; margin-inline-start: 12px; font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
+  .ctx-item.disabled .ctx-hint { opacity: 1; }
+  .ctx-sep { height: 1px; background: var(--border); margin: 4px; flex-shrink: 0; }
+  .ctx-search { position: sticky; top: -4px; z-index: 1; display: flex; align-items: center; gap: 6px; margin: -4px -4px 4px; padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--border); color: var(--text-dim); flex-shrink: 0; }
+  .ctx-search-input { flex: 1; min-width: 0; border: none; background: transparent; color: var(--text); font-size: var(--fs-m); outline: none; }
+  .ctx-search-clear { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; flex-shrink: 0; }
+  .ctx-search-clear:hover { background: var(--hover); color: var(--text); }
+  .ctx-empty { padding: 10px 8px; text-align: center; font-size: var(--fs-s); color: var(--text-dim); }
+  .ctx-search:focus-within { box-shadow: inset 0 -2px 0 var(--accent-text); }
+  .ctx-item.ctx-more { color: var(--text-dim); }
+  .ctx-menu.ctx-filterable { scroll-padding-block-start: 40px; }
 </style>

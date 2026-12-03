@@ -138,6 +138,24 @@ export interface IdeBufferHost {
   loadGutter(path: string, content?: string, immediate?: boolean): Promise<void>; loadSymbols(path: string, content?: string, immediate?: boolean): Promise<void>;
 }
 
+/** Compact O(1)-memory content fingerprint so `lastSnapshotted` never retains full file strings. */
+function contentFingerprint(text: string): string {
+  const len = text.length;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  const step = len > 4096 ? Math.floor(len / 2048) : 1;
+  for (let i = 0; i < len; i += step) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  const tailStart = Math.max(0, len - 64);
+  for (let i = tailStart; i < len; i++) {
+    h2 = Math.imul(h2 ^ text.charCodeAt(i), 0x01000193);
+  }
+  return `${len}:${h1 >>> 0}:${h2 >>> 0}`;
+}
+
 export class IdeBufferPerfController {
   readonly liveBuffers = new Map<string, string>();
   readonly conflictedPaths = new Set<string>();
@@ -220,9 +238,9 @@ export class IdeBufferPerfController {
     if (host.collabIsGuest || host.target.kind !== 'local' || !host.target.root || !fullPath || fullPath.includes('://')) return;
     if (label === 'Change') {
       if (!readIdePreferences().localHistoryEnabled) return;
-      if (this.lastSnapshotted.get(fullPath) === content) return;
+      if (this.lastSnapshotted.get(fullPath) === contentFingerprint(content)) return;
     }
-    this.lastSnapshotted.set(fullPath, content);
+    this.lastSnapshotted.set(fullPath, contentFingerprint(content));
     const folders = host.targetPayload.project_folders ?? [];
     const root = folders.find((f) => fullPath === f || fullPath.startsWith(`${f}/`)) ?? host.target.root;
     void api.bg
@@ -325,7 +343,7 @@ export class IdeBufferPerfController {
     this.clearSync(tab.path); this.clearAutoSaveTimer(tab.path); this.clearDraftTimer(tab.path);
     this.liveBuffers.delete(tab.path); this.conflictedPaths.delete(tab.path);
     tab.content = content; tab.savedContent = content; tab.dirty = false;
-    this.lastSnapshotted.set(tab.path, content);
+    this.lastSnapshotted.set(tab.path, contentFingerprint(content));
     removeIdeUndoDraft(tab.path);
     if (sha256 !== undefined) tab.sha256 = sha256;
   }
@@ -522,9 +540,12 @@ export async function performOpenFile(
   const sdkReadOnly = projectScoped || isReadOnlySdkOrCachePath(fullPath);
   const parentDir = fullPath.lastIndexOf('/') > 0 ? fullPath.slice(0, fullPath.lastIndexOf('/')) : host.target.root;
   const containingRoot = host.target.kind === 'local' ? findContainingRoot(fullPath, host.projectRoots) : null;
-  const wantBundledMeta = opts.lane !== 'bg' && !opts.background;
+  const wantWarmLsp = opts.lane !== 'bg' && !opts.background;
   const readFileUrl = () => {
-    const include = wantBundledMeta ? 'gutter,symbols' : undefined;
+    // Keep critical GET /ide/fs/file free of synchronous gutter/symbols computation;
+    // pass include=warm_lsp so the daemon starts warming up the LSP in the background
+    // while returning file bytes immediately, then fetch gutter & symbols asynchronously.
+    const include = wantWarmLsp ? 'warm_lsp' : undefined;
     if (external && !sdkReadOnly && host.target.kind === 'local' && fullPath.startsWith('/')) {
       const q = new URLSearchParams({ kind: 'local', root: parentDir, path: fullPath }); if (include) q.set('include', include);
       return `/ide/fs/file?${q.toString()}`;
@@ -674,11 +695,26 @@ async function saveFileNow(
         return false;
       }
       const choice = await confirmer.choose(`“${tab.name}” changed on disk since you opened it.`, {
-        title: 'File conflict on disk', options: [{ label: 'Overwrite disk', value: 'overwrite', kind: 'danger' }, { label: 'Reload from disk', value: 'reload', kind: 'normal' }],
+        title: 'File conflict on disk',
+        options: [
+          { label: 'Compare with disk', value: 'compare', kind: 'normal' },
+          { label: 'Reload from disk', value: 'reload', kind: 'normal' },
+          { label: 'Overwrite disk', value: 'overwrite', kind: 'danger' },
+        ],
       });
       // Inside this path's queued save, so not via host.saveFile (it would wait on itself).
       if (choice.value === 'overwrite') return saveFileNow(host, perf, targetPath, true, {});
       if (choice.value === 'reload') { await host.openFile(targetPath, { reload: true }); }
+      if (choice.value === 'compare' && typeof window !== 'undefined') {
+        try {
+          const disk = await api.get<IdeFileReadResp>(`/ide/fs/file?${host.targetQuery({ path: targetPath })}`);
+          window.dispatchEvent(new CustomEvent('otto:ide-open-compare', {
+            detail: { mode: 'clipboard', path: targetPath, clipboardText: normalizeEditorLf(disk.content), leftLabel: 'On disk' },
+          }));
+        } catch {
+          /* ignore compare read failure */
+        }
+      }
       return false;
     }
     if (!opts.silent) toastError(`Couldn’t save ${tab.name}`, e);

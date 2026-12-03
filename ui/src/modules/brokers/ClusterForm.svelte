@@ -1,6 +1,11 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { api } from '../../lib/api/client';
+  import { loadErrorText } from '../../lib/loadError';
+  import { radioKey } from '../../lib/radioKey';
   import { toastError } from '../../lib/toastError';
+  import Badge from '../../lib/components/Badge.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
@@ -12,6 +17,7 @@
     SaslMechanism,
     SecurityProtocol,
     SshTunnelConfig,
+    TestClusterResp,
     UpsertClusterReq,
   } from '../../lib/api/types';
 
@@ -20,6 +26,19 @@
     onclose: () => void;
   }
   let { cluster = null, onclose }: Props = $props();
+
+  const COLOR_SWATCHES = [
+    { value: '', label: 'Default' },
+    { value: 'var(--accent)', label: 'Accent' },
+    { value: 'var(--cat-1)', label: 'Blue' },
+    { value: 'var(--cat-2)', label: 'Violet' },
+    { value: 'var(--cat-3)', label: 'Teal' },
+    { value: 'var(--cat-4)', label: 'Amber' },
+    { value: 'var(--cat-5)', label: 'Coral' },
+    { value: 'var(--cat-6)', label: 'Magenta' },
+    { value: 'var(--success)', label: 'Green' },
+    { value: 'var(--danger)', label: 'Red' },
+  ] as const;
 
   // The modal is remounted per open, so a one-time snapshot of the prop seeds
   // the form (untrack keeps these out of the reactive graph).
@@ -32,15 +51,19 @@
   let mechanism = $state<SaslMechanism>(init?.sasl_mechanism ?? 'plain');
   let saslUser = $state(init?.sasl_username ?? '');
   let saslPass = $state('');
+  let showSaslPass = $state(false);
   let tlsSkip = $state(init?.tls_skip_verify ?? false);
   let srUrl = $state(init?.schema_registry_url ?? '');
   let srUser = $state(init?.schema_registry_username ?? '');
   let srPass = $state('');
+  let showSrPass = $state(false);
   let metricsUrl = $state(init?.metrics_url ?? '');
   let environment = $state<Environment>(init?.environment ?? 'dev');
   let readOnly = $state(init?.read_only ?? false);
   let color = $state(init?.color ?? '');
   let saving = $state(false);
+  let testing = $state(false);
+  let testResult = $state<{ ok: boolean; latency_ms?: number; message: string } | null>(null);
   // Inline validation: shown under the field after the first Save attempt.
   let submitted = $state(false);
   const nameErr = $derived(submitted && !name.trim() ? 'Give the cluster a name.' : null);
@@ -61,6 +84,30 @@
 
   const usesSasl = $derived(security === 'sasl_plaintext' || security === 'sasl_ssl');
   const usesTls = $derived(security === 'ssl' || security === 'sasl_ssl');
+  const hasCustomColor = $derived(
+    !!color && !COLOR_SWATCHES.some((s) => s.value === color),
+  );
+
+  async function testSaved() {
+    if (!editing || !cluster || testing) return;
+    testing = true;
+    testResult = null;
+    try {
+      const r = await api.post<TestClusterResp>(`/brokers/clusters/${cluster.id}/test`, {});
+      testResult = { ok: r.ok, latency_ms: r.latency_ms, message: r.message };
+    } catch (e) {
+      testResult = { ok: false, message: loadErrorText(e) };
+    } finally {
+      testing = false;
+    }
+  }
+
+  function onFormKeydown(e: KeyboardEvent) {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      void save();
+    }
+  }
 
   async function save() {
     submitted = true;
@@ -112,6 +159,8 @@
   }
 </script>
 
+<svelte:window onkeydown={onFormKeydown} />
+
 <!-- On a phone the shared Modal's grid backdrop sizes its track to this width,
      so a desktop-sized 540 would overflow the viewport (and clip the footer
      buttons). Pass a phone-safe width there; the Modal still caps it via its own
@@ -159,12 +208,23 @@
         </label>
         <label class="field">
           <span>SASL password</span>
-          <input
-            type="password"
-            bind:value={saslPass}
-            autocomplete="new-password"
-            placeholder={cluster?.has_sasl_password ? '•••••• (unchanged)' : ''}
-          />
+          <div class="pass-wrap">
+            <input
+              type={showSaslPass ? 'text' : 'password'}
+              bind:value={saslPass}
+              autocomplete="new-password"
+              placeholder={cluster?.has_sasl_password ? '•••••• (unchanged)' : ''}
+            />
+            <button
+              type="button"
+              class="icon-btn pass-eye"
+              onclick={() => (showSaslPass = !showSaslPass)}
+              aria-label={showSaslPass ? 'Hide SASL password' : 'Show SASL password'}
+              title={showSaslPass ? 'Hide password' : 'Show password'}
+            >
+              <Icon name={showSaslPass ? 'eyeOff' : 'eye'} size={13} />
+            </button>
+          </div>
         </label>
       </div>
     {/if}
@@ -187,12 +247,23 @@
         </label>
         <label class="field">
           <span>Registry password</span>
-          <input
-            type="password"
-            bind:value={srPass}
-            autocomplete="new-password"
-            placeholder={cluster?.has_sr_password ? '•••••• (unchanged)' : ''}
-          />
+          <div class="pass-wrap">
+            <input
+              type={showSrPass ? 'text' : 'password'}
+              bind:value={srPass}
+              autocomplete="new-password"
+              placeholder={cluster?.has_sr_password ? '•••••• (unchanged)' : ''}
+            />
+            <button
+              type="button"
+              class="icon-btn pass-eye"
+              onclick={() => (showSrPass = !showSrPass)}
+              aria-label={showSrPass ? 'Hide registry password' : 'Show registry password'}
+              title={showSrPass ? 'Hide password' : 'Show password'}
+            >
+              <Icon name={showSrPass ? 'eyeOff' : 'eye'} size={13} />
+            </button>
+          </div>
         </label>
       </div>
     {/if}
@@ -227,7 +298,7 @@
           <span>Identity file <em>(optional — defaults to ssh-agent)</em></span>
           <div class="file-input-row">
             <input dir="ltr" bind:value={tunIdentity} placeholder="~/.ssh/id_rsa" spellcheck="false" />
-            <button class="btn browse-btn" onclick={() => (showTunnelFilePicker = true)}>Browse…</button>
+            <button type="button" class="btn browse-btn" onclick={() => (showTunnelFilePicker = true)}>Browse…</button>
           </div>
         </label>
       </div>
@@ -242,20 +313,73 @@
           <option value="prod">Production</option>
         </select>
       </label>
-      <label class="field">
-        <span>Accent color</span>
-        <input dir="auto" bind:value={color} placeholder="#0a84ff" />
-      </label>
+      <div class="field">
+        <span id="cf-color-lbl">Accent color</span>
+        <div class="swatches" role="radiogroup" aria-labelledby="cf-color-lbl">
+          {#each COLOR_SWATCHES as sw (sw.value)}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={color === sw.value}
+              tabindex={color === sw.value ? 0 : -1}
+              class="swatch"
+              class:selected={color === sw.value}
+              class:is-none={sw.value === ''}
+              style={sw.value ? `--sw: ${sw.value}` : undefined}
+              onclick={() => (color = sw.value)}
+              onkeydown={radioKey}
+              aria-label={sw.label}
+              title={sw.label}
+            >
+              {#if color === sw.value}<Icon name="check" size={12} />{/if}
+            </button>
+          {/each}
+          {#if hasCustomColor}
+            <button
+              type="button"
+              role="radio"
+              aria-checked="true"
+              tabindex="0"
+              class="swatch selected"
+              style="--sw: {color}"
+              onclick={() => {}}
+              onkeydown={radioKey}
+              aria-label="Current custom color"
+              title="Current custom color ({color})"
+            >
+              <Icon name="check" size={12} />
+            </button>
+          {/if}
+        </div>
+      </div>
     </div>
     <label class="check">
       <input type="checkbox" bind:checked={readOnly} />
       <span>Read-only (block produce / delete / config edits without confirm)</span>
     </label>
+    {#if testResult}
+      <div class="test-status" class:ok={testResult.ok} class:err={!testResult.ok}>
+        {#if testResult.ok && testResult.latency_ms != null}
+          <Badge tone="ok" label={`${testResult.latency_ms} ms`} />
+        {/if}
+        <span>{testResult.message}</span>
+      </div>
+    {/if}
   </div>
 
   {#snippet footer()}
-    <button class="btn" onclick={onclose}>Cancel</button>
-    <button class="btn primary" onclick={save} disabled={saving}>
+    <button
+      type="button"
+      class="btn test-btn"
+      onclick={testSaved}
+      disabled={!editing || testing || saving}
+      title={editing ? 'Test saved cluster connection' : 'Save the cluster first to test the connection'}
+    >
+      {testing ? 'Testing…' : 'Test'}
+    </button>
+    <span class="foot-spacer"></span>
+    <button type="button" class="btn" onclick={onclose}>Cancel</button>
+    <button type="button" class="btn primary" onclick={save} disabled={saving} title="Save (⌘↵)">
       {saving ? 'Saving…' : editing ? 'Save' : 'Add cluster'}
     </button>
   {/snippet}
@@ -309,6 +433,64 @@
     background: var(--bg);
     color: var(--text);
     font-size: var(--fs-m);
+  }
+  .pass-wrap {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .pass-wrap input {
+    flex: 1;
+    min-width: 0;
+  }
+  .pass-eye {
+    flex: none;
+  }
+  .swatches {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    padding: 4px 0;
+  }
+  .swatch {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 1px solid var(--border);
+    background: var(--sw, var(--surface-2));
+    color: var(--accent-contrast);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .swatch.is-none {
+    color: var(--text-dim);
+    border-style: dashed;
+  }
+  .swatch.selected {
+    box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
+  }
+  .test-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: var(--radius-s);
+    font-size: var(--fs-xs);
+  }
+  .test-status.ok {
+    background: var(--success-soft);
+    color: var(--success);
+  }
+  .test-status.err {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  .foot-spacer {
+    flex: 1;
   }
   .check {
     display: flex;

@@ -1092,20 +1092,27 @@ impl BrokersService {
                 .map_err(join)??
         };
 
-        // Resolve target offsets without writing them.
+        // Resolve target offsets without writing them (batched across all partitions).
         let partitions: Vec<DryRunPartition> = {
             let client = client.clone();
             let offsets = detail.offsets.clone();
             let filter = topic_filter.clone();
             tokio::task::spawn_blocking(move || {
-                let mut out = Vec::new();
-                for o in &offsets {
-                    if let Some(f) = &filter {
-                        if &o.topic != f {
-                            continue;
-                        }
-                    }
-                    let target = client.resolve_offset(&o.topic, o.partition, &mode, ts_ms)?;
+                let selected: Vec<&crate::types::GroupOffset> = offsets
+                    .iter()
+                    .filter(|o| filter.as_deref().is_none_or(|f| o.topic == f))
+                    .collect();
+                let targets: Vec<(&str, i32)> = selected
+                    .iter()
+                    .map(|o| (o.topic.as_str(), o.partition))
+                    .collect();
+                let resolved = client.resolve_offsets_batch(&targets, &mode, ts_ms)?;
+                let mut out = Vec::with_capacity(selected.len());
+                for o in selected {
+                    let target = resolved
+                        .get(&(o.topic.clone(), o.partition))
+                        .copied()
+                        .unwrap_or(o.current_offset);
                     // lag_delta: positive means lag decreases (reset forward),
                     // negative means lag increases (rewinding into already-committed range).
                     let old_lag = (o.high_watermark - o.current_offset).max(0);
@@ -1508,6 +1515,51 @@ fn decode_kv(
     Some(decode_payload(Some(bytes), fmt))
 }
 
+/// Zero-allocation case-insensitive substring check for ASCII needles,
+/// falling back to Unicode lowercasing only for non-ASCII needles.
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+/// Preview-mode variant of [`decode_kv`]: skips full JSON pretty-printing and
+/// base64 encoding for oversized payloads when the caller only wants a 2 KiB
+/// list preview.
+fn decode_kv_preview(
+    bytes: Option<&[u8]>,
+    fmt: ValueFormat,
+    schemas: &BatchSchemas,
+) -> Option<DecodedPayload> {
+    let bytes = bytes?;
+    if matches!(fmt, ValueFormat::Auto | ValueFormat::Avro) {
+        if let Some((schema_id, body)) = confluent_frame(bytes) {
+            if let Some(schema) = schemas.avro.get(&schema_id) {
+                if let Ok(v) = avro_to_json_with(schema, body) {
+                    let mut p = avro_payload(&v, schema_id, bytes);
+                    to_preview(&mut p);
+                    return Some(p);
+                }
+            }
+            if let Some(kind) = schemas.non_avro.get(&schema_id) {
+                let mut p = undecoded_schema_payload(kind, schema_id, body, bytes);
+                to_preview(&mut p);
+                return Some(p);
+            }
+        }
+    }
+    Some(crate::decode::decode_payload_preview(Some(bytes), fmt))
+}
+
 /// The scan-loop predicate for a `value_filter` (already lowercased): decode
 /// the raw value exactly as [`decode_batch`] will and match case-insensitively,
 /// so an Avro / JSON / text match anywhere in the scanned range is found. A
@@ -1537,7 +1589,7 @@ fn value_filter_predicate(
             }
         }
         decode_kv(Some(bytes), decode, &schemas.borrow())
-            .is_some_and(|v| v.text.to_lowercase().contains(filter.as_str()))
+            .is_some_and(|v| contains_ci(&v.text, filter.as_str()))
     }
 }
 
@@ -1563,16 +1615,18 @@ fn decode_batch(
     let filtered = req.key_filter.is_some() || value_filter.is_some();
     let scanned = filtered.then_some(raw.scanned);
     let scan_capped = filtered && raw.scan_capped;
+    let fast_preview = preview && !masked && value_filter.is_none();
 
     let mut messages = Vec::with_capacity(raw.messages.len());
     for m in raw.messages {
         let key = decode_kv(m.key.as_deref(), ValueFormat::Auto, schemas);
-        let value = decode_kv(m.value.as_deref(), req.decode, schemas);
+        let value = if fast_preview {
+            decode_kv_preview(m.value.as_deref(), req.decode, schemas)
+        } else {
+            decode_kv(m.value.as_deref(), req.decode, schemas)
+        };
         if let Some(f) = &value_filter {
-            if !value
-                .as_ref()
-                .is_some_and(|v| v.text.to_lowercase().contains(f))
-            {
+            if !value.as_ref().is_some_and(|v| contains_ci(&v.text, f)) {
                 continue;
             }
         }

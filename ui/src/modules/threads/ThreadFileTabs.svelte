@@ -31,6 +31,7 @@
 
   let treeOpen = $state(true);
   let showHidden = $state(false);
+  let fileFilter = $state('');
   let browseDir = $state('');
   let parentDir = $state<string | null>(null);
   let entries = $state<FsEntry[]>([]);
@@ -144,9 +145,33 @@
     return () => ctl.abort();
   });
 
-  const visibleEntries = $derived(
-    entries.filter((e) => showHidden || !e.name.startsWith('.')),
-  );
+  const visibleEntries = $derived.by(() => {
+    const q = fileFilter.trim().toLowerCase();
+    return entries.filter((e) => (showHidden || !e.name.startsWith('.')) && (!q || e.name.toLowerCase().includes(q)));
+  });
+
+  const breadcrumbs = $derived.by(() => {
+    const full = (browseDir || rootPath).replace(/\/+$/, '');
+    if (!full) return [] as { label: string; path: string }[];
+    const rootClean = rootPath.replace(/\/+$/, '');
+    if (rootClean && (full === rootClean || full.startsWith(`${rootClean}/`))) {
+      const rest = full.slice(rootClean.length).split('/').filter(Boolean);
+      const crumbs = [{ label: baseName(rootClean) || rootClean, path: rootClean }];
+      let acc = rootClean;
+      for (const seg of rest) {
+        acc = `${acc}/${seg}`;
+        crumbs.push({ label: seg, path: acc });
+      }
+      return crumbs;
+    }
+    const parts = full.split('/').filter(Boolean);
+    const tail = parts.slice(-3);
+    const startIdx = parts.length - tail.length;
+    return tail.map((seg, i) => ({
+      label: seg,
+      path: `/${parts.slice(0, startIdx + i + 1).join('/')}`,
+    }));
+  });
 
   // Fetch media bytes with Authorization header via authedBlobUrl (never ?token=
   // in image URLs). FilePreview owns and revokes the returned blob: URL.
@@ -275,6 +300,39 @@
     </div>
 
     {#if treeOpen}
+      {#if breadcrumbs.length > 1}
+        <nav class="tf-crumbs" aria-label="Folder breadcrumbs" dir="ltr">
+          {#each breadcrumbs as c, i (c.path)}
+            {#if i > 0}<span class="tf-crumb-sep" aria-hidden="true">/</span>{/if}
+            <button
+              type="button"
+              class="tf-crumb"
+              class:current={i === breadcrumbs.length - 1}
+              aria-current={i === breadcrumbs.length - 1 ? 'location' : undefined}
+              title={c.path}
+              onclick={() => { fileFilter = ''; browseDir = c.path; }}
+            >{c.label}</button>
+          {/each}
+        </nav>
+      {/if}
+      {#if entries.length > 10 || fileFilter}
+        <div class="tf-filter-row">
+          <Icon name="search" size={12} />
+          <input
+            type="search"
+            class="tf-filter-input"
+            dir="auto"
+            aria-label="Filter files in folder"
+            placeholder="Filter files…"
+            bind:value={fileFilter}
+          />
+          {#if fileFilter}
+            <button type="button" class="icon-btn" aria-label="Clear file filter" title="Clear filter" onclick={() => (fileFilter = '')}>
+              <Icon name="x" size={12} />
+            </button>
+          {/if}
+        </div>
+      {/if}
       <div class="tf-tree-list">
         <LoadState
           what="project files"
@@ -516,6 +574,66 @@
   .tf-exp-btns :global(.icon-btn.active) {
     color: var(--accent-text);
     background: var(--accent-soft);
+  }
+  .tf-crumbs {
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 2px;
+    padding: 4px 8px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-block-start: 1px solid var(--border);
+    background: var(--surface);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+  }
+  .tf-crumb {
+    border: 0;
+    padding: 2px 4px;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .tf-crumb:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .tf-crumb.current {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .tf-crumb-sep {
+    color: var(--text-dim);
+  }
+  .tf-filter-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-block-start: 1px solid var(--border);
+    color: var(--text-dim);
+  }
+  .tf-filter-row:focus-within {
+    color: var(--text);
+    box-shadow: inset 0 -1px 0 0 var(--accent-text);
+  }
+  .tf-filter-input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-xs);
+    outline: none;
+  }
+  .tf-filter-input:focus-visible {
+    box-shadow: none;
   }
   .tf-tree-list {
     overflow-y: auto;

@@ -81,18 +81,87 @@ export interface ParsedUri {
   name?: string;
 }
 
+/** Extract explicit `:port` from the raw authority segment when WHATWG `http:`
+ *  URL parsing normalises default port `:80` away. */
+function explicitAuthorityPort(raw: string, schemeLen: number): string | null {
+  const rest = raw.slice(schemeLen + 3);
+  const end = rest.search(/[/?#]/);
+  const authority = end < 0 ? rest : rest.slice(0, end);
+  const at = authority.lastIndexOf('@');
+  const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
+  const m = hostPort.startsWith('[') ? /\]:(\d+)$/.exec(hostPort) : /:(\d+)$/.exec(hostPort);
+  return m ? m[1] : null;
+}
+
 /** Read a pasted URI; `{ error }` says why it couldn't (shown inline). */
 export function parseConnectionUri(raw: string): ParsedUri | { error: string } | null {
   const s = raw.trim();
   if (!s) return null;
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(s);
+  if (!schemeMatch) {
+    return {
+      error: s.includes('@')
+        ? 'Couldn’t read this connection URL. Percent-encode / ? # @ in the password (for example %2F for /).'
+        : 'Couldn’t read this connection URL. Start it with a scheme, for example mysql://host:3306/db.',
+    };
+  }
+  const scheme = schemeMatch[1].toLowerCase();
+  const kind = KIND_OF_SCHEME[scheme];
+  if (!kind) {
+    return { error: `Couldn’t read this connection URL: “${scheme}://” isn’t a scheme Otto knows. Use mysql, postgres, redis, mongodb, clickhouse or ssh.` };
+  }
+
   let url: URL;
-  let scheme: string;
   try {
     // Chrome before 130 reads a non-special scheme (mysql:, redis:, …) as an
     // opaque path — no host, port or user — so the authority is read as http.
-    scheme = new URL(s).protocol.replace(':', '').toLowerCase();
     url = new URL(`http:${s.slice(scheme.length + 1)}`);
   } catch {
+    // MongoDB replica-set seed lists (`mongodb://u:p@h1:27017,h2:27017/db?…`)
+    // carry commas in the authority, which WHATWG `http:` rejects as a host.
+    // Only take this path when the authority before any `/` contains a comma
+    // and every seed host parses cleanly, so an unencoded `/` in the password
+    // (`app:pa/ss@h/db`) still produces the percent-encode error below.
+    if (kind === 'mongodb') {
+      const rest = s.slice(scheme.length + 3);
+      const pathIdx = rest.search(/[/?#]/);
+      const authority = pathIdx < 0 ? rest : rest.slice(0, pathIdx);
+      const at = authority.lastIndexOf('@');
+      const hostsRaw = at >= 0 ? authority.slice(at + 1) : authority;
+      if (hostsRaw.includes(',')) {
+        const seedHosts = hostsRaw.split(',').map((h) => h.trim()).filter(Boolean);
+        let validSeeds = seedHosts.length > 0;
+        let firstUrl: URL | null = null;
+        for (const h of seedHosts) {
+          try {
+            const parsed = new URL(`http://${h}`);
+            if (!parsed.hostname) validSeeds = false;
+            if (!firstUrl) firstUrl = parsed;
+          } catch {
+            validSeeds = false;
+          }
+        }
+        if (validSeeds && firstUrl) {
+          const split = splitUriPassword(s);
+          const tail = pathIdx < 0 ? '' : rest.slice(pathIdx);
+          const tailUrl = new URL(`http://${firstUrl.host}${tail}`);
+          const dbPart = tailUrl.pathname.replace(/^\//, '').split('/')[0] ?? '';
+          const out: ParsedUri = {
+            kind,
+            ignored: [],
+            secret: split?.password ?? '',
+            connString: split ? split.template : s,
+          };
+          const ssl = tailUrl.searchParams.get('sslmode') ?? tailUrl.searchParams.get('tls') ?? tailUrl.searchParams.get('ssl');
+          if (ssl && ['true', '1', 'require', 'verify-ca', 'verify-full'].includes(ssl)) out.tlsMode = 'required';
+          if (ssl && ['false', '0', 'disable'].includes(ssl)) out.tlsMode = 'disabled';
+          if (tailUrl.searchParams.get('tlsAllowInvalidCertificates') === 'true') out.tlsVerify = false;
+          const firstHost = firstUrl.hostname.replace(/^\[(.*)\]$/, '$1');
+          if (firstHost) out.name = dbPart ? `${firstHost}/${dbPart}` : firstHost;
+          return out;
+        }
+      }
+    }
     // The usual cause with credentials: an unencoded `/ ? # @` in the
     // password cuts the authority short (`app:pa/ss@h` → port `pa`).
     return {
@@ -101,21 +170,17 @@ export function parseConnectionUri(raw: string): ParsedUri | { error: string } |
         : 'Couldn’t read this connection URL. Start it with a scheme, for example mysql://host:3306/db.',
     };
   }
-  const kind = KIND_OF_SCHEME[scheme];
-  if (!kind) {
-    return { error: `Couldn’t read this connection URL: “${scheme}://” isn’t a scheme Otto knows. Use mysql, postgres, redis, mongodb, clickhouse or ssh.` };
-  }
   const out: ParsedUri = { kind, ignored: [] };
   const dbPart = url.pathname.replace(/^\//, '').split('/')[0];
   if (kind === 'mongodb') {
-    // Keep topology/options intact but move credentials to the secret field.
     const split = splitUriPassword(s);
     out.secret = split?.password ?? '';
     out.connString = split ? split.template : s;
   } else {
     // An IPv6 literal comes back as "[::1]"; the drivers want the bare address.
     if (url.hostname) out.host = url.hostname.replace(/^\[(.*)\]$/, '$1');
-    if (url.port) out.port = url.port;
+    const rawPort = url.port || explicitAuthorityPort(s, scheme.length);
+    if (rawPort) out.port = rawPort;
     if (url.username) out.user = safeDecode(url.username);
     if (url.password) out.secret = safeDecode(url.password);
     // The first path segment is the database/db-index.

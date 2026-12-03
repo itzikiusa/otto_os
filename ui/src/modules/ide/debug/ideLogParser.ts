@@ -206,6 +206,7 @@ export function parseStructuredJsonLog(cleanLine: string): ParsedJsonLog | null 
     extraEntries.push([k, formatFieldValue(obj[k])]);
   }
 
+  let cachedPretty: string | null = null;
   return {
     prefix,
     timestamp,
@@ -214,7 +215,10 @@ export function parseStructuredJsonLog(cleanLine: string): ParsedJsonLog | null 
     caller,
     message: message || jsonSlice,
     extraEntries,
-    rawPretty: JSON.stringify(obj, null, 2),
+    get rawPretty(): string {
+      if (cachedPretty === null) cachedPretty = JSON.stringify(obj, null, 2);
+      return cachedPretty;
+    },
   };
 }
 

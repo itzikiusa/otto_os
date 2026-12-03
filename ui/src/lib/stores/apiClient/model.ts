@@ -305,6 +305,19 @@ export interface TabResponse {
 
 /** Idle response slots kept beyond the visible one (LRU-evicted). */
 export const MAX_TAB_RESPONSES = 20;
+/** Total estimated response body bytes kept across all API client tabs (active tab always preserved). */
+export const MAX_TAB_RESPONSE_BYTES = 24 * 1024 * 1024;
+
+/** Estimated JS heap bytes held by one tab's response slot. */
+export function tabResponseBytes(slot: TabResponse): number {
+  let bytes = 0;
+  if (slot.resp) {
+    bytes += (slot.resp.body?.length ?? 0) * 2 + (slot.resp.body_base64?.length ?? 0) * 2;
+  }
+  if (slot.error) bytes += slot.error.length * 2;
+  for (const log of slot.logs) bytes += log.length * 2;
+  return bytes;
+}
 
 export function emptySlot(): TabResponse {
   return { resp: null, error: null, tests: [], logs: [], sending: false, ctrl: null, at: 0, history: null };

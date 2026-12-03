@@ -623,14 +623,43 @@ pub struct Http {
     provider: &'static str,
 }
 
+fn shared_default_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .user_agent("otto-ade/0.1")
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(16)
+                .build()
+                .expect("reqwest client")
+        })
+        .clone()
+}
+
+fn shared_same_origin_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .user_agent("otto-ade/0.1")
+                .redirect(same_origin_redirect_policy())
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(16)
+                .build()
+                .expect("reqwest client")
+        })
+        .clone()
+}
+
 impl Http {
     pub fn new(provider: &'static str) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .user_agent("otto-ade/0.1")
-            .build()
-            .expect("reqwest client");
-        Self { client, provider }
+        Self {
+            client: shared_default_client(),
+            provider,
+        }
     }
 
     /// [`new`](Self::new) for a forge that authenticates with a CUSTOM header
@@ -641,13 +670,10 @@ impl Http {
     /// same-origin redirects only; a cross-origin one is returned as-is (and
     /// classified as the error it is).
     pub fn new_same_origin_redirects(provider: &'static str) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .user_agent("otto-ade/0.1")
-            .redirect(same_origin_redirect_policy())
-            .build()
-            .expect("reqwest client");
-        Self { client, provider }
+        Self {
+            client: shared_same_origin_client(),
+            provider,
+        }
     }
 
     pub fn client(&self) -> &reqwest::Client {

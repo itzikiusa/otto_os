@@ -9,8 +9,8 @@
   // cheap, and it finds commits outside the loaded page — "search all history"
   // with no second mode to toggle.
   import type { CommitInfo } from '../../lib/api/types';
-  import { toastError } from '../../lib/toastError';
   import { api, isAbortError } from '../../lib/api/client';
+  import { loadErrorText } from '../../lib/loadError';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import { keyContext } from '../../lib/keys';
   import { ui } from '../../lib/stores/ui.svelte';
@@ -28,8 +28,15 @@
   let searching = $state(false);
   /** The query `results` belong to ('' = no active search). */
   let ran = $state('');
+  /** Which mode (`author` vs `grep`) produced `results`. */
+  let ranByAuthor = $state(false);
+  /** Inline error when the last search failed (offers Retry instead of 0 matches). */
+  let searchError = $state<string | null>(null);
+  /** Keyboard-highlighted result SHA (↑/↓ navigation). */
+  let activeSha = $state<string | null>(null);
   let listOpen = $state(false);
   let rootEl = $state<HTMLDivElement | null>(null);
+  let listEl = $state<HTMLUListElement | null>(null);
   /** Result-list height cap: the room under the bar in the window (not a fixed
    *  50vh), re-measured each time the list opens. */
   let listMaxH = $state(320);
@@ -40,6 +47,10 @@
   let inputEl: HTMLInputElement | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inflight: AbortController | null = null;
+
+  const queryComplete = $derived(
+    !searching && !searchError && ran !== '' && ran === q.trim() && ranByAuthor === byAuthor,
+  );
 
   // Re-running a repo switch must not leave another repo's hits on screen.
   $effect(() => {
@@ -69,6 +80,8 @@
     inflight = null;
     q = '';
     ran = '';
+    searchError = null;
+    activeSha = null;
     results = [];
     searching = false;
     listOpen = false;
@@ -77,11 +90,13 @@
   function schedule(): void {
     if (timer) clearTimeout(timer);
     const term = q.trim();
+    searchError = null;
     if (!term) {
       inflight?.abort();
       inflight = null;
       results = [];
       ran = '';
+      activeSha = null;
       searching = false;
       listOpen = false;
       return;
@@ -92,10 +107,17 @@
   }
 
   async function run(term: string): Promise<void> {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
     inflight?.abort();
     const ac = new AbortController();
     inflight = ac;
-    const field = byAuthor ? 'author' : 'grep';
+    const modeAuthor = byAuthor;
+    const field = modeAuthor ? 'author' : 'grep';
+    searching = true;
+    searchError = null;
     try {
       const rows = await api.get<CommitInfo[]>(
         `/repos/${repoId}/log?all=true&limit=200&${field}=${encodeURIComponent(term)}`,
@@ -104,11 +126,16 @@
       if (ac !== inflight) return; // a newer query already won
       results = rows;
       ran = term;
+      ranByAuthor = modeAuthor;
+      searchError = null;
+      activeSha = rows[0]?.sha ?? null;
     } catch (e) {
       if (isAbortError(e)) return;
       results = [];
       ran = term;
-      toastError('Couldn’t search the graph', e);
+      ranByAuthor = modeAuthor;
+      activeSha = null;
+      searchError = loadErrorText(e);
     } finally {
       if (ac === inflight) {
         searching = false;
@@ -123,8 +150,23 @@
   }
 
   function pick(c: CommitInfo): void {
+    activeSha = c.sha;
     listOpen = false;
     gitBridge.focusCommit(repoId, c.sha);
+  }
+
+  function moveActive(delta: 1 | -1): void {
+    if (results.length === 0) return;
+    listOpen = true;
+    const idx = activeSha ? results.findIndex((c) => c.sha === activeSha) : -1;
+    const nextIdx = idx < 0
+      ? (delta > 0 ? 0 : results.length - 1)
+      : (idx + delta + results.length) % results.length;
+    const next = results[nextIdx];
+    activeSha = next.sha;
+    queueMicrotask(() => {
+      listEl?.querySelector<HTMLElement>(`[data-gsb-sha="${CSS.escape(next.sha)}"]`)?.scrollIntoView({ block: 'nearest' });
+    });
   }
 
   function onInputKeydown(e: KeyboardEvent): void {
@@ -132,8 +174,28 @@
       e.stopPropagation();
       if (listOpen && results.length > 0) listOpen = false;
       else clear();
-    } else if (e.key === 'Enter' && results.length > 0) {
-      pick(results[0]);
+    } else if (e.key === 'ArrowDown') {
+      if (results.length > 0) {
+        e.preventDefault();
+        moveActive(1);
+      }
+    } else if (e.key === 'ArrowUp') {
+      if (results.length > 0) {
+        e.preventDefault();
+        moveActive(-1);
+      }
+    } else if (e.key === 'Enter') {
+      const term = q.trim();
+      if (!term) return;
+      if (queryComplete && results.length > 0) {
+        e.preventDefault();
+        const target = (activeSha ? results.find((c) => c.sha === activeSha) : null) ?? results[0];
+        if (target) pick(target);
+      } else if (timer !== null) {
+        // Flush pending debounce immediately rather than jumping to stale results.
+        e.preventDefault();
+        void run(term);
+      }
     }
   }
 
@@ -174,17 +236,20 @@
       {/if}
     </div>
 
-    {#if ran}
-      <div class="gsb-banner">
+    {#if ran || searching}
+      <div class="gsb-banner" class:error={!!searchError}>
         {#if searching}
           Searching…
+        {:else if searchError}
+          <span title={searchError}>Search failed</span>
+          <button type="button" class="gsb-link" onclick={() => void run(q.trim() || ran)}>Retry</button><!-- ui-guards: allow -->
         {:else}
           <!-- The daemon caps a search at 200 hits — say so rather than
                implying those are ALL the matches. -->
           {results.length >= 200 ? '200+ matches' : `${results.length} match${results.length === 1 ? '' : 'es'}`}
           for "{ran}"
         {/if}
-        <button class="gsb-link" onclick={clear}>Clear</button>
+        <button type="button" class="gsb-link" onclick={clear}>Clear</button>
       </div>
     {/if}
   </div>
@@ -192,10 +257,18 @@
   {#if listOpen && results.length > 0}
     <!-- Anchored to the input (not free coordinates) and height-capped, so a
          200-row result set stays scrollable inside the viewport. -->
-    <ul class="gsb-results" style="max-height:{listMaxH}px">
+    <ul class="gsb-results" bind:this={listEl} style="max-height:{listMaxH}px" role="listbox" aria-label="Matching commits">
       {#each results as c (c.sha)}
-        <li>
-          <button class="gsb-result" onclick={() => pick(c)}>
+        {@const isActive = activeSha === c.sha}
+        <li role="option" aria-selected={isActive}>
+          <button
+            type="button"
+            class="gsb-result"
+            class:active={isActive}
+            data-gsb-sha={c.sha}
+            onmouseenter={() => (activeSha = c.sha)}
+            onclick={() => pick(c)}
+          >
             <span class="mono gsb-sha">{c.short_sha}</span>
             <span class="gsb-subject" title={c.subject}>{c.subject}</span>
             <span class="gsb-author">{c.author}</span>
@@ -275,6 +348,9 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
+  .gsb-banner.error {
+    color: var(--danger);
+  }
   .gsb-link {
     border: none;
     background: transparent;
@@ -312,8 +388,12 @@
     text-align: start;
     cursor: pointer;
   }
-  .gsb-result:hover {
+  .gsb-result:hover,
+  .gsb-result.active {
     background: var(--hover);
+  }
+  .gsb-result.active {
+    outline: 1px solid var(--accent-line);
   }
   .gsb-sha {
     color: var(--text-dim);

@@ -32,6 +32,9 @@ class TriageStore {
 
   private seq = latestOnly();
   private approvalsPoll: Poller | null = null;
+  private liveWired = false;
+  private liveConnected = () => false;
+  private lastApprovalSyncAt = 0;
 
   items: TriageItem[] = $derived(
     buildTriageItems({
@@ -90,10 +93,18 @@ class TriageStore {
   /** The Navigator's Now block: pending approvals only (sessions and their
    *  needs-you flags arrive live). Skipped while the bar is open — its own
    *  refresh owns the list then. A failed read keeps the last list. */
-  async refreshApprovals(signal?: AbortSignal): Promise<boolean> {
+  async refreshApprovals(signal?: AbortSignal, opts: { force?: boolean } = {}): Promise<boolean> {
     if (this.open || !auth.can('mcp', 'view')) return true;
+    if (typeof document !== 'undefined' && document.hidden) return true;
+    // While live WS events push `mcp_approval_changed` immediately, skip
+    // redundant 60s polls and fall back to a 5-min safety net when idle.
+    const now = Date.now();
+    if (!opts.force && this.liveConnected() && now - this.lastApprovalSyncAt < 300_000) {
+      return true;
+    }
     try {
       const appr = await api.get<McpApproval[]>('/mcp/approvals?status=pending', signal);
+      this.lastApprovalSyncAt = Date.now();
       if (!this.open) this.approvals = appr ?? [];
       return true;
     } catch {
@@ -101,11 +112,28 @@ class TriageStore {
     }
   }
 
-  /** Start the Now block's approvals poll ONCE per app (the Navigator and
-   *  the Rail both ask; a remount or a route change never adds a read): one
-   *  read now, then every 60 s, paused while the window is hidden and run
-   *  when it shows again (lib/poll.ts). */
+  /** Start the Now block's approvals watcher ONCE per app: subscribes to live
+   *  `mcp_approval_changed` events for instant updates and keeps a low-rate
+   *  safety-net poller paused while hidden or idle. */
   watchApprovals(): void {
+    if (!this.liveWired && typeof window !== 'undefined') {
+      this.liveWired = true;
+      void import('../lib/live')
+        .then(({ appLive }) => {
+          this.liveConnected = () => appLive.connected();
+          appLive.on(['mcp_approval_changed'], () => {
+            if (this.open) void this.refresh();
+            else void this.refreshApprovals(undefined, { force: true });
+          });
+          appLive.onResync(() => {
+            if (this.open) void this.refresh();
+            else void this.refreshApprovals(undefined, { force: true });
+          });
+        })
+        .catch(() => {
+          /* fallback to poller only */
+        });
+    }
     this.approvalsPoll ??= pollWhileVisible((signal) => this.refreshApprovals(signal), { ms: 60_000 });
   }
 

@@ -19,7 +19,7 @@ import { toasts } from '../../toast.svelte';
 import { router } from '../../router.svelte';
 import { normalizeDbError } from '../../database/error-normalize';
 import { parkedEditCount, releaseGridResult } from '../../database/grid-tab-state';
-import { estimateResultBytes, isReleased, releasedStub, resultBudget } from '../db-result-budget';
+import { estimateResultBytes, evictGridCacheNow, isReleased, releasedStub, resultBudget } from '../db-result-budget';
 import { loadErrorText } from '../../loadError';
 import { toastError } from '../../toastError';
 import { isReadOnlyRefusal, isWriteBlocked, newQueryId, rawResult } from './model';
@@ -102,14 +102,20 @@ export class DbQueryRunsStore {
       for (const t of tabs) {
         // Never under a running query or un-applied cell edits.
         if (t.running || t.pending || parkedEditCount(t.uid) > 0) pinned.add(t.uid);
+        // Refresh byte estimate to include any derived grid-view-cache built since install.
+        if (t.result && !isReleased(t.result) && resultBudget.has(t.uid)) {
+          resultBudget.note(t.uid, estimateResultBytes(t.result));
+        }
       }
     };
     consider(this.db.tabs);
     for (const snap of this.db.conn.snapshots.values()) consider(snap.tabs);
+    if (shown) resultBudget.touch(shown.uid);
     for (const uid of resultBudget.pick(pinned)) {
       resultBudget.forget(uid);
       const t = this.db.tabByUid(uid);
       if (!t?.result || isReleased(t.result)) continue;
+      evictGridCacheNow(t.result.rows);
       t.result = rawResult(releasedStub(t.result));
       releaseGridResult(uid);
     }
@@ -309,6 +315,7 @@ export class DbQueryRunsStore {
         if (outcome) Object.assign(outcome, { status: 'aborted', error: 'the run was stopped or superseded' });
         return null;
       }
+      this.db.conn.touchActivity?.(id);
       this.installResult(t, result);
       t.ran_statement = sql;
       t.ran_node = scopeNode;
@@ -492,13 +499,17 @@ export class DbQueryRunsStore {
         confirm_write: confirmWrite,
       });
     try {
-      return await post(false);
+      const res = await post(false);
+      this.db.conn.touchActivity?.(id);
+      return res;
     } catch (e) {
       if (isWriteBlocked(e)) {
         const answer = await this.confirmGuardedWrite(origin, e);
         if (answer !== 'confirmed') return { canceled: answer };
         if (accessEpoch !== this.db.accessEpoch || connEpoch !== this.db.epochs.of(id)) return { canceled: 'stale' };
-        return await post(true);
+        const res = await post(true);
+        this.db.conn.touchActivity?.(id);
+        return res;
       }
       throw e;
     }
@@ -534,6 +545,7 @@ export class DbQueryRunsStore {
       if (opts?.readOnly) body.read_only = true;
       const result = await api.post<QueryResult>(`${this.db.connBase(id)}/query`, body);
       if(accessEpoch!==this.db.accessEpoch)return null;
+      this.db.conn.touchActivity?.(id);
       this.installResult(t, result);
       t.ran_statement = stmt;
       t.ran_node = this.db.activeDb || null;
@@ -573,6 +585,7 @@ export class DbQueryRunsStore {
         node: this.db.activeDb || null,
       });
       if(accessEpoch!==this.db.accessEpoch)return;
+      this.db.conn.touchActivity?.(id);
       this.db.queryPlan = plan;
       this.db.planOpen = true;
     } catch {
@@ -757,6 +770,7 @@ export class DbQueryRunsStore {
           t.error = st.error;
           t.err_statement = pending.sql ?? null;
         } else if (st.result) {
+          this.db.conn.touchActivity?.(pending.connId);
           this.installResult(t, st.result);
           // The statement + scope the run was ISSUED with (kept in the marker).
           // Never the editor buffer: it is usually a multi-statement script the

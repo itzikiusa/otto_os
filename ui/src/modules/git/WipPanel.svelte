@@ -29,7 +29,7 @@
   import { wipRowNav } from './wip/wipRowNav';
   import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, KIND_WORD, buildTree, listRows, splitPath, treeRows,
+    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, buildTree, listRows, splitPath, treeRows,
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -59,18 +59,13 @@
   }
   let { repoId, status, onstatus, oncommitted, onclose, onresolve, remote = false, selectFirst = false, includeAll = false }: Props = $props();
 
-  // Conflicted files get their OWN section with resolve actions — they must
-  // not sit in the stage/unstage trees, where the checkbox would `git add`
-  // a file that still contains conflict markers and silently mark it resolved.
-  const conflicted = $derived(status.changes.filter((c) => c.kind === 'conflicted'));
-  // A partially staged path (`MM`) is ONE row with both flags and belongs in
-  // BOTH lists — filtering on `!staged` hid its unstaged half, so "Stage all"
-  // skipped it and the commit silently left those edits out.
-  // Untracked files are their own section (no hunks to stage, and a discard
-  // deletes them); `unstaged` is the TRACKED worktree side.
-  const unstaged = $derived(status.changes.filter((c) => c.unstaged && c.kind !== 'conflicted' && c.kind !== 'untracked'));
-  const untracked = $derived(status.changes.filter((c) => c.kind === 'untracked'));
-  const staged = $derived(status.changes.filter((c) => c.staged && c.kind !== 'conflicted'));
+  // Single-pass classification over `status.changes` (wip/wipTree.ts).
+  const changeBuckets = $derived(bucketChanges(status.changes));
+
+  const conflicted = $derived(changeBuckets.conflicted);
+  const unstaged = $derived(changeBuckets.unstaged);
+  const untracked = $derived(changeBuckets.untracked);
+  const staged = $derived(changeBuckets.staged);
   let materialized = $state(false);
   const virtualAll = $derived(includeAll && !materialized && staged.length === 0 && conflicted.length === 0 && unstaged.length + untracked.length > 0);
   // What the lists show: in the virtual "all included" state every open change sits under Included.
@@ -81,20 +76,12 @@
   // say how many were left out instead of pretending the list is complete.
   const hiddenUntracked = $derived(
     status.untracked_truncated && status.untracked_total != null
-      ? Math.max(0, status.untracked_total - status.changes.filter((c) => c.kind === 'untracked').length)
+      ? Math.max(0, status.untracked_total - untracked.length)
       : 0,
   );
 
-  /** Partially staged: porcelain `MM` — the index and the worktree BOTH differ.
-   *  One `FileChange` carries both flags (`parse.rs` emits a single row per
-   *  path), so this is a flag test, not a two-tree intersection. */
-  const partial = $derived(
-    new Set(
-      status.changes
-        .filter((c) => c.staged && c.unstaged && c.kind !== 'conflicted')
-        .map((c) => c.path),
-    ),
-  );
+  /** Partially staged: porcelain `MM` — the index and the worktree BOTH differ. */
+  const partial = $derived(changeBuckets.partial);
 
   /** Resolve one conflicted file by taking a whole side (`git checkout
    *  --ours/--theirs` + stage). Confirmed — it discards the other side. */
@@ -177,7 +164,7 @@
 
   // The draft endpoint reads the staged diff (falling back to the full working
   // diff) — neither includes untracked files, so require something draftable.
-  const draftable = $derived(status.changes.some((c) => c.staged || c.kind !== 'untracked'));
+  const draftable = $derived(changeBuckets.draftable);
 
   // ── Per-file diff (working tree, server-side scoped) ────────────────────────
   let selectedPath = $state<string | null>(null);
@@ -187,6 +174,9 @@
   /** Non-null when the diff LOAD failed — rendered as an error, not as the
    *  "no textual diff" empty state (an error masquerading as emptiness). */
   let diffError = $state<string | null>(null);
+  /** Non-null when an in-place live reload failed — shows a Retry banner and
+   *  disables line/hunk staging on the stale diff until refreshed. */
+  let diffRefreshError = $state<string | null>(null);
   /** Bumped by the diff error's Retry; the select effect reads it. */
   let diffRetry = $state(0);
 
@@ -220,6 +210,7 @@
     if (path === null) {
       diff = null;
       diffError = null;
+      diffRefreshError = null;
       diffLoading = false;
       return;
     }
@@ -228,6 +219,7 @@
     diff = null;
     diffLoading = true;
     diffError = null;
+    diffRefreshError = null;
     // A newer selection aborts this fetch (effect cleanup) and the stale
     // guard drops a response that still lands — file A's slow diff used to
     // overwrite the diff of file B selected after it.
@@ -266,10 +258,14 @@
         if (!ctl.signal.aborted && selectedPath === path && selTarget === target) {
           diff = d;
           diffError = null;
+          diffRefreshError = null;
         }
       })
-      .catch(() => {
-        /* keep the diff on screen; the next change or a reselect retries */
+      .catch((e) => {
+        if (ctl.signal.aborted || isAbortError(e)) return;
+        if (selectedPath === path && selTarget === target) {
+          diffRefreshError = loadErrorText(e) || 'Couldn’t refresh this diff';
+        }
       });
     return () => ctl.abort();
   }
@@ -341,7 +337,7 @@
   // A staged/unstaged move can remove the selected file from the tree entirely
   // (e.g. discard); drop the diff so it doesn't show a stale file.
   $effect(() => {
-    if (selectedPath !== null && !status.changes.some((c) => c.path === selectedPath)) {
+    if (selectedPath !== null && !changeBuckets.paths.has(selectedPath)) {
       selectedPath = null;
     }
   });
@@ -507,7 +503,7 @@
   // list costs what a 50-file one does.
   const VIEW_KEY = 'otto.git.wip.view';
   let treeView = $state(lsGet(VIEW_KEY) !== 'list');
-  const folders = $derived(new Set(status.changes.map((c) => c.path.slice(0, Math.max(0, c.path.lastIndexOf('/'))))).size);
+  const folders = $derived(changeBuckets.folders);
   function toggleView(): void {
     treeView = !treeView;
     lsSet(VIEW_KEY, treeView ? 'tree' : 'list');
@@ -914,9 +910,9 @@
     {#if selectedPath !== null}
       {@const path = selectedPath}
       <LazyMount lazy={DiffPane} what="the diff" variant="panel">{#snippet children(Pane)}
-        <Pane {path} id={diffId} both={partial.has(path)} bind:stagedView {diff} loading={diffLoading} error={diffError} {repoId}
-          loadFile={loadWipFile} wip={selTarget === 'working' || virtualAll ? undefined : { target: selTarget, onapplied }}
-          onretry={() => diffRetry++} onclose={() => (selectedPath = null)} onpickhunks={virtualAll && selTarget !== 'working' ? () => (materialized = true) : undefined} />
+        <Pane {path} id={diffId} both={partial.has(path)} bind:stagedView {diff} loading={diffLoading} error={diffError} refreshError={diffRefreshError} {repoId}
+          loadFile={loadWipFile} wip={selTarget === 'working' || virtualAll || diffRefreshError ? undefined : { target: selTarget, onapplied }}
+          onretry={() => { diffRefreshError = null; diffRetry++; }} onclose={() => (selectedPath = null)} onpickhunks={virtualAll && selTarget !== 'working' ? () => (materialized = true) : undefined} />
       {/snippet}</LazyMount>
     {/if}
 

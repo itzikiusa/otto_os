@@ -26,6 +26,7 @@
     {#key id}<RuntimeThread sessionId={id} focused={false} compact />{/key}
   </div>
   <div class="sp-foot">
+    <button type="button" class="btn small ghost" data-testid="runtime-subagent-beside" onclick={() => threads.openBeside(id)}>Open beside</button>
     <button type="button" class="btn small ghost" data-testid="runtime-subagent-main" onclick={() => threads.selectThread(id)}>Open in main view</button>
   </div>
 </div>

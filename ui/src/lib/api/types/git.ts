@@ -282,11 +282,31 @@ export interface FsBrowse {
 
 /** `GET /fs/stat` — one path's existence and kind, without a listing. */
 export interface FsStat {
+  /** Whether the path exists on disk (always `true` unless `allow_missing=1`). */
+  exists?: boolean;
   /** Canonical path (symlinks, `..` and `~` resolved). */
   path: string;
   is_dir: boolean;
   /** True when the directory is itself a git repo. */
   is_git_repo: boolean;
+}
+
+/** `POST /fs/resolve` — batched path verification for terminal/chat links. */
+export interface FsResolveRequest {
+  candidates: string[];
+  cwd?: string;
+  roots?: string[];
+}
+
+export interface FsResolveResult {
+  candidate: string;
+  exists: boolean;
+  path?: string;
+  is_dir: boolean;
+}
+
+export interface FsResolveResponse {
+  results: FsResolveResult[];
 }
 
 export interface LogFileEntry {

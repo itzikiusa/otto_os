@@ -728,8 +728,13 @@ export const SHOTS = {
   // ui/e2e/desktop-updates.spec.ts does (invoke + the otto://update and
   // otto://menu events); the restart impact is the daemon's real count.
   updates: async (c) => {
-    const notes = ['### What’s new in 0.7.0', '- **Workflows, rebuilt around runs.** Needs you, Running and Recent, each run in words.', '- **One sidebar system.** One list pane and one detail pane on every page, one header row on the phone.', '- **The IDE:** Zig, C / C++, Kotlin, .NET and web frameworks, Jupyter notebooks, Debug All Tests and security scans.'].join('\n');
-    const AVAILABLE = { phase: 'available', current: '0.6.1', version: '0.7.0', channel: 'release', notes, date: '2026-11-28T08:35:00Z', size: 131_000_000, received: 0, last_check: 1_795_800_000, auto_install: false, skipped: null, release_url: 'https://example.com/releases/0.7.0' };
+    const notes = [
+      '### What’s new in 0.7.4',
+      '- **Compact ~88 MB build & ~60% leaner WebView memory.** Lazy views, instant cold-load IDE with viewport-first inlay hints and semantic tokens.',
+      '- **Security scanner suite.** Opengrep, Trivy, gosec, Gitleaks, govulncheck, static API Routes discovery and OWASP ZAP DAST.',
+      '- **Git, Product & Updater.** Git Worktrees, repo tabs and always-visible Pull/Push; 28 bundled Blender 3D skills in Product; smart auto-updater superseding stale staged releases.',
+    ].join('\n');
+    const AVAILABLE = { phase: 'available', current: '0.7.3', version: '0.7.4', channel: 'release', notes, date: '2026-12-03T08:35:00Z', size: 88 * 1024 * 1024, received: 0, last_check: 1_796_280_000, auto_install: false, skipped: null, release_url: 'https://example.com/releases/0.7.4' };
     const context = await c.newContext({});
     await context.addInitScript((init) => {
       const callbacks = new Map();
@@ -754,14 +759,14 @@ export const SHOTS = {
           },
         },
       });
-    }, { phase: 'up_to_date', current: '0.6.1', channel: 'release', last_check: 1_795_800_000 });
+    }, { phase: 'up_to_date', current: '0.7.3', channel: 'release', last_check: 1_796_280_000 });
     const page = await context.newPage();
     await page.goto(`${UI}/#/agents/${c.meta.ids.sessions[0]}`);
     await page.locator('.navigator').first().waitFor({ timeout: 60_000 }).catch(() => {});
     await wait(3500);
     const emit = (ev, p) => page.evaluate(([e, x]) => window.__upd.emit(e, x), [ev, p]);
     // Otto ▸ Check for Updates… : the shell starts the check and tells the window.
-    await emit('otto://update', { phase: 'checking', current: '0.6.1', channel: 'release' });
+    await emit('otto://update', { phase: 'checking', current: '0.7.3', channel: 'release' });
     await emit('otto://menu', 'check-updates');
     await wait(1200);
     await still(page, c, 'update-checking');
@@ -774,9 +779,9 @@ export const SHOTS = {
     await wait(400);
     await glide(page, page.getByTestId('update-primary'));
     await wait(500);
-    await emit('otto://update', { ...AVAILABLE, phase: 'downloading', received: 55_020_000 });
+    await emit('otto://update', { ...AVAILABLE, phase: 'downloading', received: 37 * 1024 * 1024 });
     await wait(1400);
-    await emit('otto://update', { ...AVAILABLE, phase: 'downloading', received: 118_000_000 });
+    await emit('otto://update', { ...AVAILABLE, phase: 'downloading', received: 79 * 1024 * 1024 });
     await wait(900);
     await emit('otto://update', { ...AVAILABLE, phase: 'staged' });
     await page.getByTestId('restart-impact').waitFor({ timeout: 15_000 }).catch(() => console.log('  (no restart impact)'));
@@ -1054,7 +1059,7 @@ export const SHOTS = {
     await rec.stop(join(c.out, 'ide.mp4'));
     await context.close();
   },
-  // ── 0.7.0 ─────────────────────────────────────────────────────────────────
+  // ── 0.7.4 ─────────────────────────────────────────────────────────────────
   // One sidebar system: the same list pane on Agents, Threads, Git, the IDE
   // and Database; ⋯ › Hide <name> ⌘B, Show <name>; the detail pane (⌥⌘B).
   side: async (c) => {
@@ -1231,7 +1236,8 @@ export const SHOTS = {
     await rec.stop(join(c.out, 'nb.mp4'));
     await context.close();
   },
-  // The security scanner: Opengrep's community rules on acme-ledger.
+  // The security scanner suite (Opengrep, Trivy, gosec, Gitleaks, govulncheck,
+  // API Routes & OWASP ZAP DAST); captures the SAST run on acme-ledger.
   'ide-security': async (c) => {
     const id = c.meta.ids.projects?.ledger;
     if (!id) return console.log('  (no ledger project)');

@@ -8,6 +8,7 @@
   // no new backend is invented here. Dismissable; the dismissal is remembered
   // per-machine so it doesn't nag after the user has found their footing.
   import { contextApi } from '../../lib/api/context';
+  import { copyWithToast } from '../../lib/clipboard';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import type { BundledSkill } from '../../lib/api/types';
@@ -150,21 +151,38 @@
       setSkillBusy(s.name, false);
     }
   }
+  const missingSkills = $derived(
+    recommendedSkills.filter((s) => s.state !== 'up_to_date' && s.state !== 'ahead'),
+  );
+  let installingAll = $state(false);
+  async function installAllSkills(): Promise<void> {
+    if (installingAll || missingSkills.length === 0) return;
+    installingAll = true;
+    try {
+      for (const s of missingSkills) {
+        setSkillBusy(s.name, true);
+        try { await contextApi.installBundled(s.name); } finally { setSkillBusy(s.name, false); }
+      }
+      toasts.success('Skills installed', `${missingSkills.length} recommended skills installed.`);
+      await loadSkills();
+    } catch (e) {
+      toastError('Couldn’t install all skills', e);
+    } finally {
+      installingAll = false;
+    }
+  }
 
   // --- Step 4: launch first session ------------------------------------------
-  // Friendly starter prompt: orients the agent at the workspace and asks for a
-  // grounded first task that produces immediate, visible value.
   const STARTER_PROMPT =
     'You are starting fresh in this repository. Give me a short, friendly orientation: ' +
     "summarise what this project is, the main folders, and how to build/run/test it. " +
     "Then suggest 3 small first tasks I could ask you to do. Keep it concise.";
 
   let launchBusy = $state(false);
+  let pickedProvider = $state<string | null>(null);
 
-  // First useful provider: prefer one whose CLI is actually installed — the
-  // global default if it's installed, else claude, else the first found agent.
-  // Falls back to the registry only if detection is somehow empty.
   const launchProvider = $derived.by(() => {
+    if (pickedProvider && foundProviders.includes(pickedProvider)) return pickedProvider;
     const def = auth.meta?.default_provider;
     if (def && foundProviders.includes(def)) return def;
     if (foundProviders.includes('claude')) return 'claude';
@@ -249,13 +267,15 @@
             No coding-agent CLI found on your <span class="mono">PATH</span>. Install one, then
             reopen Otto:
             <ul class="install-list">
-              <li>
+              <li class="install-row">
                 <strong>Claude Code</strong> —
                 <span class="mono">npm i -g @anthropic-ai/claude-code</span>
+                <button type="button" class="icon-btn" aria-label="Copy Claude Code install command" title="Copy command" onclick={() => void copyWithToast('npm i -g @anthropic-ai/claude-code', 'install command')}><Icon name="copy" size={12} /></button>
               </li>
-              <li>
+              <li class="install-row">
                 <strong>Codex</strong> —
                 <span class="mono">npm i -g @openai/codex</span>
+                <button type="button" class="icon-btn" aria-label="Copy Codex install command" title="Copy command" onclick={() => void copyWithToast('npm i -g @openai/codex', 'install command')}><Icon name="copy" size={12} /></button>
               </li>
             </ul>
             <button class="btn small" disabled={checkingProviders} onclick={recheckProviders}>
@@ -315,6 +335,9 @@
         <div class="step-body">
           <div class="step-title">
             Recommended skills <span class="opt-tag">optional</span>
+            {#if missingSkills.length >= 2}
+              <button type="button" class="btn small ghost" disabled={installingAll} onclick={() => void installAllSkills()}>{installingAll ? 'Installing…' : 'Install all'}</button>
+            {/if}
           </div>
           <div class="step-hint">
             Drop-in expertise your agents can use — code review and usage insights. Install now or
@@ -325,7 +348,10 @@
             {#each recommendedSkills as s (s.name)}
               {@const installed = s.state === 'up_to_date' || s.state === 'ahead'}
               <div class="skill-row">
-                <span class="mono skill-name">{s.name}</span>
+                <div class="skill-meta">
+                  <span class="mono skill-name">{s.name}</span>
+                  {#if s.description}<span class="skill-desc">{s.description}</span>{/if}
+                </div>
                 {#if installed}
                   <Badge tone="ok"><Icon name="check" size={12} /> Installed</Badge>
                 {:else}
@@ -343,6 +369,13 @@
 
     <!-- Step 4: launch -->
     <div class="coach-launch">
+      {#if foundProviders.length > 1}
+        <div class="segmented" role="group" aria-label="Choose agent CLI">
+          {#each foundProviders as p (p)}
+            <button type="button" class:active={launchProvider === p} aria-pressed={launchProvider === p} onclick={() => (pickedProvider = p)}>{p}</button>
+          {/each}
+        </div>
+      {/if}
       <button
         class="btn primary launch-btn"
         disabled={!hasAgentCli || !hasWorkspace || launchBusy}
@@ -533,8 +566,24 @@
     justify-content: space-between;
     gap: 10px;
   }
+  .install-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .skill-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+  }
   .skill-name {
     font-size: var(--fs-s);
+  }
+  .skill-desc {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
 
   .coach-launch {

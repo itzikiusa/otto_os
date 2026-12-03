@@ -1803,21 +1803,29 @@ impl DesignService {
     /// Re-checked under the exclusive GC fence, so a save that just
     /// re-referenced the same bytes keeps its blob. Returns the removed shas.
     pub(crate) async fn gc_blobs(&self, candidates: Vec<String>) -> Result<Vec<String>> {
-        let mut removed = Vec::new();
+        let mut seen = HashSet::new();
         let candidates: Vec<String> = candidates
             .into_iter()
-            .filter(|s| blobs::is_sha(s))
+            .filter(|s| blobs::is_sha(s) && seen.insert(s.clone()))
             .collect();
         if candidates.is_empty() {
-            return Ok(removed);
+            return Ok(Vec::new());
         }
         let _gc = self.blobs.gc_guard().await?;
-        for sha in candidates {
-            if !self.store.blob_in_use(&sha).await? && self.blobs.remove(&sha).await? {
-                removed.push(sha);
+        let unreferenced: Vec<String> = if candidates.len() == 1 {
+            if !self.store.blob_in_use(&candidates[0]).await? {
+                candidates
+            } else {
+                Vec::new()
             }
-        }
-        Ok(removed)
+        } else {
+            let keep = self.store.referenced_blobs().await?;
+            candidates
+                .into_iter()
+                .filter(|sha| !keep.contains(sha))
+                .collect()
+        };
+        self.remove_blobs_batched(unreferenced).await
     }
 
     /// Orphan sweep: delete every blob file no version/thumbnail references
@@ -1828,13 +1836,45 @@ impl DesignService {
     pub async fn sweep_orphan_blobs(&self) -> Result<Vec<String>> {
         let _gc = self.blobs.gc_guard().await?;
         let keep = self.store.referenced_blobs().await?;
-        let mut removed = Vec::new();
-        for sha in self.blobs.list().await {
-            if !keep.contains(&sha) && self.blobs.remove(&sha).await? {
-                removed.push(sha);
-            }
+        let orphans: Vec<String> = self
+            .blobs
+            .list()
+            .await
+            .into_iter()
+            .filter(|sha| blobs::is_sha(sha) && !keep.contains(sha))
+            .collect();
+        self.remove_blobs_batched(orphans).await
+    }
+
+    /// Delete already-validated unreferenced blob shas in one blocking batch
+    /// instead of spawning a separate tokio fs op per file. Caller holds
+    /// `self.blobs.gc_guard()`.
+    async fn remove_blobs_batched(&self, shas: Vec<String>) -> Result<Vec<String>> {
+        if shas.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(removed)
+        if shas.len() == 1 {
+            let mut removed = Vec::new();
+            if self.blobs.remove(&shas[0]).await? {
+                removed.push(shas.into_iter().next().unwrap());
+            }
+            return Ok(removed);
+        }
+        let root = self.blobs.root().to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let mut removed = Vec::with_capacity(shas.len());
+            for sha in shas {
+                let p = root.join(&sha);
+                match std::fs::remove_file(&p) {
+                    Ok(()) => removed.push(sha),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Error::Internal(format!("remove blob: {e}"))),
+                }
+            }
+            Ok(removed)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("design blob gc worker: {e}")))?
     }
 
     async fn prune_ids(
@@ -1852,12 +1892,14 @@ impl DesignService {
         if ids.is_empty() {
             return Ok(report);
         }
-        // Publish pinned sets are parsed once per pass, not per artifact.
-        let pins = self.store.publish_pinned_index().await?;
-        for id in ids {
-            let Some(a) = self.store.get_artifact(&id).await? else {
-                continue;
-            };
+        // Publish pinned sets and artifact rows are fetched in batches once per
+        // pass, not per artifact.
+        let (pins, artifacts) = tokio::try_join!(
+            self.store.publish_pinned_index(),
+            self.store.artifacts_by_ids(&ids),
+        )?;
+        let mut all_doomed = Vec::new();
+        for a in artifacts {
             let infos = self.store.version_infos(&a.id).await?;
             let protected = self.store.protected_versions_with(&a, &pins).await?;
             let mut doomed = retention::plan(&infos, &protected, window_secs);
@@ -1869,37 +1911,23 @@ impl DesignService {
                     .collect();
                 doomed.retain(|v| old.contains(v.as_str()));
             }
-            if doomed.is_empty() {
-                continue;
-            }
-            if apply {
-                let deleted = self.store.delete_versions(&doomed).await?;
-                doomed = deleted.ids;
-                report.reclaimable_bytes += deleted.reclaimable_bytes.max(0) as u64;
-                let candidate_blobs = deleted.blobs;
-                if !candidate_blobs.is_empty() {
-                    // Exclusive GC fence: no save is between storing a blob
-                    // (a no-op when it exists) and committing the row that
-                    // references it, so `blob_in_use` is final here.
-                    let _gc = self.blobs.gc_guard().await?;
-                    for sha in candidate_blobs {
-                        if !self.store.blob_in_use(&sha).await? {
-                            self.blobs.remove(&sha).await?;
-                            report.blobs.push(sha);
-                        }
-                    }
-                }
-            }
-            report.versions.extend(doomed);
+            all_doomed.extend(doomed);
         }
-        if !apply {
+        if apply {
+            if !all_doomed.is_empty() {
+                let deleted = self.store.delete_versions(&all_doomed).await?;
+                report.reclaimable_bytes = deleted.reclaimable_bytes.max(0) as u64;
+                report.versions = deleted.ids;
+                report.blobs = self.gc_blobs(deleted.blobs).await?;
+                report.reclaimable_blobs = report.blobs.len() as u64;
+            }
+        } else {
+            report.versions = all_doomed;
             // Dry run: measured once over the whole doomed set, so a blob two
             // artifacts' doomed versions share is counted (once).
             let (n, bytes) = self.store.reclaimable(&report.versions).await?;
             report.reclaimable_bytes = bytes.max(0) as u64;
             report.reclaimable_blobs = n.max(0) as u64;
-        } else {
-            report.reclaimable_blobs = report.blobs.len() as u64;
         }
         Ok(report)
     }
@@ -1919,13 +1947,16 @@ impl DesignService {
     /// reclaim right now — so the user decides with the number in front of
     /// them.
     pub async fn storage(&self) -> Result<StorageReport> {
-        let (blob_count, blob_bytes) = self.blobs.usage().await;
-        let (version_count, version_bytes) = self.store.version_totals().await?;
         let cfg = retention::SchedulerConfig::from_env();
-        let setting = self.store.auto_tidy().await?;
-        let preview = self
-            .prune_scheduled_preview(cfg.window_secs, cfg.min_age_secs)
-            .await?;
+        let ((blob_count, blob_bytes), totals, setting, preview) = tokio::join!(
+            self.blobs.usage(),
+            self.store.version_totals(),
+            self.store.auto_tidy(),
+            self.prune_scheduled_preview(cfg.window_secs, cfg.min_age_secs),
+        );
+        let (version_count, version_bytes) = totals?;
+        let setting = setting?;
+        let preview = preview?;
         Ok(StorageReport {
             blob_count,
             blob_bytes,

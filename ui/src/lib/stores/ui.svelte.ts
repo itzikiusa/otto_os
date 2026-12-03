@@ -716,25 +716,29 @@ class UiStore {
     // Document direction (RTL support). CSS uses logical properties so the
     // layout mirrors automatically when this flips to 'rtl'.
     el.dir = this.direction;
-    const fill = this.accent ? accentFill(this.accent) : null;
+    // Clear stale inline --accent before the single style read so computed
+    // --accent reflects the active theme when no custom accent is set.
+    if (!this.accent) el.style.removeProperty('--accent');
+
+    // Single computed-style pass: read all tokens before mutating inline styles.
     const colors = getComputedStyle(el);
-    const accentLabel = this.accent ? accentText(this.accent, colors.getPropertyValue('--text').trim(),
-      ['--bg', '--bg-sidebar', '--surface', '--surface-2', '--surface-3'].map((name) => colors.getPropertyValue(name).trim())) : null;
+    const bg = colors.getPropertyValue('--bg').trim();
+    const accent = this.accent || colors.getPropertyValue('--accent').trim();
+    const fill = this.accent ? accentFill(this.accent) : null;
+    const accentLabel = this.accent
+      ? accentText(this.accent, colors.getPropertyValue('--text').trim(),
+          [bg, '--bg-sidebar', '--surface', '--surface-2', '--surface-3'].map((k, i) => (i === 0 ? k : colors.getPropertyValue(k).trim())))
+      : null;
+
     if (this.accent) el.style.setProperty('--accent', this.accent);
-    else el.style.removeProperty('--accent');
     // A custom accent carries its own contrast-checked button fill/text pair.
-    for (const [prop, v] of [
-      ['--accent-solid', fill?.solid],
-      ['--accent-contrast', fill?.contrast],
-      ['--accent-text', accentLabel],
-    ] as const) {
+    for (const [prop, v] of [['--accent-solid', fill?.solid], ['--accent-contrast', fill?.contrast], ['--accent-text', accentLabel]] as const) {
       if (v) el.style.setProperty(prop, v);
       else el.style.removeProperty(prop);
     }
     // Ambient backdrop: generated from the accent actually in effect (a custom
     // one, else the theme's own) and the resolved scheme. `--ambient-art` feeds
     // the `--ambient-image` token, which reduced transparency turns off.
-    const accent = this.accent || getComputedStyle(el).getPropertyValue('--accent').trim();
     const photo = this.ambientPhoto ? this.ambientPhoto[resolved] : null;
     el.style.setProperty('--ambient-art', ambientImage(this.ambient, accent, resolved, photo));
     el.setAttribute('data-ambient', this.ambient);
@@ -742,7 +746,6 @@ class UiStore {
     else el.removeAttribute('data-transparency');
     // The browser/PWA chrome colour follows the page (index.html ships a
     // static dark one; public/theme-boot.js sets a first guess pre-paint).
-    const bg = colors.getPropertyValue('--bg').trim();
     if (bg) document.querySelector('meta[name="theme-color"]')?.setAttribute('content', bg);
   }
 
