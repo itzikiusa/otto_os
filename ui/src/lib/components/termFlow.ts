@@ -251,10 +251,11 @@ export class WriteQueue {
     this.flow.add(n, this.canSend());
     this.q.push({ bytes, onParsed, stream });
     this.queued += n;
-    if (this.schedulePump) {
+    const schedule = this.schedulePump;
+    if (schedule) {
       if (!this.pumpScheduled) {
         this.pumpScheduled = true;
-        this.schedulePump(() => {
+        schedule(() => {
           this.pumpScheduled = false;
           this.pump();
         });

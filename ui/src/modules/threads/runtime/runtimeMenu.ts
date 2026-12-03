@@ -67,7 +67,7 @@ export function runtimeThreadMenu(id: string): MenuItem[] {
     { label: 'Open beside', icon: 'split', action: () => threads.openBeside(id) },
     ...(cwd && cwd !== '~'
       ? [
-          { label: 'New thread in same folder', icon: 'plus' as const, action: () => threads.startNewThread({ workspaceId: r?.workspace_id ?? null, cwd }) },
+          { label: 'Start another in same folder', icon: 'plus' as const, action: () => threads.startNewThread({ workspaceId: r?.workspace_id ?? null, cwd }) },
           { label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, id) },
         ]
       : []),

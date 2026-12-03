@@ -88,7 +88,7 @@ export function buildThreadMenu(s: Session): MenuItem[] {
   return [
     ...(cwd && cwd !== '~'
       ? [
-          { label: 'New thread in same folder', icon: 'plus' as const, action: () => threads.startNewThread({ workspaceId: s.workspace_id, cwd }) },
+          { label: 'Start another in same folder', icon: 'plus' as const, action: () => threads.startNewThread({ workspaceId: s.workspace_id, cwd }) },
           { label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, id) },
         ]
       : []),
@@ -167,7 +167,7 @@ export function buildSidebarLegacyThreadMenu(
     },
     ...(cwd && cwd !== '~'
       ? [
-          { label: 'New thread in same folder', icon: 'plus' as const, action: () => { threads.startNewThread({ workspaceId: s.workspace_id, cwd }); opts.onselect?.(); } },
+          { label: 'Start another in same folder', icon: 'plus' as const, action: () => { threads.startNewThread({ workspaceId: s.workspace_id, cwd }); opts.onselect?.(); } },
           { label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, s.id) },
         ]
       : []),

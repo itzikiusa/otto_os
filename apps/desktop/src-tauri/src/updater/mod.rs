@@ -948,12 +948,9 @@ async fn check(app: &AppHandle, mode: CheckMode) {
             let fut = wait.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-            let still_active = with(|i| {
-                i.check_wait
-                    .as_ref()
-                    .is_some_and(|w| Arc::ptr_eq(w, &wait))
-            })
-            .unwrap_or(false);
+            let still_active =
+                with(|i| i.check_wait.as_ref().is_some_and(|w| Arc::ptr_eq(w, &wait)))
+                    .unwrap_or(false);
             if still_active {
                 match mode {
                     CheckMode::PreRestart => {
@@ -1235,7 +1232,12 @@ fn download_newer(app: &AppHandle, background: bool) {
         i.state.error_kind = None;
         i.update = Some(newer_u.clone());
         i.newer_update = None;
-        Ok((newer_u, i.paths.updates(), i.paths.slot(), i.signers.clone()))
+        Ok((
+            newer_u,
+            i.paths.updates(),
+            i.paths.slot(),
+            i.signers.clone(),
+        ))
     });
     let (update, updates, slot, signers) = match job {
         Some(Ok(j)) => j,
@@ -1271,7 +1273,10 @@ fn download_newer(app: &AppHandle, background: bool) {
                     i.state.error = None;
                     i.state.error_kind = None;
                 });
-                crate::lifecycle::durable(&format!("update: {} staged (superseded)", update.version));
+                crate::lifecycle::durable(&format!(
+                    "update: {} staged (superseded)",
+                    update.version
+                ));
                 publish(&handle);
             }
             Err(Fail(kind, msg)) => {
@@ -1939,10 +1944,7 @@ mod tests {
         assert_eq!(st.phase, Phase::Staged);
         assert_eq!(st.last_check, Some(1000));
         assert_eq!(prefs.last_check, Some(1000));
-        assert_eq!(
-            st.newer.as_ref().map(|n| n.version.as_str()),
-            Some("0.7.3")
-        );
+        assert_eq!(st.newer.as_ref().map(|n| n.version.as_str()), Some("0.7.3"));
         assert_eq!(newer_u, Some("u-0.7.3"));
 
         // Manual / PreRestart / blocked / auto_install=false record newer without auto-download.
@@ -1967,10 +1969,7 @@ mod tests {
                 Ok(Some((sample_newer("0.7.3"), "u-0.7.3"))),
             );
             assert!(!auto, "{mode:?} auto={auto_install}");
-            assert_eq!(
-                st.newer.as_ref().map(|n| n.version.as_str()),
-                Some("0.7.3")
-            );
+            assert_eq!(st.newer.as_ref().map(|n| n.version.as_str()), Some("0.7.3"));
         }
     }
 
@@ -2083,10 +2082,7 @@ mod tests {
         assert!(!st.checking_newer);
         assert_eq!(st.phase, Phase::Staged);
         assert_eq!(st.version.as_deref(), Some("0.7.2"));
-        assert_eq!(
-            st.newer.as_ref().map(|n| n.version.as_str()),
-            Some("0.7.3")
-        );
+        assert_eq!(st.newer.as_ref().map(|n| n.version.as_str()), Some("0.7.3"));
 
         // Stale result when phase moved off Staged is discarded.
         st.phase = Phase::Downloading;
