@@ -480,6 +480,7 @@
           sessionKey={dbg.id}
           lines={consoleLines}
           {replEntries}
+          cwd={dbg.launch?.cwd ?? null}
           emptyText="Program output and evaluated expressions appear here."
           clearLabel="Clear debug console and evaluate history"
           onclear={() => ide.clearRepl()}
@@ -520,6 +521,7 @@
             sessionKey={dbg.id}
             lines={consoleLines}
             {replEntries}
+            cwd={dbg.launch?.cwd ?? null}
             title="Console"
             emptyText="Program output and evaluated expressions appear here."
             clearLabel="Clear debug console and evaluate history"

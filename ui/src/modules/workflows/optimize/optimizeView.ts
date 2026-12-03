@@ -24,6 +24,21 @@ export function initialSelection(changes: readonly OptimizeChange[]): string[] {
 
 export const canApply = (selected: readonly string[]): boolean => selected.length > 0;
 
+/** Canonical order-independent key for a change selection set. */
+export function selectionKey(ids: readonly string[]): string {
+  return [...ids].sort().join(',');
+}
+
+/** True only when a successful preview matches the exact currently selected changes. */
+export function isPreviewSynced(
+  selected: readonly string[],
+  previewedKey: string | null,
+  recalculating: boolean,
+  previewError: string | null,
+): boolean {
+  return canApply(selected) && !recalculating && !previewError && previewedKey === selectionKey(selected);
+}
+
 /** "−4.7m" / "−40s"; empty when unknown or under a second (never "−0s"). */
 export function savingText(ms?: number | null): string {
   if (!ms || ms < 1000) return '';

@@ -4,6 +4,9 @@ import {
   approvalAsk,
   buildTriageItems,
   canDecideTriageApproval,
+  compactTriageSession,
+  resolveTriageSelection,
+  triageApprovalDetails,
   triageBlockedReason,
   triageKeyIntent,
 } from '../src/shell/triageModel.ts';
@@ -152,12 +155,16 @@ test('TriageStore decide & cross-workspace jumpTo work cleanly', async () => {
           needsYou: {},
           workspaces: [{ id: 'ws-a', name: 'Alpha' }, { id: 'ws-b', name: 'Beta' }],
           loadOtherWorkspaces: async () => {},
-          select: async (id: string) => { switched.push(id); },
+          select: async function (this: { currentId: string }, id: string) {
+            switched.push(id);
+            this.currentId = id;
+            return true;
+          },
           navigateToSession: (id: string) => { navSessions.push(id); },
         },
       },
       '../lib/toast.svelte': { toasts: { success() {} } },
-      './triageModel': { buildTriageItems, canDecideTriageApproval, triageBlockedReason },
+      './triageModel': { buildTriageItems, canDecideTriageApproval, compactTriageSession, triageBlockedReason },
     },
   );
 
@@ -214,4 +221,118 @@ test('approvalAsk leads with the tool and its target, so two asks from one serve
   assert.equal(a(null, {}), 'otto MCP server → something', 'no tool: its own title');
   assert.equal(a('ask', { q: 'x' }, 'human_ask'), 'otto MCP server → something', 'a human ask keeps its question');
   assert.equal(approvalAsk({ kind: 'tool_call', tool: 'x', title: 't', args_redacted_json: 'not json' }), 'Approve x');
+});
+
+test('resolveTriageSelection pins by item ID across insertions and requires reselection on disappearance', () => {
+  const initial = [{ id: 'approval:a1' }, { id: 'approval:a2' }];
+  const picked = resolveTriageSelection(initial, null, { allowAutoSelect: true });
+  assert.deepEqual(picked, { selectedId: 'approval:a1', index: 0, lost: false });
+
+  // A newer approval arrives at index 0 above a1: selection MUST stay on a1, not shift to a0!
+  const inserted = [{ id: 'approval:a0' }, { id: 'approval:a1' }, { id: 'approval:a2' }];
+  const afterInsert = resolveTriageSelection(inserted, picked.selectedId, { allowAutoSelect: false });
+  assert.deepEqual(afterInsert, { selectedId: 'approval:a1', index: 1, lost: false });
+
+  // Selected request disappears: clear selection and require reselection (`lost: true`).
+  const removed = [{ id: 'approval:a0' }, { id: 'approval:a2' }];
+  const afterRemove = resolveTriageSelection(removed, picked.selectedId, { allowAutoSelect: true });
+  assert.deepEqual(afterRemove, { selectedId: null, index: -1, lost: true });
+});
+
+test('triageApprovalDetails exposes requester, reason, risk, concrete target, and redacted arguments', () => {
+  const d = triageApprovalDetails({
+    kind: 'tool_call',
+    tool: 'db.write',
+    title: 'Database write',
+    detail: 'Backfill missing invoice timestamps',
+    args_redacted_json: JSON.stringify({ table: 'invoices', limit: 25, token: '[REDACTED]' }),
+    risk_label: 'high',
+    requested_by: 'agent-42',
+    requested_by_kind: 'agent',
+    requested_by_session_id: null,
+  });
+  assert.equal(d.summary, 'Approve db.write on invoices');
+  assert.equal(d.requester, 'agent · agent-42');
+  assert.equal(d.reason, 'Backfill missing invoice timestamps');
+  assert.equal(d.risk, 'high');
+  assert.match(d.argsPreview, /table=invoices/);
+  assert.match(d.argsPreview, /limit=25/);
+  assert.match(d.argsPretty, /"table": "invoices"/);
+});
+
+test('TriageStore surfaces failed session reads, coalesces concurrent refreshes, drops snapshot on close, and aborts jumpTo on declined workspace switch', async () => {
+  let sessionCalls = 0;
+  let failSessions = true;
+  const navSessions: string[] = [];
+  const wsMock = {
+    currentId: 'ws-a',
+    sessions: [],
+    otherWsSessions: [],
+    needsYou: { 's-9': true },
+    workspaces: [{ id: 'ws-a', name: 'Alpha' }, { id: 'ws-b', name: 'Beta' }],
+    select: async (_id: string) => false,
+    navigateToSession: (id: string) => { navSessions.push(id); },
+  };
+
+  const mod = loadSource(
+    new URL('../src/shell/triage.svelte.ts', import.meta.url),
+    {
+      '../lib/api/client': {
+        api: {
+          get: async (url: string) => {
+            if (url.startsWith('/sessions')) {
+              sessionCalls++;
+              if (failSessions) throw new Error('503 daemon busy');
+              return [{ id: 's-9', title: 'Remote', provider: 'claude', workspace_id: 'ws-b', archived: false, meta: { scope: 'agents', hugeBlob: 'x'.repeat(5000) } }];
+            }
+            return [];
+          },
+        },
+      },
+      '../lib/api/mcp': { mcpCpApi: { cpPendingApprovals: async () => [] } },
+      '../lib/latest': { latestOnly: () => ({ begin: () => ({ current: true, signal: new AbortController().signal }) }) },
+      '../lib/router.svelte': { router: { go: () => {} } },
+      '../lib/poll': { pollWhileVisible: () => ({ stop: () => {}, now: () => {} }) },
+      '../lib/stores/auth.svelte': { auth: { me: { id: 'u1' }, can: () => true } },
+      '../lib/stores/resource-access.svelte': { resourceAccess: { can: () => true, load: async () => {} } },
+      '../lib/stores/runtimeAttention.svelte': { runtimeWaiting: () => [] },
+      '../lib/stores/workspace.svelte': { ws: wsMock },
+      '../lib/toast.svelte': { toasts: { success() {} } },
+      './triageModel': { buildTriageItems, canDecideTriageApproval, compactTriageSession, triageBlockedReason },
+    },
+  );
+
+  // Failed session read sets sessionsError + error instead of silently claiming all clear.
+  const ok1 = await mod.triage.refresh({ force: true });
+  assert.equal(ok1, false);
+  assert.ok(mod.triage.sessionsError.length > 0);
+  assert.ok(mod.triage.error.includes('Sessions:'));
+
+  // Concurrent refreshes coalesce into a single session request and project compact sessions.
+  failSessions = false;
+  sessionCalls = 0;
+  await Promise.all([mod.triage.refresh(), mod.triage.refresh()]);
+  assert.equal(sessionCalls, 1);
+  assert.equal(mod.triage.sessionsError, '');
+  assert.equal(mod.triage.fetchedSessions.length, 1);
+  assert.equal('hugeBlob' in ((mod.triage.fetchedSessions[0].meta ?? {}) as Record<string, unknown>), false);
+
+  // Declined workspace switch keeps triage open and does not navigate from the old workspace.
+  mod.triage.open = true;
+  const jumped = await mod.triage.jumpTo({
+    id: 'session:s-9',
+    kind: 'session',
+    title: 'Remote',
+    detail: 'Agent',
+    workspaceId: 'ws-b',
+    workspaceName: 'Beta',
+    sessionId: 's-9',
+  });
+  assert.equal(jumped, false);
+  assert.equal(mod.triage.open, true);
+  assert.deepEqual(navSessions, []);
+
+  // Closing releases fetchedSessions snapshot.
+  mod.triage.close();
+  assert.equal(mod.triage.fetchedSessions.length, 0);
 });

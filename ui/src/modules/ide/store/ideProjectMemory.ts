@@ -21,6 +21,8 @@ export const MAX_EXPANDED_DIRS = 200;
 
 export interface IdeProjectDurableMemory {
   expanded?: string[];
+  /** Project roots explicitly expanded by the user (roots default to collapsed). */
+  expandedRoots?: string[];
   /** The tree's scroll offset (px). */
   scroll?: number;
   agentSessionId?: string | null;
@@ -150,4 +152,19 @@ export function expandedToRemember(expandedDirs: Record<string, boolean>, roots:
     .filter((p) => expandedDirs[p] && !rootSet.has(p) && inProject(p))
     .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))
     .slice(0, MAX_EXPANDED_DIRS);
+}
+
+/** Project roots currently expanded (roots default to collapsed, so remembering only
+ *  explicitly open roots keeps collapsed roots collapsed across switches and reloads). */
+export function expandedRootsToRemember(expandedDirs: Record<string, boolean>, roots: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < roots.length; i++) {
+    const r = roots[i];
+    if (r && !seen.has(r) && expandedDirs[r] === true) {
+      seen.add(r);
+      out.push(r);
+    }
+  }
+  return out;
 }

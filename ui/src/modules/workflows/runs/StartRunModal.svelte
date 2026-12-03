@@ -5,7 +5,7 @@
   // is the preview, so Run needs no second confirm. JSON is behind a
   // disclosure, both ways. Run validates the graph, starts the run and opens
   // its page; a refusal stays in the form. A Modal, a bottom sheet on a phone.
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { api } from '../../../lib/api/client';
@@ -19,7 +19,7 @@
   import { graphSideEffects } from '../sideEffects';
   import { resultDestinations } from '../runInput';
   import { issueBlocks } from '../editor/stepRules';
-  import { buildInput, chatOrigin, fromJson, prefill as prefillState, startFields, startProblem, type FormState } from './startForm';
+  import { buildInput, chatOrigin, EXTERNAL_ROUTING_KEYS, fromJson, prefill as prefillState, startFields, startProblem, stripExternalRouting, type FormState } from './startForm';
 
   interface RecentInputEntry {
     label: string;
@@ -146,6 +146,7 @@
   }
 
   let formEl = $state<HTMLFormElement | null>(null);
+  let jsonInputEl = $state<HTMLTextAreaElement | null>(null);
 
   function onFormKeydown(e: KeyboardEvent): void {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -164,20 +165,39 @@
   let reviewMode = $state<'' | ReviewMode>('');
   const touches = $derived(wf ? graphSideEffects(wf.graph) : []);
   const fixedDest = $derived(resultDestinations(trigger));
+  const payloadDest = $derived(resultDestinations(input));
 
   // JSON: shown from the fields; while typed in, parsed back into them.
   let jsonOpen = $state(false);
   let jsonDraft = $state<string | null>(null);
   let jsonError = $state('');
+  let routingStrippedNotice = $state(false);
   const jsonText = $derived(jsonDraft ?? JSON.stringify(input, null, 2));
   function onJson(text: string): void {
     jsonDraft = text;
     const parsed = fromJson(fields, text);
-    if ('error' in parsed) return void (jsonError = parsed.error);
+    if ('error' in parsed) {
+      routingStrippedNotice = false;
+      return void (jsonError = parsed.error);
+    }
     jsonError = '';
-    // The thread pick writes these keys; a typed copy of them is not a second route.
-    if (sendTo === 'origin') for (const k of ['result_channel', 'result_chat', 'result_thread']) delete parsed.extra[k];
+    if (sendTo === 'origin') {
+      routingStrippedNotice = false;
+      for (const k of ['result_channel', 'result_chat', 'result_thread']) delete parsed.extra[k];
+    } else {
+      const hadRouting = EXTERNAL_ROUTING_KEYS.some((k) => k in parsed.extra);
+      routingStrippedNotice = hadRouting;
+      parsed.extra = stripExternalRouting(parsed.extra);
+    }
     form = parsed;
+  }
+  function onDestinationChange(nextDest: 'page' | 'origin'): void {
+    sendTo = nextDest;
+    routingStrippedNotice = false;
+    if (nextDest === 'page') {
+      form = { ...form, extra: stripExternalRouting(form.extra) };
+      if (!jsonError) jsonDraft = null;
+    }
   }
 
   function clear(): void {
@@ -186,6 +206,7 @@
     sendTo = 'page';
     jsonDraft = null;
     jsonError = '';
+    routingStrippedNotice = false;
     form = { values: {}, extra: {} };
   }
 
@@ -196,7 +217,13 @@
   async function run(): Promise<void> {
     tried = true;
     validationFailed = false;
-    if (!wf || problem || jsonError || busy) return;
+    if (jsonError) {
+      jsonOpen = true;
+      await tick();
+      jsonInputEl?.focus();
+      return;
+    }
+    if (!wf || problem || busy) return;
     // Snapshot workflow id, graph, and form payload atomically BEFORE awaiting
     // save/validation so mid-flight picker or field edits cannot cause a mismatch.
     const targetId = wf.id;
@@ -291,11 +318,14 @@
       {/each}
       <label class="sr-dest">
         <Icon name="bell" size={12} /><span class="sr-nowrap">Send the result to:</span>
-        <select bind:value={sendTo} data-testid="wf-start-send-to">
+        <select value={sendTo} data-testid="wf-start-send-to" onchange={(e) => onDestinationChange(e.currentTarget.value as 'page' | 'origin')}>
           <option value="page">Only this page</option>
           {#if origin}<option value="origin">The run’s thread{prefill?.originLabel ? ` in ${prefill.originLabel}` : ''} ({origin.channel === 'slack' ? 'Slack' : 'Telegram'})</option>{/if}
         </select>
       </label>
+      {#if payloadDest.length}
+        <p class="sr-fixed" data-testid="wf-start-payload-dest">This run will send results to {payloadDest.join(' and ')}.</p>
+      {/if}
       {#if fixedDest.length}<p class="sr-fixed">The Start step also posts it to {fixedDest.join(' and ')}.</p>{/if}
     </div>
 
@@ -313,15 +343,16 @@
         {/if}
       </summary>
       {#if jsonOpen}
-        <textarea dir="ltr" rows="8" spellcheck="false" aria-label="Run input (JSON)" data-testid="wf-start-json"
-          aria-invalid={jsonError ? 'true' : undefined} value={jsonText} oninput={(e) => onJson(e.currentTarget.value)}
+        <textarea bind:this={jsonInputEl} dir="ltr" rows="8" spellcheck="false" aria-label="Run input (JSON)" data-testid="wf-start-json"
+          aria-invalid={jsonError ? 'true' : undefined} aria-describedby={jsonError ? 'wf-start-json-err' : undefined} value={jsonText} oninput={(e) => onJson(e.currentTarget.value)}
           onblur={() => { if (!jsonError) jsonDraft = null; }}></textarea>
-        {#if jsonError}<p class="sr-err">{jsonError}</p>{/if}
+        {#if jsonError}<p id="wf-start-json-err" class="sr-err">{jsonError}</p>{/if}
+        {#if routingStrippedNotice && sendTo === 'page'}<p class="sr-fixed">External result routing fields were omitted because “Only this page” is selected.</p>{/if}
       {/if}
     </details>
-    {#if error || (tried && problem)}
-      <p class="sr-err" use:announceShown={{ text: error || problem || '', assertive: true }}>
-        {error || problem}
+    {#if error || (tried && (jsonError || problem))}
+      <p class="sr-err" data-testid="wf-start-error" use:announceShown={{ text: error || jsonError || problem || '', assertive: true }}>
+        {error || jsonError || problem}
         {#if validationFailed && wf}
           {' '}<button type="button" class="sr-link" onclick={jumpToFix}>Open workflow to fix (keeps draft)</button>
         {/if}

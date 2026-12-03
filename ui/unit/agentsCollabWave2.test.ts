@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred } from './sourceHarness.ts';
+import { unifiedDiffLineClass } from '../src/modules/skills-eval/runDetailHelpers.ts';
 
 test('ShareModal.revoke ignores concurrent duplicate clicks for the same shareId', async () => {
   const del = deferred<void>();
@@ -169,27 +170,32 @@ test('SkillsEvalPage.loadCompareRun guards workspace switch and onRunDeleted evi
 
 test('RunDetail.unifiedDiffLineClass distinguishes headers/hunks and toggleImplDiff guards run switch', async () => {
   const diffReq = deferred<{ diff: string }>();
-  const state = componentFunctions(new URL('../src/modules/skills-eval/RunDetail.svelte', import.meta.url), ['unifiedDiffLineClass', 'toggleImplDiff'], {
+  const state = componentFunctions(new URL('../src/modules/skills-eval/RunDetail.svelte', import.meta.url), ['loadImplDiff', 'toggleImplDiff'], {
     disposed: false,
     run: { id: 'run-a' },
     openImplDiffs: new Set<string>(),
     implDiffs: {} as Record<string, { diff: string }>,
     implDiffLoading: new Set<string>(),
+    implDiffErrors: {} as Record<string, string>,
+    implDiffLineLimits: {} as Record<string, number>,
+    DIFF_LINE_PAGE: 400,
+    loadErrorText: String,
     toggle: (s: Set<string>, id: string) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; },
     skillsEvalApi: { implDiff: () => diffReq.promise },
     toastError() {},
   });
-  assert.equal(state.unifiedDiffLineClass('+++ b/foo.ts'), 'hdr');
-  assert.equal(state.unifiedDiffLineClass('--- a/foo.ts'), 'hdr');
-  assert.equal(state.unifiedDiffLineClass('@@ -1,2 +1,3 @@'), 'hunk');
-  assert.equal(state.unifiedDiffLineClass('+const x = 1;'), 'add');
-  assert.equal(state.unifiedDiffLineClass('-const x = 0;'), 'del');
-  assert.equal(state.unifiedDiffLineClass(' const y = 2;'), 'ctx');
+  assert.equal(unifiedDiffLineClass('+++ b/foo.ts'), 'hdr');
+  assert.equal(unifiedDiffLineClass('--- a/foo.ts'), 'hdr');
+  assert.equal(unifiedDiffLineClass('@@ -1,2 +1,3 @@'), 'hunk');
+  assert.equal(unifiedDiffLineClass('+const x = 1;'), 'add');
+  assert.equal(unifiedDiffLineClass('-const x = 0;'), 'del');
+  assert.equal(unifiedDiffLineClass(' const y = 2;'), 'ctx');
 
-  const pending = state.toggleImplDiff({ id: 'it-1' });
+  state.toggleImplDiff({ id: 'it-1' });
   state.run = { id: 'run-b' };
   diffReq.resolve({ diff: '+hello' });
-  await pending;
+  await Promise.resolve();
+  await Promise.resolve();
   assert.equal(state.implDiffs['it-1'], undefined, 'stale implDiff must not land on replacement run');
 });
 

@@ -39,6 +39,17 @@ pub struct S3Bucket {
 #[derive(Debug, Clone, Serialize)]
 pub struct BucketsResp {
     pub buckets: Vec<S3Bucket>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct BucketsQuery {
+    pub region: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub max: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -485,19 +496,70 @@ pub async fn list_buckets(
     a: &AwsAccountRow,
     region: Option<&str>,
 ) -> Result<BucketsResp> {
-    let native = match svc.native_target(a, region).await? {
-        Some(t) => crate::native::fallback(crate::native::s3_list_buckets(&t, None).await)?,
-        None => None,
-    };
-    let v = match native {
-        Some(v) => {
-            svc.touch(a).await;
-            v
+    list_buckets_paged(
+        svc,
+        a,
+        &BucketsQuery {
+            region: region.map(str::to_string),
+            token: None,
+            max: None,
+        },
+    )
+    .await
+}
+
+pub async fn list_buckets_paged(
+    svc: &AwsService,
+    a: &AwsAccountRow,
+    q: &BucketsQuery,
+) -> Result<BucketsResp> {
+    let region = q.region.as_deref();
+    let max_num = q.max.map(|m| m.clamp(1, 1000));
+    let raw_token = q.token.as_deref().filter(|t| !t.is_empty());
+    if let Some(t) = raw_token {
+        crate::cli::reject_url_param_expansion("token", t)?;
+    }
+    let native_tok = raw_token.and_then(crate::native::native_token);
+    let is_cli_token = raw_token.is_some() && native_tok.is_none();
+
+    if !is_cli_token {
+        if let Some(t) = svc.native_target(a, region).await? {
+            if let Some(v) = crate::native::fallback(
+                crate::native::s3_list_buckets_paged(&t, max_num, native_tok).await,
+            )? {
+                svc.touch(a).await;
+                let next_token = s(&v, "NextToken")
+                    .or_else(|| s(&v, "ContinuationToken"))
+                    .filter(|t| !t.is_empty());
+                return Ok(BucketsResp {
+                    buckets: normalize_buckets(&v),
+                    next_token,
+                });
+            }
         }
-        None => svc.run_json(a, region, &["s3api", "list-buckets"]).await?,
-    };
+        if native_tok.is_some() {
+            return Err(crate::native::foreign_token_error());
+        }
+    }
+
+    let max_arg;
+    let tok_arg;
+    let mut args: Vec<&str> = vec!["s3api", "list-buckets"];
+    if let Some(m) = max_num {
+        max_arg = m.to_string();
+        args.extend(["--max-buckets", max_arg.as_str()]);
+    }
+    if let Some(t) = raw_token {
+        tok_arg = format!("--continuation-token={t}");
+        args.push(tok_arg.as_str());
+    }
+    let v = svc.run_json(a, region, &args).await?;
+    let next_token = s(&v, "ContinuationToken")
+        .or_else(|| s(&v, "NextToken"))
+        .filter(|t| !t.is_empty());
     Ok(BucketsResp {
         buckets: normalize_buckets(&v),
+        next_token,
     })
 }
 
@@ -748,12 +810,50 @@ pub async fn download(
     region: Option<&str>,
     inline: bool,
 ) -> Result<DownloadStream> {
+    download_with_cap(svc, a, bucket, key, region, inline, None).await
+}
+
+pub async fn download_with_cap(
+    svc: &AwsService,
+    a: &AwsAccountRow,
+    bucket: &str,
+    key: &str,
+    region: Option<&str>,
+    inline: bool,
+    max_bytes: Option<u64>,
+) -> Result<DownloadStream> {
     validate_bucket(bucket)?;
     validate_key(key)?;
-    // The `cp` starts right away and the head runs alongside it (two Python
-    // start-ups overlap instead of queueing). Until the head clears the caps
-    // the child only fills its pipe buffer; an over-cap object or a failed
-    // head drops `child`, and `kill_on_drop` ends it.
+    // Head first so over-cap / 404 / 403 objects never consume a transfer slot
+    // or spawn a wasted Python process.
+    let head = head_object(svc, a, bucket, key, region).await?;
+    if inline && head.size > INLINE_PREVIEW_CAP {
+        return Err(Error::PayloadTooLarge(format!(
+            "object is {:.1} MB; in-app preview is capped at {} MB — use Download instead",
+            head.size as f64 / 1_048_576.0,
+            INLINE_PREVIEW_CAP / 1_048_576
+        )));
+    }
+    let effective_cap = if inline {
+        INLINE_PREVIEW_CAP
+    } else {
+        max_bytes.map_or(DOWNLOAD_CAP, |m| m.clamp(1, DOWNLOAD_CAP))
+    };
+    if head.size > effective_cap {
+        return Err(Error::PayloadTooLarge(if effective_cap < DOWNLOAD_CAP {
+            format!(
+                "object is {:.1} MB; the in-browser download cap is {:.0} MB — use Download to folder or a presigned link",
+                head.size as f64 / 1_048_576.0,
+                effective_cap as f64 / 1_048_576.0
+            )
+        } else {
+            format!(
+                "object is {} bytes; the in-app download cap is 2 GiB — use the CLI",
+                head.size
+            )
+        }));
+    }
+    let permit = crate::cli::acquire_transfer_permit(crate::cli::TRANSFER_ACQUIRE_TIMEOUT).await?;
     let (bin, env) = svc.bin_and_env(a, region).await?;
     let uri = format!("s3://{bucket}/{key}");
     let mut child = otto_core::aws_env::apply_aws_env(
@@ -766,68 +866,97 @@ pub async fn download(
     .kill_on_drop(true)
     .spawn()
     .map_err(|e| Error::Internal(format!("spawn aws s3 cp: {e}")))?;
-    let head = head_object(svc, a, bucket, key, region).await?;
-    if inline && head.size > INLINE_PREVIEW_CAP {
-        return Err(Error::PayloadTooLarge(format!(
-            "object is {:.1} MB; in-app preview is capped at {} MB — use Download instead",
-            head.size as f64 / 1_048_576.0,
-            INLINE_PREVIEW_CAP / 1_048_576
-        )));
-    }
-    if head.size > DOWNLOAD_CAP {
-        return Err(Error::PayloadTooLarge(format!(
-            "object is {} bytes; the in-app download cap is 2 GiB — use the CLI",
-            head.size
-        )));
-    }
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| Error::Internal("no stdout on aws s3 cp".into()))?;
-    // The caps above trust the head; the object can be replaced by a bigger
-    // one between head and `cp`, so the stream enforces the same cap itself.
-    let cap = if inline {
-        INLINE_PREVIEW_CAP
-    } else {
-        DOWNLOAD_CAP
-    };
     svc.repo.touch_used(&a.id).await;
     Ok(DownloadStream {
         head,
-        body: axum::body::Body::from_stream(capped_child_stream(child, stdout, cap)),
+        body: axum::body::Body::from_stream(capped_child_stream_with_limits(
+            child,
+            stdout,
+            effective_cap,
+            Some(permit),
+            crate::cli::TRANSFER_IDLE_TIMEOUT,
+            crate::cli::DOWNLOAD_TIMEOUT,
+        )),
     })
 }
 
 /// Stream `stdout` in 64 KiB chunks, ending with an error once more than
-/// `cap` bytes arrived. The child rides along in the unfold state so it is
-/// killed (kill_on_drop) exactly when the stream is dropped — client
-/// disconnect or the cap included.
+/// `cap` bytes arrived or if the child stalls past `idle_timeout` / exceeds
+/// `overall_timeout`. The child and transfer permit ride along in the unfold
+/// state so dropping the stream kills the child (`kill_on_drop`) and releases
+/// the transfer slot immediately.
+#[cfg_attr(not(test), allow(dead_code))]
 fn capped_child_stream(
     child: tokio::process::Child,
     stdout: tokio::process::ChildStdout,
     cap: u64,
 ) -> impl futures_util::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>> {
-    futures_util::stream::unfold(Some((child, stdout, 0u64)), move |state| async move {
-        use tokio::io::AsyncReadExt;
-        let (child, mut stdout, sent) = state?;
-        let mut buf = vec![0u8; 64 * 1024];
-        match stdout.read(&mut buf).await {
-            Ok(0) | Err(_) => None,
-            Ok(n) => {
-                let sent = sent + n as u64;
-                if sent > cap {
-                    // Abort the body (the client sees a truncated
-                    // transfer, never a silently short file).
-                    let e = std::io::Error::other(format!(
-                        "object grew past the {cap}-byte cap during the transfer"
-                    ));
-                    return Some((Err(e), None));
-                }
-                buf.truncate(n);
-                Some((Ok(bytes::Bytes::from(buf)), Some((child, stdout, sent))))
+    capped_child_stream_with_limits(
+        child,
+        stdout,
+        cap,
+        None,
+        crate::cli::TRANSFER_IDLE_TIMEOUT,
+        crate::cli::DOWNLOAD_TIMEOUT,
+    )
+}
+
+fn capped_child_stream_with_limits(
+    child: tokio::process::Child,
+    stdout: tokio::process::ChildStdout,
+    cap: u64,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    idle_timeout: std::time::Duration,
+    overall_timeout: std::time::Duration,
+) -> impl futures_util::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>> {
+    let deadline = tokio::time::Instant::now() + overall_timeout;
+    futures_util::stream::unfold(
+        Some((child, stdout, permit, 0u64)),
+        move |state| async move {
+            use tokio::io::AsyncReadExt;
+            let (child, mut stdout, permit, sent) = state?;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let e = std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "download exceeded overall transfer deadline",
+                );
+                return Some((Err(e), None));
             }
-        }
-    })
+            let step_deadline = (now + idle_timeout).min(deadline);
+            let mut buf = vec![0u8; 64 * 1024];
+            match tokio::time::timeout_at(step_deadline, stdout.read(&mut buf)).await {
+                Err(_) => {
+                    let e = std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "download stalled before completing",
+                    );
+                    Some((Err(e), None))
+                }
+                Ok(Ok(0)) | Ok(Err(_)) => None,
+                Ok(Ok(n)) => {
+                    let sent = sent + n as u64;
+                    if sent > cap {
+                        // Abort the body (the client sees a truncated
+                        // transfer, never a silently short file).
+                        let e = std::io::Error::other(format!(
+                            "object grew past the {cap}-byte cap during the transfer"
+                        ));
+                        return Some((Err(e), None));
+                    }
+                    buf.truncate(n);
+                    Some((
+                        Ok(bytes::Bytes::from(buf)),
+                        Some((child, stdout, permit, sent)),
+                    ))
+                }
+            }
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -933,6 +1062,7 @@ where
     if let Some(ct) = ct {
         args.extend(["--content-type", ct]);
     }
+    let _permit = crate::cli::acquire_transfer_permit(crate::cli::TRANSFER_ACQUIRE_TIMEOUT).await?;
     let started = chrono::Utc::now();
     let mut child = otto_core::aws_env::apply_aws_env(
         tokio::process::Command::new(&bin).args(&args),
@@ -970,7 +1100,10 @@ where
         let mut body = body;
         let mut sent: u64 = 0;
         let mut broken = false;
-        while let Some(chunk) = body.next().await {
+        while let Some(chunk) = tokio::time::timeout(crate::cli::TRANSFER_IDLE_TIMEOUT, body.next())
+            .await
+            .map_err(|_| Error::Upstream("upload stalled waiting for request body".into()))?
+        {
             let chunk = chunk.map_err(|e| Error::Invalid(format!("upload interrupted: {e}")))?;
             sent += chunk.len() as u64;
             if sent > len {
@@ -978,11 +1111,21 @@ where
                     "upload body is longer than its Content-Length".into(),
                 ));
             }
-            if stdin.write_all(&chunk).await.is_err() {
-                // The child exited (bad credentials, denied…): its status and
-                // stderr below say why.
-                broken = true;
-                break;
+            match tokio::time::timeout(crate::cli::TRANSFER_IDLE_TIMEOUT, stdin.write_all(&chunk))
+                .await
+            {
+                Err(_) => {
+                    return Err(Error::Upstream(
+                        "upload stalled writing to aws s3 cp".into(),
+                    ));
+                }
+                Ok(Err(_)) => {
+                    // The child exited (bad credentials, denied…): its status and
+                    // stderr below say why.
+                    broken = true;
+                    break;
+                }
+                Ok(Ok(())) => {}
             }
         }
         if !broken && sent != len {

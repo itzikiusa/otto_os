@@ -106,7 +106,31 @@ export function treeRows(nodes: TNode[], collapsed: (n: TFolder) => boolean): Ro
   return out;
 }
 
-/** List view: every file at depth 0, sorted by file name, then directory —
+export function wipCountInputs(
+  repoId: string,
+  unstaged: readonly FileChange[],
+  staged: readonly FileChange[],
+  liveRev: number | undefined,
+  branch: string | null | undefined,
+  ahead: number,
+) {
+  return {
+    repoId,
+    unstaged: unstaged.length,
+    staged: staged.length,
+    unstagedKey: `${repoId}\0${unstaged.map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${liveRev ?? 0}`,
+    stagedKey: `${repoId}\0${staged.map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${branch ?? ''}\0${ahead}`,
+  };
+}
+
+export function splitCommitMessage(t: string): { s: string; b: string } {
+  const nl = t.indexOf('\n');
+  return nl === -1
+    ? { s: t.trim(), b: '' }
+    : { s: t.slice(0, nl).trim(), b: t.slice(nl + 1).replace(/^\s*\n/, '').trimEnd() };
+}
+
+/** List view: every file at depth 0, sorted by file name, then directory, all at depth 0.
  *  the filename is what the eye scans for; the directory reads dimmed.
  *  `byPath` sorts by the whole path instead (a commit's "Path" view). */
 export function listRows(changes: FileChange[], byPath = false): Row[] {

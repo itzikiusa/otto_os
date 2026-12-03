@@ -12,6 +12,7 @@
   import type { NodeTypeSpec, WorkflowGraph, WorkflowNode, WorkflowTrigger } from '../../../lib/api/types';
   import { nodeSideEffect } from '../sideEffects';
   import { autoLayout, openZoom, CARD_H, CARD_W } from './autoLayout';
+  import { computeForbiddenTargets as calcForbiddenTargets, edgeConditionPill, edgeWorldBounds, isBoxInBounds, isNodeInBounds, panToRevealBox, worldViewportBounds, type WorldBounds } from './canvasViewport';
   import EditorMinimap from './EditorMinimap.svelte';
   import { nodeIcon, nodeSummary } from './nodeSummary';
 
@@ -84,17 +85,12 @@
   let tx = $state(PAD);
   let ty = $state(PAD);
   let hoveredEdgeId = $state<string | null>(null);
+  let focusedNodeId = $state<string | null>(null);
+  let focusedEdgeId = $state<string | null>(null);
   let minimapOpen = $state(false);
 
   const label = (n: WorkflowNode): string => n.name || n.kind;
-  /** "yes" / "no" for a condition/check's `== true` / `== false` edge, else the expression's start. */
-  function pill(source: WorkflowNode | undefined, c: string): string {
-    const t = c.replace(/\s+/g, ' ').trim();
-    const isBranch = source?.kind === 'condition' || source?.kind === 'check';
-    if (isBranch && /^(output\.)?result == true$/.test(t)) return 'yes';
-    if (isBranch && /^(output\.)?result == false$/.test(t)) return 'no';
-    return t.length > 24 ? `${t.slice(0, 23)}…` : t;
-  }
+  const pill = edgeConditionPill;
 
   // Deduplicated geometry & summaries (computed once per graph/layout change).
   const renderedEdges = $derived.by(() => {
@@ -105,6 +101,7 @@
       condition?: string;
       path: string;
       mid: { x: number; y: number };
+      bounds: WorldBounds;
       pillText: string;
     }[] = [];
     for (const e of graph.edges) {
@@ -125,6 +122,7 @@
         condition: e.condition ?? undefined,
         path: `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`,
         mid: { x: (a.x + b.x + CARD_W) / 2, y: (a.y + CARD_H + b.y) / 2 },
+        bounds: edgeWorldBounds(a, b),
         pillText: e.condition ? pill(src, e.condition) : '',
       });
     }
@@ -139,6 +137,29 @@
         return { node: n, pos: p, summary: nodeSummary(n, ctx), sideEffect: nodeSideEffect(n) };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null),
+  );
+
+  type Drag = { mode: 'pan'; sx: number; sy: number; ox: number; oy: number } | { mode: 'connect'; from: string; mx: number; my: number; moved: boolean };
+  let drag = $state<Drag | null>(null);
+  const cullBounds = $derived(worldViewportBounds(tx, ty, zoom, viewW, viewH, 320));
+  const dragFromId = $derived(drag?.mode === 'connect' ? drag.from : null);
+  const visibleNodes = $derived.by(() =>
+    renderedNodes.filter(
+      (item) =>
+        item.node.id === selectedId ||
+        item.node.id === focusedNodeId ||
+        item.node.id === dragFromId ||
+        isNodeInBounds(item.pos, cullBounds),
+    ),
+  );
+  const visibleEdges = $derived.by(() =>
+    renderedEdges.filter(
+      (e) =>
+        e.id === selectedEdgeId ||
+        e.id === focusedEdgeId ||
+        e.id === hoveredEdgeId ||
+        isBoxInBounds(e.bounds, cullBounds),
+    ),
   );
 
   function syncViewport(): void {
@@ -185,6 +206,26 @@
     syncViewport();
     tx = Math.round(viewW / 2 - (p.x + CARD_W / 2) * zoom);
     ty = Math.round(viewH / 2 - (p.y + CARD_H / 2) * zoom);
+  }
+  function revealBox(box: WorldBounds): void {
+    if (!surface) return;
+    syncViewport();
+    const next = panToRevealBox(tx, ty, zoom, viewW, viewH, box);
+    if (next) {
+      tx = next.tx;
+      ty = next.ty;
+    }
+  }
+  function onNodeFocus(id: string): void {
+    focusedNodeId = id;
+    focusedEdgeId = null;
+    const p = layout.pos[id];
+    if (p) revealBox({ minX: p.x, maxX: p.x + CARD_W, minY: p.y, maxY: p.y + CARD_H });
+  }
+  function onEdgeFocus(edge: { id: string; mid: { x: number; y: number } }): void {
+    focusedEdgeId = edge.id;
+    focusedNodeId = null;
+    revealBox({ minX: edge.mid.x - 24, maxX: edge.mid.x + 24, minY: edge.mid.y - 24, maxY: edge.mid.y + 24 });
   }
 
   $effect(() => {
@@ -244,42 +285,14 @@
     wheelFrame.push(undefined);
   }
 
-  type Drag = { mode: 'pan'; sx: number; sy: number; ox: number; oy: number } | { mode: 'connect'; from: string; mx: number; my: number; moved: boolean };
-  let drag = $state<Drag | null>(null);
   let dragRect: DOMRect | null = null;
   let connectForbidden: Set<string> | null = null;
   const toWorld = (cx: number, cy: number): { x: number; y: number } => {
     const r = dragRect ?? surface!.getBoundingClientRect();
     return { x: (cx - r.left - tx) / zoom, y: (cy - r.top - ty) / zoom };
   };
-  /** Precompute every target node that `fromId` cannot connect to (self, trigger, duplicate, or cycle ancestor). */
   function computeForbiddenTargets(fromId: string): Set<string> {
-    const forbidden = new Set<string>([fromId]);
-    for (const n of graph.nodes) {
-      if (n.kind === 'manual_trigger') forbidden.add(n.id);
-    }
-    const rev = new Map<string, string[]>();
-    for (const e of graph.edges) {
-      if (e.source === fromId) forbidden.add(e.target);
-      let parents = rev.get(e.target);
-      if (!parents) { parents = []; rev.set(e.target, parents); }
-      parents.push(e.source);
-    }
-    // Reverse BFS from `fromId`: any ancestor `anc` can already reach `fromId`, so `fromId -> anc` forms a cycle.
-    const seen = new Set<string>([fromId]);
-    const queue: string[] = [fromId];
-    for (let q = 0; q < queue.length; q++) {
-      const parents = rev.get(queue[q]);
-      if (!parents) continue;
-      for (const p of parents) {
-        if (!seen.has(p)) {
-          seen.add(p);
-          forbidden.add(p);
-          queue.push(p);
-        }
-      }
-    }
-    return forbidden;
+    return calcForbiddenTargets(graph.nodes, graph.edges, fromId);
   }
   const dropTarget = $derived.by(() => {
     if (drag?.mode !== 'connect' || !drag.moved) return null;
@@ -410,6 +423,13 @@
       if (drag) { drag = null; dragRect = null; connectForbidden = null; return; }
       onselect(null);
       onedgeselect(null);
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const step = e.shiftKey ? 160 : 48;
+      e.preventDefault();
+      if (e.key === 'ArrowUp') ty += step;
+      else if (e.key === 'ArrowDown') ty -= step;
+      else if (e.key === 'ArrowLeft') tx += step;
+      else tx -= step;
     } else if (e.key === '+' || e.key === '=') {
       e.preventDefault();
       zoomBy(1.2);
@@ -485,13 +505,15 @@
           <path d="M 1 2 L 8 5 L 1 8 z" class="ec-arr sel" />
         </marker>
       </defs>
-      {#each renderedEdges as e (e.id)}
+      {#each visibleEdges as e (e.id)}
         {@const sel = selectedEdgeId === e.id}
         <path class="ec-edge" class:selected={sel} class:cond={!!e.condition} d={e.path}
           marker-end="url(#{hintId}-{sel ? 'arr-sel' : 'arr'})" />
         <path class="ec-hit" d={e.path} role="button" tabindex="0" aria-pressed={sel}
           aria-label="Connection from {e.source ? label(e.source) : e.id} to {e.target ? label(e.target) : e.id}{e.condition ? `, when ${e.condition}` : ''}"
           aria-describedby="{hintId}-edge"
+          onfocus={() => onEdgeFocus(e)}
+          onblur={() => { if (focusedEdgeId === e.id) focusedEdgeId = null; }}
           onpointerenter={() => (hoveredEdgeId = e.id)}
           onpointerleave={() => { if (hoveredEdgeId === e.id) hoveredEdgeId = null; }}
           onpointerdown={(ev) => { ev.stopPropagation(); onselect(null); onedgeselect(e.id); }} onkeydown={(ev) => onEdgeKey(ev, e.id)} />
@@ -507,7 +529,7 @@
     </svg>
 
     {#if !readOnly && oninsertonedge && addableTypes.length}
-      {#each renderedEdges as e (e.id)}
+      {#each visibleEdges as e (e.id)}
         {@const visible = hoveredEdgeId === e.id || selectedEdgeId === e.id}
         <button
           type="button"
@@ -516,6 +538,7 @@
           style="inset-inline-start: {e.mid.x - 11}px; inset-block-start: {e.mid.y + (e.condition ? 12 : -11)}px;"
           aria-label="Insert a step between {e.source ? label(e.source) : 'source'} and {e.target ? label(e.target) : 'target'}"
           title="Insert a step here"
+          onfocus={() => onEdgeFocus(e)}
           onpointerenter={() => (hoveredEdgeId = e.id)}
           onpointerleave={() => { if (hoveredEdgeId === e.id) hoveredEdgeId = null; }}
           onpointerdown={(ev) => ev.stopPropagation()}
@@ -530,7 +553,7 @@
       <span class="ec-loose" style="inset-inline-start: 0; inset-block-start: {layout.looseY - 26}px;">Not connected</span>
     {/if}
 
-    {#each renderedNodes as item (item.node.id)}
+    {#each visibleNodes as item (item.node.id)}
       {@const n = item.node}
       {@const p = item.pos}
       {@const se = item.sideEffect}
@@ -539,6 +562,8 @@
         style="inset-inline-start: {p.x}px; inset-block-start: {p.y}px;" data-testid="wf-node" data-node-id={n.id} data-kind={n.kind}>
         <button type="button" class="ec-main" aria-pressed={selectedId === n.id} aria-describedby="{hintId}-node"
           aria-label="{label(n)}: {item.summary}{bad ? `. Problem: ${bad}` : ''}"
+          onfocus={() => onNodeFocus(n.id)}
+          onblur={() => { if (focusedNodeId === n.id) focusedNodeId = null; }}
           onclick={() => { onselect(n.id); onedgeselect(null); }} oncontextmenu={(e) => nodeContextMenu(e, n)} onkeydown={(e) => onNodeKey(e, n.id)}>
           <span class="ec-tile"><Icon name={nodeIcon(n.kind)} size={14} /></span>
           <span class="ec-text" dir="auto">
@@ -551,6 +576,7 @@
         {#if marks[n.id]}<span class="ec-mark">{marks[n.id]}</span>{/if}
         {#if !readOnly}
           <button type="button" class="ec-port" aria-label="Connect {label(n)} to…" title="Drag to a step, or click to pick one"
+            onfocus={() => onNodeFocus(n.id)}
             onpointerdown={(e) => startConnect(e, n.id)} onclick={(e) => connectMenu(e, n)}></button>
         {/if}
       </div>
@@ -596,7 +622,7 @@
     background-size: 18px 18px;
     touch-action: none;
   }
-  .ec:focus-visible { outline: none; }
+  .ec:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .ec-world { position: absolute; inset-block-start: 0; inset-inline-start: 0; transform-origin: 0 0; }
   .ec-edges { position: absolute; inset-inline-start: 0; inset-block-start: 0; overflow: visible; }
   .ec-arr { fill: var(--border-strong); }
@@ -606,7 +632,7 @@
   .ec-edge.selected { stroke: var(--accent-text); stroke-width: 2; }
   .ec-edge.temp { stroke: var(--accent-text); stroke-dasharray: 4 4; }
   .ec-hit { fill: none; stroke: transparent; stroke-width: 14; cursor: pointer; pointer-events: stroke; }
-  .ec-hit:focus-visible { stroke: var(--accent-soft-strong); outline: none; }
+  .ec-hit:focus-visible { stroke: var(--accent-text); stroke-width: 4; outline: none; }
   .ec-pill rect { fill: var(--surface); stroke: var(--border); }
   .ec-pill text { font-size: var(--fs-xs); fill: var(--text-dim); }
   .ec-edge-add {

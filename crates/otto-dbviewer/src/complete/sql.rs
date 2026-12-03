@@ -86,43 +86,88 @@ pub fn analyze(prefix: &str, suffix: &str) -> SqlCtx {
 
 // --- assembly ---------------------------------------------------------------
 
-/// Build the ranked completion list for a SQL cursor context.
+/// Build the ranked completion list for a SQL cursor context (unfiltered).
 pub fn assemble(
     ctx: &SqlCtx,
     snap: &SchemaSnapshot,
     keywords: &[&str],
     functions: &[(&str, &str)],
 ) -> Vec<CompletionItem> {
+    assemble_for_prefix(ctx, snap, keywords, functions, "").0
+}
+
+/// Build the ranked completion list for a SQL cursor context, filtering
+/// borrowed candidate names against the word at the end of `prefix` BEFORE
+/// constructing `CompletionItem`s. Returns `(items, truncated)`.
+pub fn assemble_for_prefix(
+    ctx: &SqlCtx,
+    snap: &SchemaSnapshot,
+    keywords: &[&str],
+    functions: &[(&str, &str)],
+    prefix: &str,
+) -> (Vec<CompletionItem>, bool) {
+    let word = super::typed_word(prefix);
     let mut items: Vec<CompletionItem> = Vec::new();
+    let mut truncated = false;
     match &ctx.expect {
         SqlExpect::Table => {
-            push_tables(&mut items, snap);
-            push_databases(&mut items, snap, score::DATABASE);
-            push_keywords(&mut items, keywords);
+            push_tables(&mut items, snap, &word, &mut truncated);
+            push_databases(&mut items, snap, score::DATABASE, &word, &mut truncated);
+            push_keywords(&mut items, keywords, &word);
         }
         SqlExpect::Column { qualifier } => {
-            push_columns(&mut items, ctx, snap, qualifier.as_deref());
-            push_functions(&mut items, functions);
-            push_keywords(&mut items, keywords);
+            push_columns(&mut items, ctx, snap, qualifier.as_deref(), &word);
+            push_functions(&mut items, functions, &word);
+            push_keywords(&mut items, keywords, &word);
         }
         SqlExpect::Routine {
             functions: want_functions,
         } => {
-            push_routines(&mut items, snap, *want_functions);
-            push_keywords(&mut items, keywords);
+            push_routines(&mut items, snap, *want_functions, &word, &mut truncated);
+            push_keywords(&mut items, keywords, &word);
         }
         SqlExpect::Any => {
-            push_keywords(&mut items, keywords);
-            push_functions(&mut items, functions);
-            push_tables(&mut items, snap);
-            push_databases(&mut items, snap, score::DATABASE);
+            push_keywords(&mut items, keywords, &word);
+            push_functions(&mut items, functions, &word);
+            push_tables(&mut items, snap, &word, &mut truncated);
+            push_databases(&mut items, snap, score::DATABASE, &word, &mut truncated);
         }
     }
-    items
+    (items, truncated)
 }
 
-fn push_tables(items: &mut Vec<CompletionItem>, snap: &SchemaSnapshot) {
-    for o in &snap.objects {
+fn select_top_names<T>(mut matches: Vec<(T, &str)>, word: &str, truncated: &mut bool) -> Vec<T> {
+    if matches.len() > super::MAX_COMPLETION_ITEMS {
+        *truncated = true;
+        let starts = |label: &str| {
+            !word.is_empty()
+                && label
+                    .get(..word.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(word))
+        };
+        matches.select_nth_unstable_by(super::MAX_COMPLETION_ITEMS, |a, b| {
+            starts(b.1)
+                .cmp(&starts(a.1))
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+        });
+        matches.truncate(super::MAX_COMPLETION_ITEMS);
+    }
+    matches.into_iter().map(|(item, _)| item).collect()
+}
+
+fn push_tables(
+    items: &mut Vec<CompletionItem>,
+    snap: &SchemaSnapshot,
+    word: &str,
+    truncated: &mut bool,
+) {
+    let matches: Vec<(&super::ObjectSnap, &str)> = snap
+        .objects
+        .iter()
+        .filter(|o| super::fuzzy_contains(&o.name, word))
+        .map(|o| (o, o.name.as_str()))
+        .collect();
+    for o in select_top_names(matches, word, truncated) {
         let kind = match o.kind {
             ObjKind::View => CompletionKind::View,
             _ => CompletionKind::Table,
@@ -134,11 +179,20 @@ fn push_tables(items: &mut Vec<CompletionItem>, snap: &SchemaSnapshot) {
 /// Push stored procedure / function names matching the requested kind (functions
 /// vs procedures), each carrying its kind as the completion detail so the popup
 /// distinguishes them.
-fn push_routines(items: &mut Vec<CompletionItem>, snap: &SchemaSnapshot, functions: bool) {
-    for r in &snap.routines {
-        if r.is_function != functions {
-            continue;
-        }
+fn push_routines(
+    items: &mut Vec<CompletionItem>,
+    snap: &SchemaSnapshot,
+    functions: bool,
+    word: &str,
+    truncated: &mut bool,
+) {
+    let matches: Vec<(&super::RoutineSnap, &str)> = snap
+        .routines
+        .iter()
+        .filter(|r| r.is_function == functions && super::fuzzy_contains(&r.name, word))
+        .map(|r| (r, r.name.as_str()))
+        .collect();
+    for r in select_top_names(matches, word, truncated) {
         items.push(
             CompletionItem::detailed(
                 r.name.clone(),
@@ -150,23 +204,40 @@ fn push_routines(items: &mut Vec<CompletionItem>, snap: &SchemaSnapshot, functio
     }
 }
 
-fn push_databases(items: &mut Vec<CompletionItem>, snap: &SchemaSnapshot, sc: i32) {
-    for db in &snap.databases {
-        items.push(CompletionItem::new(db.clone(), CompletionKind::Database).scored(sc));
+fn push_databases(
+    items: &mut Vec<CompletionItem>,
+    snap: &SchemaSnapshot,
+    sc: i32,
+    word: &str,
+    truncated: &mut bool,
+) {
+    let matches: Vec<(&str, &str)> = snap
+        .databases
+        .iter()
+        .filter(|db| super::fuzzy_contains(db, word))
+        .map(|db| (db.as_str(), db.as_str()))
+        .collect();
+    for db in select_top_names(matches, word, truncated) {
+        items.push(CompletionItem::new(db.to_string(), CompletionKind::Database).scored(sc));
     }
 }
 
-fn push_keywords(items: &mut Vec<CompletionItem>, keywords: &[&str]) {
+fn push_keywords(items: &mut Vec<CompletionItem>, keywords: &[&str], word: &str) {
     for kw in keywords {
-        items.push(CompletionItem::new(*kw, CompletionKind::Keyword).scored(score::KEYWORD));
+        if super::fuzzy_contains(kw, word) {
+            items.push(CompletionItem::new(*kw, CompletionKind::Keyword).scored(score::KEYWORD));
+        }
     }
 }
 
-fn push_functions(items: &mut Vec<CompletionItem>, functions: &[(&str, &str)]) {
+fn push_functions(items: &mut Vec<CompletionItem>, functions: &[(&str, &str)], word: &str) {
     for (name, sig) in functions {
-        items.push(
-            CompletionItem::detailed(*name, CompletionKind::Function, *sig).scored(score::FUNCTION),
-        );
+        if super::fuzzy_contains(name, word) {
+            items.push(
+                CompletionItem::detailed(*name, CompletionKind::Function, *sig)
+                    .scored(score::FUNCTION),
+            );
+        }
     }
 }
 
@@ -178,6 +249,7 @@ fn push_columns(
     ctx: &SqlCtx,
     snap: &SchemaSnapshot,
     qualifier: Option<&str>,
+    word: &str,
 ) {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut pushed_in_scope = false;
@@ -201,6 +273,9 @@ fn push_columns(
         };
         if let Some(obj) = obj {
             for f in &obj.fields {
+                if !super::fuzzy_contains(&f.name, word) {
+                    continue;
+                }
                 let key = f.name.to_ascii_lowercase();
                 if !seen.insert(key) {
                     continue; // same column in two joined tables — keep highest rank (first wins; fields are index-first)
@@ -219,6 +294,9 @@ fn push_columns(
         let mut added = 0usize;
         'outer: for obj in &snap.objects {
             for f in &obj.fields {
+                if !super::fuzzy_contains(&f.name, word) {
+                    continue;
+                }
                 let key = format!(
                     "{}\u{0}{}",
                     obj.name.to_ascii_lowercase(),
@@ -956,5 +1034,34 @@ mod tests {
         // Any → keywords + functions + tables all present.
         assert!(items.iter().any(|i| i.kind == CompletionKind::Keyword));
         assert!(items.iter().any(|i| i.kind == CompletionKind::Table));
+    }
+
+    #[test]
+    fn assemble_for_prefix_filters_and_caps_before_construction() {
+        let mut big_snap = SchemaSnapshot::default();
+        for i in 0..3000 {
+            big_snap.objects.push(ObjectSnap {
+                name: format!("tbl_{i:04}"),
+                kind: ObjKind::Table,
+                fields: Vec::new(),
+            });
+        }
+        big_snap.objects.push(ObjectSnap {
+            name: "target_users".into(),
+            kind: ObjKind::Table,
+            fields: Vec::new(),
+        });
+        let c = analyze_p("SELECT * FROM target_");
+        let (items, truncated) =
+            assemble_for_prefix(&c, &big_snap, &[], &[], "SELECT * FROM target_");
+        assert!(!truncated);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "target_users");
+
+        let c_all = analyze_p("SELECT * FROM ");
+        let (items_all, truncated_all) =
+            assemble_for_prefix(&c_all, &big_snap, &[], &[], "SELECT * FROM ");
+        assert!(truncated_all);
+        assert_eq!(items_all.len(), crate::complete::MAX_COMPLETION_ITEMS);
     }
 }

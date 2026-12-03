@@ -1,0 +1,92 @@
+// Write-action helpers & confirmation guards for the Jenkins console (items 9, 12, 13):
+// Every mutating action captures its target controller and job BEFORE opening
+// the confirmation dialog and validates that target at dispatch.
+import { confirmProd, isProdEnv } from '../../../lib/confirmProd';
+import { toasts } from '../../../lib/toast.svelte';
+import { toastError } from '../../../lib/toastError';
+import { jenkinsApi } from '../../../lib/api/jenkins';
+import type { JenkinsController } from '../../../lib/api/types';
+import { jenkinsExtApi } from './jenkinsExtApi';
+import { jobLabel } from './jenkinsModel';
+
+export function whereText(full: string, ctrlName: string, n?: number): string {
+  return `${jobLabel(full)}${n ? ` #${n}` : ''} on ${ctrlName}`;
+}
+
+export async function runAbort(opts: {
+  targetCtrl: JenkinsController;
+  full: string;
+  number: number;
+  stillTarget: () => boolean;
+  onSent: () => void;
+}): Promise<void> {
+  const { targetCtrl, full, number: n } = opts;
+  const ok = await confirmProd({
+    env: targetCtrl.environment,
+    where: whereText(full, targetCtrl.name, n),
+    verb: 'Abort',
+    what: 'The running build stops and Jenkins marks it Aborted.',
+    typed: isProdEnv(targetCtrl.environment) ? jobLabel(full) : undefined,
+    danger: true,
+  });
+  if (!ok || !opts.stillTarget()) return;
+  try {
+    await jenkinsApi.abort(targetCtrl.id, full, n, full);
+    toasts.success('Abort sent', whereText(full, targetCtrl.name, n));
+    opts.onSent();
+  } catch (e) {
+    toastError(`Couldn’t abort ${full} #${n}`, e);
+  }
+}
+
+export async function runRebuild(opts: {
+  targetCtrl: JenkinsController;
+  full: string;
+  number: number;
+  beforeBuild: number;
+  stillTarget: () => boolean;
+  onQueued: (queueId?: number) => void;
+}): Promise<void> {
+  const { targetCtrl, full, number: n } = opts;
+  const ok = await confirmProd({
+    env: targetCtrl.environment,
+    where: whereText(full, targetCtrl.name, n),
+    verb: 'Rebuild',
+    what: `Run #${n} again with the same script and parameters.`,
+    typed: isProdEnv(targetCtrl.environment) ? jobLabel(full) : undefined,
+  });
+  if (!ok || !opts.stillTarget()) return;
+  try {
+    const res = await jenkinsExtApi.rebuild(targetCtrl.id, full, n, full);
+    toasts.success('Rebuild queued', whereText(full, targetCtrl.name, n));
+    if (!opts.stillTarget()) return;
+    opts.onQueued(res?.queue_id);
+  } catch (e) {
+    toastError(`Couldn’t rebuild ${full} #${n}`, e);
+  }
+}
+
+export async function runRepoScan(opts: {
+  targetCtrl: JenkinsController;
+  targetJob: string;
+  stillController: () => boolean;
+  onStarted: () => void;
+}): Promise<void> {
+  const { targetCtrl, targetJob } = opts;
+  const ok = await confirmProd({
+    env: targetCtrl.environment,
+    where: whereText(targetJob, targetCtrl.name),
+    verb: 'Scan',
+    title: 'Scan the repository now?',
+    what: 'Jenkins re-reads the repository and adds or removes branch jobs.',
+    typed: isProdEnv(targetCtrl.environment) ? jobLabel(targetJob) : undefined,
+  });
+  if (!ok || !opts.stillController()) return;
+  try {
+    await jenkinsApi.startBuild(targetCtrl.id, targetJob, {}, targetJob);
+    toasts.success('Scan started', `${targetJob} on ${targetCtrl.name}`);
+    opts.onStarted();
+  } catch (e) {
+    toastError(`Couldn’t scan ${targetJob}`, e);
+  }
+}

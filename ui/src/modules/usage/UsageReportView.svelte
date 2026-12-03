@@ -12,6 +12,7 @@
   import { downloadText } from '../../lib/components/exporters';
   import { usage } from '../../lib/api/usage.svelte';
   import { buildReportHtml, reportFileName, tokenCells, TOKEN_HEADERS } from './reportHtml';
+  import { scrollFocus } from './scrollFocus';
   import CcusagePanel from './CcusagePanel.svelte';
 
   let { admin }: { admin: boolean } = $props();
@@ -96,7 +97,7 @@
   async function showMore(): Promise<void> {
     const from = limit;
     if (!usage.reportFull && !(await usage.fullReport())) return;
-    sessionLimit = from + SESSION_PAGE * 4;
+    sessionLimit = from + SESSION_PAGE;
   }
 
   function scopeLabel(): string {
@@ -126,14 +127,14 @@
     {#if usage.reportError}
       <LoadState what="the usage report" error={usage.reportError} onretry={() => void usage.loadReport()} loading={usage.reportLoading} />
     {/if}
-    {#snippet tokenTable(caption: string, lead: string[], rows: TableRow[], total?: string[])}
-      <section class="panel card">
-        <h3>{caption}</h3>
+    {#snippet tokenTable(id: string, caption: string, lead: string[], rows: TableRow[], total?: string[])}
+      <section class="panel card" aria-labelledby="usage-report-{id}">
+        <h3 id="usage-report-{id}">{caption}</h3>
         {#if rows.length === 0}
           <p class="dim small">No usage in this window.</p>
         {:else}
-          <div class="tbl-scroll">
-            <table>
+          <div class="tbl-scroll" use:scrollFocus role="region" aria-label="{caption} usage table">
+            <table aria-labelledby="usage-report-{id}">
               <thead>
                 <tr>
                   {#each lead as h (h)}<th scope="col">{h}</th>{/each}
@@ -162,13 +163,13 @@
       </section>
     {/snippet}
 
-    {@render tokenTable('Daily', ['Date'], dailyRows, totalCells)}
-    {@render tokenTable('Monthly', ['Month'], monthlyRows, totalCells)}
-    {@render tokenTable('By model', ['Model', 'Provider'], modelRows, totalCells)}
+    {@render tokenTable('daily', 'Daily', ['Date'], dailyRows, totalCells)}
+    {@render tokenTable('monthly', 'Monthly', ['Month'], monthlyRows, totalCells)}
+    {@render tokenTable('model', 'By model', ['Model', 'Provider'], modelRows, totalCells)}
     {#if report.models.length > MODEL_CAP}
       <p class="dim small" data-testid="usage-report-models-more">{report.models.length - MODEL_CAP} smaller models are in the total · Download HTML lists every one</p>
     {/if}
-    {@render tokenTable('By session', ['Session', 'Workspace', 'Model', 'Last active'], sessionRows)}
+    {@render tokenTable('session', 'By session', ['Session', 'Workspace', 'Model', 'Last active'], sessionRows)}
     {#if hasMoreSessions}
       <div class="more">
         <button class="btn small" disabled={usage.reportLoading} onclick={() => void showMore()}>
@@ -212,6 +213,11 @@
   .tbl-scroll {
     overflow-x: auto;
     max-width: 100%;
+    border-radius: var(--radius-s);
+  }
+  .tbl-scroll:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 2px;
   }
   table {
     width: 100%;

@@ -6,12 +6,8 @@
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { formatBytes } from '../../lib/metric-format';
-  import { uploadVaultAttachment } from '../../lib/api/vault';
-  import { loadErrorText } from '../../lib/loadError';
-  import { announce } from '../../lib/announce.svelte';
-  import { toasts } from '../../lib/toast.svelte';
   import { vault } from './vault.svelte';
-  import { MAX_ATTACHMENT_BYTES, insertionFor, preflight, uploadName } from './attachmentUpload';
+  import { attachmentUploads } from './attachmentStore.svelte';
 
   interface Props {
     /** The open note (anchors the vault's `./` attachment settings). */
@@ -21,72 +17,21 @@
   }
   let { note, insert }: Props = $props();
 
-  interface Item {
-    id: number;
-    file: File;
-    name: string;
-    label: string;
-    saving: boolean;
-    error: string;
-    retry: boolean;
-    index: number;
-    vaultId: number;
-    note: string | null;
-  }
-  let items = $state<Item[]>([]);
-  let seq = 0;
+  const items = $derived(attachmentUploads.forNote(vault.current?.id, note));
 
   /** Queue `files` from one paste/drop; each saves independently. */
   export function add(files: File[], source: 'paste' | 'drop'): void {
     const v = vault.current;
     if (!v) return;
-    files.forEach((file, index) => {
-      const refused = preflight(file);
-      const item: Item = {
-        id: ++seq,
-        file,
-        name: uploadName(file, source),
-        label: file.name || 'Pasted image',
-        saving: !refused,
-        error: refused ?? '',
-        retry: !refused,
-        index,
-        vaultId: v.id,
-        note,
-      };
-      items = [...items, item];
-      if (!refused) void send(item.id);
-    });
+    attachmentUploads.enqueue(vault.wsId, v.id, note, files, source, insert);
   }
 
-  function patch(id: number, p: Partial<Item>): void {
-    items = items.map((i) => (i.id === id ? { ...i, ...p } : i));
-  }
-
-  function errorText(e: unknown): string {
-    if ((e as { status?: number } | null)?.status === 413) {
-      return `It is larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB.`;
-    }
-    return loadErrorText(e);
-  }
-
-  async function send(id: number): Promise<void> {
-    const it = items.find((i) => i.id === id);
-    if (!it) return;
-    patch(id, { saving: true, error: '' });
-    try {
-      const saved = await uploadVaultAttachment(vault.wsId, it.vaultId, it.note, it.name, it.file);
-      items = items.filter((i) => i.id !== id);
-      const placed = vault.current?.id === it.vaultId && insert(insertionFor(saved.embed, it.index), it.note);
-      if (placed) announce(`Attached ${saved.path}`);
-      else toasts.info(`Saved ${saved.path}`, `The note changed before the link was inserted. Add it with ${saved.embed}`);
-    } catch (e) {
-      patch(id, { saving: false, error: errorText(e), retry: true });
-    }
+  function send(id: number): void {
+    void attachmentUploads.send(id, insert, (vaultId) => vault.current?.id === vaultId);
   }
 
   function dismiss(id: number): void {
-    items = items.filter((i) => i.id !== id);
+    attachmentUploads.dismiss(id);
   }
 
   function iconForFile(file: File): IconName {

@@ -71,3 +71,80 @@ export function chatBindingHow(spec: Record<string, unknown>): string {
     ? `Any message ${where} that @mentions the bot starts a run.`
     : `Any message ${where} starts a run — no keyword needed.`;
 }
+
+export interface TriggerFieldErrors {
+  cron?: string;
+  timezone?: string;
+  atTime?: string;
+  everyMin?: string;
+  filter?: string;
+}
+
+export function isValidIanaTimezone(tz: string): boolean {
+  const zone = tz.trim() || 'UTC';
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Local field-level validation for the trigger add/edit form. */
+export function validateTriggerForm(form: TriggerForm): TriggerFieldErrors {
+  const errors: TriggerFieldErrors = {};
+  if (form.kind === 'schedule') {
+    if (form.cadence === 'cron') {
+      const parts = form.cron.trim().split(/\s+/).filter(Boolean);
+      if (parts.length !== 5) {
+        errors.cron = 'Enter 5 space-separated cron fields (minute hour day month weekday).';
+      }
+    } else if (form.cadence === 'interval') {
+      if (!Number.isFinite(form.everyMin) || form.everyMin < 5 || form.everyMin > 10080) {
+        errors.everyMin = 'Interval must be between 5 and 10,080 minutes.';
+      }
+    } else if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(form.atTime.trim())) {
+      errors.atTime = 'Use 24-hour HH:MM format (e.g. 09:00).';
+    }
+    if (!isValidIanaTimezone(form.timezone)) {
+      errors.timezone = 'Enter a valid IANA timezone (e.g. UTC or America/New_York).';
+    }
+  } else if (form.kind === 'event') {
+    try {
+      const parsed: unknown = JSON.parse(form.filter || '{}');
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        errors.filter = 'Event filter must be a JSON object of field/value pairs.';
+      }
+    } catch (e) {
+      errors.filter = e instanceof Error ? e.message : 'Event filter must be valid JSON.';
+    }
+  }
+  return errors;
+}
+
+export interface TriggerDraftSnapshot {
+  adding: boolean;
+  editingId: string | null;
+  originalSpec: Record<string, unknown>;
+  form: TriggerForm;
+  baselineSig: string;
+}
+
+export function triggerFormSignature(form: TriggerForm): string {
+  return JSON.stringify(form);
+}
+
+const triggerDrafts = new Map<string, TriggerDraftSnapshot>();
+
+export function getTriggerDraft(workflowId: string): TriggerDraftSnapshot | null {
+  return triggerDrafts.get(workflowId) ?? null;
+}
+
+export function setTriggerDraft(workflowId: string, draft: TriggerDraftSnapshot | null): void {
+  if (!draft || !draft.adding) triggerDrafts.delete(workflowId);
+  else triggerDrafts.set(workflowId, draft);
+}
+
+export function clearTriggerDraft(workflowId: string): void {
+  triggerDrafts.delete(workflowId);
+}

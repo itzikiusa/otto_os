@@ -4,7 +4,7 @@
   // k9s-style resource table: sticky header row + `VirtualList` body sharing
   // one CSS grid template, health-colored status pill, keyboard-navigable rows
   // (listbox/option semantics — the whole table is one selection widget).
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -117,7 +117,8 @@
     });
   });
 
-  // Roving tabindex: one tab stop for the whole listbox.
+  // Roving tabindex: one tab stop for the whole listbox. VirtualList pins
+  // `activeIdx` so scrolling never removes the sole keyboard tab stop.
   const activeIdx = $derived.by(() => {
     if (!sortedRows.length) return -1;
     if (selected) {
@@ -126,6 +127,15 @@
     }
     return 0;
   });
+
+  let scrollIndex = $state(-1);
+  let scrollVersion = $state(0);
+  async function scrollRowIntoView(j: number): Promise<void> {
+    scrollIndex = j;
+    scrollVersion += 1;
+    await tick();
+    scrollIndex = -1;
+  }
 
   function rowKey(e: KeyboardEvent, r: K8sRow, i: number): void {
     if (e.key === 'Enter') {
@@ -136,24 +146,36 @@
       onselect(r);
     } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       onmenu(e, r);
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+    } else if (
+      e.key === 'ArrowDown' ||
+      e.key === 'ArrowUp' ||
+      e.key === 'Home' ||
+      e.key === 'End' ||
+      e.key === 'PageDown' ||
+      e.key === 'PageUp'
+    ) {
       e.preventDefault();
-      const j =
+      const page = Math.max(1, Math.floor((bodyEl?.clientHeight ?? 300) / ROW_H) - 1);
+      const raw =
         e.key === 'Home'
           ? 0
           : e.key === 'End'
             ? sortedRows.length - 1
-            : e.key === 'ArrowDown'
-              ? i + 1
-              : i - 1;
+            : e.key === 'PageDown'
+              ? i + page
+              : e.key === 'PageUp'
+                ? i - page
+                : e.key === 'ArrowDown'
+                  ? i + 1
+                  : i - 1;
+      const j = Math.max(0, Math.min(sortedRows.length - 1, raw));
       const next = sortedRows[j];
       if (!next) return;
       onselect(next);
-      // Focus the neighbouring row when it's rendered (VirtualList keeps a
-      // window around the viewport, so it usually is).
-      (e.currentTarget as HTMLElement).parentElement
-        ?.querySelector<HTMLElement>(`[data-i="${j}"]`)
-        ?.focus();
+      // Scroll destination into the virtual window first, then focus after render.
+      void scrollRowIntoView(j).then(() => {
+        bodyEl?.querySelector<HTMLElement>(`[data-i="${j}"]`)?.focus();
+      });
     }
   }
   let staleDismissed = $state(false);
@@ -206,7 +228,15 @@
     </div>
   {:else}
     <div class="rt-body" bind:this={bodyEl} onscrollcapture={onBodyScroll} role="listbox" aria-label="{kindDef(kind).label} rows" aria-multiselectable="false">
-      <VirtualList items={sortedRows} estimateHeight={ROW_H} class="rt-vlist">
+      <VirtualList
+        items={sortedRows}
+        estimateHeight={ROW_H}
+        class="rt-vlist"
+        key={(r) => `${r.namespace}/${r.name}`}
+        pinnedIndex={activeIdx}
+        {scrollIndex}
+        {scrollVersion}
+      >
         {#snippet row(r, i)}
           <div use:rowMenu
             class="rt-row"

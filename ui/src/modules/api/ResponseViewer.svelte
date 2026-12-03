@@ -70,8 +70,7 @@
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { formatBytes, formatSeconds } from '../../lib/metric-format';
   import { parseSetCookies } from '../../lib/api/apiVars';
-  import { authedBlobUrl } from '../../lib/api/client';
-  import { reindentJson } from '../../lib/jsonReindent';
+  import { authedBlobUrl, authedText } from '../../lib/api/client';
   import {
     base64ToBlob,
     evalJsonPath,
@@ -83,6 +82,7 @@
     PRETTY_SIZE_LIMIT,
     prettyXmlOrHtml,
     respExt,
+    safeReindentJson,
   } from './responseSearch';
 
   interface Props {
@@ -169,7 +169,7 @@
     setTimeout(() => {
       try {
         const nextParsed = JSON.parse(targetBody);
-        const nextPretty = reindentJson(targetBody);
+        const { text: nextPretty } = safeReindentJson(targetBody);
         if (resp?.body === targetBody) manualFormatted = { body: targetBody, parsed: nextParsed, pretty: nextPretty };
       } catch {
         toasts.error('Couldn’t format JSON', 'The response isn’t valid JSON.');
@@ -216,10 +216,11 @@
     if (manualFormatted?.body === resp.body) return manualFormatted.pretty;
     if (resp.body.length > PRETTY_SIZE_LIMIT) return resp.body;
     const cache = getBodyCache(resp);
-    // Valid JSON: re-indent the text once, so big ints and `1.10` read as sent.
+    // Valid JSON: re-indent under depth & output-byte caps, so big ints and
+    // `1.10` read as sent without quadratic allocations on deep nesting.
     if (parsed !== undefined) {
       if (cache.pretty === undefined) {
-        cache.pretty = reindentJson(resp.body);
+        cache.pretty = safeReindentJson(resp.body).text;
         touchBodyCache(resp, cache);
       }
       return cache.pretty;
@@ -393,22 +394,62 @@
   }
   const canDownload = $derived(!!resp && (!!resp.body_id || !!resp.body_base64 || (!!resp.body && !resp.too_large)));
 
+  const MAX_FULL_COPY_BYTES = 10 * 1024 * 1024;
+  let copyingBody = $state(false);
+  const canFetchFullBody = $derived(
+    !!resp && !!resp.truncated && !!resp.body_id && !!ws.currentId && resp.size_bytes <= MAX_FULL_COPY_BYTES,
+  );
   async function copyBody(full = false): Promise<void> {
-    if (!resp) return;
+    if (!resp || copyingBody) return;
+    const r = resp;
+    const wantFull = full || (!isBodyFiltered && bodyView !== 'tree');
+    copyingBody = true;
     try {
+      if (wantFull && r.truncated) {
+        if (r.body_id && ws.currentId && r.size_bytes <= MAX_FULL_COPY_BYTES) {
+          const text = await authedText(`/workspaces/${ws.currentId}/api-client/responses/${encodeURIComponent(r.body_id)}/raw`);
+          await copyTextOrThrow(text);
+          toasts.success('Full response body copied');
+          return;
+        }
+        await copyTextOrThrow(r.body);
+        toasts.success('Response preview copied (truncated)', 'Download the response from More actions for the full payload.');
+        return;
+      }
       const text = full
-        ? resp.body
+        ? r.body
         : isBodyFiltered
           ? displayBody
           : bodyView === 'raw'
-            ? resp.body
+            ? r.body
             : displayBody;
       await copyTextOrThrow(text);
       toasts.success(full ? 'Full response body copied' : isBodyFiltered ? 'Shown text copied' : 'Response body copied');
     } catch {
       toasts.error('Couldn’t copy', 'The clipboard isn’t available here. Select the text and copy it manually.');
+    } finally {
+      copyingBody = false;
     }
   }
+
+  // Keep the last displayed editor content while switching away to Headers /
+  // Cookies / Trace / Tests / Tree so the hidden CodeMirror document isn't
+  // cleared and rebuilt on every tab switch.
+  let lastEditorResp: ApiResponse | undefined;
+  let lastEditorText = '';
+  const editorContent = $derived.by(() => {
+    if (!resp) {
+      lastEditorResp = undefined;
+      lastEditorText = '';
+      return '';
+    }
+    if (showEditor) {
+      lastEditorResp = resp;
+      lastEditorText = displayBody;
+      return displayBody;
+    }
+    return lastEditorResp === resp ? lastEditorText : '';
+  });
 
   /** Append this response to the request's Docs as an example (a draft edit;
    *  it is kept once the request is saved). */
@@ -420,7 +461,7 @@
       (manualFormatted?.body === resp.body
         ? manualFormatted.pretty
         : isJsonResp && resp.body.length <= PRETTY_SIZE_LIMIT && getCachedParsed(resp) !== undefined
-          ? reindentJson(resp.body)
+          ? safeReindentJson(resp.body).text
           : resp.body);
     const body = formatted.length > MAX ? `${formatted.slice(0, MAX)}\n… (truncated)` : formatted;
     const lang = respExt(resp.content_type, resp.body);
@@ -524,15 +565,15 @@
         <Icon name={hasDiff && tab !== 'diff' ? 'columns' : 'pin'} size={12} />{hasDiff && tab !== 'diff' ? 'Diff' : 'Pin'}
       </button>
       {#if isBodyFiltered}
-        <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage} title="Copy only the filtered lines currently shown">
+        <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage || copyingBody} title="Copy only the filtered lines currently shown">
           <Icon name="copy" size={12} />Copy shown
         </button>
-        <button class="btn small ghost" onclick={() => void copyBody(true)} disabled={resp.too_large || isImage} title="Copy the full unfiltered response body">
-          Copy full body
+        <button class="btn small ghost" onclick={() => void copyBody(true)} disabled={resp.too_large || isImage || copyingBody} title={resp.truncated && !canFetchFullBody ? 'Copy the unfiltered preview (full response is truncated)' : 'Copy the full unfiltered response body'}>
+          {resp.truncated && !canFetchFullBody ? 'Copy preview' : 'Copy full body'}
         </button>
       {:else}
-        <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage} title={resp.too_large ? 'Too large to copy — download it from More response actions' : isImage ? 'Images can’t be copied as text — download it from More response actions' : 'Copy the body as shown'}>
-          <Icon name="copy" size={12} />Copy
+        <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage || copyingBody} title={resp.too_large ? 'Too large to copy — download it from More response actions' : isImage ? 'Images can’t be copied as text — download it from More response actions' : resp.truncated && !canFetchFullBody ? 'Copy the shown preview (full response is truncated)' : 'Copy the body'}>
+          <Icon name="copy" size={12} />{resp.truncated && !canFetchFullBody ? 'Copy preview' : 'Copy'}
         </button>
       {/if}
       <button class="icon-btn" onclick={moreMenu} aria-label="More response actions" title="More response actions"><Icon name="more" size={14} /></button>
@@ -707,7 +748,7 @@
            It sits after the body tab's notices/filter, so the order is kept. -->
       {#if editorEligible}
         <div class="resp-editor" style:display={showEditor ? null : 'none'}>
-          <LazyCodeEditor lsp={false} wrap={effectiveWrap} path={respPath} content={displayBody} root={ws.current?.root_path ?? ''} language={respLang} readOnly={true} />
+          <LazyCodeEditor lsp={false} wrap={effectiveWrap} path={respPath} content={editorContent} root={ws.current?.root_path ?? ''} language={respLang} readOnly={true} />
         </div>
       {/if}
     </div>

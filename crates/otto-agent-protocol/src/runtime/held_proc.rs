@@ -42,19 +42,27 @@ pub(super) fn build_checkpoint(st: &State) -> Option<HolderCheckpoint> {
         return None;
     };
 
-    let mut streaming_map: HashMap<Id, TurnItem> =
-        HashMap::with_capacity(st.proj.streaming_ids.len() + st.held.len());
-    for id in &st.proj.streaming_ids {
-        if let Some(item) = st.proj.items.get(id) {
-            if item.is_streaming() {
-                streaming_map.insert(id.clone(), item.clone());
+    let mut streaming_items: Vec<TurnItem> = if st.held.is_empty() {
+        st.proj
+            .streaming_ids
+            .iter()
+            .filter_map(|id| st.proj.items.get(id).filter(|i| i.is_streaming()).cloned())
+            .collect()
+    } else {
+        let mut streaming_map: HashMap<Id, TurnItem> =
+            HashMap::with_capacity(st.proj.streaming_ids.len() + st.held.len());
+        for id in &st.proj.streaming_ids {
+            if let Some(item) = st.proj.items.get(id) {
+                if item.is_streaming() {
+                    streaming_map.insert(id.clone(), item.clone());
+                }
             }
         }
-    }
-    for held_item in &st.held {
-        streaming_map.insert(held_item.id.clone(), held_item.clone());
-    }
-    let mut streaming_items: Vec<TurnItem> = streaming_map.into_values().collect();
+        for held_item in &st.held {
+            streaming_map.insert(held_item.id.clone(), held_item.clone());
+        }
+        streaming_map.into_values().collect()
+    };
     streaming_items.sort_by_key(|i| i.ordinal);
 
     let active_turn = st.turn.as_ref().map(|t| HolderTurnSnapshot {
@@ -96,6 +104,22 @@ pub(super) fn checkpoint_flush_deadline(st: &State) -> Option<Instant> {
         Some(t) => t + HOLDER_CHECKPOINT_THROTTLE,
         None => Instant::now(),
     })
+}
+
+pub(super) fn flush_dirty_checkpoint(st: &mut State) {
+    let dirty = matches!(
+        st.proc.as_ref(),
+        Some(Proc {
+            transport: ProcTransport::Held {
+                checkpoint_dirty: true,
+                ..
+            },
+            ..
+        })
+    );
+    if dirty {
+        sync_holder_checkpoint(st, false);
+    }
 }
 
 pub(super) fn sync_holder_checkpoint(st: &mut State, force: bool) {

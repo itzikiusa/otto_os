@@ -153,25 +153,32 @@
     const loadedFor = activeScope === 'commits' ? null : statusFor;
     if (focusSettled({ hit: !!hit, loading: statusLoading, loadedFor, repoId: repo?.id ?? null })) threads.changesFocus = null;
   });
-  // Keep a valid selection as the list changes.
+  // Keep a valid selection as the list changes (wait for refresh to finish before clearing).
   $effect(() => {
+    if (statusLoading && rows.length === 0) return;
     if (rows.length === 0) selectedPath = null;
     else if (!selectedPath || !rows.some((r) => r.path === selectedPath)) selectedPath = rows[0].path;
   });
 
   // Load working-tree status + numstat summary for the active repo.
+  let lastStatusRepoId: string | null = null;
   $effect(() => {
     void threadId;
     const repoId = repo?.id ?? null;
     void statusRetry;
     if (!repoId) {
+      lastStatusRepoId = null;
       status = null;
       summaryByPath = {};
       return;
     }
     const ctl = new AbortController();
-    status = null;
-    summaryByPath = {};
+    // Preserve previous rows while refreshing the same repo so selection and note drafts survive.
+    if (repoId !== lastStatusRepoId) {
+      lastStatusRepoId = repoId;
+      status = null;
+      summaryByPath = {};
+    }
     statusLoading = true;
     statusError = null;
     void Promise.all([
@@ -305,13 +312,27 @@
   const fileNotes = $derived(repo && activeFileDiff ? notes.filter((n) => n.repoId === repo.id && n.target === (diffTarget ?? 'working') && n.path === activeFileDiff.path) : []);
   const noteIdx = $derived(indexNotesByLine(fileNotes));
   let pending = $state<{ hunk: number; from: number; to: number } | null>(null);
+  let noteDrafts = new Map<string, string>();
+  let userPickedMode = false;
+  $effect(() => {
+    if (!userPickedMode && (viewport.isPhone || viewport.isTablet) && diffMode === 'split') diffMode = 'unified';
+  });
   /** A phone (upright or on its side): the note box is a sheet, not inline. */
   const sheet = $derived(viewport.isPhone || viewport.isShort);
+  let lastDiffScope = '';
   $effect(() => {
-    void activeFileDiff;
-    pending = null;
+    const scope = `${threadId ?? ''}:${repo?.id ?? ''}:${diffTarget ?? ''}:${selectedPath ?? ''}`;
+    if (scope !== lastDiffScope) {
+      lastDiffScope = scope;
+      pending = null;
+    }
   });
-  const pendingLines = $derived(pending && activeFileDiff ? activeFileDiff.hunks[pending.hunk].lines.slice(Math.min(pending.from, pending.to), Math.max(pending.from, pending.to) + 1) : []);
+  const pendingKey = $derived(
+    pending && activeFileDiff
+      ? `${threadId ?? ''}:${repo?.id ?? ''}:${diffTarget ?? 'working'}:${activeFileDiff.path}:${pending.hunk}:${Math.min(pending.from, pending.to)}:${Math.max(pending.from, pending.to)}`
+      : '',
+  );
+  const pendingLines = $derived(pending && activeFileDiff && activeFileDiff.hunks[pending.hunk] ? activeFileDiff.hunks[pending.hunk].lines.slice(Math.min(pending.from, pending.to), Math.max(pending.from, pending.to) + 1) : []);
   const pendingWhere = $derived(activeFileDiff && pendingLines.length ? `${activeFileDiff.path} · ${noteWhere(noteAnchor(pendingLines))}` : '');
   const picked = (h: number, l: number): boolean => !!pending && pending.hunk === h && l >= Math.min(pending.from, pending.to) && l <= Math.max(pending.from, pending.to);
   const editorAt = (h: number, l: number): boolean => !!pending && !sheet && pending.hunk === h && l === Math.max(pending.from, pending.to);
@@ -321,7 +342,12 @@
   }
   function saveNote(comment: string): void {
     if (!repo || !activeFileDiff || !threadId || !pendingLines.length) return;
+    if (pendingKey) noteDrafts.delete(pendingKey);
     reviewNotes.add(threadId, { repoId: repo.id, target: diffTarget ?? 'working', path: activeFileDiff.path, comment, ...noteAnchor(pendingLines) });
+    pending = null;
+  }
+  function cancelNote(): void {
+    if (pendingKey) noteDrafts.delete(pendingKey);
     pending = null;
   }
   function splitRowNotes(pair: { left: DiffLine | null; right: DiffLine | null }): ReviewNote[] {
@@ -500,7 +526,7 @@
             class:active={diffMode === 'split'}
             aria-pressed={diffMode === 'split'}
             onkeydown={onTabKey}
-            onclick={() => (diffMode = 'split')}
+            onclick={() => { userPickedMode = true; diffMode = 'split'; }}
           >
             Split
           </button>
@@ -662,7 +688,7 @@
                         <span class="tch-code">{@html highlightLine(ln.content || ' ', activeLang)}</span>
                       </div>
                       {#each notesForLine(noteIdx, ln) as n (n.id)}{@render noteCard(n)}{/each}
-                      {#if editorAt(hIdx, lIdx)}<DiffNoteEditor where={pendingWhere} onsave={saveNote} oncancel={() => (pending = null)} onplain={oncontext ? plainLines : undefined} />{/if}
+                      {#if editorAt(hIdx, lIdx)}<DiffNoteEditor where={pendingWhere} initial={pendingKey ? (noteDrafts.get(pendingKey) ?? '') : ''} onchange={(v) => { if (pendingKey) noteDrafts.set(pendingKey, v); }} onsave={saveNote} oncancel={cancelNote} onplain={oncontext ? plainLines : undefined} />{/if}
                     {/each}
                   {:else}
                     {#each buildSplitRows(hunk.lines) as pair, pIdx (pIdx)}
@@ -682,7 +708,7 @@
                         </div>
                       </div>
                       {#each splitRowNotes(pair) as n (n.id)}{@render noteCard(n)}{/each}
-                      {#if editorAt(hIdx, endIdx) || (pair.left && pair.right && editorAt(hIdx, pair.leftIdx))}<DiffNoteEditor where={pendingWhere} onsave={saveNote} oncancel={() => (pending = null)} onplain={oncontext ? plainLines : undefined} />{/if}
+                      {#if editorAt(hIdx, endIdx) || (pair.left && pair.right && editorAt(hIdx, pair.leftIdx))}<DiffNoteEditor where={pendingWhere} initial={pendingKey ? (noteDrafts.get(pendingKey) ?? '') : ''} onchange={(v) => { if (pendingKey) noteDrafts.set(pendingKey, v); }} onsave={saveNote} oncancel={cancelNote} onplain={oncontext ? plainLines : undefined} />{/if}
                     {/each}
                   {/if}
                 {/each}
@@ -731,7 +757,7 @@
   .tch-ln { inline-size: 36px; padding-inline: 4px; text-align: end; color: var(--text-dim); user-select: none; flex-shrink: 0; }
   .tch-sig { inline-size: 16px; text-align: center; color: var(--text-dim); user-select: none; flex-shrink: 0; }
   .tch-code { padding-inline-end: 12px; }
-  .tch-split-row { display: grid; grid-template-columns: repeat(2, minmax(220px, 1fr)); border-block-end: 1px solid var(--separator); }
-  .tch-half { display: flex; white-space: pre; overflow-x: auto; }
+  .tch-split-row { display: grid; grid-template-columns: repeat(2, minmax(max-content, 1fr)); min-width: max-content; border-block-end: 1px solid var(--separator); }
+  .tch-half { display: flex; white-space: pre; }
   .tch-half + .tch-half { border-inline-start: 1px solid var(--border); }
 </style>

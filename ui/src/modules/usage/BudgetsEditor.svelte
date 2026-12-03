@@ -127,9 +127,32 @@
       workspaces: wire.workspaces.filter((b) => b.workspace_id && b.monthly_usd > 0),
       providers: wire.providers.filter((b) => b.provider && b.monthly_usd > 0),
     };
-    if (cfg.enforce && cfg.block_on_exceed && !usage.budgets?.config.block_on_exceed) {
-      const over = (usage.budgets?.rows ?? []).filter((r) => r.exceeded).map((r) => (r.scope === 'workspace' ? wsName(r.key) : (r.label ?? r.key)));
-      const detail = over.length ? `Already over budget and blocked immediately: ${over.join(', ')}.` : 'New work in any scope that exceeds its cap will be refused until spend drops or the cap is raised.';
+    const prevBlocking = Boolean(usage.budgets?.config.enforce && usage.budgets?.config.block_on_exceed);
+    const nextBlocking = Boolean(cfg.enforce && cfg.block_on_exceed);
+    if (nextBlocking && !prevBlocking) {
+      const prevRows = usage.budgets?.rows ?? [];
+      const sameWindow = usage.budgets?.config.window_days === cfg.window_days;
+      const summarySameWindow = usage.summary?.days === cfg.window_days;
+      const over: string[] = [];
+      for (const w of cfg.workspaces) {
+        const existing = sameWindow ? prevRows.find((r) => r.scope === 'workspace' && r.key === w.workspace_id) : undefined;
+        if (existing && (typeof existing.spent_usd === 'number' ? existing.spent_usd >= w.monthly_usd : existing.exceeded)) {
+          over.push(wsName(w.workspace_id));
+        }
+      }
+      for (const p of cfg.providers) {
+        const existing = sameWindow ? prevRows.find((r) => r.scope === 'provider' && r.key === p.provider) : undefined;
+        const summarySpend = summarySameWindow ? usage.summary?.providers?.find((sp) => sp.provider === p.provider)?.cost_usd : undefined;
+        const knownSpend = typeof existing?.spent_usd === 'number' ? existing.spent_usd : summarySpend;
+        if (typeof knownSpend === 'number' ? knownSpend >= p.monthly_usd : Boolean(existing?.exceeded)) {
+          over.push(existing?.label ?? p.provider);
+        }
+      }
+      const detail = over.length
+        ? `Already over budget and blocked immediately: ${over.join(', ')}.`
+        : !sameWindow && usage.budgets?.config.window_days != null
+          ? 'Spend will be recalculated for the new window, and any scope over its cap will be blocked immediately.'
+          : 'New work in any scope that exceeds its cap will be refused until spend drops or the cap is raised.';
       if (!(await confirmer.ask(detail, { title: 'Enable hard budget blocking?', confirmLabel: 'Enable blocking', danger: true }))) return;
     }
     // Edits made while the save was in flight stay open and unsaved.

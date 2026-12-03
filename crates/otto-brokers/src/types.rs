@@ -444,6 +444,11 @@ pub struct ConsumeOpts {
     /// `partition`.
     #[serde(default)]
     pub start_offsets: Option<Vec<PartitionStart>>,
+    /// Hydrate exact `(partition, offset)` records (e.g. for exporting displayed
+    /// messages without range drift). Overrides `start`, `partition`, and
+    /// `start_offsets`.
+    #[serde(default)]
+    pub exact_offsets: Option<Vec<PartitionStart>>,
 }
 
 /// The `/consume` request body: a [`ConsumeReq`] plus [`ConsumeOpts`].
@@ -473,6 +478,10 @@ pub struct ConsumeResp {
     /// range ended — more matches may exist further on. Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scan_capped: bool,
+    /// Continuation cursors `(partition, next_offset)` when a scan stopped
+    /// before exhausting the partition ranges (byte/scan budget, limit, or timeout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offsets: Option<Vec<PartitionStart>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -564,6 +573,36 @@ pub struct GroupSummary {
     pub total_lag: Option<i64>,
     /// The lag is still being computed in the background; re-fetch shortly.
     pub lag_pending: bool,
+}
+
+/// Group catalog response with generation + lag sequence for delta polling.
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupCatalogResp {
+    pub generation: u64,
+    pub seq: u64,
+    pub lag_pending: bool,
+    pub groups: Vec<GroupSummary>,
+}
+
+/// One group's updated lag since a prior `seq`.
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupLagDelta {
+    pub group_id: String,
+    pub total_lag: Option<i64>,
+    pub lag_pending: bool,
+}
+
+/// Incremental lag updates since `since` for a cached group catalog generation.
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupLagDeltasResp {
+    pub generation: u64,
+    pub seq: u64,
+    pub lag_pending: bool,
+    /// True when the cached catalog for the requested generation is gone and
+    /// the caller should re-fetch the full catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resync: bool,
+    pub deltas: Vec<GroupLagDelta>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -688,6 +727,15 @@ pub struct SchemaSubject {
     pub id: i32,
     pub schema_type: String,
     pub schema: String,
+}
+
+/// Paginated schema subject summaries (used when `offset` or `limit` is passed).
+#[derive(Debug, Clone, Serialize)]
+pub struct SchemaSubjectsPage {
+    pub items: Vec<SchemaSubject>,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
 }
 
 /// One identifier in a subject's version history; bodies are loaded on demand.

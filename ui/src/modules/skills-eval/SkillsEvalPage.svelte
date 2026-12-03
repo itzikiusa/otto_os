@@ -112,15 +112,18 @@
   }
 
   // Open a run from another tab (golden task run, matrix cell): switch to Runs,
-  // reload, and select it.
+  // mount the detail immediately, and reconcile the rail in parallel.
   async function openRunById(id: string): Promise<void> {
     if (!(await confirmLeaveForm())) return;
-    setTab('runs');
-    const wsId = ws.currentId;
-    if (wsId) await loadList(wsId);
     selectedId = id;
     mode = 'detail';
     phoneOpen = true;
+    setTab('runs');
+    const wsId = ws.currentId;
+    if (wsId) {
+      runsTabLoadedWs = wsId;
+      void loadList(wsId, runs.length > 0);
+    }
   }
   function openRun(e: SkillEval): void {
     runs = [toSummary(e), ...runs.filter((r) => r.id !== e.id)];
@@ -145,6 +148,35 @@
   let compareLoading = $state.raw<Record<string, boolean>>({});
   let disposed = false;
   onDestroy(() => { disposed = true; });
+  function projectCompareEval(e: SkillEval): SkillEval {
+    return {
+      ...e,
+      iterations: e.iterations.map((it) => ({
+        ...it,
+        skill_before: '',
+        skill_after: null,
+        skill_diff: '',
+        impl_summary: '',
+        agents: it.agents.map((a) => ({
+          ...a,
+          findings: [],
+        })),
+      })),
+    };
+  }
+  function isRunSettled(e: SkillEval): boolean {
+    return (
+      e.status !== 'running' &&
+      !e.iterations.some((it) => it.status !== 'done' && it.status !== 'error' || it.scoring?.proof_status === 'pending')
+    );
+  }
+  function pruneCompareCache(keepIds: Set<string>): void {
+    const next: Record<string, SkillEval> = {};
+    for (const id of keepIds) {
+      if (compareFull[id]) next[id] = compareFull[id];
+    }
+    compareFull = next;
+  }
   function loadCompareRun(id: string): void {
     const workspace = ws.currentId;
     const nextErr = { ...compareErrors };
@@ -153,8 +185,8 @@
     compareLoading = { ...compareLoading, [id]: true };
     void skillsEvalApi.get(id).then(
       (e) => {
-        if (disposed || ws.currentId !== workspace) return;
-        compareFull = { ...compareFull, [id]: e };
+        if (disposed || ws.currentId !== workspace || !compareSel.has(id)) return;
+        compareFull = { ...compareFull, [id]: projectCompareEval(e) };
       },
       (err) => {
         if (disposed || ws.currentId !== workspace) return;
@@ -169,10 +201,17 @@
   }
   $effect(() => {
     const ids = [...compareSel];
+    const active = compareMode;
     untrack(() => {
+      if (!active) {
+        if (Object.keys(compareFull).length > 0) compareFull = {};
+        return;
+      }
+      pruneCompareCache(compareSel);
       for (const id of ids) {
-        if (compareFull[id] || compareLoading[id] || compareErrors[id]) continue;
-        loadCompareRun(id);
+        const cached = compareFull[id];
+        if (compareLoading[id] || compareErrors[id]) continue;
+        if (!cached || !isRunSettled(cached)) loadCompareRun(id);
       }
     });
   });
@@ -208,8 +247,17 @@
   async function toggleCompare(): Promise<void> {
     if (!compareMode && !(await confirmLeaveForm())) return;
     compareMode = !compareMode;
-    if (!compareMode) compareSel = new Set();
-    else if (compareSel.size < 2) phoneOpen = false;
+    if (!compareMode) {
+      compareSel = new Set();
+      compareFull = {};
+      compareErrors = {};
+    } else {
+      for (const id of compareSel) {
+        const c = compareFull[id];
+        if (c && !isRunSettled(c) && !compareLoading[id]) loadCompareRun(id);
+      }
+      if (compareSel.size < 2) phoneOpen = false;
+    }
   }
   // The runs pane's ⋯ (after Hide Evaluations ⌘B).
   function paneMenu(): MenuItem[] {
@@ -225,7 +273,26 @@
 
   const initialLoadedWs = ws.currentId && initialEval.loaded ? ws.currentId : null;
   let loadedWs = $state<string | null>(initialLoadedWs);
+  let runsTabLoadedWs = $state<string | null>(null);
   let listGeneration = 0;
+  function reconcileCompareWithRail(): void {
+    if (!compareMode) return;
+    for (const id of compareSel) {
+      const cached = compareFull[id];
+      const fresh = runs.find((r) => r.id === id);
+      if (
+        cached &&
+        fresh &&
+        !compareLoading[id] &&
+        (cached.status !== fresh.status ||
+          cached.best_score !== fresh.best_score ||
+          cached.composite_score !== fresh.composite_score ||
+          cached.iterations.length !== fresh.iteration_count)
+      ) {
+        loadCompareRun(id);
+      }
+    }
+  }
   async function loadList(wsId: string, background = false): Promise<void> {
     const generation = ++listGeneration;
     if (!background) {
@@ -248,6 +315,7 @@
         selectedId = runs[0].id;
         mode = 'detail';
       }
+      if (typeof reconcileCompareWithRail === 'function') reconcileCompareWithRail();
     } catch (e) {
       if (generation === listGeneration && ws.currentId === wsId && (!background || runs.length === 0)) {
         loadError = loadErrorText(e);
@@ -257,41 +325,54 @@
     }
   }
 
-  if (initialLoadedWs) void loadList(initialLoadedWs, true);
+  if (initialLoadedWs && untrack(() => tab) === 'runs') {
+    runsTabLoadedWs = initialLoadedWs;
+    void loadList(initialLoadedWs, true);
+  }
   $effect(() => {
     const wsId = ws.currentId;
+    const isRuns = tab === 'runs';
     if (!wsId) {
       loadedWs = null;
+      runsTabLoadedWs = null;
       loading = false;
       runs = [];
       return;
     }
-    if (wsId === loadedWs) return;
-    const cached = untrack(() => skillsLabState.evalFor(wsId));
-    loadedWs = wsId;
-    formDirty = false;
-    compareErrors = {};
-    compareLoading = {};
-    phoneOpen = true;
-    if (cached.loaded) {
-      runs = cached.runs;
-      nextCursor = cached.nextCursor;
-      mode = cached.mode;
-      selectedId = cached.selectedId;
-      formSkill = cached.formSkill;
-      compareMode = cached.compareMode;
-      compareSel = new Set(cached.compareSel);
-      compareFull = cached.compareFull;
-      loading = false;
-      void loadList(wsId, true);
+    if (wsId !== loadedWs) {
+      const cached = untrack(() => skillsLabState.evalFor(wsId));
+      loadedWs = wsId;
+      runsTabLoadedWs = isRuns ? wsId : null;
+      formDirty = false;
+      compareErrors = {};
+      compareLoading = {};
+      phoneOpen = true;
+      if (cached.loaded) {
+        runs = cached.runs;
+        nextCursor = cached.nextCursor;
+        mode = cached.mode;
+        selectedId = cached.selectedId;
+        formSkill = cached.formSkill;
+        compareMode = cached.compareMode;
+        compareSel = new Set(cached.compareSel);
+        compareFull = cached.compareFull;
+        loading = false;
+        if (isRuns) void loadList(wsId, true);
+        return;
+      }
+      selectedId = null;
+      mode = 'form';
+      compareMode = false;
+      compareSel = new Set();
+      compareFull = {};
+      if (isRuns) void loadList(wsId);
+      else loading = false;
       return;
     }
-    selectedId = null;
-    mode = 'form';
-    compareMode = false;
-    compareSel = new Set();
-    compareFull = {};
-    void loadList(wsId);
+    if (isRuns && runsTabLoadedWs !== wsId) {
+      runsTabLoadedWs = wsId;
+      void loadList(wsId, runs.length > 0);
+    }
   });
   $effect(() => {
     const wsId = ws.currentId;
@@ -360,12 +441,12 @@
     if (i < 0) return;
     const next = toSummary(e);
     const cur = runs[i];
+    if (compareFull[e.id]) compareFull = { ...compareFull, [e.id]: projectCompareEval(e) };
     // RunDetail polls: re-render the list only when a shown field moved.
     if (cur.status === next.status && cur.best_score === next.best_score && cur.iteration_count === next.iteration_count && cur.composite_score === next.composite_score) return;
     const copy = [...runs];
     copy[i] = next;
     runs = copy;
-    if (compareFull[e.id]) compareFull = { ...compareFull, [e.id]: e };
   }
 
   function onRunDeleted(id: string): void {

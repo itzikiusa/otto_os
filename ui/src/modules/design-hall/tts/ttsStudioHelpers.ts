@@ -7,6 +7,7 @@ import { matchPresetByCharacter, parseDialogueScript, type CharacterVoicePreset 
 export const CLIP_PAGE = 50;
 export const MAX_CLIPS = 500;
 export const MAX_AUDIO_CACHE = 12;
+export const MAX_AUDIO_CACHE_BYTES = 32 * 1024 * 1024;
 
 export type DialogueLine = ReturnType<typeof parseDialogueScript>[number];
 export interface FailedBatchLine {
@@ -17,11 +18,26 @@ export interface FailedBatchLine {
 export interface AudioCacheEntry {
   url: string;
   blob: Blob;
+  bytes: number;
 }
 
-/** Small LRU cache of object URLs for TTS clip audio blobs. */
+/** Small byte- and count-bounded LRU cache of object URLs for TTS clip audio blobs. */
 export class TtsAudioCache {
   private map = new Map<string, AudioCacheEntry>();
+  private totalBytes = 0;
+  private maxBytes: number;
+
+  constructor(maxBytes = MAX_AUDIO_CACHE_BYTES) {
+    this.maxBytes = maxBytes;
+  }
+
+  get cachedBytes(): number {
+    return this.totalBytes;
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
 
   get(clipId: string): AudioCacheEntry | undefined {
     const cached = this.map.get(clipId);
@@ -36,15 +52,19 @@ export class TtsAudioCache {
     const existing = this.map.get(clipId);
     if (existing) {
       this.map.delete(clipId);
+      this.totalBytes = Math.max(0, this.totalBytes - existing.bytes);
       URL.revokeObjectURL(existing.url);
     }
-    const entry: AudioCacheEntry = { url: URL.createObjectURL(blob), blob };
+    const bytes = blob.size || 0;
+    const entry: AudioCacheEntry = { url: URL.createObjectURL(blob), blob, bytes };
     this.map.set(clipId, entry);
-    if (this.map.size > MAX_AUDIO_CACHE) {
+    this.totalBytes += bytes;
+    if (this.map.size > MAX_AUDIO_CACHE || this.totalBytes > this.maxBytes) {
       for (const [k, v] of this.map) {
-        if (this.map.size <= MAX_AUDIO_CACHE) break;
+        if (this.map.size <= MAX_AUDIO_CACHE && this.totalBytes <= this.maxBytes) break;
         if (k === clipId || k === pinnedId) continue;
         URL.revokeObjectURL(v.url);
+        this.totalBytes = Math.max(0, this.totalBytes - v.bytes);
         this.map.delete(k);
       }
     }
@@ -55,6 +75,7 @@ export class TtsAudioCache {
     const cached = this.map.get(clipId);
     if (!cached) return;
     URL.revokeObjectURL(cached.url);
+    this.totalBytes = Math.max(0, this.totalBytes - cached.bytes);
     this.map.delete(clipId);
   }
 
@@ -63,6 +84,7 @@ export class TtsAudioCache {
       URL.revokeObjectURL(entry.url);
     }
     this.map.clear();
+    this.totalBytes = 0;
   }
 }
 
@@ -107,19 +129,45 @@ export async function executeBatchSynthesis(opts: {
   characterName: string;
   providerById: Map<string, TtsProvider>;
   isCurrentWorkspace: () => boolean;
+  shouldStop?: () => boolean;
   onClip: (clip: TtsClip) => void;
   onProgress: (done: number, total: number) => void;
-}): Promise<{ okCount: number; failed: FailedBatchLine[]; last: TtsClip | null }> {
-  const { workspaceId, lines, presets, providerId, voiceId, speed, format, characterName, providerById, isCurrentWorkspace, onClip, onProgress } = opts;
+}): Promise<{
+  okCount: number;
+  failed: FailedBatchLine[];
+  remaining: DialogueLine[];
+  stopped: boolean;
+  last: TtsClip | null;
+}> {
+  const {
+    workspaceId,
+    lines,
+    presets,
+    providerId,
+    voiceId,
+    speed,
+    format,
+    characterName,
+    providerById,
+    isCurrentWorkspace,
+    shouldStop,
+    onClip,
+    onProgress,
+  } = opts;
   let done = 0;
   let last: TtsClip | null = null;
   let okCount = 0;
+  let stopped = false;
   const failed: FailedBatchLine[] = [];
   onProgress(0, lines.length);
 
-  for (const line of lines) {
-    // A workspace switch mid-script stops it: the rest would land in the other workspace.
-    if (!isCurrentWorkspace()) break;
+  for (let i = 0; i < lines.length; i++) {
+    // A workspace switch or user "Stop after current line" halts cleanly before the next line.
+    if (!isCurrentWorkspace() || shouldStop?.()) {
+      stopped = shouldStop?.() ?? false;
+      return { okCount, failed, remaining: lines.slice(i), stopped, last };
+    }
+    const line = lines[i];
     const matched = matchPresetByCharacter(presets, line.character);
     const pid = matched?.provider_id ?? providerId;
     const pr = providerById.get(pid);
@@ -147,16 +195,24 @@ export async function executeBatchSynthesis(opts: {
         title: line.suggestedTitle,
         character_name: line.character ?? (characterName.trim() || null),
       });
-      if (!isCurrentWorkspace()) break;
+      if (!isCurrentWorkspace()) {
+        return { okCount, failed, remaining: lines.slice(i + 1), stopped: false, last };
+      }
       onClip(clip);
       last = clip;
       okCount++;
     } catch (e) {
-      if (!isCurrentWorkspace()) break;
+      if (!isCurrentWorkspace()) {
+        return { okCount, failed, remaining: lines.slice(i + 1), stopped: false, last };
+      }
       failed.push({ line, error: loadErrorText(e) });
     }
     done += 1;
     onProgress(done, lines.length);
+    if (shouldStop?.() && i + 1 < lines.length) {
+      stopped = true;
+      return { okCount, failed, remaining: lines.slice(i + 1), stopped, last };
+    }
   }
-  return { okCount, failed, last };
+  return { okCount, failed, remaining: [], stopped, last };
 }

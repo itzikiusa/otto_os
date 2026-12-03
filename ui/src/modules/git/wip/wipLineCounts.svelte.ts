@@ -17,35 +17,59 @@ function countsOf(d: DiffResp): LineCounts {
   return m;
 }
 
-/** `src` is read inside the effect: the repo, how many rows each side has,
- *  and whatever should trigger a re-read (status changes, live edits). */
-export function wipLineCounts(src: () => { repoId: string; unstaged: number; staged: number; rev: unknown }) {
+/** Track index (`stagedKey`) and worktree (`unstagedKey`) independently so
+ *  editing an unstaged file never reruns the staged summary subprocess. */
+export function wipLineCounts(
+  src: () => {
+    repoId: string;
+    unstaged: number;
+    staged: number;
+    unstagedKey: string;
+    stagedKey: string;
+  },
+) {
   let unstagedCounts = $state.raw<LineCounts | null>(null);
   let stagedCounts = $state.raw<LineCounts | null>(null);
-  $effect(() => {
-    const { repoId: id, unstaged, staged } = src();
-    const wantU = unstaged > 0 && unstaged <= COUNTS_MAX;
-    const wantS = staged > 0 && staged <= COUNTS_MAX;
-    const ctl = new AbortController();
-    const load = (target: 'worktree' | 'staged', set: (m: LineCounts | null) => void): void => {
-      void api
-        .get<DiffResp>(`/repos/${id}/diff?target=${target}&summary=true`, ctl.signal)
-        .then((d) => {
-          if (!ctl.signal.aborted) set(countsOf(d));
-        })
-        .catch(() => {});
-    };
-    const t = setTimeout(() => {
-      if (wantU) load('worktree', (m) => (unstagedCounts = m));
-      else unstagedCounts = null;
-      if (wantS) load('staged', (m) => (stagedCounts = m));
-      else stagedCounts = null;
-    }, 250);
-    return () => {
-      clearTimeout(t);
-      ctl.abort();
-    };
+
+  const unstagedSpec = $derived.by(() => {
+    const { repoId, unstaged, unstagedKey } = src();
+    return { repoId, want: unstaged > 0 && unstaged <= COUNTS_MAX, key: unstagedKey };
   });
+  const stagedSpec = $derived.by(() => {
+    const { repoId, staged, stagedKey } = src();
+    return { repoId, want: staged > 0 && staged <= COUNTS_MAX, key: stagedKey };
+  });
+
+  function bindSide(
+    spec: () => { repoId: string; want: boolean; key: string },
+    target: 'worktree' | 'staged',
+    set: (m: LineCounts | null) => void,
+  ): void {
+    $effect(() => {
+      const { repoId: id, want, key } = spec();
+      void key;
+      if (!want) {
+        set(null);
+        return;
+      }
+      const ctl = new AbortController();
+      const t = setTimeout(() => {
+        void api
+          .get<DiffResp>(`/repos/${id}/diff?target=${target}&summary=true`, ctl.signal)
+          .then((d) => {
+            if (!ctl.signal.aborted) set(countsOf(d));
+          })
+          .catch(() => {});
+      }, 250);
+      return () => {
+        clearTimeout(t);
+        ctl.abort();
+      };
+    });
+  }
+
+  bindSide(() => unstagedSpec, 'worktree', (m) => (unstagedCounts = m));
+  bindSide(() => stagedSpec, 'staged', (m) => (stagedCounts = m));
   const totals = $derived.by(() => {
     let added = 0;
     let deleted = 0;

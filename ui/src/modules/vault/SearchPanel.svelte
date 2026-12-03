@@ -9,7 +9,7 @@
   import type { IconName } from '../../lib/components/Icon.svelte';
   import type { VaultSearchHit } from '../../lib/api/types';
   import { vault } from './vault.svelte';
-  import { extractSearchMatchText } from './vaultNavigation';
+  import { extractSearchMatchText, wrapExactPhraseQuery } from './vaultNavigation';
   import { escapeHtml } from '../../lib/html';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
@@ -107,6 +107,7 @@
   }
 
   function openHit(h: VaultSearchHit, newTab = false): void {
+    if (resultsStale) return;
     const q = vault.searchedQuery || vault.searchQuery;
     if (q.trim()) recordRecentSearch(q);
     const matchText = extractSearchMatchText(h.snippet, q);
@@ -159,15 +160,13 @@
   }
 
   function onInsertExactPhrase(): void {
-    const q = vault.searchQuery.trim();
-    if (q && !q.startsWith('"')) {
-      vault.searchQuery = `"${q}"`;
-      runSearchNow();
-    } else {
-      vault.searchQuery = q ? `${q} ""` : '""';
+    const res = wrapExactPhraseQuery(vault.searchQuery);
+    vault.searchQuery = res.next;
+    if (res.cursorOffset !== undefined) {
       input?.focus();
-      const pos = vault.searchQuery.length - 1;
-      input?.setSelectionRange?.(pos, pos);
+      input?.setSelectionRange?.(res.cursorOffset, res.cursorOffset);
+    } else {
+      runSearchNow();
     }
   }
 
@@ -185,6 +184,7 @@
   }
 
   const hitsVisible = $derived(!vault.searchError && vault.searchHits.length > 0 && Boolean(vault.searchQuery.trim()));
+  const resultsStale = $derived(vault.searching || (Boolean(vault.searchQuery.trim()) && vault.searchQuery.trim() !== vault.searchedQuery));
 </script>
 
 <ListPane {views} {primary} testid="vault-search">
@@ -269,9 +269,9 @@
   {/if}
   {#if hitsVisible}
     <div class="match-summary">
-      {vault.searchHits.length >= 50 ? '50+ matching notes' : plural(vault.searchHits.length, 'matching note')}
+      {resultsStale ? 'Updating results…' : vault.searchHits.length >= 50 ? '50+ matching notes' : plural(vault.searchHits.length, 'matching note')}
     </div>
-    <div id="vsearch-list" role="listbox" aria-label="Matching notes" class="hits-wrap" class:refreshing={vault.searching}>
+    <div id="vsearch-list" role="listbox" aria-label="Matching notes" aria-busy={resultsStale} class="hits-wrap" class:refreshing={resultsStale}>
     {#each vault.searchHits as h, idx (h.path)}
       {@const open = vault.centerMode === 'note' && vault.notePath === h.path}
       {@const hitsInFile = snippetMatchCount(h.snippet)}
@@ -281,11 +281,12 @@
           type="button"
           role="option"
           aria-selected={idx === selIdx}
+          aria-disabled={resultsStale}
           class="side-row-main hit"
           class:reserved={h.reserved}
           data-side-row
           aria-current={open ? 'true' : undefined}
-          onmouseenter={() => (selIdx = idx)}
+          onmouseenter={() => { if (!resultsStale) selIdx = idx; }}
           onclick={(e) => openHit(h, Boolean(e.metaKey || e.ctrlKey))}
           onauxclick={(e) => {
             if (e.button === 1) { e.preventDefault(); openHit(h, true); }
@@ -396,6 +397,7 @@
   }
   .hits-wrap.refreshing {
     opacity: 0.6;
+    pointer-events: none;
   }
   .kbd-sel {
     outline: 1px solid var(--accent-line);

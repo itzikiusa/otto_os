@@ -7,6 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use otto_core::agent_runtime::{
     RuntimeAccessMode, RuntimeEvent, RuntimeEventBody, RuntimeProvider,
@@ -20,6 +21,10 @@ use super::{projection, QueuedRecord, K_QUEUE};
 const MAX_UPSERT_BATCH: usize = 128;
 /// Ceiling on queued (post-coalescing) upsert payload bytes per session.
 const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+/// Short coalescing window for sparse streaming upserts so rapid deltas fold
+/// into a single SQLite transaction instead of one commit per delta.
+const PERSIST_COALESCE_WAIT: Duration = Duration::from_millis(10);
+const PERSIST_COALESCE_BYTES: usize = 64 * 1024;
 
 pub(super) type FlushResult = std::result::Result<(), String>;
 
@@ -437,6 +442,20 @@ pub(super) async fn persister(repo: AgentRuntimeRepo, id: Id, rx: PersistReceive
         let notified = rx.queue.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+
+        let should_coalesce = {
+            let inbox = rx.queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            !inbox.closed
+                && inbox.segments.len() == 1
+                && inbox.pending_bytes < PERSIST_COALESCE_BYTES
+                && matches!(
+                    inbox.segments.front(),
+                    Some(Segment::Upserts(seg)) if seg.pos.len() < MAX_UPSERT_BATCH
+                )
+        };
+        if should_coalesce {
+            tokio::time::sleep(PERSIST_COALESCE_WAIT).await;
+        }
 
         let next = {
             let mut inbox = rx.queue.inbox.lock().unwrap_or_else(|e| e.into_inner());

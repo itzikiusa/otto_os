@@ -33,7 +33,19 @@
   import ConsumeScanNote from './ConsumeScanNote.svelte';
   import { buildKcatSnippet } from './cliSnippet';
   import { buildProducePrefill, mergePartitionRanges, offsetPct, rangePct, type ReplayPrefill } from './messagePrefill';
-  import type { TopicJumpTarget } from './types';
+  import {
+    cloneProduceDraft,
+    formatHexDump,
+    getProduceJsonState,
+    isScopedProduceShortcut,
+    mergeHydratedExportMessages,
+    parseSelectedJson,
+    produceDraftMatches,
+    tailCoversSelection,
+    truncatedExportCoords,
+    validateConsumeInputs,
+  } from './topicDetailHelpers';
+  import type { BrokersConsumeReq, BrokersConsumeResp, TopicJumpTarget } from './types';
 
   const ContextPacketDialogLazy = lazyComponent(() => import('../../lib/components/ContextPacketDialog.svelte'));
 
@@ -81,7 +93,9 @@
   let consuming = $state(false);
   // Raw (not deep-proxied): a peek is up to 5000 messages / 16 MiB of payload,
   // replaced wholesale on every peek or tail tick.
-  let result = $state.raw<ConsumeResp | null>(null);
+  let result = $state.raw<BrokersConsumeResp | null>(null);
+  let peekError = $state<string | null>(null);
+  let failedPeekArgs = $state<{ preview: boolean; startOffsets?: { partition: number; offset: number }[] } | null>(null);
   let selected = $state.raw<KafkaMessage | null>(null);
   type InspectorView = 'pretty' | 'tree' | 'raw' | 'hex';
   let viewMode = $state<InspectorView>('pretty');
@@ -151,82 +165,13 @@
   });
 
   // Parsed JSON + lazy pretty / hex views for the selected message value.
-  const selectedJson = $derived.by<{ ok: true; value: unknown } | { ok: false }>(() => {
-    const txt = selected?.value?.text;
-    if (!txt) return { ok: false };
-    const trimmed = txt.trimStart();
-    if (!trimmed) return { ok: false };
-    const c = trimmed.charCodeAt(0);
-    // Fast-path reject payloads that cannot be JSON before invoking JSON.parse.
-    if (c !== 123 && c !== 91 && c !== 34 && c !== 116 && c !== 102 && c !== 110 && c !== 45 && (c < 48 || c > 57)) {
-      return { ok: false };
-    }
-    try {
-      return { ok: true, value: JSON.parse(txt) };
-    } catch {
-      return { ok: false };
-    }
-  });
+  const selectedJson = $derived(parseSelectedJson(selected?.value?.text));
   // Pretty-print lazily only while the Pretty tab is active (never eagerly on
   // multi-MB messages inspected in Tree, Raw, or Hex mode).
   const selectedPretty = $derived.by<string | null>(() => {
     if (viewMode !== 'pretty' || !selectedJson.ok) return null;
     return JSON.stringify(selectedJson.value, null, 2);
   });
-
-  function formatHexDump(m: KafkaMessage): string {
-    const val = m.value;
-    if (!val) return '∅ (null / tombstone)';
-    const MAX_HEX_BYTES = 4096;
-    // 4096 bytes encode to 5464 base64 chars (1366 * 4 -> 4098 bytes). Slice
-    // BEFORE atob() so multi-MB payloads never decode or allocate whole buffers.
-    const MAX_B64_CHARS = 5464;
-    let bytes: Uint8Array;
-    let totalBytes: number;
-    if (val.raw_base64) {
-      try {
-        const b64 = val.raw_base64;
-        const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
-        totalBytes = Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
-        const slice = b64.length > MAX_B64_CHARS ? b64.slice(0, MAX_B64_CHARS) : b64;
-        const bin = atob(slice);
-        const take = Math.min(bin.length, MAX_HEX_BYTES);
-        bytes = new Uint8Array(take);
-        for (let i = 0; i < take; i++) bytes[i] = bin.charCodeAt(i);
-      } catch {
-        const encoded = new TextEncoder().encode(val.text.slice(0, MAX_HEX_BYTES));
-        bytes = encoded.subarray(0, MAX_HEX_BYTES);
-        totalBytes = val.text.length > MAX_HEX_BYTES ? val.text.length : encoded.length;
-      }
-    } else {
-      const encoded = new TextEncoder().encode(val.text.slice(0, MAX_HEX_BYTES));
-      bytes = encoded.subarray(0, MAX_HEX_BYTES);
-      totalBytes = val.text.length > MAX_HEX_BYTES ? val.text.length : encoded.length;
-    }
-    if (bytes.length === 0) return '(0 bytes)';
-    const maxBytes = Math.min(bytes.length, MAX_HEX_BYTES);
-    const lines: string[] = [];
-    for (let off = 0; off < maxBytes; off += 16) {
-      const addr = off.toString(16).padStart(6, '0');
-      const hexParts: string[] = [];
-      let ascii = '';
-      for (let j = 0; j < 16; j++) {
-        if (off + j < maxBytes) {
-          const b = bytes[off + j];
-          hexParts.push(b.toString(16).padStart(2, '0'));
-          ascii += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
-        } else {
-          hexParts.push('  ');
-          ascii += ' ';
-        }
-      }
-      lines.push(`${addr}  ${hexParts.slice(0, 8).join(' ')}  ${hexParts.slice(8).join(' ')}  |${ascii}|`);
-    }
-    if (totalBytes > maxBytes) {
-      lines.push(`… (${totalBytes - maxBytes} more bytes truncated in hex view)`);
-    }
-    return lines.join('\n');
-  }
 
   function stepMessage(delta: -1 | 1) {
     if (messages.length === 0) return;
@@ -348,6 +293,7 @@
   // ---- incremental live-tail state ----
   // Tracks the max offset seen per partition so each poll only fetches new messages.
   let tailOffsets = $state<Map<number, number>>(new Map());
+  let tailSeededPartition = $state<number | '' | null>(null);
   // Capped ring buffer so the in-memory list does not grow unbounded.
   const TAIL_CAP = 500;
   // Auto-refresh (live-tail). Each tick re-uses the offsets accumulated so far;
@@ -497,25 +443,7 @@
   }
 
   // Live JSON syntax validity for produce value (when in payload mode & not base64).
-  const produceJsonState = $derived.by<'none' | 'valid' | 'invalid'>(() => {
-    if (pValueMode !== 'payload' || pValueBase64) return 'none';
-    const t = pValue.trim();
-    if (!t) return 'none';
-    if (!t.startsWith('{') && !t.startsWith('[') && !t.startsWith('"')) {
-      try {
-        JSON.parse(t);
-        return 'valid';
-      } catch {
-        return 'none';
-      }
-    }
-    try {
-      JSON.parse(t);
-      return 'valid';
-    } catch {
-      return 'invalid';
-    }
-  });
+  const produceJsonState = $derived(getProduceJsonState(pValueMode, pValueBase64, pValue));
   function formatProduceJson() {
     if (pValueMode !== 'payload' || pValueBase64 || !pValue.trim()) return;
     try {
@@ -526,10 +454,14 @@
     }
   }
   function onProduceKeydown(e: KeyboardEvent) {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      e.preventDefault();
-      if (!cluster.read_only && !producing) void produce();
-    }
+    if (!isScopedProduceShortcut(e, true)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!cluster.read_only && !producing) void produce();
+  }
+  function produceKeyScope(node: HTMLElement) {
+    node.addEventListener('keydown', onProduceKeydown);
+    return { destroy: () => node.removeEventListener('keydown', onProduceKeydown) };
   }
 
   // Agent UI control (lib/uiCommands/brokers.ts): the agent's peek runs in
@@ -592,6 +524,8 @@
   $effect(() => {
     void topic; // re-run when topic changes
     result = null;
+    peekError = null;
+    failedPeekArgs = null;
     selected = null;
     fullCtl?.abort();
     lastReq = null;
@@ -603,6 +537,7 @@
     tailError = null;
     tailLastSuccess = null;
     tailOffsets = new Map();
+    tailSeededPartition = null;
     const jt = untrack(() => jumpTarget);
     if (jt && jt.topic === topic && jt.seq !== lastAppliedJumpSeq) {
       lastAppliedJumpSeq = jt.seq;
@@ -687,12 +622,7 @@
     void consume();
   }
 
-  const consumeError = $derived(
-    !Number.isSafeInteger(limit) || limit < 1 || limit > 5000 ? 'Choose a whole message limit from 1 to 5000.'
-      : startMode === 'offset' && (!Number.isSafeInteger(startOffset) || startOffset < 0) ? 'Enter a nonnegative whole offset.'
-      : startMode === 'timestamp' && (!startTs || !Number.isFinite(new Date(startTs).getTime())) ? 'Choose a valid start time.'
-      : '',
-  );
+  const consumeError = $derived(validateConsumeInputs(limit, startMode, startOffset, startTs));
 
   /** Build a start position appropriate for a fresh (non-tail) peek. */
   function buildStart(): StartPosition {
@@ -738,16 +668,18 @@
    */
   async function consumeWithTail(incremental: boolean) {
     const owner = consumeUrl();
-    const hasCursors = tailOffsets.size > 0;
+    const covered = tailCoversSelection(partition, tailOffsets, tailSeededPartition, detail?.partitions);
 
-    if (!incremental || !hasCursors) {
+    if (!incremental || tailOffsets.size === 0) {
       // Seed pass: normal peek, then seed offsets from what comes back (including high watermarks so filtered empty seeds still establish cursors).
       await consume();
       if (owner === consumeUrl() && result && !tailError) {
-        updateTailOffsets(result.messages, result.partitions, !result.truncated);
+        tailSeededPartition = partition;
+        updateTailOffsets(result.messages, result.partitions, !result.truncated && !result.scan_capped && !result.next_offsets?.length);
       }
       return;
     }
+    if (!covered) return;
 
     // Incremental pass: ONE request for every partition with a known cursor,
     // honoring the applied key & value filters.
@@ -771,9 +703,9 @@
         value_filter: appliedValueFilter,
         ...(maskPayloads ? { mask: true } : {}),
       };
-      let r: ConsumeResp;
+      let r: BrokersConsumeResp;
       try {
-        r = await api.post<ConsumeResp>(owner, req);
+        r = await api.post<BrokersConsumeResp>(owner, req);
       } catch (e) {
         if (owner !== consumeUrl()) return;
         tailError = loadErrorText(e);
@@ -784,7 +716,7 @@
       tailError = null;
       tailLastSuccess = Date.now();
       // Advance cursors even when filters match 0 rows so non-matching messages aren't re-scanned.
-      updateTailOffsets(r.messages, r.partitions, r.messages.length < reqLimit);
+      updateTailOffsets(r.messages, r.partitions, !r.truncated && !r.scan_capped && !r.next_offsets?.length && r.messages.length < reqLimit);
       tailAdded = r.messages.length;
       if (r.messages.length > 0) {
         tailSeq += 1;
@@ -807,7 +739,7 @@
     }
   }
 
-  async function consume(preview = true) {
+  async function consume(preview = true, startOffsets?: { partition: number; offset: number }[]) {
     if (consuming || consumeError) return;
     const owner = consumeUrl();
     const req: ConsumeReq = {
@@ -818,6 +750,7 @@
       key_filter: keyFilter.trim() || null,
       find_from_beginning: keyFilter.trim() || valueFilter.trim() ? keyFromBeginning : false,
       value_filter: valueFilter.trim() || null,
+      ...(startOffsets ? { start_offsets: startOffsets } : {}),
       // Server-side PII masking: redacts key/value/headers before they leave
       // the server. Only sent when the toggle is explicitly on.
       ...(maskPayloads ? { mask: true } : {}),
@@ -828,16 +761,19 @@
     const prev = selected;
     tailAdded = 0;
     try {
-      const next = await api.post<ConsumeResp>(owner, req);
+      const next = await api.post<BrokersConsumeResp>(owner, req);
       if (owner !== consumeUrl()) return;
       fullCtl?.abort();
       result = next;
+      peekError = null;
+      failedPeekArgs = null;
       tailError = null;
       tailLastSuccess = Date.now();
       lastReq = req;
       tw.reset(msgListEl);
       // Reset tail cursors: a manual peek replaces the view and reseeds offsets.
       tailOffsets = new Map();
+      tailSeededPartition = partition;
       // Never land on an empty "Pick a message" pane when there are messages
       // (layout.md): keep the previous message if it is still in range, else
       // open the first — only while the Detail pane sits inline.
@@ -851,12 +787,20 @@
       // no toast for what is already on screen.
     } catch (e) {
       if (owner !== consumeUrl()) return;
-      // Keep the previously inspected message visible when a peek fails.
-      tailError = loadErrorText(e);
-      if (!autoPoll) toasts.error("Couldn’t read messages", tailError);
+      // Keep the previously inspected message and rows visible (labeled stale) with Retry.
+      const msg = loadErrorText(e);
+      if (autoPoll) tailError = msg;
+      else {
+        peekError = msg;
+        failedPeekArgs = { preview, startOffsets };
+      }
     } finally {
       consuming = false;
     }
+  }
+  function retryFailedPeek() {
+    const args = failedPeekArgs;
+    void consume(args?.preview ?? true, args?.startOffsets);
   }
 
   function addHeader() {
@@ -898,6 +842,19 @@
       confirm: guarded,
     };
 
+    const currentDraftSnapshot = () =>
+      cloneProduceDraft({
+        keyMode: pKeyMode,
+        key: pKey,
+        keyBase64: pKeyBase64,
+        valueMode: pValueMode,
+        value: pValue,
+        valueBase64: pValueBase64,
+        partition: pPartition,
+        headers: pHeaders,
+      });
+    const submittedDraft = currentDraftSnapshot();
+
     if (guarded) {
       const valueDesc =
         pValueMode === 'tombstone'
@@ -930,7 +887,7 @@
     try {
       const r = await api.post<{ partition: number; offset: number }>(frozenUrl, frozenReq);
       toasts.success(`Produced to partition ${r.partition} @ offset ${r.offset}`);
-      if (!pKeepInputs) {
+      if (!pKeepInputs && produceDraftMatches(submittedDraft, currentDraftSnapshot())) {
         pValue = '';
         pKey = '';
         pKeyMode = 'absent';
@@ -978,22 +935,27 @@
   }
 
   async function deleteTopic() {
-    const typed = await confirmer.promptText(
-      `Type the topic name to confirm deletion. This is irreversible.`,
-      { title: `Delete topic "${topic}"`, confirmLabel: 'Delete', placeholder: topic, danger: true },
-    );
-    if (typed === null) return;
-    if (typed !== topic) {
-      // A mistyped name must not look like a silent no-op.
-      toasts.warn('Topic not deleted', `The name you typed didn’t match "${topic}".`);
-      return;
-    }
+    const targetClusterId = cluster.id;
+    const targetClusterName = cluster.name;
+    const targetEnv = cluster.environment;
+    const targetTopic = topic;
+    const targetGuarded = guarded;
+    const ok = await confirmProd({
+      env: targetEnv,
+      verb: 'Delete topic',
+      title: `Delete topic "${targetTopic}"`,
+      where: `Cluster ${targetClusterName} (${targetEnv}) · topic ${targetTopic}`,
+      what: 'Deleting a topic permanently removes its partitions and messages.',
+      typed: targetTopic,
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.del(
-        `/brokers/clusters/${cluster.id}/topics/${encodeURIComponent(topic)}?confirm=${guarded}`,
+        `/brokers/clusters/${targetClusterId}/topics/${encodeURIComponent(targetTopic)}?confirm=${targetGuarded}`,
       );
-      toasts.success(`Deleted ${topic}`);
-      ondeleted();
+      toasts.success(`Deleted ${targetTopic}`);
+      if (cluster.id === targetClusterId && topic === targetTopic) ondeleted();
     } catch (e) {
       toastError("Couldn’t delete the topic", e);
     }
@@ -1004,14 +966,32 @@
   let exporting = $state(false);
   async function exportMessages(fmt: 'json' | 'csv') {
     if (!result || exporting) return;
-    let messages = result.messages;
-    // The list holds 2 KiB previews for big values — export the real ones by
-    // re-reading the same peek in full (bounded server-side at 16 MiB).
-    if (lastReq && messages.some((m) => m.value?.truncated)) {
+    const snapshot = result.messages;
+    const coords = truncatedExportCoords(snapshot);
+    const decodeFmt = lastReq?.decode ?? decode;
+    const wasMasked = !!result.masked;
+    let messages = snapshot;
+    // Hydrate ONLY the exact displayed (partition, offset) pairs whose previews
+    // were cut at 2 KiB so latest-offset drift or live-tail appends never swap rows.
+    if (coords.length > 0) {
       exporting = true;
       try {
-        const full: ConsumeReq = { ...lastReq, preview: false };
-        messages = (await api.post<ConsumeResp>(consumeUrl(), full)).messages;
+        const req: BrokersConsumeReq = {
+          exact_offsets: coords,
+          limit: coords.length,
+          decode: decodeFmt,
+          preview: false,
+          ...(wasMasked ? { mask: true } : {}),
+        };
+        const resp = await api.post<BrokersConsumeResp>(consumeUrl(), req);
+        const merged = mergeHydratedExportMessages(snapshot, resp.messages);
+        messages = merged.messages;
+        if (merged.missingTruncated > 0 || resp.truncated) {
+          toasts.warn(
+            'Export partially truncated',
+            `${merged.missingTruncated || 'Some'} truncated message(s) exceeded the 16 MiB budget or rotated out of retention.`,
+          );
+        }
       } catch (e) {
         toastError("Couldn’t export the messages", e);
         return;
@@ -1133,14 +1113,15 @@
   $effect(() => { if (produceError) announce(produceError, { assertive: true }); });
   $effect(() => { if (autoPoll && tailError) announce(`Live tail interrupted — retrying. ${tailError}`, { assertive: true }); });
   // A derived flag, so a tail tick (a new offsets map) doesn't re-announce.
-  const tailActive = $derived(autoPoll && tailOffsets.size > 0 && !tailError);
+  const tailCovered = $derived(
+    tailCoversSelection(partition, tailOffsets, tailSeededPartition, detail?.partitions),
+  );
+  const tailActive = $derived(autoPoll && !tailError && !tailPaused && tailCovered);
+  const tailNeedsPeek = $derived(autoPoll && !tailError && !tailPaused && tailOffsets.size > 0 && !tailCovered);
   $effect(() => { if (tailActive) announce('Live tail active — appending new messages.'); });
   $effect(() => { if (selected?.value?.truncated && fullErr) announce(`${fullErr} Showing the first 2 KiB.`, { assertive: true }); });
   function onWindowKeydown(e: KeyboardEvent) {
-    if (tab === 'produce') {
-      onProduceKeydown(e);
-      return;
-    }
+    if (e.defaultPrevented || e.isComposing) return;
     if (tab === 'messages' && selected) {
       if (e.target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
       if (e.key === 'ArrowUp' && e.altKey) {
@@ -1300,6 +1281,17 @@
         bind:clientHeight={tw.viewH}
         onscroll={tw.onscroll}
       >
+        {#if peekError && !autoPoll}
+          <LoadState
+            variant="compact"
+            what="messages"
+            errorTitle={result ? 'Last Peek failed — showing stale rows' : 'Couldn’t read messages'}
+            error={peekError}
+            loading={consuming}
+            empty={!result}
+            onretry={retryFailedPeek}
+          />
+        {/if}
         <table>
           <thead>
             <tr><th>P</th><th>Offset</th><th>Pos</th><th>Key</th><th>Time</th><th>Size</th></tr>
@@ -1333,12 +1325,17 @@
             {#if win.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="6" style="height:{win.bottom}px"></td></tr>{/if}
           </tbody>
         </table>
-        {#if !result && !consuming}
+        {#if !result && !consuming && !peekError}
           <p class="muted pad">Pick a start position and press <strong>Peek</strong> to read messages.</p>
         {:else if result && result.messages.length === 0}
           <p class="muted pad">No messages in the selected range.</p>
         {/if}
-        <ConsumeScanNote {result} fromStart={keyFromBeginning} />
+        <ConsumeScanNote
+          {result}
+          fromStart={keyFromBeginning}
+          continuing={consuming}
+          oncontinue={(nextOffsets) => void consume(true, nextOffsets)}
+        />
         {#if result?.masked}
           <p class="masked-note pad small">PII masked — sensitive values were redacted server-side.</p>
         {/if}
@@ -1356,7 +1353,12 @@
           <p class="muted pad small tail-note">
             Live tail paused{pausedBuffer.length > 0 ? ` — ${pausedBuffer.length} buffered` : ''}.
           </p>
-        {:else if autoPoll && tailOffsets.size > 0}
+        {:else if tailNeedsPeek}
+          <p class="muted pad small tail-note">
+            Live tail paused — partition changed.
+            <button type="button" class="btn small" onclick={() => void consumeWithTail(false)}>Start a new Peek</button>
+          </p>
+        {:else if tailActive}
           <p class="muted pad small tail-note">
             Live tail active — appending new messages (cap {TAIL_CAP}){tailAdded > 0 ? ` · +${tailAdded} new` : ''}.
           </p>
@@ -1694,7 +1696,7 @@
       </div>
     {/if}
   {:else if tab === 'produce'}
-    <div class="produce">
+    <form class="produce" use:produceKeyScope onsubmit={(e) => e.preventDefault()}>
       <div class="produce-top">
         <div class="produce-opts">
           <div class="mode-group">
@@ -1842,7 +1844,7 @@
           <Icon name="terminal" size={12} /> Copy as kcat
         </button>
       </div>
-    </div>
+    </form>
   {/if}
   </div>
 </div>

@@ -8,7 +8,7 @@
 import { api } from '../../../lib/api/client';
 import { pollWhileVisible } from '../../../lib/poll';
 import { findContainingRoot } from '../shell/ideProjectHelpers';
-import { detectTextEol, diskEolsOf, normalizeEditorLf, type IdeFileReadResp, type IdeOpenTab, type IdeProjectRoot } from './ideTypes';
+import { detectTextEol, diskEolsOf, normalizeEditorLf, type IdeFileReadResp, type IdeFsEntry, type IdeFsTreeResp, type IdeOpenTab, type IdeProjectRoot } from './ideTypes';
 
 export interface IdeDiskNotice { diskContent: string; diskSha: string; raw: string }
 
@@ -40,10 +40,12 @@ export interface IdeDiskWatchHost {
 export type ConflictSet = Pick<Set<string>, 'add' | 'delete' | 'has'>;
 
 const POLL_MS = 5000;
+const dirOf = (p: string): string => { const i = p.lastIndexOf('/'); return i > 0 ? p.slice(0, i) : '/'; };
 
 export class IdeDiskChangeWatch {
   notices = $state<Record<string, IdeDiskNotice>>({});
   private checking = false;
+  private metaByPath = new Map<string, { sha: string; size: number; mtime: number }>();
 
   has(path: string): boolean { return path in this.notices; }
 
@@ -66,27 +68,58 @@ export class IdeDiskChangeWatch {
       && !/^(?:jdt|jar):/i.test(t.path) && host.getBuffer(t.path) !== t.savedContent);
   }
 
-  async check(host: IdeDiskWatchHost, conflicts: ConflictSet | null, read = (url: string) => api.bg.get<IdeFileReadResp>(url)): Promise<void> {
+  private async probeMetaBatch(host: IdeDiskWatchHost, watched: IdeOpenTab[]): Promise<Map<string, IdeFsEntry>> {
+    const entries = new Map<string, IdeFsEntry>();
+    const dirsByRoot = new Map<string, Set<string>>();
+    for (let i = 0; i < watched.length; i++) {
+      const root = findContainingRoot(watched[i].path, host.projectRoots)?.path ?? host.target.root;
+      let set = dirsByRoot.get(root);
+      if (!set) { set = new Set(); dirsByRoot.set(root, set); }
+      set.add(dirOf(watched[i].path));
+    }
+    await Promise.all([...dirsByRoot.entries()].map(async ([root, dirSet]) => {
+      const dirs = [...dirSet];
+      for (let i = 0; i < dirs.length; i += 200) {
+        try {
+          const resp = await api.bg.get<IdeFsTreeResp>(`/ide/fs/tree?${host.targetQuery({ root, paths: JSON.stringify(dirs.slice(i, i + 200)), show_hidden: true })}`);
+          for (const e of resp.entries ?? []) entries.set(e.path, e);
+          for (const l of resp.listings ?? []) for (const e of l.entries ?? []) entries.set(e.path, e);
+        } catch { /* fallback to direct file check */ }
+      }
+    }));
+    return entries;
+  }
+
+  async check(host: IdeDiskWatchHost, conflicts: ConflictSet | null, read?: (url: string) => Promise<IdeFileReadResp>, opts: { force?: boolean } = {}): Promise<void> {
     if (this.checking) return;
     this.checking = true;
     try {
       const watched = this.watched(host);
       const keep = new Set(watched.map((t) => t.path));
       for (const p of Object.keys(this.notices)) if (!keep.has(p)) this.set(p, null, conflicts);
+      for (const p of [...this.metaByPath.keys()]) if (!keep.has(p)) this.metaByPath.delete(p);
+      if (watched.length === 0) return;
+      const metaEntries = !read && !opts.force ? await this.probeMetaBatch(host, watched) : null;
+      const doRead = read ?? ((url: string) => api.bg.get<IdeFileReadResp>(url));
       // `I13`: Check dirty tabs in bounded concurrent waves instead of serially.
       const CONCURRENCY = 4;
       let cursor = 0;
       const worker = async (): Promise<void> => {
         while (cursor < watched.length) {
           const tab = watched[cursor++];
+          const meta = metaEntries?.get(tab.path);
+          const prevMeta = this.metaByPath.get(tab.path);
+          if (meta && prevMeta && tab.sha256 && prevMeta.sha === tab.sha256 && meta.mtime && prevMeta.mtime === meta.mtime && prevMeta.size === (meta.size ?? 0) && !(tab.path in this.notices)) {
+            continue;
+          }
           const root = findContainingRoot(tab.path, host.projectRoots)?.path ?? host.target.root;
           let fresh: IdeFileReadResp;
-          try { fresh = await read(`/ide/fs/file?${host.targetQuery({ root, path: tab.path })}`); } catch { continue; }
+          try { fresh = await doRead(`/ide/fs/file?${host.targetQuery({ root, path: tab.path })}`); } catch { continue; }
           if (!host.tabs.includes(tab)) continue;
+          if (meta?.mtime) this.metaByPath.set(tab.path, { sha: fresh.sha256, size: meta.size ?? fresh.size ?? 0, mtime: meta.mtime });
           const v = classifyDiskRead(tab, host.getBuffer(tab.path), fresh);
           if (v.kind === 'changed') this.set(tab.path, v.notice, conflicts);
           else {
-            // Disk now holds exactly the unsaved text: the next save must not call it a conflict.
             if (v.kind === 'matches-buffer') tab.sha256 = fresh.sha256;
             this.set(tab.path, null, conflicts);
           }
@@ -103,18 +136,19 @@ export class IdeDiskChangeWatch {
     if (!n) return;
     tab.sha256 = n.diskSha; tab.savedContent = n.diskContent;
     tab.eol = detectTextEol(n.raw); tab.diskEols = diskEolsOf(n.raw);
+    this.metaByPath.delete(tab.path);
     this.set(tab.path, null, conflicts);
   }
 
   /** After "Reload from disk" (the reload marks the tab clean) or a closed tab. */
-  forget(path: string, conflicts: ConflictSet | null): void { this.set(path, null, conflicts); }
+  forget(path: string, conflicts: ConflictSet | null): void { this.metaByPath.delete(path); this.set(path, null, conflicts); }
 
   /** Starts the triggers; returns the stop function. `liveRev` is read reactively by the caller. */
   start(host: IdeDiskWatchHost, conflicts: () => ConflictSet | null): () => void {
     if (typeof window === 'undefined') return () => {};
-    const run = (): Promise<void> | void => { if (this.watched(host).length || Object.keys(this.notices).length) return this.check(host, conflicts()); };
-    const poller = pollWhileVisible(() => run(), { ms: POLL_MS, immediate: false });
-    const onFocus = (): void => { void run(); };
+    const run = (force = false): Promise<void> | void => { if (this.watched(host).length || Object.keys(this.notices).length) return this.check(host, conflicts(), undefined, { force }); };
+    const poller = pollWhileVisible(() => run(false), { ms: POLL_MS, immediate: false });
+    const onFocus = (): void => { void run(true); };
     window.addEventListener('focus', onFocus);
     return () => { poller.stop(); window.removeEventListener('focus', onFocus); };
   }

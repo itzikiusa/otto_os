@@ -15,6 +15,7 @@
   import StatusChip from './StatusChip.svelte';
   import RetentionDialog from './RetentionDialog.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
+  import { api } from '../../lib/api/client';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { rel } from '../../lib/stores/now.svelte';
@@ -43,6 +44,47 @@
   // older entries are findable; results merge with the local rows and go
   // through the same all-tokens filter below.
   const HISTORY_PAGE = 100;
+  const HISTORY_MAX_BROWSE = 500;
+  let olderRows = $state.raw<ApiHistorySummary[] | null>(null);
+  let olderLimit = $state(HISTORY_PAGE);
+  let olderLoading = $state(false);
+  let olderError = $state<string | null>(null);
+  let olderExhausted = $state(false);
+  let olderGen = 0;
+
+  $effect(() => {
+    void ws.currentId;
+    olderGen++;
+    olderRows = null;
+    olderLimit = HISTORY_PAGE;
+    olderLoading = false;
+    olderError = null;
+    olderExhausted = false;
+  });
+
+  async function loadOlderHistory(): Promise<void> {
+    const wid = ws.currentId;
+    if (!wid || olderLoading || olderExhausted) return;
+    const nextLimit = Math.min(HISTORY_MAX_BROWSE, olderLimit + 150);
+    const gen = ++olderGen;
+    olderLoading = true;
+    olderError = null;
+    try {
+      const rows = await api.get<ApiHistorySummary[]>(
+        `/workspaces/${wid}/api-client/history/summaries?limit=${nextLimit}`,
+      );
+      if (gen !== olderGen || ws.currentId !== wid) return;
+      olderRows = rows;
+      olderLimit = nextLimit;
+      if (rows.length < nextLimit || nextLimit >= HISTORY_MAX_BROWSE) olderExhausted = true;
+    } catch (e) {
+      if (gen !== olderGen || ws.currentId !== wid) return;
+      olderError = loadErrorText(e);
+    } finally {
+      if (gen === olderGen) olderLoading = false;
+    }
+  }
+
   let serverRows = $state.raw<ApiHistorySummary[] | null>(null);
   let serverSearchLoading = $state(false);
   let serverSearchError = $state<string | null>(null);
@@ -79,14 +121,18 @@
     return () => { clearTimeout(timer); ctl.abort(); };
   });
   const searchPool = $derived.by(() => {
-    if (!serverRows) return apiClient.history;
+    const extraSource = tokens.length > 0 ? serverRows : olderRows;
+    if (!extraSource) return apiClient.history;
     const seen = new Set(apiClient.history.map((h) => h.id));
-    const extra = serverRows.filter((h) => !seen.has(h.id));
+    const extra = extraSource.filter((h) => !seen.has(h.id));
     if (!extra.length) return apiClient.history;
     return [...apiClient.history, ...extra].sort((a, b) =>
       a.executed_at === b.executed_at ? (a.id < b.id ? 1 : -1) : a.executed_at < b.executed_at ? 1 : -1,
     );
   });
+  const canLoadOlder = $derived(
+    !tokens.length && !olderExhausted && apiClient.history.length >= HISTORY_PAGE,
+  );
   // Precompute lowercase haystacks once per pool update instead of per keystroke × row.
   const haystacks = $derived(
     searchPool.map((h) => `${h.method} ${h.url} ${h.status ?? ''}`.toLowerCase()),
@@ -284,6 +330,15 @@
           </div>
         {/snippet}
       </VirtualList>
+      {#if olderError}
+        <LoadState what="older history" variant="compact" loading={false} error={olderError} empty={false} onretry={() => void loadOlderHistory()} />
+      {:else if canLoadOlder}
+        <div class="older-row">
+          <button class="btn ghost small" disabled={olderLoading} onclick={() => void loadOlderHistory()}>
+            {olderLoading ? 'Loading older…' : 'Load older history'}
+          </button>
+        </div>
+      {/if}
     {/if}
   </div>
 </ListPane>
@@ -307,6 +362,12 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
+  }
+  .older-row {
+    display: flex;
+    justify-content: center;
+    padding: 6px 0 4px;
+    flex-shrink: 0;
   }
   .sb-dismiss {
     margin-inline-start: auto;

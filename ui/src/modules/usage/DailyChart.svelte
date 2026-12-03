@@ -7,10 +7,33 @@
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import type { DailyUsage } from '../../lib/api/usage.svelte';
   import { handleBarChartKey } from './chartKeys';
+  import { calendarDayRange } from './calendarDays';
   import { breakdownTitle, shortDay, tokenSegs } from './tokenParts';
   import { usageUi } from './usageUiState.svelte';
 
   let { daily, days }: { daily: DailyUsage[]; days: number } = $props();
+
+  // Fill intervening zero-use dates across the requested window so bars stay
+  // on a true calendar scale and the Day picker can inspect zero-spend dates.
+  const calendarDaily = $derived.by((): DailyUsage[] => {
+    if (daily.length === 0) return [];
+    const byDay = new Map<string, DailyUsage>();
+    for (const d of daily) byDay.set(d.day, d);
+    const dates = calendarDayRange(days, daily.map((d) => d.day));
+    return dates.map(
+      (day) =>
+        byDay.get(day) ?? {
+          day,
+          events: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          total_tokens: 0,
+          cost_usd: 0,
+        },
+    );
+  });
 
   const cost = $derived(usageUi.chartMetric === 'cost');
   const fmt = (v: number): string => (cost ? formatUsd(v) : formatCount(v));
@@ -22,8 +45,10 @@
     }
     return max;
   });
-  const selected = $derived(daily.find((d) => d.day === usageUi.selectedDailyKey) ?? daily.at(-1));
-  const dayKeys = $derived(daily.map((d) => d.day));
+  const selected = $derived(
+    calendarDaily.find((d) => d.day === usageUi.selectedDailyKey) ?? daily.at(-1) ?? calendarDaily.at(-1),
+  );
+  const dayKeys = $derived(calendarDaily.map((d) => d.day));
   const TOKEN_LEGEND = [
     { label: 'Input', color: 'var(--cat-1)' },
     { label: 'Cache write', color: 'var(--cat-2)' },
@@ -63,14 +88,14 @@
     shortLabel: string;
   }
 
-  const barW = $derived(Math.max(2, Math.min(40, ((SVG_W - AXIS_L) / Math.max(1, daily.length)) * 0.7)));
+  const barW = $derived(Math.max(2, Math.min(40, ((SVG_W - AXIS_L) / Math.max(1, calendarDaily.length)) * 0.7)));
   const bars = $derived.by((): DailyBar[] => {
-    const n = daily.length;
+    const n = calendarDaily.length;
     if (n === 0) return [];
     const span = SVG_W - AXIS_L;
     const out: DailyBar[] = new Array(n);
     for (let i = 0; i < n; i++) {
-      const d = daily[i];
+      const d = calendarDaily[i];
       const cx = AXIS_L + ((i + 0.5) / n) * span;
       const v = cost ? d.cost_usd : d.total_tokens;
       const barH = (v / yMax) * plotH;
@@ -158,7 +183,7 @@
     {#if selected}
       <div class="usage-chart-details" data-testid="usage-daily-details">
         <label>Day <select class="input" aria-label="Chart day" value={selected.day} onchange={(event) => (usageUi.selectedDailyKey = event.currentTarget.value)}>
-          {#each daily as d (d.day)}<option value={d.day}>{d.day}</option>{/each}
+          {#each calendarDaily as d (d.day)}<option value={d.day}>{d.day}</option>{/each}
         </select></label>
         <p role="status">{selected.day} · ≈ {formatUsd(selected.cost_usd)} · {selected.total_tokens.toLocaleString()} tokens · {selectedBreakdown}</p>
       </div>

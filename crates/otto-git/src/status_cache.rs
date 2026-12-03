@@ -39,6 +39,7 @@ const MAX_SLOTS: usize = 256;
 #[derive(Default)]
 struct Slot {
     gen: u64,
+    ref_gen: u64,
     memo: Option<(u64, Instant, Bytes)>,
     /// Cached `(tracked_changes, untracked_files)` for the repo's worktree
     /// path, reused by `worktree_list_detailed` to skip re-probing the main
@@ -73,8 +74,19 @@ fn flights() -> &'static SingleFlight<Bytes> {
     F.get_or_init(SingleFlight::new)
 }
 
-/// Invalidate `key`'s memo: something changed (a watcher event, a mutation).
+/// Invalidate `key`'s worktree status AND ref generation (commit, pull, checkout, ref change).
 pub(crate) fn bump(key: &str) {
+    with_slot(key, |s| {
+        s.gen = s.gen.wrapping_add(1);
+        s.ref_gen = s.ref_gen.wrapping_add(1);
+        s.memo = None;
+        s.counts = None;
+    });
+}
+
+/// Invalidate only `key`'s worktree status memo (file edit, stage/unstage, index change)
+/// without invalidating commit-history caches.
+pub(crate) fn bump_worktree(key: &str) {
     with_slot(key, |s| {
         s.gen = s.gen.wrapping_add(1);
         s.memo = None;
@@ -103,6 +115,15 @@ pub(crate) fn generation(key: &str) -> u64 {
         .unwrap_or_else(|p| p.into_inner())
         .get(key)
         .map_or(0, |s| s.gen)
+}
+
+/// Current ref-only invalidation generation for `key` (0 before the first ref bump).
+pub(crate) fn ref_generation(key: &str) -> u64 {
+    slots()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)
+        .map_or(0, |s| s.ref_gen)
 }
 
 /// How long the repo's last full status took (`None` before the first).

@@ -291,6 +291,7 @@ pub struct MachineMonitor {
     sampler: Arc<dyn Sampler>,
     ttl: Duration,
     last: Mutex<Option<MachineSample>>,
+    sampling: tokio::sync::Mutex<()>,
 }
 
 impl MachineMonitor {
@@ -299,6 +300,7 @@ impl MachineMonitor {
             sampler,
             ttl: SAMPLE_TTL,
             last: Mutex::new(None),
+            sampling: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -333,8 +335,12 @@ impl MachineMonitor {
     }
 
     /// A fresh-enough sample. A cache miss reads the OS on the blocking pool
-    /// so a slow `sysctl` can never stall an async worker.
+    /// under a single-flight lock so concurrent waiters share one `sysctl`.
     pub async fn current(&self) -> MachineSample {
+        if let Some(s) = self.cached(Instant::now()) {
+            return s;
+        }
+        let _inflight = self.sampling.lock().await;
         if let Some(s) = self.cached(Instant::now()) {
             return s;
         }

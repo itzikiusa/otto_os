@@ -31,6 +31,8 @@
   let includeBody = $state(true);
   let creating = $state(false);
   let error = $state<string | null>(null);
+  let createdStoryId = $state<string | null>(null);
+  let createdWsId = $state<string | null>(null);
   let alive = true;
 
   onDestroy(() => {
@@ -41,6 +43,8 @@
     title = extractNoteTitle(notePath, raw, metaTitle);
     includeBody = true;
     error = null;
+    createdStoryId = null;
+    createdWsId = null;
     open = true;
   }
 
@@ -59,19 +63,27 @@
     creating = true;
     error = null;
     try {
-      const detail = await api.post<ProductStoryDetail>(
-        `/workspaces/${encodeURIComponent(wsId)}/product/drafts`,
-        { title: trimmedTitle },
-      );
+      let storyId = createdWsId === wsId ? createdStoryId : null;
+      if (!storyId) {
+        const detail = await api.post<ProductStoryDetail>(
+          `/workspaces/${encodeURIComponent(wsId)}/product/drafts`,
+          { title: trimmedTitle },
+        );
+        storyId = detail.story.id;
+        createdStoryId = storyId;
+        createdWsId = wsId;
+      }
       const bodyMd = buildStoryBodyFromNote({ vaultId, notePath, raw, includeBody });
       await api.patch<ProductStoryDetail>(
-        `/product/stories/${encodeURIComponent(detail.story.id)}/draft`,
+        `/product/stories/${encodeURIComponent(storyId)}/draft`,
         { title: trimmedTitle, body_md: bodyMd },
       );
       if (!alive) return;
       open = false;
+      createdStoryId = null;
+      createdWsId = null;
       toasts.success('Product story created', `Seeded from ${notePath}.`);
-      router.go(`product/${encodeURIComponent(detail.story.id)}`);
+      router.go(`product/${encodeURIComponent(storyId)}`);
     } catch (e) {
       if (!alive) return;
       error = loadErrorText(e);

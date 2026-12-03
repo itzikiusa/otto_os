@@ -1,0 +1,113 @@
+// Reactive store for the Jenkins queue & agents strip/popover (item 8):
+// Polls lightweight count projections while the popover is closed and fetches
+// paged detail inventories on demand when the popover opens.
+import { isAbortError } from '../../../lib/api/client';
+import { loadErrorText } from '../../../lib/loadError';
+import { jenkinsExtApi, type JenkinsStatusExt } from './jenkinsExtApi';
+
+const PAGE_SIZE = 100;
+
+export class JenkinsStatusStore {
+  status = $state<JenkinsStatusExt | null>(null);
+  loading = $state(false);
+  loadingMore = $state(false);
+  error = $state('');
+
+  get queueCount(): number {
+    return this.status ? (this.status.queue_count ?? this.status.queue.length) : 0;
+  }
+
+  get agentsTotal(): number {
+    return this.status ? (this.status.agents_total ?? this.status.agents.agents.length) : 0;
+  }
+
+  get agentsOnline(): number {
+    return this.status
+      ? (this.status.agents_online ?? this.status.agents.agents.filter((a) => !a.offline).length)
+      : 0;
+  }
+
+  reset(): void {
+    this.status = null;
+    this.loading = false;
+    this.loadingMore = false;
+    this.error = '';
+  }
+
+  async load(ctrlId: string, detailed: boolean, isCurrent: () => boolean, signal?: AbortSignal): Promise<void> {
+    if (detailed) this.loading = true;
+    try {
+      const s = detailed
+        ? await jenkinsExtApi.statusDetails(ctrlId, { queue_limit: PAGE_SIZE, agent_limit: PAGE_SIZE, signal })
+        : await jenkinsExtApi.statusSummary(ctrlId, signal);
+      if (!isCurrent() || signal?.aborted) return;
+      if (!detailed && this.status && !this.status.summary_only) {
+        this.status = {
+          ...this.status,
+          queue_count: s.queue_count ?? s.queue.length,
+          agents_online: s.agents_online ?? s.agents.agents.filter((a) => !a.offline).length,
+          agents_total: s.agents_total ?? s.agents.agents.length,
+          agents: {
+            ...this.status.agents,
+            busy_executors: s.agents.busy_executors,
+            total_executors: s.agents.total_executors,
+          },
+        };
+      } else {
+        this.status = s;
+      }
+      this.error = '';
+    } catch (e) {
+      if (isCurrent() && !signal?.aborted && !isAbortError(e)) {
+        this.error = loadErrorText(e);
+      }
+    } finally {
+      if (isCurrent() && detailed) this.loading = false;
+    }
+  }
+
+  async loadMore(ctrlId: string, which: 'queue' | 'agents', isCurrent: () => boolean): Promise<void> {
+    if (!this.status || this.loadingMore) return;
+    this.loadingMore = true;
+    try {
+      const next =
+        which === 'queue'
+          ? await jenkinsExtApi.statusDetails(ctrlId, {
+              queue_offset: this.status.queue.length,
+              queue_limit: PAGE_SIZE,
+              agent_limit: 1,
+            })
+          : await jenkinsExtApi.statusDetails(ctrlId, {
+              queue_limit: 1,
+              agent_offset: this.status.agents.agents.length,
+              agent_limit: PAGE_SIZE,
+            });
+      if (!isCurrent() || !this.status) return;
+      if (which === 'queue') {
+        const seen = new Set(this.status.queue.map((q) => q.id));
+        this.status = {
+          ...this.status,
+          queue: [...this.status.queue, ...next.queue.filter((q) => !seen.has(q.id))],
+          queue_count: next.queue_count ?? this.status.queue_count,
+          queue_has_more: next.queue_has_more,
+        };
+      } else {
+        const seen = new Set(this.status.agents.agents.map((a) => a.name));
+        this.status = {
+          ...this.status,
+          agents: {
+            ...next.agents,
+            agents: [...this.status.agents.agents, ...next.agents.agents.filter((a) => !seen.has(a.name))],
+          },
+          agents_online: next.agents_online ?? this.status.agents_online,
+          agents_total: next.agents_total ?? this.status.agents_total,
+          agents_has_more: next.agents_has_more,
+        };
+      }
+    } catch (e) {
+      if (isCurrent()) this.error = loadErrorText(e);
+    } finally {
+      if (isCurrent()) this.loadingMore = false;
+    }
+  }
+}

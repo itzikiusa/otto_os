@@ -7,12 +7,14 @@
 //! ever arrives after the exit). Stderr is never parsed; its tail rides the
 //! exit message for diagnostics.
 
+use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 /// One stdout line larger than this is discarded (reported as
 /// [`ChildMsg::Overlong`]) instead of buffering without bound.
@@ -20,8 +22,10 @@ pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Bytes of stderr kept for the exit diagnostic.
 const STDERR_TAIL: usize = 4096;
 /// Backpressure: a slow consumer pauses the stdout reader, which pauses the
-/// child once its pipe fills.
+/// child once its pipe fills. Bounded by BOTH line count and total queued bytes
+/// so 256 max-size lines cannot pin 4 GiB in RAM.
 const CHANNEL_DEPTH: usize = 256;
+const MAX_STDOUT_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The command, as the safety pipeline left it.
 #[derive(Debug, Clone)]
@@ -123,10 +127,10 @@ pub fn spawn_child(cmd: &ChildCommand) -> std::io::Result<ChildHandle> {
     let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&tail)));
 
-    let (tx, rx) = mpsc::channel(CHANNEL_DEPTH);
+    let (tx, rx) = stdout_channel();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ChildControl>();
     let reader_tx = tx.clone();
-    let reader = tokio::spawn(read_lines(stdout, reader_tx));
+    let reader = tokio::spawn(read_lines_queued(stdout, reader_tx));
     tokio::spawn(async move {
         let status = wait_with_control(&mut child, pid, &mut ctrl_rx).await;
         // Drop control channel once reaped so late signals are guaranteed no-ops.
@@ -183,7 +187,156 @@ async fn wait_with_control(
     }
 }
 
+struct StdoutQueueInner {
+    items: VecDeque<(ChildMsg, usize)>,
+    bytes: usize,
+    senders_closed: bool,
+    receiver_closed: bool,
+}
+
+struct StdoutQueue {
+    inner: Mutex<StdoutQueueInner>,
+    space_notify: Notify,
+    item_notify: Notify,
+    senders: AtomicUsize,
+}
+
+struct StdoutSender {
+    queue: Arc<StdoutQueue>,
+}
+
+impl Clone for StdoutSender {
+    fn clone(&self) -> Self {
+        self.queue.senders.fetch_add(1, Ordering::Relaxed);
+        Self {
+            queue: Arc::clone(&self.queue),
+        }
+    }
+}
+
+impl Drop for StdoutSender {
+    fn drop(&mut self) {
+        if self.queue.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            {
+                let mut q = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+                q.senders_closed = true;
+            }
+            self.queue.item_notify.notify_one();
+        }
+    }
+}
+
+fn msg_bytes(msg: &ChildMsg) -> usize {
+    match msg {
+        ChildMsg::Line(s) => s.len(),
+        ChildMsg::Exited { stderr_tail, .. } => stderr_tail.len(),
+        ChildMsg::Overlong(_) => 64,
+    }
+}
+
+impl StdoutSender {
+    async fn send(&self, msg: ChildMsg) -> Result<(), ()> {
+        let bytes = msg_bytes(&msg);
+        loop {
+            let space = self.queue.space_notify.notified();
+            tokio::pin!(space);
+            space.as_mut().enable();
+            {
+                let mut q = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if q.receiver_closed {
+                    return Err(());
+                }
+                let fits = q.items.is_empty()
+                    || (q.items.len() < CHANNEL_DEPTH
+                        && q.bytes.saturating_add(bytes) <= MAX_STDOUT_QUEUE_BYTES);
+                if fits {
+                    q.bytes = q.bytes.saturating_add(bytes);
+                    q.items.push_back((msg, bytes));
+                    drop(q);
+                    self.queue.item_notify.notify_one();
+                    return Ok(());
+                }
+            }
+            space.await;
+        }
+    }
+}
+
+fn stdout_channel() -> (StdoutSender, mpsc::Receiver<ChildMsg>) {
+    let queue = Arc::new(StdoutQueue {
+        inner: Mutex::new(StdoutQueueInner {
+            items: VecDeque::new(),
+            bytes: 0,
+            senders_closed: false,
+            receiver_closed: false,
+        }),
+        space_notify: Notify::new(),
+        item_notify: Notify::new(),
+        senders: AtomicUsize::new(1),
+    });
+    // Single-slot downstream channel keeps backpressure tight (at most one
+    // message sits outside the byte-budgeted queue).
+    let (out_tx, out_rx) = mpsc::channel::<ChildMsg>(1);
+    let q = Arc::clone(&queue);
+    tokio::spawn(async move {
+        loop {
+            let Ok(permit) = out_tx.reserve().await else {
+                let mut inner = q.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.receiver_closed = true;
+                inner.items.clear();
+                inner.bytes = 0;
+                drop(inner);
+                q.space_notify.notify_waiters();
+                return;
+            };
+            let item = self::next_stdout_item(&q).await;
+            let Some((msg, bytes)) = item else {
+                return;
+            };
+            {
+                let mut inner = q.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.bytes = inner.bytes.saturating_sub(bytes);
+            }
+            q.space_notify.notify_waiters();
+            permit.send(msg);
+        }
+    });
+    (StdoutSender { queue }, out_rx)
+}
+
+async fn next_stdout_item(q: &Arc<StdoutQueue>) -> Option<(ChildMsg, usize)> {
+    loop {
+        let notified = q.item_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let mut inner = q.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(item) = inner.items.pop_front() {
+                return Some(item);
+            }
+            if inner.senders_closed {
+                return None;
+            }
+        }
+        notified.await;
+    }
+}
+
+#[cfg(test)]
 async fn read_lines<R: AsyncRead + Unpin>(stdout: R, tx: mpsc::Sender<ChildMsg>) {
+    let (qtx, mut qrx) = stdout_channel();
+    let fwd = tokio::spawn(async move {
+        while let Some(msg) = qrx.recv().await {
+            if tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+    read_lines_queued(stdout, qtx).await;
+    let _ = fwd.await;
+}
+
+async fn read_lines_queued<R: AsyncRead + Unpin>(stdout: R, tx: StdoutSender) {
     let mut reader = BufReader::new(stdout);
     let mut line: Vec<u8> = Vec::new();
     let mut overlong = 0usize;
@@ -341,5 +494,36 @@ mod tests {
                 .is_err(),
             "control channel must be closed once child is reaped"
         );
+    }
+
+    #[tokio::test]
+    async fn stdout_channel_bounds_queued_bytes() {
+        let (tx, mut rx) = stdout_channel();
+        // First message enters queue (then forwarder moves it into the 1-slot channel).
+        tx.send(ChildMsg::Line("a".repeat(9 * 1024 * 1024)))
+            .await
+            .unwrap();
+        tx.send(ChildMsg::Line("b".repeat(9 * 1024 * 1024)))
+            .await
+            .unwrap();
+        // Queue now holds ~9 MiB; a third 9 MiB message exceeds MAX_STDOUT_QUEUE_BYTES (16 MiB)
+        // and must block until the consumer drains one item.
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            tx.send(ChildMsg::Line("c".repeat(9 * 1024 * 1024))),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "stdout queue should apply byte-budget backpressure"
+        );
+        assert!(matches!(rx.recv().await, Some(ChildMsg::Line(_))));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tx.send(ChildMsg::Line("c".repeat(9 * 1024 * 1024))),
+        )
+        .await
+        .expect("send unblocked after consumer recv")
+        .expect("send ok");
     }
 }

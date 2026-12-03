@@ -45,7 +45,11 @@ pub fn takes_step_slot(node: &WorkflowNode) -> bool {
         | "loop"
         | "check"
         | "canvas"
-        | "git_pr" => true,
+        | "git_pr"
+        | "http_request"
+        | "api_run"
+        | "db_query"
+        | "broker_peek" => true,
         "prepare_context" => node
             .params
             .get("prompt")

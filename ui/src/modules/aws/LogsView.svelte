@@ -35,11 +35,14 @@
   import { ws } from '../../lib/stores/workspace.svelte'; import LazyMount from '../../lib/components/LazyMount.svelte'; import { lazyComponent } from '../../lib/lazy-component.svelte';
   const ResultsGridLazy = lazyComponent(() => import('../database/ResultsGrid.svelte'));
   import ViewToolbar from './ViewToolbar.svelte';
+  import LogStreamPicker from './LogStreamPicker.svelte';
   import { awsErrorText, fmtBytes, logsRoute } from './util';
   import { awsLoadText } from './loadText';
   import { buildAwsInsightsPacket, buildAwsLogEventPacket } from './agentContext';
   import { readSavedQueries, writeSavedQueries, type SavedInsightsQuery as SavedQuery } from './logsSaved';
-  import type { AwsAccount, AwsLogEvent, AwsLogGroup, AwsLogStream, AwsLogsInsightsResults } from '../../lib/api/types';
+  import { LogsTailCursor } from './logsTail';
+  import type { AwsAccount, AwsLogEvent, AwsLogGroup, AwsLogsInsightsResults } from '../../lib/api/types';
+  type InsightsResultsExt = AwsLogsInsightsResults & { truncation_reason?: string | null };
 
   interface Props {
     account: AwsAccount;
@@ -115,7 +118,6 @@
     untrack(() => {
       if (lastRegion !== null && lastRegion !== r) {
         selected = '';
-        streams = [];
         stream = '';
         insightGroups = [];
         eventsAbort?.abort();
@@ -147,26 +149,8 @@
     router.replace(logsRoute(account.id, name, region));
   }
 
-  // ── streams ──
-  let streams = $state<AwsLogStream[]>([]);
+  // ── streams (managed by LogStreamPicker with searchable paging + inline retry) ──
   let stream = $state(''); // '' = all streams
-  $effect(() => {
-    const g = selected;
-    stream = '';
-    streams = [];
-    if (!g) return;
-    untrack(() => {
-      const rg = region;
-      awsApi
-        .logStreams(account.id, g, '', null, rg)
-        .then((r) => {
-          if (selected === g && region === rg) streams = r.streams;
-        })
-        .catch(() => {
-          // The stream picker is optional — "All streams" still works.
-        });
-    });
-  });
 
   // ── events ──
   let rangeId = $state('15m');
@@ -280,28 +264,47 @@
     const pat = appliedPattern;
     const rg = region;
     const cadence = adaptiveCadence({ min: TAIL_MIN_MS, max: TAIL_MAX_MS });
+    const initialWatermark = untrack(() =>
+      events.length ? events[events.length - 1].timestamp : Date.now() - 60_000,
+    );
+    const cursor = new LogsTailCursor(initialWatermark);
     untrack(() => {
       tailError = '';
       tailFails = 0;
     });
     tailPoller = pollWhileVisible(
       async (signal) => {
-        const newest = events.length ? events[events.length - 1].timestamp : Date.now() - 60_000;
+        const req = cursor.nextRequest(Date.now());
+        if (!req) return;
         try {
           const r = await awsApi.logEvents(
             account.id,
-            { group: g, streams: st ? [st] : undefined, pattern: pat, start: newest, max: 500, region: rg },
+            {
+              group: g,
+              streams: st ? [st] : undefined,
+              pattern: pat,
+              start: req.start,
+              end: req.end,
+              token: req.token,
+              max: 500,
+              region: rg,
+            },
             signal,
           );
           if (signal.aborted) return;
           if (selected === g && stream === st && appliedPattern === pat && region === rg) {
             tailFails = 0;
             tailError = '';
-            cadence.record(pushEvents(r.events) > 0);
+            const fresh = pushEvents(r.events);
+            const step = cursor.recordPage(req, r.events.map((ev) => ev.timestamp), r.next_token);
+            cadence.record(fresh > 0 || step.draining);
           }
         } catch (e) {
           if (signal.aborted) return;
           if (selected === g && stream === st && appliedPattern === pat && region === rg) {
+            if (cursor.isDraining && e instanceof Error && /token|expired/i.test(e.message)) {
+              cursor.resetActiveWindow();
+            }
             tailFails++;
             cadence.record(false);
             // Codex UX #106: surface persistent live-tail failures inline over retained events.
@@ -398,7 +401,8 @@
   });
   let qid = $state<string | null>(null);
   let iRunning = $state(false);
-  let iResult = $state<AwsLogsInsightsResults | null>(null);
+  let iStopping = $state(false);
+  let iResult = $state<InsightsResultsExt | null>(null);
   let iError = $state('');
   let iPollFails = $state(0);
   const MAX_INSIGHTS_POLL_FAILS = 5;
@@ -475,6 +479,8 @@
     const seq = ++insightsSeq;
     const acctId = account.id;
     stopPolling();
+    qid = null;
+    iStopping = false;
     iError = '';
     iPollFails = 0;
     iResult = null;
@@ -505,16 +511,36 @@
   }
 
   async function stopInsights(): Promise<void> {
-    insightsSeq++;
     const id = qid;
+    if (!id) {
+      // Still awaiting `logsInsightsStart`: bumping `insightsSeq` causes the
+      // resolved start handler to stop the query immediately.
+      insightsSeq++;
+      stopPolling();
+      iRunning = false;
+      iStopping = false;
+      return;
+    }
+    if (iStopping) return;
+    iStopping = true;
     stopPolling();
-    iRunning = false;
-    if (!id) return;
     try {
       await awsApi.logsInsightsStop(account.id, id, iRegion);
+      if (disposed || qid !== id) return;
+      insightsSeq++;
+      iRunning = false;
+      iStopping = false;
+      iError = '';
       toasts.info('Query stopped');
     } catch (e) {
+      if (disposed || qid !== id) return;
+      // Keep the query handle active so Stop remains available, teardown still
+      // attempts cancellation, and polling can observe a terminal status.
+      iStopping = false;
+      iRunning = true;
+      iError = awsLoadText(e);
       toastError('Couldn’t stop', e);
+      void pollResults(id);
     }
   }
 
@@ -650,13 +676,7 @@
       {:else}
         <div class="bar">
           <span class="gtitle mono" title={selected}>{selected}</span>
-          <label class="sel">
-            <span class="lbl">Stream</span>
-            <select bind:value={stream} aria-label="Log stream">
-              <option value="">All streams</option>
-              {#each streams as s (s.name)}<option value={s.name}>{s.name}</option>{/each}
-            </select>
-          </label>
+          <LogStreamPicker accountId={account.id} group={selected} {region} bind:value={stream} />
           <div class="seg" role="group" aria-label="Time range">
             {#each RANGES as r (r.id)}
               <button class:on={rangeId === r.id} aria-pressed={rangeId === r.id} onclick={() => (rangeId = r.id)}>{r.label}</button>
@@ -766,7 +786,7 @@
             {#if iPollFails >= MAX_INSIGHTS_POLL_FAILS && qid}
               <button type="button" class="btn small" onclick={resumeInsightsPoll}>Check again</button>
             {/if}
-            <button class="btn small" onclick={() => void stopInsights()} title="Stop the Insights query"><Icon name="stop" size={12} /> Stop</button>
+            <button class="btn small" onclick={() => void stopInsights()} disabled={iStopping} title="Stop the Insights query"><Icon name="stop" size={12} /> {iStopping ? 'Stopping…' : 'Stop'}</button>
           {:else}
             <button class="btn small primary" onclick={() => void runInsights()} disabled={!insightGroups.length || !query.trim()} title={!insightGroups.length ? 'Tick at least one log group' : 'Run the query (billed per GB scanned)'}><Icon name="play" size={12} /> Run</button>
           {/if}
@@ -796,7 +816,7 @@
           {:else}
             {#if iResult}
               <p class="stats dim">
-                {iResult.status}{iResult.records_matched != null ? ` · ${Math.round(iResult.records_matched).toLocaleString()} matched` : ''}{iResult.records_scanned != null ? ` · ${Math.round(iResult.records_scanned).toLocaleString()} scanned` : ''}{iResult.bytes_scanned != null ? ` · ${fmtBytes(iResult.bytes_scanned)}` : ''}
+                {iResult.status}{iResult.records_matched != null ? ` · ${Math.round(iResult.records_matched).toLocaleString()} matched` : ''}{iResult.records_scanned != null ? ` · ${Math.round(iResult.records_scanned).toLocaleString()} scanned` : ''}{iResult.bytes_scanned != null ? ` · ${fmtBytes(iResult.bytes_scanned)}` : ''}{iResult.truncation_reason ? ` · ${iResult.truncation_reason}` : ''}
               </p>
             {/if}
             <LazyMount lazy={ResultsGridLazy} what="results grid" props={{ result: iResult?.result ?? null, error: iError || null, statement: ranQuery, connectionId: null, running: iRunning, oncancel: () => void stopInsights() }} />

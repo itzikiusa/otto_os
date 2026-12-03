@@ -5,6 +5,7 @@
   // sent — the forge notifies the people added (outward-facing).
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import { api } from '../../lib/api/client';
   import type { Collaborator } from '../../lib/api/types';
   import { confirmOutward } from '../../lib/confirmOutward';
@@ -37,12 +38,16 @@
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let seq = 0;
-  let lookupFailed = false;
+  let lookupFailed = $state(false);
   $effect(() => () => clearTimeout(timer));
   function lookup(q: string): void {
     clearTimeout(timer);
     const mine = ++seq;
-    if (lookupFailed || q.trim() === '') return void (suggestions = []);
+    if (q.trim() === '') {
+      lookupFailed = false;
+      suggestions = [];
+      return;
+    }
     timer = setTimeout(() => {
       void api.get<Collaborator[]>(`/repos/${repoId}/collaborators?q=${encodeURIComponent(q.trim())}`)
         .then((list) => { if (mine === seq) { lookupFailed = false; suggestions = list.slice(0, 8); } })
@@ -107,6 +112,9 @@
       <datalist id={listId}>{#each suggestions as c (c.name)}<option value={c.name}>{c.display_name}</option>{/each}</datalist>
       <button class="btn small rv-btn" disabled={busy || query.trim() === ''} onclick={add}><Icon name="plus" size={12} /> Add</button>
     </div>
+    {#if lookupFailed}
+      <LoadState variant="compact" what="collaborator suggestions" errorTitle="Collaborator suggestions unavailable — you can still type a username" error="Lookup failed" empty={false} onretry={() => lookup(query)} />
+    {/if}
     {#if added.length > 0}
       <div class="rv-chips" aria-label="Reviewers to add">
         {#each added as name (name)}

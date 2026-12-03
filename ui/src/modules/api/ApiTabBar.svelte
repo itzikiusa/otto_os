@@ -4,6 +4,7 @@
   // Automation), right-click context menu, middle-click close, new-tab button,
   // and the horizontal/vertical split layout toggle.
   import { tick } from 'svelte';
+  import { rowMenu } from '../../lib/rowMenu';
   import Icon from '../../lib/components/Icon.svelte';
   import MethodTag from './MethodTag.svelte';
   import { apiClient, type ApiDraft } from '../../lib/stores/apiClient.svelte';
@@ -44,7 +45,7 @@
     }
   }
 
-  function reqTabMenu(e: MouseEvent, i: number): void {
+  function reqTabMenu(e: MouseEvent | KeyboardEvent, i: number): void {
     const t = apiClient.tabs[i];
     if (!t) return;
     const hasOthers = apiClient.tabs.length > 1;
@@ -94,10 +95,12 @@
         onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); onclose(i); } }}
       >
         <button
+          use:rowMenu
           class="req-tab-main"
           aria-label={`${label}${dirty ? ', unsaved changes' : ''}${streamLive ? ', live stream active' : ''}${st === 'ok' ? ', last send succeeded' : st === 'fail' ? ', last send failed' : st === 'sending' ? ', sending' : ''}`}
           aria-current={active ? 'true' : undefined}
           onclick={() => onswitch(i)}
+          oncontextmenu={(e) => { e.stopPropagation(); reqTabMenu(e, i); }}
           title={dirty ? `${label} (unsaved changes)` : label}
         >
           <MethodTag method={t.kind === 'http' || t.kind === 'sse' ? t.method : t.kind === 'grpc' ? 'gRPC' : 'WS'} />
@@ -107,6 +110,7 @@
           {#if st === 'sending'}<span class="spinner" style="--spinner-size: 9px" aria-hidden="true" title="Sending…"></span>
           {:else if st}<span class="req-tab-status {st}" aria-label={st === 'ok' ? 'Last send succeeded' : 'Last send failed'} title={st === 'ok' ? 'Last send succeeded' : 'Last send failed'}><Icon name={st === 'ok' ? 'check' : 'x'} size={12} /></span>{/if}
         </button>
+        <button class="req-tab-more icon-btn" title={`Tab actions for ${label}`} aria-label={`Tab actions for ${label}`} aria-haspopup="menu" onclick={(e) => reqTabMenu(e, i)}><Icon name="more" size={12} /></button>
         <button class="req-tab-close icon-btn" title={`Close tab ${label}`} aria-label={`Close tab ${label}`} onclick={() => onclose(i)}><Icon name="x" size={12} /></button>
       </div>
     {/each}
@@ -198,8 +202,9 @@
   .req-tab-status.fail { color: var(--danger); }
   @media (pointer: coarse), (max-width: 640px) {
     .req-tab-main { min-height: 36px; }
-    .req-tab-close { min-width: 36px; min-height: 36px; }
+    .req-tab-more, .req-tab-close { min-width: 36px; min-height: 36px; }
   }
+  .req-tab-more,
   .req-tab-close {
     width: 20px;
     height: 20px;

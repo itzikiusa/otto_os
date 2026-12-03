@@ -322,7 +322,20 @@
     }
   }
 
-  function openInTab(text: string): void {
+  async function openInTab(
+    text: string,
+    target?: { connectionId?: string | null; node?: string | null },
+  ): Promise<void> {
+    if (target?.connectionId && database.selectedConnId !== target.connectionId) {
+      await database.openConnection(target.connectionId);
+      if (database.selectedConnId !== target.connectionId) {
+        toasts.info('Couldn’t switch target connection', 'The follow-up tab was not opened on another connection.');
+        return;
+      }
+    }
+    if (target && 'node' in target) {
+      database.setActiveDb(target.node ?? null);
+    }
     database.newTab(text);
     onclose();
   }
@@ -741,9 +754,14 @@
                 {:else}
                   <pre class="mr-code mono" use:scrollRegion={'Final statement'}>{detail.statement}</pre>
                   <div class="mr-detail-actions">
-                    <button class="btn small ghost" onclick={() => openInTab(detail!.statement)} title="Open this final statement in a new query tab">
+                    <button
+                      class="btn small ghost"
+                      onclick={() => void openInTab(detail!.statement, { connectionId: detail!.connection_id, node: detail!.node ?? t?.node ?? null })}
+                      title="Open this final statement in a new query tab on {t?.label ?? detail.connection_id}{detail.node ? ` · ${detail.node}` : ''}"
+                    >
                       <Icon name="external" size={12} /> Open in a new tab
                     </button>
+                    <span class="mr-dim mr-detail-target mono">{t?.label ?? detail.connection_id}{detail.node ? ` · ${detail.node}` : ''}</span>
                   </div>
                   {#if detail.result && detail.result.columns.length > 0}
                     <div class="mr-table-wrap" use:scrollRegion={`Result of run ${it.index + 1}`}>
@@ -1038,7 +1056,8 @@
   .mr-res.open { background: var(--surface-2); border-radius: var(--radius-s); }
   .mr-meta { white-space: nowrap; }
   .mr-detail { display: flex; flex-direction: column; gap: 6px; padding: 4px 8px 10px; }
-  .mr-detail-actions { display: flex; gap: 6px; }
+  .mr-detail-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .mr-detail-target { font-size: var(--fs-s); }
   .mr-table-wrap { max-block-size: 260px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-s); }
   .mr-table { border-collapse: collapse; font-size: var(--fs-xs); }
   .mr-table th, .mr-table td { padding: 2px 8px; border-block-end: 1px solid var(--separator); text-align: start; white-space: nowrap; max-inline-size: 320px; overflow: hidden; text-overflow: ellipsis; }

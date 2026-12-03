@@ -2,6 +2,7 @@
   // Clamped completion popups anchored above the composer box: `@file`
   // workspace path typeahead and `/` slash-command completion.
   import Icon from '../../../lib/components/Icon.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import type { ComposerSlashCommand } from '../../../lib/slashActions';
   import type { MentionEntry } from './fileMentions';
 
@@ -14,6 +15,8 @@
     mentionOpen: boolean;
     fileHits: MentionEntry[];
     fileSearching?: boolean;
+    fileError?: string | null;
+    onretryfiles?: () => void;
     fileIdx: number;
     onfilehover: (idx: number) => void;
     onacceptmention: (entry: MentionEntry) => void;
@@ -34,6 +37,8 @@
     mentionOpen,
     fileHits,
     fileSearching = false,
+    fileError = null,
+    onretryfiles,
     fileIdx,
     onfilehover,
     onacceptmention,
@@ -111,7 +116,13 @@
         <span class="cmd-src dim">{f.isDir ? 'dir' : ''}</span>
       </div>
     {:else}
-      <div class="cmd-empty dim">{fileSearching ? 'Searching…' : 'No matching files'}</div>
+      {#if fileError}
+        <div class="cmd-err-wrap" role="presentation" onmousedown={(e) => e.preventDefault()}>
+          <LoadState what="workspace files" variant="compact" loading={false} error={fileError} empty={false} onretry={onretryfiles} />
+        </div>
+      {:else}
+        <div class="cmd-empty dim">{fileSearching ? 'Searching…' : 'No matching files'}</div>
+      {/if}
     {/each}
     <div class="cmd-hint dim">↑↓ choose · Tab/⏎ insert · Esc dismiss</div>
   </div>

@@ -232,6 +232,32 @@ struct ResetQuery {
     dry_run: bool,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct BatchStatsQuery {
+    /// When true, fetch only `cleanup.policy` (no watermark sweep).
+    #[serde(default)]
+    policies_only: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListGroupsQuery {
+    /// Return incremental lag deltas landed after `since` using the cached catalog.
+    since: Option<u64>,
+    /// Expected catalog generation when polling deltas.
+    generation: Option<u64>,
+    /// Set `view=catalog` to return `{ generation, seq, lag_pending, groups }`.
+    view: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SchemaSubjectsQuery {
+    offset: Option<usize>,
+    limit: Option<usize>,
+    q: Option<String>,
+    #[serde(default)]
+    summary: bool,
+}
+
 // ---- cluster CRUD ---------------------------------------------------------
 
 async fn list_clusters(
@@ -406,13 +432,18 @@ async fn batch_topic_stats(
     State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
+    Query(q): Query<BatchStatsQuery>,
     Json(req): Json<BatchStatsReq>,
 ) -> ApiResult<Response> {
     authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     if req.names.len() > 500 {
         return Err(Error::Invalid("batch stats: at most 500 names per call".into()).into());
     }
-    Ok(Json(ctx.brokers().batch_topic_stats(&id, req.names).await?).into_response())
+    if q.policies_only {
+        Ok(Json(ctx.brokers().batch_topic_policies(&id, req.names).await?).into_response())
+    } else {
+        Ok(Json(ctx.brokers().batch_topic_stats(&id, req.names).await?).into_response())
+    }
 }
 
 async fn delete_topic(
@@ -508,8 +539,17 @@ async fn list_groups(
     State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
+    Query(q): Query<ListGroupsQuery>,
 ) -> ApiResult<Response> {
     authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
+    if let Some(since) = q.since {
+        return Ok(
+            Json(ctx.brokers().list_groups_deltas(&id, q.generation, since)?).into_response(),
+        );
+    }
+    if q.view.as_deref() == Some("catalog") {
+        return Ok(Json(ctx.brokers().list_groups_catalog(&id).await?).into_response());
+    }
     Ok(Json(ctx.brokers().list_groups(&id).await?).into_response())
 }
 
@@ -554,8 +594,22 @@ async fn schema_subjects(
     State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
+    Query(q): Query<SchemaSubjectsQuery>,
 ) -> ApiResult<Response> {
     authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
+    if q.offset.is_some() || q.limit.is_some() || q.summary {
+        let page = ctx
+            .brokers()
+            .schema_subjects_page(
+                &id,
+                q.offset.unwrap_or(0),
+                q.limit.unwrap_or(50),
+                q.q.as_deref(),
+                q.summary,
+            )
+            .await?;
+        return Ok(Json(page).into_response());
+    }
     Ok(Json(ctx.brokers().schema_subjects(&id).await?).into_response())
 }
 

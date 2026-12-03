@@ -124,12 +124,9 @@
       hlReady = true;
     });
   }
-  // Streaming: one {@html} per settled block, each rendered once; only the open
-  // tail re-renders per delta, so a settled block keeps its DOM (a drawn
-  // diagram, a loaded image, a toggled code block) until the answer ends.
   let streamRender: StreamingBlocksRenderer | null = null;
   let streamKey = '';
-  const parts = $derived.by((): string[] => {
+  const rendered = $derived.by((): { blocks: string[]; openFence: { lang: string; code: string } | null } => {
     const fenced = FENCE.test(md);
     const cacheable = !fenced || hlReady;
     const withEmoji = emoji && agentEmojiFor(md);
@@ -139,17 +136,32 @@
         streamKey = key;
         streamRender = streamingBlocksRenderer((b) => renderChatMarkdown(b, withEmoji));
       }
-      return streamRender(md);
+      return streamRender.parts(md);
     }
     // Read hlReady only when it matters, so fence-free blocks never re-render.
     const whole = cache.get(`${withEmoji ? 1 : 0}\0${md}`, cacheable);
-    // The answer just finished: when its blocks put together are the very same
-    // html, keep them, so its DOM (drawn diagrams, loaded images, an expanded
-    // code block) stays as it streamed.
     const done = streamRender && key === streamKey ? streamRender.finish(md, whole) : [whole];
     streamRender = null;
-    return done;
+    return { blocks: done, openFence: null };
   });
+  const parts = $derived(rendered.blocks);
+  const openFence = $derived(rendered.openFence);
+  /** Append-only DOM text node for a streaming code fence: avoids replacing or
+   *  re-escaping the whole accumulated code buffer on every delta. */
+  function streamCodeText(node: HTMLElement, code: string) {
+    let prev = code;
+    const textNode = document.createTextNode(code);
+    node.textContent = '';
+    node.appendChild(textNode);
+    return {
+      update(next: string) {
+        if (next === prev) return;
+        if (next.length > prev.length && next.startsWith(prev)) textNode.appendData(next.slice(prev.length));
+        else textNode.data = next;
+        prev = next;
+      },
+    };
+  }
 
   // Mermaid / D2 fences render as diagrams (lazy libs, like the vault's reading
   // view); a bad diagram keeps its source with the parse error. Only blocks
@@ -359,7 +371,7 @@
 <!-- Code-block buttons are real <button>s inside the html; one delegated
      handler drives them (keyboard activation bubbles as a click too). File
      references / issue chips are `a[tabindex][role=link]` (⏎ opens them). -->
-<div class="md md-body" class:small data-no-preview={!ctx?.openPreview ? '' : undefined} bind:this={rootEl} use:bindMdSurface>{#each parts as part, i (i)}{@html part}{/each}</div>
+<div class="md md-body" class:small data-no-preview={!ctx?.openPreview ? '' : undefined} bind:this={rootEl} use:bindMdSurface>{#each parts as part, i (i)}{@html part}{/each}{#if openFence}{#if openFence.lang}<div class="code-block streaming-fence"><div class="code-head"><span class="code-lang">{openFence.lang}</span></div><pre><code use:streamCodeText={openFence.code}></code></pre></div>{:else}<pre class="streaming-fence"><code use:streamCodeText={openFence.code}></code></pre>{/if}{/if}</div>
 {#if lightboxImg}
   <Lightbox src={lightboxImg.src} alt={lightboxImg.alt} path={lightboxImg.path} onclose={() => (lightboxImg = null)} />
 {/if}

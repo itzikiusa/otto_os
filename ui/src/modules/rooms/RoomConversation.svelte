@@ -18,7 +18,7 @@
   import { ChatCadence } from './chatCadence';
   import { detectBlockDirection } from '../../lib/textDirection';
   import type { RoomCredential } from '../../lib/api/room-types';
-  import type { Transcript, TranscriptProvider } from '../../lib/api/types';
+  import type { Transcript, TranscriptProvider, Turn } from '../../lib/api/types';
   import { fetchRoomTranscript, roomImageUrl, roomPrompt } from './room-client';
 
   interface Props {
@@ -43,6 +43,11 @@
   let error = $state('');
   let loaded = $state(false);
   let unavailable = $state('');
+  let earlierTurns = $state<Turn[]>([]);
+  let earlierCursor = $state<string | null>(null);
+  let hasEarlier = $state(false);
+  let loadingEarlier = $state(false);
+  let earlierError = $state('');
   let draft = $state(untrack(() => initialDraft));
   $effect(() => { ondraft?.(draft); });
   let sending = $state(false);
@@ -81,6 +86,11 @@
     if (!scroller) return true;
     return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   }
+  function mergeTurns(older: Turn[], tail: Turn[]): Turn[] {
+    if (!older.length) return tail;
+    const tailIds = new Set(tail.map(t => t.id));
+    return [...older.filter(t => !tailIds.has(t.id)), ...tail];
+  }
   function transcriptKey(t: Transcript): string {
     const turns = t.turns ?? [];
     const last = turns[turns.length - 1];
@@ -88,13 +98,18 @@
     const lastBlockLen = lastBlock && 'text' in lastBlock && typeof lastBlock.text === 'string' ? lastBlock.text.length : 0;
     return `${t.cursor}:${turns.length}:${last?.id ?? ''}:${last?.blocks.length ?? 0}:${last?.system.length ?? 0}:${last?.duration_ms ?? -1}:${lastBlock?.kind ?? ''}:${lastBlockLen}:${t.unavailable_reason ?? ''}`;
   }
-  async function refresh(): Promise<boolean> {
+  async function refresh(signal?: AbortSignal): Promise<boolean> {
     try {
-      const t: Transcript = await fetchRoomTranscript(origin, credential);
+      const t: Transcript = await fetchRoomTranscript(origin, credential, { signal });
+      if (signal?.aborted || destroyed) return false;
       error = '';
       loaded = true;
       unavailable = t.unavailable_reason ? 'The agent’s conversation isn’t available for this session yet.' : '';
       const turns = t.turns ?? [];
+      if (!earlierTurns.length) {
+        hasEarlier = !!t.has_earlier;
+        earlierCursor = t.cursor || null;
+      }
       const key = transcriptKey(t);
       if (key === lastKey) {
         cadence.unchanged();
@@ -104,14 +119,43 @@
       cadence.active();
       ctx.provider = (t.provider ?? 'claude') as TranscriptProvider;
       const follow = nearBottom();
+      const merged = mergeTurns(earlierTurns, turns);
       conv.transcript = t;
-      conv.turns = turns;
-      items = groupTurns(turns);
+      conv.turns = merged;
+      items = groupTurns(merged);
       if (follow) { await tick(); scroller?.scrollTo({ top: scroller.scrollHeight }); }
       return true;
     } catch (e) {
+      if (signal?.aborted || destroyed) return false;
       error = loadErrorText(e);
       return false;
+    }
+  }
+  async function loadEarlier(): Promise<void> {
+    if (loadingEarlier || !hasEarlier || !earlierCursor) return;
+    loadingEarlier = true;
+    earlierError = '';
+    const el = scroller;
+    const prevHeight = el?.scrollHeight ?? 0;
+    const prevTop = el?.scrollTop ?? 0;
+    try {
+      const older = await fetchRoomTranscript(origin, credential, { before: earlierCursor });
+      if (destroyed) return;
+      const incoming = older.turns ?? [];
+      const seen = new Set(earlierTurns.map(t => t.id));
+      const fresh = incoming.filter(t => !seen.has(t.id));
+      earlierTurns = [...fresh, ...earlierTurns];
+      earlierCursor = older.cursor || null;
+      hasEarlier = !!older.has_earlier && incoming.length > 0;
+      const merged = mergeTurns(earlierTurns, conv.turns);
+      conv.turns = merged;
+      items = groupTurns(merged);
+      await tick();
+      if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+    } catch (e) {
+      if (!destroyed) earlierError = loadErrorText(e);
+    } finally {
+      if (!destroyed) loadingEarlier = false;
     }
   }
   // On screen = laid out and in the viewport; a pane hidden by layout (or
@@ -127,7 +171,7 @@
   $effect(() => {
     if (!onScreen) return;
     // Untracked: the first run reads props/state that must not restart the poll.
-    const p = untrack(() => pollWhileVisible(() => refresh(), { get ms() { return cadence.ms; }, immediate: true }));
+    const p = untrack(() => pollWhileVisible((signal) => refresh(signal), { get ms() { return cadence.ms; }, immediate: true }));
     poller = p;
     return () => { p.stop(); if (poller === p) poller = null; };
   });
@@ -178,6 +222,14 @@
     {:else if !items.length}
       <EmptyState variant="page" icon="comment" title="No messages yet" body="The agent’s turns appear here as the session runs." />
     {:else}
+      {#if hasEarlier}
+        <div class="earlier-row">
+          <button type="button" class="btn small" disabled={loadingEarlier} onclick={() => void loadEarlier()}>
+            {loadingEarlier ? 'Loading earlier…' : 'Load earlier messages'}
+          </button>
+          {#if earlierError}<span class="error">{earlierError}</span>{/if}
+        </div>
+      {/if}
       {#each items as item (item.id)}<TurnItem {item} />{/each}
     {/if}
     {#if error && loaded}<p class="error" use:announceShown={{ text: `Updates paused: ${error}` }}>Updates paused: {error}</p>{/if}
@@ -205,4 +257,5 @@
   .muted { color: var(--text-dim); font-size: var(--fs-s); }
   .hint { padding: 8px 12px; border-top: 1px solid var(--border); margin: 0; }
   .error { color: var(--danger); font-size: var(--fs-s); margin: 0; }
+  .earlier-row { display: flex; align-items: center; justify-content: center; gap: 8px; padding-block-end: 8px; }
 </style>

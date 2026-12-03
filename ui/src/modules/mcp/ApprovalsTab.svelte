@@ -12,6 +12,7 @@
   // without a manual reload. "Approve & always allow…" on an `otto.*` tool
   // call opens the auto-approve rule form prefilled with that tool and the
   // requesting session (else its workspace), then approves this request.
+  import { tick } from 'svelte';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -37,7 +38,51 @@
   import { approvalTriageAction } from './approvalKeys';
   import type { MemberEntry } from '../../lib/api/types';
 
-  let approvals = $state<McpApproval[]>([]);
+  let {
+    pendingApprovals,
+    pendingApprovalsError,
+    pendingTotalCount,
+    pendingHasMore,
+    pendingNextOffset,
+    ondecided,
+  }: {
+    pendingApprovals?: McpApproval[] | null;
+    pendingApprovalsError?: string | null;
+    pendingTotalCount?: number;
+    pendingHasMore?: boolean;
+    pendingNextOffset?: number;
+    ondecided?: () => void;
+  } = $props();
+
+  let ownApprovals = $state<McpApproval[]>([]);
+  let ownLoading = $state(false);
+  /** Failed load — inline with Retry, never the empty state. */
+  let ownLoadError = $state<string | null>(null);
+  let extraPending = $state<McpApproval[]>([]);
+  let extraOffset = $state<number | null>(null);
+  let extraHasMore = $state<boolean | null>(null);
+  let ownHasMore = $state(false);
+  let ownNextOffset = $state(0);
+  let loadingMore = $state(false);
+  let busy = $state<Record<string, 'approve' | 'deny'>>({});
+  let notes = $state<Record<string, string>>({});
+  let showAll = $state(false);
+
+  const useSharedPending = $derived(!showAll && pendingApprovals !== undefined);
+  const approvals = $derived.by(() => {
+    if (!useSharedPending) return ownApprovals;
+    const base = pendingApprovals ?? [];
+    if (extraPending.length === 0) return base;
+    const seen = new Set(base.map((a) => a.id));
+    return [...base, ...extraPending.filter((a) => !seen.has(a.id))];
+  });
+  const loading = $derived(useSharedPending ? pendingApprovals === null && !pendingApprovalsError : ownLoading);
+  const loadError = $derived(useSharedPending ? (pendingApprovalsError ?? null) : ownLoadError);
+  const hasMore = $derived(useSharedPending ? (extraHasMore ?? pendingHasMore ?? false) : ownHasMore);
+  const displayCount = $derived(
+    !showAll && pendingTotalCount != null ? pendingTotalCount : approvals.length,
+  );
+
   const AGENT_REQUESTER_KINDS = ['mcp_server', 'gateway', 'agent'];
   const requesterMayDecide = (a: McpApproval): boolean => AGENT_REQUESTER_KINDS.includes(a.requested_by_kind ?? '');
   const canDecide = (a: McpApproval): boolean => {
@@ -49,19 +94,16 @@
       : auth.can('mcp', 'admin');
     return allowedRequester && hasAccess;
   };
+  const loadedCaps = new Set<string>();
   $effect(() => {
     for (const approval of approvals) {
-      if (approval.server_id) void resourceAccess.load('mcp_server', approval.server_id, approval.tool ?? undefined);
+      if (approval.status !== 'pending' || !approval.server_id) continue;
+      const key = `${approval.server_id}:${approval.tool ?? ''}`;
+      if (loadedCaps.has(key)) continue;
+      loadedCaps.add(key);
+      void resourceAccess.load('mcp_server', approval.server_id, approval.tool ?? undefined);
     }
   });
-  let loading = $state(false);
-  /** Failed load — inline with Retry, never the empty state. */
-  let loadError = $state<string | null>(null);
-  let busy = $state<Record<string, 'approve' | 'deny'>>({});
-  let notes = $state<Record<string, string>>({});
-  let showAll = $state(false);
-  /** Told after a decision so the page header's pending badge updates now, not on its next poll. */
-  let { ondecided }: { ondecided?: () => void } = $props();
   /** Why Approve/Deny is greyed out — a disabled button never goes unexplained. */
   const decideBlockedReason = (a: McpApproval): string =>
     a.requested_by === auth.me?.id && !requesterMayDecide(a)
@@ -116,27 +158,73 @@
 
   let loadSeq = 0;
   async function load(): Promise<boolean> {
+    if (useSharedPending) {
+      extraPending = [];
+      extraOffset = null;
+      extraHasMore = null;
+      ondecided?.();
+      return true;
+    }
     const seq = ++loadSeq;
-    loading = true;
+    ownLoading = true;
     try {
-      const list = await mcpCpApi.cpApprovals(showAll ? undefined : 'pending');
+      const page = await mcpCpExtraApi.approvalsPaged({
+        status: showAll ? undefined : 'pending',
+        limit: 200,
+        offset: 0,
+      });
       if (seq !== loadSeq) return true; // a newer load (filter flip) owns the view
-      approvals = list;
-      loadError = null;
+      ownApprovals = page.rows;
+      ownNextOffset = page.next_offset;
+      ownHasMore = page.has_more;
+      ownLoadError = null;
       return true;
     } catch (e) {
-      if (seq === loadSeq) loadError = loadErrorText(e);
+      if (seq === loadSeq) ownLoadError = loadErrorText(e);
       return false;
     } finally {
-      if (seq === loadSeq) loading = false;
+      if (seq === loadSeq) ownLoading = false;
     }
   }
 
-  // Event-fed: reload when `mcp_approval_changed` says the list changed (plus
-  // a safety net / reconnect resync); the old 5 s poll runs only while the
-  // event socket is down. Same chain rules (no overlap, paused while hidden,
-  // backoff), and immediately whenever the window regains focus.
+  async function loadMore(): Promise<void> {
+    if (loadingMore || !hasMore) return;
+    loadingMore = true;
+    try {
+      const offset = useSharedPending
+        ? (extraOffset ?? pendingNextOffset ?? 200)
+        : ownNextOffset;
+      const page = await mcpCpExtraApi.approvalsPaged({
+        status: showAll ? undefined : 'pending',
+        limit: 200,
+        offset,
+      });
+      if (useSharedPending) {
+        const seen = new Set([...(pendingApprovals ?? []), ...extraPending].map((a) => a.id));
+        extraPending = [...extraPending, ...page.rows.filter((r) => !seen.has(r.id))];
+        extraOffset = page.next_offset;
+        extraHasMore = page.has_more;
+      } else {
+        const seen = new Set(ownApprovals.map((a) => a.id));
+        ownApprovals = [...ownApprovals, ...page.rows.filter((r) => !seen.has(r.id))];
+        ownNextOffset = page.next_offset;
+        ownHasMore = page.has_more;
+      }
+    } catch (e) {
+      toastError('Couldn’t load more approvals', e);
+    } finally {
+      loadingMore = false;
+    }
+  }
+
+  // Event-fed when `showAll` is active or no shared pending feed is passed.
   $effect(() => {
+    if (useSharedPending) {
+      extraPending = [];
+      extraOffset = null;
+      extraHasMore = null;
+      return;
+    }
     void showAll; // re-load when the filter flips
     const p = liveQuery({ run: () => load(), on: ['mcp_approval_changed'], fallbackMs: 5000, safetyMs: EVENT_COMPLETE_SAFETY_MS });
     const onFocus = (): void => p.now();
@@ -147,8 +235,26 @@
     };
   });
 
+  async function restoreFocusAfterDecision(wasFocused: boolean, oldIdx: number): Promise<void> {
+    if (!wasFocused || !queueEl) return;
+    await tick();
+    const nextId = pendingIds[Math.min(oldIdx, pendingIds.length - 1)] ?? pendingIds[0] ?? null;
+    if (nextId) {
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(nextId) : nextId;
+      const el = queueEl.querySelector<HTMLElement>(`[data-approval-id="${escaped}"]`);
+      if (el) {
+        focusedId = nextId;
+        el.focus({ preventScroll: true });
+        return;
+      }
+    }
+    queueEl.focus({ preventScroll: true });
+  }
+
   async function decide(a: McpApproval, approved: boolean, reason?: string | null): Promise<void> {
     if (!canDecide(a)) return;
+    const wasFocused = !!queueEl && queueEl.contains(document.activeElement);
+    const oldIdx = pendingIds.indexOf(a.id);
     busy = { ...busy, [a.id]: approved ? 'approve' : 'deny' };
     try {
       await mcpCpApi.cpDecide(a.id, { approved, note: reason?.trim() || notes[a.id]?.trim() || null });
@@ -157,7 +263,8 @@
       notes = nextNotes;
       toasts.success(approved ? 'Approved' : 'Denied', a.title);
       ondecided?.();
-      await load();
+      if (!useSharedPending) await load();
+      await restoreFocusAfterDecision(wasFocused, oldIdx);
     } catch (e) {
       toastError('Couldn’t record the decision', e);
     } finally {
@@ -195,8 +302,11 @@
   // that could approve/deny while typing or interacting elsewhere).
   function onTriageKey(ev: KeyboardEvent): void {
     if (!queueEl || !queueEl.contains(document.activeElement)) return;
+    const activeCardEl = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('[data-approval-id]');
+    const activeCardId = activeCardEl?.dataset.approvalId ?? null;
     const action = approvalTriageAction(ev, pendingIds, focusedId, {
       modalOpen: !!allowFor,
+      activeCardId,
       canDecideId: (id) => {
         const row = approvals.find((x) => x.id === id);
         return !!row && canDecide(row) && !busy[id];
@@ -234,7 +344,7 @@
 >
   <div class="bar">
     <h2>Approvals</h2>
-    <span class="count chip" class:warn={!showAll && approvals.length > 0}>{approvals.length} {showAll ? 'total' : 'pending'}</span>
+    <span class="count chip" class:warn={!showAll && displayCount > 0}>{displayCount} {showAll ? 'total' : 'pending'}</span>
     {#if pendingIds.length > 0}
       <span class="kbd-hint" data-testid="mcp-approvals-kbd" aria-label="Keyboard shortcuts when queue is focused: J and K select, A approves, D denies">
         <kbd>J</kbd>/<kbd>K</kbd> select · <kbd>A</kbd> approve · <kbd>D</kbd> deny (when focused)
@@ -360,6 +470,13 @@
       {/each}
     </div>
   </LoadState>
+  {#if !loading && !loadError && hasMore}
+    <div class="more-bar">
+      <button class="btn small" disabled={loadingMore} onclick={() => void loadMore()}>
+        {loadingMore ? 'Loading more…' : 'Load more'}
+      </button>
+    </div>
+  {/if}
 </div>
 
 {#if allowFor}
@@ -535,6 +652,11 @@
     border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text);
+  }
+  .more-bar {
+    display: flex;
+    justify-content: center;
+    padding: 8px 14px 12px;
   }
   .triage-focus {
     border-color: var(--accent-line-strong);

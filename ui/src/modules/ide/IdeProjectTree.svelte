@@ -18,13 +18,20 @@
   import { rowMenu } from '../../lib/rowMenu';
   import { ideDockPrefs } from './debug/ideDockPrefs.svelte';
   import type { ideGit as IdeGitSingleton } from './git/ideGitController.svelte';
-  import { ideTreeDirIsDirty, ideTreeGitLetter, type IdeGitLetter } from './git/ideGitTreeOverlay';
   import type { IdeCompareMode } from './history/ideComparisonLoader';
   import type { FlatSymbolNode } from './history/IdeTreeSecondaryTabs.svelte';
   import type { FlatTreeNode } from './history/ideTreeNodeMenus';
-  import { treeFilterMatches, treeNavAction, treeRevealScrollTop, treeRowHeight } from './history/ideTreeNav';
-  import { nestSiblings } from './history/ideTreeNesting';
+  import { treeNavAction, treeRevealScrollTop } from './history/ideTreeNav';
   import { ide, ideBasename, type IdeFsEntry, type IdeSymbolNode } from './ideStore.svelte';
+  import {
+    buildTreeGitMeta,
+    buildTreeProjection,
+    buildVisibleTreeNodes,
+    cachedNestSiblings,
+    ideTreeRowHeight,
+    isTreeNodeExpanded,
+    treeRowKey,
+  } from './store/ideTreeViewModel';
   import { ideTreeDirErrors } from './store/ideTreeDirErrors.svelte';
   import { ideProjectHealth } from './store/ideProjectHealth.svelte';
   import { ideBreakpointsNav } from './debug/ideBreakpointsNav.svelte';
@@ -63,8 +70,8 @@
 
   const VIRTUAL_MIN = 150;
   // One row height for the virtualiser AND the CSS (`--tree-row-h`): 40 px touch rows on a
-  // coarse pointer, the dense 26 px row otherwise; offsets stay exact either way.
-  const ROW_H = treeRowHeight(typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches));
+  // coarse pointer, GoLand-compact 22 px rows otherwise; offsets stay exact either way.
+  const ROW_H = ideTreeRowHeight(typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches));
   const OVERSCAN = 20;
 
   // The active view lives in ideLayout: the page names the pane (and the phone Back) after it.
@@ -101,6 +108,8 @@
   let renamingPath = $state<string | null>(null);
   let renameDraft = $state('');
   let renameBusy = $state(false);
+  let renameError = $state<string | null>(null);
+  let renameInputEl = $state<HTMLInputElement | undefined>(undefined);
   function onFilterInput(value: string): void {
     filterDraft = value;
     if (filterTimer) clearTimeout(filterTimer);
@@ -142,46 +151,62 @@
       el.setSelectionRange(0, end);
     });
   }
+  function validateInlineRename(draft: string): string | null {
+    const nextName = draft.trim();
+    if (!nextName) return 'Name cannot be empty.';
+    if (nextName === '.' || nextName === '..' || nextName.includes('/') || nextName.includes('\\') || nextName.includes('..')) {
+      return 'Enter a single file or folder name.';
+    }
+    return null;
+  }
   function startInlineRename(entry: IdeFsEntry): void {
     renamingPath = entry.path;
     renameDraft = entry.name;
+    renameError = null;
   }
   function cancelInlineRename(restoreKey?: string): void {
     renamingPath = null;
     renameDraft = '';
+    renameError = null;
     if (restoreKey) {
       const idx = visibleIndexByKey.get(restoreKey);
       if (idx !== undefined) void focusRow(idx);
     }
   }
-  async function commitInlineRename(entry: IdeFsEntry): Promise<void> {
+  async function commitInlineRename(entry: IdeFsEntry, fromBlur = false): Promise<void> {
     if (renameBusy) return;
     const nextName = renameDraft.trim();
-    if (!nextName || nextName === entry.name || nextName.includes('/') || nextName.includes('..')) {
+    if (nextName === entry.name) {
       cancelInlineRename(entry.path);
       return;
     }
+    const validationErr = validateInlineRename(renameDraft);
+    if (validationErr) {
+      if (fromBlur && !nextName) { cancelInlineRename(entry.path); return; }
+      renameError = validationErr;
+      queueMicrotask(() => renameInputEl?.focus());
+      return;
+    }
+    renameError = null;
     renameBusy = true;
     const nextPath = `${parentDirOfPath(entry.path).replace(/\/+$/, '')}/${nextName}`;
     try {
-      await ide.mutateFs('rename', entry.path, nextPath);
-    } finally {
-      renameBusy = false;
+      const ok = await ide.mutateFs('rename', entry.path, nextPath);
+      if (!ok) {
+        renameError = 'Couldn’t rename — check the name and try again.';
+        queueMicrotask(() => renameInputEl?.focus());
+        return;
+      }
       renamingPath = null;
       renameDraft = '';
+      renameError = null;
       focusKey = nextPath;
+      await tick();
+      const idx = visibleIndexByPath.get(nextPath) ?? visibleIndexByKey.get(nextPath);
+      if (idx !== undefined) await focusRow(idx);
+    } finally {
+      renameBusy = false;
     }
-  }
-  const EMPTY_NEST = { parentOf: new Map<string, string>(), childrenOf: new Map<string, IdeFsEntry[]>() };
-  const nestCache = new WeakMap<readonly IdeFsEntry[], ReturnType<typeof nestSiblings>>();
-  function cachedNestSiblings(entries: IdeFsEntry[], enabled: boolean): ReturnType<typeof nestSiblings> {
-    if (!enabled || entries.length === 0) return EMPTY_NEST;
-    let cached = nestCache.get(entries);
-    if (!cached) {
-      cached = nestSiblings(entries, true);
-      nestCache.set(entries, cached);
-    }
-    return cached;
   }
   $effect(() => {
     const ext = ide.treeFilter;
@@ -315,83 +340,25 @@
     { id: 'breakpoints', label: 'Breakpoints', count: (!ideLayout.stack && ide.allBreakpoints.length) || undefined, testid: 'ide-tree-tab-breakpoints' },
   ]);
 
-  // Decouple `ide.activePath` from `visibleNodes` so switching tabs does not rebuild the
-  // flattened tree + `nestSiblings()` maps/sets. Only changes when >4 roots + always-select
-  // moves across a different secondary root.
-  const activeExpandedRootPath = $derived.by((): string | null => {
-    const roots = ide.projectRoots;
-    if (roots.length <= 4 || !ideDockPrefs.alwaysSelectOpenedFile || !ide.activePath) return null;
-    const curActive = normPath(ide.activePath);
-    for (let r = 0; r < roots.length; r++) {
-      if (roots[r].isPrimary) continue;
-      const rp = normPath(roots[r].path);
-      if (curActive === rp || curActive.startsWith(`${rp}/`)) return roots[r].path;
-    }
-    return null;
-  });
+  // All project roots default to collapsed; only roots/folders explicitly expanded in
+  // `ide.expandedDirs` (or matched by an active filter) open their children.
+  const visibleNodes = $derived.by((): FlatTreeNode[] =>
+    buildVisibleTreeNodes({
+      projectRoots: ide.projectRoots,
+      treeRootEntries: ide.treeRootEntries,
+      childrenByDir: ide.childrenByDir,
+      expandedDirs: ide.expandedDirs,
+      dirErrors: ideTreeDirErrors.byPath,
+      treeFilter: ide.treeFilter,
+      showHidden: ide.showHidden,
+      nestRelatedFiles: ideDockPrefs.nestRelatedFiles,
+      nestOpen,
+      isScratches: onScratches(),
+    }),
+  );
 
-  // Scale-disciplined multi-root project tree: in 30+ repo projects, attached
-  // secondary roots start collapsed unless expanded or holding the active file.
-  const visibleNodes = $derived.by((): FlatTreeNode[] => {
-    const q = ide.treeFilter.trim().toLowerCase();
-    const out: FlatTreeNode[] = [];
-    const dirErrors = ideTreeDirErrors.byPath;
-    const hits = treeFilterMatches(q, ide.projectRoots.map((r) => (r.isPrimary ? ide.treeRootEntries : (ide.childrenByDir[r.path] ?? []))), ide.childrenByDir);
-    const matchesTree = (entry: IdeFsEntry): boolean => !hits || hits.has(entry.path);
-    const pushDirError = (dirPath: string, depth: number): void => {
-      const err = dirErrors[dirPath];
-      if (err) out.push({ entry: { name: '', path: `${dirPath}\u0000error`, kind: 'file' }, depth, loadError: err, errorDir: dirPath });
-    };
-    const hidden = (entry: IdeFsEntry): boolean => /^__debug_bin\d*$/.test(entry.name) || (!ide.showHidden && entry.name.startsWith('.'));
-    const walk = (entries: IdeFsEntry[], depth: number): void => {
-      const nest = cachedNestSiblings(entries, ideDockPrefs.nestRelatedFiles);
-      for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i];
-        if (nest.parentOf.has(entry.path) || hidden(entry)) continue;
-        const kids = nest.childrenOf.get(entry.path)?.filter((k) => !hidden(k));
-        // Filtering: a parent stays (as context) when one of its nested files matches.
-        const shownKids = kids?.filter(matchesTree);
-        if (!matchesTree(entry) && !shownKids?.length) continue;
-        if (kids?.length) {
-          const open = Boolean(nestOpen[entry.path] || (q && shownKids?.length));
-          out.push({ entry, depth, nestKids: kids.length, nestOpen: open });
-          if (open) for (const kid of q ? shownKids! : kids) out.push({ entry: kid, depth: depth + 1 });
-          continue;
-        }
-        out.push({ entry, depth });
-        if (entry.kind === 'dir' && (ide.expandedDirs[entry.path] || Boolean(q && ide.childrenByDir[entry.path]))) {
-          const kids = ide.childrenByDir[entry.path];
-          if (kids) walk(kids, depth + 1);
-          else if (ide.expandedDirs[entry.path]) pushDirError(entry.path, depth + 1);
-        }
-      }
-    };
-
-    const roots = ide.projectRoots;
-    const manyRoots = roots.length > 4;
-    const expandedActiveRoot = activeExpandedRootPath;
-    for (let r = 0; r < roots.length; r++) {
-      const root = roots[r];
-      const rootKids = root.isPrimary ? ide.treeRootEntries : (ide.childrenByDir[root.path] ?? []);
-      const holdsActive = expandedActiveRoot === root.path;
-      const defaultExpanded = root.isPrimary || !manyRoots || holdsActive;
-      const isExpanded = ide.expandedDirs[root.path] ?? defaultExpanded;
-      out.push({
-        entry: { name: root.isPrimary && onScratches() ? 'Scratches' : root.name, path: root.path, kind: 'dir' },
-        depth: 0,
-        isProjectRoot: true,
-        isPrimaryRoot: root.isPrimary,
-        defaultExpanded,
-      });
-      if (isExpanded || Boolean(q)) walk(rootKids, 1);
-      if (isExpanded && !root.isPrimary && !ide.childrenByDir[root.path]) pushDirError(root.path, 1);
-    }
-    return out;
-  });
-
-  const rowKey = (node: FlatTreeNode): string => `${node.isProjectRoot ? 'root:' : ''}${node.entry.path}`;
-  const rowExpanded = (node: FlatTreeNode): boolean =>
-    node.nestKids ? Boolean(node.nestOpen) : node.entry.kind === 'dir' && Boolean(ide.expandedDirs[node.entry.path] ?? node.defaultExpanded ?? false);
+  const rowKey = treeRowKey;
+  const rowExpanded = (node: FlatTreeNode): boolean => isTreeNodeExpanded(node, ide.expandedDirs);
   const toggleNest = (path: string): void => { nestOpen = { ...nestOpen, [path]: !nestOpen[path] }; };
   /** Revealing a nested file (go.sum) opens its parent (go.mod) first. */
   function openNestFor(path: string): void {
@@ -401,33 +368,10 @@
     const parent = cachedNestSiblings(siblings, true).parentOf.get(path);
     if (parent && !nestOpen[parent]) nestOpen = { ...nestOpen, [parent]: true };
   }
-  // Single-pass index + navigation projection over `visibleNodes` (`I12`) instead of
-  // four separate full-tree passes (`visibleIndexByKey`, `visibleIndexByPath`,
-  // `filteredMatchCount`, `navRows`).
-  const treeProjection = $derived.by(() => {
-    const nodes = visibleNodes;
-    const expanded = ide.expandedDirs;
-    const hasFilter = Boolean(ide.treeFilter.trim());
-    const indexByKey = new Map<string, number>();
-    const indexByPath = new Map<string, number>();
-    const navRows = new Array<{ depth: number; isDir: boolean; expanded: boolean; loadError?: string }>(nodes.length);
-    let filteredCount = 0;
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
-      indexByKey.set(rowKey(n), i);
-      if (!n.isProjectRoot) {
-        indexByPath.set(n.entry.path, i);
-        if (hasFilter && !n.loadError) filteredCount++;
-      }
-      navRows[i] = {
-        depth: n.depth,
-        isDir: n.entry.kind === 'dir' || Boolean(n.nestKids),
-        expanded: n.nestKids ? Boolean(n.nestOpen) : n.entry.kind === 'dir' && Boolean(expanded[n.entry.path] ?? n.defaultExpanded ?? false),
-        loadError: n.loadError,
-      };
-    }
-    return { indexByKey, indexByPath, filteredCount, navRows };
-  });
+  // Single-pass index + navigation projection over `visibleNodes` (`I12`).
+  const treeProjection = $derived(
+    buildTreeProjection(visibleNodes, ide.expandedDirs, Boolean(ide.treeFilter.trim())),
+  );
   const visibleIndexByKey = $derived(treeProjection.indexByKey);
   const visibleIndexByPath = $derived(treeProjection.indexByPath);
   const filteredMatchCount = $derived(treeProjection.filteredCount);
@@ -501,18 +445,9 @@
     return fallback ? rowKey(fallback) : null;
   });
 
-  const treeWinGitMeta = $derived.by(() => {
-    const enabled = ideDockPrefs.gitStatusInTree, overlay = enabled && liveGit ? liveGit.treeGitOverlay : null;
-    return treeWin.items.map((node): { gitLetter: IdeGitLetter | null; dirtyDir: boolean } => {
-      if (!enabled || node.loadError) return { gitLetter: null, dirtyDir: false };
-      if (node.entry.kind === 'dir') return { gitLetter: null, dirtyDir: Boolean(overlay && ideTreeDirIsDirty(overlay, node.entry.path)) };
-      const live = overlay ? ideTreeGitLetter(overlay, node.entry.path) : undefined;
-      if (live !== undefined) return { gitLetter: live, dirtyDir: false };
-      const raw = node.entry.git_status;
-      const gitLetter: IdeGitLetter | null = (raw === 'M' || raw === 'A' || raw === 'D' || raw === 'U' || raw === 'R' || raw === 'C') ? raw : (raw === '?' ? 'U' : null);
-      return { gitLetter, dirtyDir: false };
-    });
-  });
+  const treeWinGitMeta = $derived(
+    buildTreeGitMeta(treeWin.items, ideDockPrefs.gitStatusInTree, ideDockPrefs.gitStatusInTree && liveGit ? liveGit.treeGitOverlay : null),
+  );
 
   // What is on screen drives the listings: a folder open but not listed yet (it came back
   // open with the project) is listed as it scrolls into view, a few at a time, and the live
@@ -591,10 +526,7 @@
     }
     if (node.entry.kind === 'dir') {
       selectedDirPath = node.entry.path;
-      const curExpanded = ide.expandedDirs[node.entry.path] ?? node.defaultExpanded ?? false;
-      if (node.isProjectRoot && ide.expandedDirs[node.entry.path] === undefined) {
-        ide.expandedDirs = { ...ide.expandedDirs, [node.entry.path]: curExpanded };
-      }
+      const curExpanded = Boolean(ide.expandedDirs[node.entry.path]);
       if (!curExpanded && node.isProjectRoot && ideDockPrefs.gitStatusInTree) {
         void import('./git/ideGitController.svelte').then((m) => m.ideGit.ensureRootDetected(node.entry.path));
       }
@@ -681,7 +613,7 @@
     <div class="tree-panel" role="tabpanel" id="ide-explorer-panel-files" aria-labelledby="ide-explorer-tab-files">
       <div class="tree-scroll" bind:this={treeScrollEl} onscroll={onTreeScroll}>
         {#if ideProjectHealth.issue && ide.treeError}<IdeProjectMissingState issue={ideProjectHealth.issue} />{:else}
-        <LoadState what="project files" variant="compact" loading={ide.treeLoading} error={ide.treeError} empty={visibleNodes.length === 0} onretry={() => void ide.loadTree()}>
+        <LoadState what="project files" variant="compact" loading={ide.treeLoading} error={ide.treeError} empty={ide.treeFilter.trim() ? filteredMatchCount === 0 : visibleNodes.length === 0} onretry={() => void ide.loadTree()}>
           {#snippet emptyView()}
             {#if ide.treeFilter.trim()}
               <EmptyState headingLevel={2} icon="folder" title="No matching loaded files" body="Clear the filter or search the entire project for “{ide.treeFilter.trim()}”." actionLabel="Clear filter" actionKind="secondary" onaction={clearTreeFilter}>
@@ -692,31 +624,34 @@
             {/if}
           {/snippet}
 
+          <span class="sr-only" role="alert">{renameError ?? ''}</span>
           <div class="tree-list" class:is-virtual={treeWin.virtual} role="tree" aria-label="Project files" style:--tree-row-h="{ROW_H}px">
             {#if treeWin.topPx > 0}<div style:block-size="{treeWin.topPx}px" aria-hidden="true"></div>{/if}
             {#each treeWin.items as node, localIdx (rowKey(node))}
               {@const rowIndex = treeWin.startIdx + localIdx}
               {#if node.loadError}
-                <div class="tree-row tree-err-row" role="none" style:padding-inline-start="{8 + node.depth * 12}px" data-testid="ide-tree-dir-error">
+                <div class="tree-row tree-err-row" role="none" style:padding-inline-start="{6 + node.depth * 14}px" data-testid="ide-tree-dir-error">
                   <LoadState what={`“${ideBasename(node.errorDir ?? '')}”`} variant="compact" error={node.loadError} onretry={() => void ide.loadTree(node.errorDir)} />
                 </div>
               {:else if !node.isProjectRoot && renamingPath === node.entry.path}
-                <div class="tree-row side-row tree-rename-row" role="none" style:--side-depth={node.depth - 1}>
+                <div class="tree-row side-row tree-rename-row" role="none" style:--tree-depth={node.depth}>
                   <span class="tree-chevron" aria-hidden="true"></span>
-                  <span class="tree-kind" class:is-dir={node.entry.kind === 'dir'}><Icon name={node.entry.kind === 'dir' ? 'folder' : 'file'} size={14} /></span>
-                  <input class="input tree-rename-input" type="text" dir="ltr" aria-label="Rename {node.entry.name}" bind:value={renameDraft} disabled={renameBusy} use:selectRenameStem onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void commitInlineRename(node.entry); } else if (e.key === 'Escape') { e.preventDefault(); cancelInlineRename(rowKey(node)); } }} onblur={() => void commitInlineRename(node.entry)} data-testid="ide-tree-inline-rename" />
+                  <span class="tree-kind" class:is-dir={node.entry.kind === 'dir'}><Icon name={node.entry.kind === 'dir' ? 'folder' : 'file'} size={13} /></span>
+                  <input bind:this={renameInputEl} class="input tree-rename-input" class:is-invalid={Boolean(renameError)} type="text" dir="ltr" aria-label="Rename {node.entry.name}" aria-invalid={renameError ? 'true' : undefined} title={renameError ?? undefined} bind:value={renameDraft} disabled={renameBusy} use:selectRenameStem oninput={() => { if (renameError) renameError = validateInlineRename(renameDraft); }} onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void commitInlineRename(node.entry); } else if (e.key === 'Escape') { e.preventDefault(); cancelInlineRename(rowKey(node)); } }} onblur={() => void commitInlineRename(node.entry, true)} data-testid="ide-tree-inline-rename" />
                 </div>
               {:else}
               {@const isExpanded = rowExpanded(node)}
               {@const meta = treeWinGitMeta[localIdx]}
               {@const gitLetter = meta?.gitLetter ?? null}
               {@const dirtyDir = meta?.dirtyDir ?? false}
-              <div class="tree-row side-row" class:active={!node.isProjectRoot && ide.activePath === node.entry.path} class:selected={!node.isProjectRoot && ide.activePath === node.entry.path} class:is-root={Boolean(node.isProjectRoot)} role="none" style:--side-depth={node.isProjectRoot ? 0 : node.depth - 1} data-testid={node.isProjectRoot ? (node.isPrimaryRoot ? 'ide-tree-root-node' : 'ide-tree-attached-root') : undefined}>
+              <div class="tree-row side-row" class:active={!node.isProjectRoot && ide.activePath === node.entry.path} class:selected={!node.isProjectRoot && ide.activePath === node.entry.path} class:is-root={Boolean(node.isProjectRoot)} role="none" style:--tree-depth={node.depth} data-testid={node.isProjectRoot ? (node.isPrimaryRoot ? 'ide-tree-root-node' : 'ide-tree-attached-root') : undefined}>
                 <button type="button" class="tree-item side-row-main" data-side-row dir="ltr" role="treeitem" aria-level={node.depth + 1} aria-selected={!node.isProjectRoot && ide.activePath === node.entry.path} tabindex={rowKey(node) === mountedTabStopKey ? 0 : -1} data-tree-key={rowKey(node)} onfocus={() => (focusKey = rowKey(node))} aria-expanded={node.entry.kind === 'dir' || node.nestKids ? isExpanded : undefined} data-ignored={node.entry.ignored ? 'true' : undefined} aria-current={node.entry.kind !== 'dir' && ide.activePath === node.entry.path ? 'true' : undefined} onclick={(e) => onNodeClick(node, e)} ondblclick={() => node.entry.kind !== 'dir' && void ide.openFile(node.entry.path, { preview: false })} onkeydown={(e) => onNodeKeyDown(e, node, rowIndex)} oncontextmenu={(e) => openNodeMenu(e, node)} use:rowMenu title={node.isProjectRoot ? node.entry.path : `${ide.relativePath(node.entry.path)}${node.entry.ignored ? ' — ignored by .gitignore' : ''}`}>
                   {#if node.isProjectRoot}
+                    <span class="tree-chevron"><Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} noflip /></span>
+                    <span class="tree-kind is-dir is-root-icon"><Icon name={node.isPrimaryRoot && onScratches() ? 'workbench' : 'folder'} size={13} /></span>
                     <span class="tree-name side-row-title is-root-name" data-git={gitLetter ?? undefined}>{node.entry.name}</span>
+                    {#if node.subtitle}<span class="tree-root-path">{node.subtitle}</span>{/if}
                     {#if dirtyDir}<span class="tree-dirty-dot" title="Contains uncommitted Git changes" aria-hidden="true"></span>{/if}
-                    <span class="tree-chevron tree-root-chevron"><Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} noflip /></span>
                   {:else}
                   {#if node.entry.kind === 'dir'}
                     <span class="tree-chevron"><Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} noflip /></span>
@@ -725,14 +660,14 @@
                   {:else}
                     <span class="tree-chevron" aria-hidden="true"></span>
                   {/if}
-                  <span class="tree-kind" class:is-dir={node.entry.kind === 'dir'} class:is-ignored={Boolean(node.entry.ignored)}><Icon name={node.entry.kind === 'dir' ? 'folder' : 'file'} size={14} /></span>
+                  <span class="tree-kind" class:is-dir={node.entry.kind === 'dir'} class:is-ignored={Boolean(node.entry.ignored)}><Icon name={node.entry.kind === 'dir' ? 'folder' : 'file'} size={13} /></span>
                   <span class="tree-name side-row-title" class:is-ignored={Boolean(node.entry.ignored)} data-git={gitLetter ?? undefined}>{node.entry.name}</span>
                   {#if node.entry.ignored}<span class="sr-only" data-testid="ide-tree-ignored-label">, ignored by .gitignore</span>{/if}
                   {#if dirtyDir}<span class="tree-dirty-dot" title="Contains uncommitted Git changes" aria-hidden="true"></span>{/if}
                   {#if gitLetter}<span class="tree-git-mark mono" data-git={gitLetter} data-testid="ide-tree-git-status">{gitLetter === 'U' ? '?' : gitLetter}</span>{/if}
                   {/if}
                 </button>
-                <button type="button" class="icon-btn side-row-more tree-more" tabindex="-1" aria-hidden="true" aria-label="Actions for {node.entry.name}" title="Actions for {node.entry.name} (⇧F10)" onclick={(e) => openNodeMenu(e, node)}><Icon name="more" size={14} /></button>
+                <button type="button" class="icon-btn side-row-more tree-more" tabindex="-1" aria-hidden="true" aria-label="Actions for {node.entry.name}" title="Actions for {node.entry.name} (⇧F10)" onclick={(e) => openNodeMenu(e, node)}><Icon name="more" size={13} /></button>
               </div>
               {/if}
             {/each}
@@ -762,23 +697,63 @@
   .tree-filter-wrap { position: relative; display: flex; align-items: center; inline-size: 100%; }
   .tree-filter { inline-size: 100%; }
   .tree-filter-count { position: absolute; inset-inline-end: 24px; padding: 0 6px; border-radius: var(--radius-s); background: var(--accent-soft); color: var(--accent-text); font-size: var(--fs-xs); pointer-events: none; }
-  .tree-rename-row { align-items: center; gap: 6px; padding-inline-end: 6px; }
-  .tree-rename-input { flex: 1; min-inline-size: 0; block-size: 22px; padding-inline: 6px; font-size: var(--fs-xs); }
+  .tree-rename-row { align-items: center; gap: 4px; padding-inline-start: calc(6px + var(--tree-depth) * 14px); padding-inline-end: 6px; }
+  .tree-rename-input { flex: 1; min-inline-size: 0; block-size: 20px; padding-inline: 4px; font-size: var(--fs-s); }
+  .tree-rename-input.is-invalid { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); }
   .tree-scroll { flex: 1; min-block-size: 0; overflow-y: auto; overflow-x: hidden; }
-  .tree-list { display: flex; flex-direction: column; }
-  /* Rows are the shared side rows (app.css .side-row); the virtualiser's row height wins. */
-  .tree-list.is-virtual .tree-row { block-size: var(--tree-row-h, 30px); box-sizing: border-box; }
-  .tree-list.is-virtual .tree-item { min-block-size: 0; block-size: 100%; }
-  .tree-item { gap: 6px; }
-  /* A project root is the section head (the side section look: 12/600 dim, sentence case), its fold at the end. */
-  .tree-row.is-root:hover { background: none; }
-  .tree-row.is-root .tree-item { color: var(--text-dim); }
-  .tree-name.is-root-name { flex: 0 1 auto; font-size: var(--fs-s); font-weight: 600; }
-  .tree-root-chevron { margin-inline-start: auto; }
+  /* GoLand-compact project tree: 22 px rows, 14 px depth steps, left-side chevrons on roots & folders,
+     and subtle vertical indent guides (zero extra DOM nodes per row). */
+  .tree-list { display: flex; flex-direction: column; --tree-row-h: 22px; --tree-depth: 0; }
+  .tree-row { position: relative; block-size: var(--tree-row-h); box-sizing: border-box; border-radius: 2px; }
+  .tree-row::before {
+    content: '';
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 12px;
+    inline-size: calc(var(--tree-depth) * 14px);
+    pointer-events: none;
+    background-image: repeating-linear-gradient(90deg, var(--separator) 0 1px, transparent 1px 14px);
+  }
+  .tree-list:hover .tree-row::before {
+    background-image: repeating-linear-gradient(90deg, var(--border) 0 1px, transparent 1px 14px);
+  }
+  :global([dir='rtl']) .tree-row::before {
+    background-image: repeating-linear-gradient(-90deg, var(--separator) 0 1px, transparent 1px 14px);
+  }
+  :global([dir='rtl']) .tree-list:hover .tree-row::before {
+    background-image: repeating-linear-gradient(-90deg, var(--border) 0 1px, transparent 1px 14px);
+  }
+  .tree-item {
+    min-block-size: 0;
+    block-size: 100%;
+    gap: 4px;
+    padding-block: 1px;
+    padding-inline-start: calc(6px + var(--tree-depth) * 14px);
+    padding-inline-end: 6px;
+    border-radius: 2px;
+    font-size: var(--fs-s);
+    line-height: 1.2;
+  }
+  .tree-more { inline-size: 20px; block-size: 20px; min-block-size: 0; padding: 0; }
+  .tree-row.is-root .tree-item { color: var(--text); }
   .tree-chevron { inline-size: 12px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-dim); flex-shrink: 0; }
-  .tree-kind { display: inline-flex; color: var(--text-dim); flex-shrink: 0; }
+  .tree-kind { display: inline-flex; align-items: center; color: var(--text-dim); flex-shrink: 0; }
+  .tree-kind.is-root-icon { color: var(--text-dim); }
   .side-row.selected .tree-kind { color: var(--text); }
-  .tree-name { flex: 1; }
+  .tree-name { flex: 1; font-weight: 400; }
+  .tree-row.selected .tree-name { font-weight: 600; }
+  .tree-name.is-root-name { flex: 0 1 auto; font-size: var(--fs-s); font-weight: 600; color: var(--text); }
+  .tree-root-path {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--fs-xs);
+    font-weight: 400;
+    color: var(--text-dim);
+    margin-inline-start: 2px;
+  }
   /* Git-ignored entries recede (GoLand's dimmed ignored files); still 4.5:1 on the surface. */
   /* GoLand-style olive: the warning hue pushed toward the dim text colour. */
   .tree-name.is-ignored, .tree-kind.is-ignored { color: color-mix(in oklab, var(--warning) 55%, var(--text-dim)); }
@@ -789,7 +764,11 @@
   .tree-name[data-git='R'], .tree-git-mark[data-git='R'] { color: var(--accent-text); }
   .tree-dirty-dot { inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--info); flex-shrink: 0; }
   .tree-git-mark { font-size: var(--fs-xs); font-weight: 600; flex-shrink: 0; }
-  .tree-err-row { padding-inline-end: 6px; }
-  .tree-list.is-virtual .tree-err-row { overflow: hidden; }
+  .tree-err-row { padding-inline-end: 6px; block-size: auto; min-block-size: var(--tree-row-h); }
+  .tree-list.is-virtual .tree-err-row { block-size: var(--tree-row-h); overflow: hidden; }
   .dep-tree-pre { overflow: auto; padding: 10px; background: var(--surface-2); border-radius: var(--radius-s); font-size: var(--fs-xs); white-space: pre; }
+  @media (pointer: coarse) {
+    .tree-item { font-size: var(--fs-m); gap: 6px; }
+    .tree-more { inline-size: var(--hit-min); block-size: var(--hit-min); }
+  }
 </style>

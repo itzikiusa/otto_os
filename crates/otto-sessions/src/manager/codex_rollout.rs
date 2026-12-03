@@ -20,6 +20,129 @@
 /// until the window closed — "no matching session found; won't
 /// auto-resume" — and a prompt that clearly differed no longer excluded
 /// another session's rollout.
+/// Reading a codex rollout's first user prompt and arbitrating candidate rollouts
+/// for provider-id capture + activity checks. Split out of `manager.rs` (LOC ratchet).
+use super::{
+    codex_rollout_match, codex_rollout_path_under, normalize_pty_input, recent_codex_rollouts,
+    RolloutPick, CAPTURE_PROBE_MIN_CHARS,
+};
+
+pub(super) type CodexCandidate = (std::time::SystemTime, String, std::path::PathBuf);
+
+pub(super) fn discover_codex_candidates(
+    sessions_root: &std::path::Path,
+    cwd: &str,
+    floor: std::time::SystemTime,
+) -> Vec<CodexCandidate> {
+    recent_codex_rollouts(sessions_root, floor)
+        .into_iter()
+        .filter_map(|path| {
+            let (session_id, mtime) = codex_rollout_match(&path, cwd)?;
+            Some((mtime, session_id, path))
+        })
+        .collect()
+}
+
+pub(super) fn arbitrate_codex_candidates(
+    candidates: Vec<CodexCandidate>,
+    claimed: &std::collections::HashSet<&str>,
+    probe: Option<&str>,
+) -> RolloutPick {
+    let mut candidates: Vec<CodexCandidate> = candidates
+        .into_iter()
+        .filter(|(_, sid, _)| !claimed.contains(sid.as_str()))
+        .collect();
+    if candidates.is_empty() {
+        return RolloutPick::Nothing;
+    }
+    let probe = probe.filter(|p| p.chars().count() >= CAPTURE_PROBE_MIN_CHARS);
+    let Some(probe) = probe else {
+        return match candidates.len() {
+            1 => RolloutPick::Claim(candidates.remove(0).1),
+            _ => RolloutPick::Ambiguous,
+        };
+    };
+    let mut confirmed: Vec<(std::time::SystemTime, String)> = Vec::new();
+    let mut inconclusive: Vec<String> = Vec::new();
+    for (mtime, sid, path) in candidates {
+        match codex_rollout_first_user_message(&path) {
+            Some(msg) => {
+                let msg = normalize_pty_input(msg.as_bytes());
+                let a: Vec<char> = probe.chars().take(120).collect();
+                let b: Vec<char> = msg.chars().take(120).collect();
+                let n = a.len().min(b.len());
+                if n >= CAPTURE_PROBE_MIN_CHARS && a[..n] == b[..n] {
+                    confirmed.push((mtime, sid));
+                }
+            }
+            None => inconclusive.push(sid),
+        }
+    }
+    confirmed.sort_by_key(|(t, _)| *t);
+    if let Some((_, sid)) = confirmed.into_iter().next() {
+        return RolloutPick::Claim(sid);
+    }
+    match inconclusive.len() {
+        0 => RolloutPick::Nothing,
+        1 => RolloutPick::Claim(inconclusive.remove(0)),
+        _ => RolloutPick::Ambiguous,
+    }
+}
+
+pub(super) fn pick_codex_rollout(
+    sessions_root: &std::path::Path,
+    cwd: &str,
+    floor: std::time::SystemTime,
+    claimed: &std::collections::HashSet<&str>,
+    probe: Option<&str>,
+) -> RolloutPick {
+    let candidates = discover_codex_candidates(sessions_root, cwd, floor);
+    arbitrate_codex_candidates(candidates, claimed, probe)
+}
+
+/// True when the rollout file for `psid` is being actively written by some
+/// process right now (size/mtime advances across a short settle window).
+pub(super) async fn rollout_actively_written(
+    sessions_root: &std::path::Path,
+    psid: &str,
+    known_path: Option<&std::path::Path>,
+    settle: std::time::Duration,
+) -> bool {
+    let (root, id) = (sessions_root.to_path_buf(), psid.to_string());
+    let known = known_path.map(std::path::Path::to_path_buf);
+    let path = tokio::task::spawn_blocking(move || {
+        if let Some(k) = known.filter(|p| p.is_file()) {
+            return Some(k);
+        }
+        codex_rollout_path_under(&root, &id)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(path) = path else {
+        return false;
+    };
+    let stat = |p: std::path::PathBuf| async move {
+        tokio::fs::metadata(p)
+            .await
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()))
+    };
+    let Some((len_before, mod_before)) = stat(path.clone()).await else {
+        return false;
+    };
+    if mod_before
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age >= std::time::Duration::from_secs(10))
+    {
+        return false;
+    }
+    let before = Some((len_before, mod_before));
+    tokio::time::sleep(settle).await;
+    let after = stat(path).await;
+    before != after
+}
+
 pub(super) fn codex_rollout_first_user_message(path: &std::path::Path) -> Option<String> {
     use std::io::BufRead;
     let file = std::fs::File::open(path).ok()?;

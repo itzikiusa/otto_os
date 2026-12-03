@@ -1,6 +1,7 @@
 //! Device ID parsing, URL validation, localhost port extraction, binary
 //! screencast frame envelope, and PNG/JPEG header dimension parsing.
 
+use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
 use super::{Orientation, Platform, FRAME_VERSION};
@@ -185,6 +186,19 @@ pub fn encode_frame(header: &SimFrameHeader, image_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Encode a binary frame directly into an immutable `Bytes` buffer so shared
+/// stream viewers can clone the envelope without copying payload bytes.
+pub fn encode_frame_bytes(header: &SimFrameHeader, image_bytes: &[u8]) -> Bytes {
+    let header_json = serde_json::to_vec(header).unwrap_or_default();
+    let header_len = header_json.len() as u32;
+    let mut out = BytesMut::with_capacity(5 + header_json.len() + image_bytes.len());
+    out.put_u8(FRAME_VERSION);
+    out.put_u32(header_len);
+    out.extend_from_slice(&header_json);
+    out.extend_from_slice(image_bytes);
+    out.freeze()
+}
+
 /// Decode a binary frame encoded by [`encode_frame`].
 pub fn decode_frame(data: &[u8]) -> Option<(SimFrameHeader, &[u8])> {
     if data.len() < 5 || data[0] != FRAME_VERSION {
@@ -318,6 +332,11 @@ mod tests {
         let (decoded, payload) = decode_frame(&encoded).unwrap();
         assert_eq!(decoded, hdr);
         assert_eq!(payload, b"\x89PNGtest");
+
+        let shared = encode_frame_bytes(&hdr, b"\x89PNGtest");
+        let (decoded2, payload2) = decode_frame(&shared).unwrap();
+        assert_eq!(decoded2, hdr);
+        assert_eq!(payload2, b"\x89PNGtest");
     }
 
     #[test]

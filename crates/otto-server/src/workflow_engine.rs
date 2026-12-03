@@ -398,10 +398,10 @@ enum ProgressItem {
     Text(String),
     File {
         name: String,
-        text: String,
+        path: std::path::PathBuf,
         caption: String,
     },
-    Status(String),
+    StatusUpdated,
     Post(String),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
@@ -410,16 +410,10 @@ enum ProgressItem {
 /// multi-megabyte chat upload; the full file stays in the run's context dir.
 const PROGRESS_FILE_CAP: usize = 1024 * 1024;
 
-/// A best-effort sink for human-facing progress lines streamed back to the chat
-/// thread that triggered the run. Cloneable + cheap; a *disabled* sink (manual UI
-/// run, or webhook-only trigger) silently drops everything. Messages are sent
-/// non-blocking over a channel and posted, in order, by a single pump task so the
-/// engine never blocks on Slack/Telegram latency. In the `live` style (§9.4) a
-/// text line is dropped here — the status card says it — and step files carry
-/// their caption.
 #[derive(Clone)]
 struct ProgressSink {
     tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressItem>>,
+    latest_status: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     live: bool,
     target: Option<(Channel, String, Option<String>)>,
 }
@@ -428,6 +422,7 @@ impl ProgressSink {
     fn disabled() -> Self {
         Self {
             tx: None,
+            latest_status: std::sync::Arc::new(std::sync::Mutex::new(None)),
             live: false,
             target: None,
         }
@@ -437,27 +432,27 @@ impl ProgressSink {
             let _ = tx.send(item);
         }
     }
-    /// Queue a progress line (no-op when disabled, and in the live style).
     fn post(&self, msg: impl Into<String>) {
         if !self.live {
             self.send(ProgressItem::Text(msg.into()));
         }
     }
-    /// The live status card's newest text (live style only).
     fn status(&self, text: String) {
-        if self.live {
-            self.send(ProgressItem::Status(text));
+        if self.live && self.tx.is_some() {
+            let mut slot = self.latest_status.lock().unwrap_or_else(|e| e.into_inner());
+            let notify = slot.is_none();
+            *slot = Some(text);
+            drop(slot);
+            if notify {
+                self.send(ProgressItem::StatusUpdated);
+            }
         }
     }
-    /// A new post in the live thread (needs-you; edits do not notify).
     fn announce(&self, text: String) {
         if self.live {
             self.send(ProgressItem::Post(text));
         }
     }
-    /// Queue a step's `.md` handoff file as a chat attachment, captioned in
-    /// the live style (no-op when disabled or the file doesn't exist —
-    /// attachments never fail a step).
     fn post_step_file_as(
         &self,
         files: &crate::workflow_context::RunContextFiles,
@@ -467,23 +462,10 @@ impl ProgressSink {
         let Some(path) = self.tx.as_ref().and(files.step_md_path(base_name)) else {
             return;
         };
-        let Ok(mut text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        if text.len() > PROGRESS_FILE_CAP {
-            let mut end = PROGRESS_FILE_CAP;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-            text.push_str(
-                "\n… [truncated for chat — the full file is in the run's context directory]",
-            );
-        }
         let name = format!("{base_name}.md");
         self.send(ProgressItem::File {
             name,
-            text,
+            path,
             caption,
         });
     }
@@ -540,6 +522,8 @@ fn spawn_progress_pump(
             .map(str::to_string),
     );
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProgressItem>();
+    let latest_status = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let pump_status = latest_status.clone();
     let redact = |s: &str| otto_core::redact::redact_text(s).value;
     let handle = tokio::spawn(async move {
         let thread = match target.chat.trim().is_empty() {
@@ -569,15 +553,29 @@ fn spawn_progress_pump(
                 ProgressItem::Text(msg) => thread.line(&redact(&msg)).await,
                 ProgressItem::File {
                     name,
-                    text,
+                    path,
                     caption,
                 } => {
+                    let Ok(mut text) = tokio::fs::read_to_string(&path).await else {
+                        continue;
+                    };
+                    if text.len() > PROGRESS_FILE_CAP {
+                        let mut end = PROGRESS_FILE_CAP;
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        text.truncate(end);
+                        text.push_str("\n… [truncated for chat — the full file is in the run's context directory]");
+                    }
                     let (text, caption) = (redact(&text), redact(&caption));
                     thread.step_file(&name, text.as_bytes(), &caption).await;
                 }
-                ProgressItem::Status(text) => {
-                    if thread.status(redact(&text)).await {
-                        run::chat::persist(&ctx, &run_id, &thread).await;
+                ProgressItem::StatusUpdated => {
+                    let text = pump_status.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(text) = text {
+                        if thread.status(redact(&text)).await {
+                            run::chat::persist(&ctx, &run_id, &thread).await;
+                        }
                     }
                 }
                 ProgressItem::Post(text) => {
@@ -598,6 +596,7 @@ fn spawn_progress_pump(
     (
         ProgressSink {
             tx: Some(tx),
+            latest_status,
             live,
             target: Some(dest),
         },
@@ -1144,8 +1143,6 @@ pub fn spawn_run(
             {
                 tracing::error!(%run_id, "persisting run scope failed: {e}");
                 let nodes = prior_nodes.as_deref().unwrap_or(&[]);
-                // Conditional: a user Cancel that landed first stays canceled
-                // (no error overwrite, no misleading "error" event).
                 let Ok(Some(rev)) = WorkflowsRepo::new(ctx.pool.clone())
                     .update_run_if(
                         &run_id,
@@ -1159,7 +1156,6 @@ pub fn spawn_run(
                 else {
                     return;
                 };
-                // Announce it: open run views otherwise kept showing "queued".
                 emit_run_updated(
                     &ctx,
                     &workflow.workspace_id,
@@ -1174,43 +1170,37 @@ pub fn spawn_run(
                 return;
             }
         }
-        // Goals and `lane: long` runs queue in their own lane (G12, DR-111).
+        let ws_id = workflow.workspace_id.clone();
+        let wf_name = workflow.name.clone();
         let lane = otto_workflows::run_queue::lane_of(&workflow.graph);
         let _ = WorkflowsRepo::new(ctx.pool.clone())
             .set_run_lane(&run_id, lane)
             .await;
         let (gate, mut parked_at) = (otto_workflows::run_queue::gate_for(lane), None);
+        // Drop large workflow/input/prior_nodes payloads before parking in the
+        // queue; reload on admission so 1,000 queued tasks keep minimal RAM.
+        let mut payload = Some((workflow, input, prior_nodes));
         let permit = match gate.try_acquire() {
             Ok(p) => p,
             Err(_) => {
                 parked_at = Some(Instant::now());
-                // Parked. Announce the (still all-pending) run so the sidebar
-                // list picks it up; rev 0 makes clients refetch rather than
-                // trust the event's empty node counts.
                 tracing::info!(
-                    %run_id, workflow = %workflow.name,
+                    %run_id, workflow = %wf_name,
                     "workflow run queued ({} already executing)", max_parallel_runs()
                 );
-                emit_run_updated(
-                    &ctx,
-                    &workflow.workspace_id,
-                    &run_id,
-                    "pending",
-                    None,
-                    0,
-                    None,
-                    &[],
-                    false,
-                );
-                // Watch for a cancel while parked: the driver guard is alive
-                // all along, and a retry of the canceled run answered 409
-                // "still stopping" for as long as the queue stayed full.
-                run::chat::queued_card(&ctx, &workflow, &run_id, &input, false).await;
+                emit_run_updated(&ctx, &ws_id, &run_id, "pending", None, 0, None, &[], false);
+                if let Some((wf, inp, _)) = payload.take() {
+                    run::chat::queued_card(&ctx, &wf, &run_id, &inp, false).await;
+                }
                 match park_until_permit_or_cancel(gate, &ctx.pool, &run_id).await {
                     Some(p) => p,
                     None => {
-                        // Canceled while queued (or the gate closed): its card says so.
-                        run::chat::queued_card(&ctx, &workflow, &run_id, &input, true).await;
+                        let repo = WorkflowsRepo::new(ctx.pool.clone());
+                        if let Ok(r) = repo.get_run(&run_id).await {
+                            if let Ok(wf) = repo.definition_for_run(&r).await {
+                                run::chat::queued_card(&ctx, &wf, &run_id, &r.input, true).await;
+                            }
+                        }
                         return;
                     }
                 }
@@ -1218,13 +1208,17 @@ pub fn spawn_run(
         };
         // Canceled (or otherwise settled) while it sat in the queue → skip.
         let pinned_repo = WorkflowsRepo::new(ctx.pool.clone());
-        let workflow = match pinned_repo.get_run(&run_id).await {
+        let (workflow, input, prior_nodes) = match pinned_repo.get_run(&run_id).await {
             Ok(r) if r.status == RunStatus::Pending => {
                 match pinned_repo.definition_for_run(&r).await {
-                    Ok(definition) => definition,
+                    Ok(definition) => match payload.take() {
+                        Some((_, inp, prior)) => (definition, inp, prior),
+                        None => {
+                            let prior = (!r.nodes.is_empty()).then_some(r.nodes);
+                            (definition, r.input, prior)
+                        }
+                    },
                     Err(error) => {
-                        // Conditional: never overwrite a cancel that landed
-                        // after the Pending read above.
                         let Ok(Some(rev)) = pinned_repo
                             .update_run_if(
                                 &run_id,
@@ -1239,15 +1233,7 @@ pub fn spawn_run(
                             return;
                         };
                         emit_run_updated(
-                            &ctx,
-                            &workflow.workspace_id,
-                            &run_id,
-                            "error",
-                            None,
-                            rev,
-                            None,
-                            &r.nodes,
-                            false,
+                            &ctx, &ws_id, &run_id, "error", None, rev, None, &r.nodes, false,
                         );
                         return;
                     }
@@ -1258,16 +1244,14 @@ pub fn spawn_run(
                 return;
             }
             Err(e) => {
-                // Leaving the row `pending` here (a transient DB error) parked
-                // it until the next restart — and `has_active_run` blocked
-                // every schedule/event trigger of the workflow meanwhile.
                 tracing::warn!(%run_id, "queued workflow run unavailable — failing it: {e}");
+                let fallback_nodes = payload.take().and_then(|(_, _, p)| p).unwrap_or_default();
                 let rev = pinned_repo
                     .update_run_if(
                         &run_id,
                         &[RunStatus::Pending],
                         RunStatus::Error,
-                        prior_nodes.as_deref().unwrap_or(&[]),
+                        &fallback_nodes,
                         Some(&format!("could not start the queued run: {e}")),
                         true,
                     )
@@ -1277,13 +1261,13 @@ pub fn spawn_run(
                 if let Some(rev) = rev {
                     emit_run_updated(
                         &ctx,
-                        &workflow.workspace_id,
+                        &ws_id,
                         &run_id,
                         "error",
                         None,
                         rev,
                         None,
-                        prior_nodes.as_deref().unwrap_or(&[]),
+                        &fallback_nodes,
                         false,
                     );
                 }
@@ -2531,24 +2515,19 @@ pub async fn sweep_stale_run_worktrees(ctx: &ServerCtx) {
     let Ok(_sweeping) = SWEEP.get_or_init(|| tokio::sync::Mutex::new(())).try_lock() else {
         return;
     };
-    let dirs = otto_workflows::run_worktrees::list_dirs(&ctx.data_dir.join("workflow-runs")).await;
-    for dir in dirs.unwrap_or_default() {
-        let run_id = dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        // Active and held runs keep their worktrees (a held run resumes in them).
-        let active: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT id FROM workflow_runs WHERE id = ? AND (status IN ('pending','running') OR {})",
-            otto_state::workflows::HOLD_SQL
-        )))
-        .bind(&run_id)
-        .fetch_optional(&ctx.pool)
+    let dirs = otto_workflows::run_worktrees::list_dirs(&ctx.data_dir.join("workflow-runs"))
         .await
-        .ok()
-        .flatten();
-        if active.is_none() {
+        .unwrap_or_default();
+    let run_ids: Vec<String> = dirs
+        .iter()
+        .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().to_string()))
+        .collect();
+    let active_ids = WorkflowsRepo::new(ctx.pool.clone())
+        .active_or_held_run_ids_in(&run_ids)
+        .await
+        .unwrap_or_default();
+    for run_id in run_ids {
+        if !active_ids.contains(&run_id) {
             reap_run_worktrees(ctx, &run_id).await;
         }
     }
@@ -2848,6 +2827,7 @@ mod progress_flush_tests {
             tx: Some(tx),
             live: false,
             target: Some((Channel::Slack, "C1".into(), Some("T1".into()))),
+            latest_status: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         // Different channel, different chat, different thread: none enqueue a Flush.
         for (ch, chat, thread) in [

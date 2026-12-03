@@ -17,6 +17,10 @@
   import { freshness, poll, type Poller } from './poll';
   import LoadState from '../../../lib/components/LoadState.svelte';
 
+  const SHARED_USAGE_TTL_MS = 15_000;
+  type UsageBundle = { status: UsageStatus; summary: UsageSummary | null };
+  const sharedUsageCache = new Map<number, { ts: number; data?: UsageBundle; inflight?: Promise<UsageBundle> }>();
+
   interface Props {
     box: HomeBox;
     viewId: string;
@@ -42,39 +46,69 @@
   // fetch may still be in flight — only the newest load may land, so the
   // box never shows 30 days of totals under a "7d" label.
   let seq = 0;
+  let forceRefresh = false;
 
-  async function load(): Promise<boolean> {
+  async function fetchUsageBundle(span: number, signal?: AbortSignal): Promise<UsageBundle> {
+    const fetchSummary = status === null || status.available;
+    const summaryPromise = fetchSummary
+      ? api.bg.get<UsageSummary>(`/usage/summary?days=${span}&otto_only=false`, signal).then(
+          (value) => ({ ok: true as const, value }),
+          (err: unknown) => ({ ok: false as const, err }),
+        )
+      : Promise.resolve(null);
+    const [st, sumRes] = await Promise.all([
+      api.bg.get<UsageStatus>('/usage/status', signal),
+      summaryPromise,
+    ]);
+    let sum: UsageSummary | null = null;
+    if (st.available) {
+      if (sumRes) {
+        if (!sumRes.ok) throw sumRes.err;
+        sum = sumRes.value;
+      } else {
+        sum = await api.bg.get<UsageSummary>(`/usage/summary?days=${span}&otto_only=false`, signal);
+      }
+    }
+    return { status: st, summary: sum };
+  }
+
+  async function load(signal?: AbortSignal): Promise<boolean> {
     const mine = ++seq;
     const span = days;
+    const bypass = forceRefresh;
+    forceRefresh = false;
     try {
-      const fetchSummary = status === null || status.available;
-      const summaryPromise = fetchSummary
-        ? api.bg.get<UsageSummary>(`/usage/summary?days=${span}&otto_only=false`).then(
-            (value) => ({ ok: true as const, value }),
-            (err: unknown) => ({ ok: false as const, err }),
-          )
-        : Promise.resolve(null);
-      const [st, sumRes] = await Promise.all([
-        api.bg.get<UsageStatus>('/usage/status'),
-        summaryPromise,
-      ]);
-      let sum: UsageSummary | null = null;
-      if (st.available) {
-        if (sumRes) {
-          if (!sumRes.ok) throw sumRes.err;
-          sum = sumRes.value;
-        } else {
-          sum = await api.bg.get<UsageSummary>(`/usage/summary?days=${span}&otto_only=false`);
+      const entry = sharedUsageCache.get(span);
+      let bundle: UsageBundle;
+      if (!bypass && entry?.data && Date.now() - entry.ts < SHARED_USAGE_TTL_MS) {
+        bundle = entry.data;
+      } else if (!bypass && entry?.inflight) {
+        bundle = await entry.inflight;
+      } else {
+        const req = fetchUsageBundle(span, signal).then((data) => {
+          sharedUsageCache.set(span, { ts: Date.now(), data });
+          return data;
+        });
+        sharedUsageCache.set(span, { ts: entry?.ts ?? 0, data: entry?.data, inflight: req });
+        try {
+          bundle = await req;
+        } catch (err) {
+          const cur = sharedUsageCache.get(span);
+          if (cur?.inflight === req) {
+            if (cur.data) sharedUsageCache.set(span, { ts: cur.ts, data: cur.data });
+            else sharedUsageCache.delete(span);
+          }
+          throw err;
         }
       }
-      if (mine !== seq) return true;
-      status = st;
-      summary = sum;
-      settledDays = sum ? span : null;
+      if (signal?.aborted || mine !== seq) return false;
+      status = bundle.status;
+      summary = bundle.summary;
+      settledDays = bundle.summary ? span : null;
       error = '';
       return true;
     } catch (e) {
-      if (mine !== seq) return true;
+      if (signal?.aborted || mine !== seq) return false;
       error = loadErrorText(e);
       return false;
     } finally {
@@ -98,6 +132,7 @@
     const t = tick;
     if (t === seenTick) return;
     seenTick = t;
+    forceRefresh = true;
     untrack(() => poller?.now());
   });
 

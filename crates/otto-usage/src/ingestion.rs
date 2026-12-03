@@ -257,6 +257,11 @@ impl IngestionJournal {
     }
 
     #[cfg(test)]
+    pub(crate) async fn close(self) {
+        self.pool.close().await;
+    }
+
+    #[cfg(test)]
     pub async fn pending(&self, limit: u32) -> Result<Vec<DurableEvent>, sqlx::Error> {
         let rows: Vec<String> =
             sqlx::query_scalar("SELECT payload FROM outbox ORDER BY sequence LIMIT ?")

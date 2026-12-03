@@ -159,8 +159,29 @@ async function askDiscardDirty(
   if (saveTab) options.unshift({ label: 'Save all', value: 'save', kind: 'primary' });
   const { value } = await confirmer.choose(`${what} unsaved changes. ${copy.question}`, { title: copy.title, options });
   if (value !== 'save' || !saveTab) return value === 'discard';
-  for (const t of dirtyNow()) if (!t.readOnly) await saveTab(t.path);
-  return dirtyNow().length === 0; // a failed save keeps you where you are
+  while (true) {
+    const pending = dirtyNow();
+    const failed: IdeOpenTab[] = [];
+    for (const t of pending) {
+      if (t.readOnly) { failed.push(t); continue; }
+      const ok = await saveTab(t.path);
+      const still = host.tabs.find((x) => x.path === t.path);
+      if (!ok || (still && bufPerf.isTabDirty(still))) failed.push(still ?? t);
+    }
+    if (dirtyNow().length === 0) return true;
+    const names = failed.slice(0, 3).map((t) => `“${t.name}”`).join(', ');
+    const extra = failed.length > 3 ? ` and ${failed.length - 3} more` : '';
+    const summary = failed.length > 0 ? `Couldn’t save ${names}${extra}.` : 'Some unsaved changes could not be saved.';
+    const retry = await confirmer.choose(`${summary} Retry saving or discard unsaved changes?`, {
+      title: 'Some files couldn’t be saved',
+      options: [
+        { label: 'Retry', value: 'retry', kind: 'primary' },
+        { label: copy.confirmLabel, value: 'discard', kind: 'danger' },
+      ],
+    });
+    if (retry.value === 'discard') return true;
+    if (retry.value !== 'retry') return false;
+  }
 }
 
 /** A target switch drops every tab: autosave what it can, then ask before
@@ -424,6 +445,8 @@ export async function detachProjectFolder(host: ProjectHelperHost, rawFolder: st
   return true;
 }
 
+const EMPTY_FILE_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
 export async function createTemplatedFile(
   host: ProjectHelperHost,
   fullPath: string,
@@ -438,31 +461,61 @@ export async function createTemplatedFile(
   if (!template) {
     return fallbackMutate('create_file', fullPath);
   }
+  const prefs = readIdePreferences();
+  const containingRoot = findContainingRoot(fullPath, host.projectRoots);
+  const targetSpec = containingRoot && !containingRoot.isPrimary && host.target.kind === 'local'
+    ? { ...host.targetPayload, root: containingRoot.path }
+    : host.targetPayload;
+  let createdPath = fullPath;
   try {
-    const prefs = readIdePreferences();
-    await api.put('/ide/fs/file', {
-      target: host.targetPayload,
+    // Exclusive create first so an existing file is never overwritten with template content.
+    const resp = await api.post<{ ok: boolean; path: string }>('/ide/fs/mutate', {
+      target: targetSpec,
+      op: 'create_file',
       path: fullPath,
-      content: template,
-      create_dirs: true,
       local_history_enabled: prefs.localHistoryEnabled,
       local_history_retention_days: prefs.localHistoryRetentionDays,
     });
-    const containingRoot = findContainingRoot(fullPath, host.projectRoots);
-    if (containingRoot && !containingRoot.isPrimary) {
-      await loadAttachedRootEntries(host, containingRoot.path);
-    } else {
-      await host.loadTree();
-    }
-    if (parentDir && parentDir !== normalizeRootPath(host.target.root)) {
-      host.expandedDirs = { ...host.expandedDirs, [parentDir]: true };
-      await host.loadTree(parentDir);
-    }
-    await host.openFile(fullPath, { preview: false });
-    return true;
-  } catch {
-    return fallbackMutate('create_file', fullPath);
+    if (resp?.path) createdPath = resp.path;
+  } catch (e) {
+    toastError('Couldn’t create file', e);
+    return false;
   }
+  try {
+    let expectedSha = EMPTY_FILE_SHA256;
+    try {
+      const q = containingRoot && !containingRoot.isPrimary && host.target.kind === 'local'
+        ? host.targetQuery({ root: containingRoot.path, path: createdPath })
+        : host.targetQuery({ path: createdPath });
+      const created = await api.get<{ content?: string; sha256?: string }>(`/ide/fs/file?${q}`);
+      if (created?.sha256) expectedSha = created.sha256;
+      if (created?.content === template) expectedSha = '';
+    } catch { /* use EMPTY_FILE_SHA256 */ }
+    if (expectedSha) {
+      await api.put('/ide/fs/file', {
+        target: targetSpec,
+        path: createdPath,
+        content: template,
+        expected_sha256: expectedSha,
+        create_dirs: false,
+        local_history_enabled: prefs.localHistoryEnabled,
+        local_history_retention_days: prefs.localHistoryRetentionDays,
+      });
+    }
+  } catch (e) {
+    toastError('Created file, but couldn’t write starter template', e);
+  }
+  if (containingRoot && !containingRoot.isPrimary) {
+    await loadAttachedRootEntries(host, containingRoot.path);
+  } else {
+    await host.loadTree();
+  }
+  if (parentDir && parentDir !== normalizeRootPath(host.target.root)) {
+    host.expandedDirs = { ...host.expandedDirs, [parentDir]: true };
+    await host.loadTree(parentDir);
+  }
+  await host.openFile(createdPath, { preview: false });
+  return true;
 }
 
 export async function revealPathInTree(host: ProjectHelperHost, rawPath: string, seq: number): Promise<void> {
@@ -507,100 +560,29 @@ export function pushNavigationHistory(
 export function detectFastRunConfigs(rootPath: string, entries: IdeFsEntry[]): IdeRunConfig[] {
   const names = new Set(entries.map((e) => e.name.toLowerCase()));
   const out: IdeRunConfig[] = [];
+  const base = { cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true };
   if (names.has('go.mod')) {
-    if (names.has('main.go')) {
-      out.push({
-        id: 'auto:go_run:root', name: 'go run .', runner: 'go_run',
-        args: ['.'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true, target_path: '.',
-      });
-    }
-    out.push({
-      id: 'auto:go_test:all', name: 'go test ./...', runner: 'go_test',
-      args: ['./...'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true, target_path: './...',
-    });
+    if (names.has('main.go')) out.push({ id: 'auto:go_run:root', name: 'go run .', runner: 'go_run', args: ['.'], target_path: '.', ...base });
+    out.push({ id: 'auto:go_test:all', name: 'go test ./...', runner: 'go_test', args: ['./...'], target_path: './...', ...base });
   }
   if (names.has('cargo.toml')) {
-    out.push(
-      {
-        id: 'auto:cargo_run', name: 'cargo run', runner: 'cargo_run',
-        args: [], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-      },
-      {
-        id: 'auto:cargo_test', name: 'cargo test', runner: 'cargo_test',
-        args: [], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-      },
-    );
+    out.push({ id: 'auto:cargo_run', name: 'cargo run', runner: 'cargo_run', args: [], ...base }, { id: 'auto:cargo_test', name: 'cargo test', runner: 'cargo_test', args: [], ...base });
   }
   if (names.has('build.zig')) {
-    out.push(
-      {
-        id: 'auto:zig_build', name: 'zig build', runner: 'zig_build',
-        args: [], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-      },
-      {
-        id: 'auto:zig_test', name: 'zig build test', runner: 'zig_test',
-        args: [], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-      },
-    );
+    out.push({ id: 'auto:zig_build', name: 'zig build', runner: 'zig_build', args: [], ...base }, { id: 'auto:zig_test', name: 'zig build test', runner: 'zig_test', args: [], ...base });
   }
   if (names.has('CMakeLists.txt')) {
-    out.push(
-      {
-        id: 'auto:cmake_build', name: 'CMake: Build', runner: 'cmake',
-        args: ['--build', 'build'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-      },
-      {
-        id: 'auto:ctest', name: 'CTest: Run All', runner: 'ctest',
-        args: ['--test-dir', 'build', '--output-on-failure'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-      },
-    );
+    out.push({ id: 'auto:cmake_build', name: 'CMake: Build', runner: 'cmake', args: ['--build', 'build'], ...base }, { id: 'auto:ctest', name: 'CTest: Run All', runner: 'ctest', args: ['--test-dir', 'build', '--output-on-failure'], ...base });
   } else if (names.has('meson.build')) {
-    out.push(
-      {
-        id: 'auto:meson_compile', name: 'Meson: Compile', runner: 'meson',
-        args: ['compile', '-C', 'builddir'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-      },
-      {
-        id: 'auto:meson_test', name: 'Meson: Test', runner: 'meson',
-        args: ['test', '-C', 'builddir'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-      },
-    );
+    out.push({ id: 'auto:meson_compile', name: 'Meson: Compile', runner: 'meson', args: ['compile', '-C', 'builddir'], ...base }, { id: 'auto:meson_test', name: 'Meson: Test', runner: 'meson', args: ['test', '-C', 'builddir'], ...base });
   }
   if (names.has('global.json') || [...names].some((n) => /\.(?:sln|slnx|csproj|fsproj)$/i.test(n))) {
-    out.push(
-      {
-        id: 'auto:dotnet_build', name: 'dotnet build', runner: 'dotnet_build',
-        args: ['build'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-      },
-      {
-        id: 'auto:dotnet_test', name: 'dotnet test', runner: 'dotnet_test',
-        args: ['test'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-      },
-    );
+    out.push({ id: 'auto:dotnet_build', name: 'dotnet build', runner: 'dotnet_build', args: ['build'], ...base }, { id: 'auto:dotnet_test', name: 'dotnet test', runner: 'dotnet_test', args: ['test'], ...base });
   }
-  if (names.has('package.json')) {
-    out.push({
-      id: 'auto:npm_test', name: 'npm test', runner: 'npm',
-      args: ['test'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-    });
-  }
-  if (names.has('pyproject.toml') || names.has('pytest.ini') || names.has('requirements.txt')) {
-    out.push({
-      id: 'auto:pytest', name: 'pytest', runner: 'pytest',
-      args: [], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-    });
-  }
-  if (names.has('pom.xml')) {
-    out.push({
-      id: 'auto:mvn_test', name: 'mvn test', runner: 'maven',
-      args: ['test'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-    });
-  } else if (names.has('build.gradle') || names.has('build.gradle.kts')) {
-    out.push({
-      id: 'auto:gradle_test', name: 'gradle test', runner: 'gradle',
-      args: ['test'], cwd: rootPath, env_overrides: {}, inherit_shell_env: true, auto_detected: true,
-    });
-  }
+  if (names.has('package.json')) out.push({ id: 'auto:npm_test', name: 'npm test', runner: 'npm', args: ['test'], ...base });
+  if (names.has('pyproject.toml') || names.has('pytest.ini') || names.has('requirements.txt')) out.push({ id: 'auto:pytest', name: 'pytest', runner: 'pytest', args: [], ...base });
+  if (names.has('pom.xml')) out.push({ id: 'auto:mvn_test', name: 'mvn test', runner: 'maven', args: ['test'], ...base });
+  else if (names.has('build.gradle') || names.has('build.gradle.kts')) out.push({ id: 'auto:gradle_test', name: 'gradle test', runner: 'gradle', args: ['test'], ...base });
   return out;
 }
 

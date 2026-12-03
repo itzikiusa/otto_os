@@ -94,6 +94,37 @@ pub struct Artifact {
     pub relative_path: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// One typed cause entry on a build (for exact rebuild/replay correlation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildCauseInfo {
+    pub short_description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// `ReplayCause.originalNumber` when Jenkins supplies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_number: Option<u64>,
+}
+
+/// Compact build cause record for bounded rebuild/replay correlation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildCauses {
+    pub number: u64,
+    pub building: bool,
+    pub causes: Vec<BuildCauseInfo>,
+}
+
 /// The build page header: status, causes, parameters, revision, changes,
 /// artefacts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -112,6 +143,9 @@ pub struct BuildDetail {
     pub branch: Option<String>,
     pub changes: Vec<BuildChange>,
     pub artifacts: Vec<Artifact>,
+    /// `false` when `changes` and `artifacts` were omitted for a fast header/live read.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub extras_loaded: bool,
 }
 
 /// Status, causes, parameters, revision, changes and artefacts of one build.
@@ -125,6 +159,101 @@ pub async fn build_detail(c: &JenkinsClient, job: &str, number: u64) -> JResult<
         ))
         .await?;
     Ok(parse_detail(&v))
+}
+
+/// Header fields of one build without secondary `artifacts` or `changeSets`.
+pub async fn build_header_detail(
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+) -> JResult<BuildDetail> {
+    let v: Value = c
+        .get_json(&format!(
+            "{}api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName,\
+             actions[_class,causes[shortDescription],parameters[_class,name,value],\
+             lastBuiltRevision[SHA1,branch[name]]]",
+            build_path(job, number)
+        ))
+        .await?;
+    let mut detail = parse_detail(&v);
+    detail.extras_loaded = false;
+    Ok(detail)
+}
+
+/// Lightweight status fields for running-build polling (no actions, changes, or artifacts).
+pub async fn build_live_detail(c: &JenkinsClient, job: &str, number: u64) -> JResult<BuildDetail> {
+    let v: Value = c
+        .get_json(&format!(
+            "{}api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName",
+            build_path(job, number)
+        ))
+        .await?;
+    let mut detail = parse_detail(&v);
+    detail.extras_loaded = false;
+    Ok(detail)
+}
+
+/// Secondary build collections (`changeSets` and `artifacts`), loaded on demand.
+pub async fn build_extras(
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+) -> JResult<(Vec<BuildChange>, Vec<Artifact>)> {
+    let v: Value = c
+        .get_json(&format!(
+            "{}api/json?tree=artifacts[fileName,relativePath],changeSets[items[commitId,msg,author[fullName]]]",
+            build_path(job, number)
+        ))
+        .await?;
+    let d = parse_detail(&v);
+    Ok((d.changes, d.artifacts))
+}
+
+/// Compact build causes for the newest `limit` builds in a single bounded read.
+pub async fn list_build_causes(
+    c: &JenkinsClient,
+    job: &str,
+    limit: usize,
+) -> JResult<Vec<BuildCauses>> {
+    let v: Value = c
+        .get_json(&format!(
+            "{}api/json?tree=builds[number,building,actions[_class,causes[_class,shortDescription,originalNumber]]]{{0,{}}}",
+            job_path(job),
+            limit.clamp(1, 30)
+        ))
+        .await?;
+    Ok(v.get("builds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|b| {
+            let causes = b
+                .get("actions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|a| {
+                    a.get("causes")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                })
+                .map(|cause| BuildCauseInfo {
+                    short_description: s(cause, "shortDescription"),
+                    class: cause
+                        .get("_class")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    original_number: cause.get("originalNumber").and_then(Value::as_u64),
+                })
+                .collect();
+            BuildCauses {
+                number: b.get("number").and_then(Value::as_u64).unwrap_or_default(),
+                building: b.get("building").and_then(Value::as_bool).unwrap_or(false),
+                causes,
+            }
+        })
+        .collect())
 }
 
 /// Same as [`build_detail`] plus the remote URLs from the last `BuildData`
@@ -273,6 +402,7 @@ fn parse_detail(v: &Value) -> BuildDetail {
         branch,
         changes,
         artifacts,
+        extras_loaded: true,
     }
 }
 
@@ -557,21 +687,81 @@ pub async fn progressive_log(
     })
 }
 
-/// The log of one stage node (Graph View's `stages/log?nodeId=`).
+/// Rolling tail byte budget retained in memory when streaming a stage log.
+pub const STAGE_LOG_KEEP_BYTES: usize = 512 * 1024;
+/// Hard byte budget read from Jenkins per stage-log request.
+pub const STAGE_LOG_MAX_READ_BYTES: usize = 8 * 1024 * 1024;
+/// Per-request time budget for a stage-log read.
+pub const STAGE_LOG_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounded tail (or incremental delta) of one stage node's log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageLogChunk {
+    pub text: String,
+    pub next_offset: u64,
+    pub dropped_lines: usize,
+    pub truncated: bool,
+    pub incremental: bool,
+}
+
+/// Stream one stage node's log (Graph View's `stages/log?nodeId=`) using a
+/// bounded rolling tail window and stage-specific byte/time budgets.
+/// When `start` is provided, bytes before `start` are skipped without buffering
+/// so live ticks only clean and return the newly appended suffix.
+pub async fn stage_log_tail(
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+    node_id: &str,
+    start: Option<u64>,
+) -> JResult<StageLogChunk> {
+    let path = format!(
+        "{}stages/log?nodeId={}",
+        build_path(job, number),
+        crate::client::encode_segment(node_id)
+    );
+    let skip = start.unwrap_or(0);
+    let mut tail = c
+        .get_tail(
+            &path,
+            skip,
+            STAGE_LOG_KEEP_BYTES,
+            STAGE_LOG_MAX_READ_BYTES,
+            STAGE_LOG_TIMEOUT,
+        )
+        .await?;
+    // If the stage log shrank below `start`, fall back to a fresh tail read.
+    if skip > 0 && !tail.incremental {
+        tail = c
+            .get_tail(
+                &path,
+                0,
+                STAGE_LOG_KEEP_BYTES,
+                STAGE_LOG_MAX_READ_BYTES,
+                STAGE_LOG_TIMEOUT,
+            )
+            .await?;
+    }
+    let raw = String::from_utf8(tail.body)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Ok(StageLogChunk {
+        text: clean_log_text(raw),
+        next_offset: tail.total_bytes,
+        dropped_lines: tail.dropped_lines,
+        truncated: tail.truncated,
+        incremental: tail.incremental,
+    })
+}
+
+/// The log of one stage node (Graph View's `stages/log?nodeId=`), bounded by
+/// stage byte and time budgets.
 pub async fn stage_log(
     c: &JenkinsClient,
     job: &str,
     number: u64,
     node_id: &str,
 ) -> JResult<String> {
-    let reply = c
-        .get(&format!(
-            "{}stages/log?nodeId={}",
-            build_path(job, number),
-            crate::client::encode_segment(node_id)
-        ))
-        .await?;
-    Ok(clean_log_text(reply.into_text()))
+    Ok(stage_log_tail(c, job, number, node_id, None).await?.text)
 }
 
 /// A failed (or skipped) test case.
@@ -591,13 +781,26 @@ pub struct TestSummary {
     pub skipped: u64,
     /// Failing cases first, at most [`MAX_TEST_CASES`].
     pub failures: Vec<TestCase>,
+    /// `false` when only counts were returned and failure details should be fetched on demand.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub failures_loaded: bool,
+    /// Suite offset to resume failure discovery from when more suites remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_suite_offset: Option<usize>,
+    /// `true` when failure discovery stopped early due to deadline or caps.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
 }
 
 pub const MAX_TEST_CASES: usize = 200;
 /// Bounded suite page size when fetching JUnit failure details (M06).
 const TEST_SUITES_PAGE_SIZE: usize = 50;
-/// Safety ceiling on suite pages fetched per build to prevent runaway paging.
+/// Safety ceiling on total suite pages scanned for a build.
 const MAX_TEST_SUITE_PAGES: usize = 200;
+/// Maximum suite pages fetched in a single API call so one build never stalls on 200 serial reads.
+const MAX_TEST_SUITE_PAGES_PER_CALL: usize = 10;
+/// Wall-clock deadline for one JUnit failure discovery call.
+pub const TEST_DISCOVERY_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 struct RawTestCounts {
@@ -798,16 +1001,43 @@ fn parse_failed_cases_page(bytes: &[u8], limit: usize) -> JResult<(Vec<TestCase>
         .map_err(|e| JenkinsError::Upstream(format!("testReport JSON: {e}")))
 }
 
-/// The JUnit summary of a build; `None` when the build recorded no tests.
-///
-/// Loads counts first (`failCount,passCount,skipCount`) so passing suites never
-/// transfer or parse their full case lists; when failures exist, pages suites
-/// in bounded slices and stops as soon as all failures or [`MAX_TEST_CASES`]
-/// are collected (M06).
-pub async fn test_summary(
+/// Fetch ONLY the JUnit pass/fail/skip counts in one cheap request (no suite paging).
+/// `None` when the build recorded no tests.
+pub async fn test_counts(
     c: &JenkinsClient,
     job: &str,
     number: u64,
+) -> JResult<Option<TestSummary>> {
+    let base = build_path(job, number);
+    let counts_path = format!("{base}testReport/api/json?tree=failCount,passCount,skipCount");
+    let counts: RawTestCounts = match c.get_json(&counts_path).await {
+        Ok(v) => v,
+        Err(JenkinsError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let has_failures = counts.fail_count > 0;
+    Ok(Some(TestSummary {
+        passed: counts.pass_count,
+        failed: counts.fail_count,
+        skipped: counts.skip_count,
+        failures: Vec::new(),
+        failures_loaded: !has_failures,
+        next_suite_offset: has_failures.then_some(0),
+        truncated: false,
+    }))
+}
+
+/// Fetch JUnit failure details starting at `start_suite`, bounded by
+/// `MAX_TEST_SUITE_PAGES_PER_CALL`, `max_failures`, and an overall wall-clock
+/// `deadline`. Returns continuation metadata (`next_suite_offset`) when more
+/// suites remain so the caller can page on demand without blocking the build page.
+pub async fn test_failures_page(
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+    start_suite: usize,
+    max_failures: usize,
+    deadline: Duration,
 ) -> JResult<Option<TestSummary>> {
     let base = build_path(job, number);
     let counts_path = format!("{base}testReport/api/json?tree=failCount,passCount,skipCount");
@@ -822,43 +1052,98 @@ pub async fn test_summary(
             failed: 0,
             skipped: counts.skip_count,
             failures: Vec::new(),
+            failures_loaded: true,
+            next_suite_offset: None,
+            truncated: false,
         }));
     }
 
     let want = usize::try_from(counts.fail_count)
-        .unwrap_or(MAX_TEST_CASES)
-        .min(MAX_TEST_CASES);
-    let mut failures = Vec::with_capacity(want);
-    for page in 0..MAX_TEST_SUITE_PAGES {
+        .unwrap_or(max_failures)
+        .min(max_failures);
+    let max_suite_offset = MAX_TEST_SUITE_PAGES * TEST_SUITES_PAGE_SIZE;
+    let mut failures = Vec::with_capacity(want.min(MAX_TEST_CASES));
+    let mut next_offset = start_suite;
+    let mut more_suites = false;
+    let mut hit_deadline = false;
+    let stop_at = Instant::now() + deadline;
+
+    for page in 0..MAX_TEST_SUITE_PAGES_PER_CALL {
+        if next_offset >= max_suite_offset {
+            break;
+        }
         let remaining = want.saturating_sub(failures.len());
         if remaining == 0 {
             break;
         }
-        let start = page * TEST_SUITES_PAGE_SIZE;
+        if page > 0 && Instant::now() >= stop_at {
+            hit_deadline = true;
+            more_suites = true;
+            break;
+        }
+        let start = next_offset;
         let end = start + TEST_SUITES_PAGE_SIZE;
         let path = format!(
             "{base}testReport/api/json?tree=suites[cases[className,name,status,errorDetails]]{{{start},{end}}}"
         );
-        let reply = match c.get(&path).await {
-            Ok(r) => r,
-            Err(JenkinsError::NotFound(_)) => break,
-            Err(e) => return Err(e),
+        let remain_budget = stop_at
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::from_millis(1));
+        let reply = match tokio::time::timeout(remain_budget, c.get(&path)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(JenkinsError::NotFound(_))) => {
+                more_suites = false;
+                break;
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                hit_deadline = true;
+                more_suites = true;
+                break;
+            }
         };
         let (mut page_failures, suites_seen) = parse_failed_cases_page(&reply.body, remaining)?;
         failures.append(&mut page_failures);
+        next_offset = start + suites_seen;
         // Stop once we have reached the end of the suites list (or when a
         // server ignored the range slice and returned every suite at once).
         if suites_seen != TEST_SUITES_PAGE_SIZE {
+            more_suites = false;
             break;
         }
+        more_suites = failures.len() < want && next_offset < max_suite_offset;
     }
+
+    let next_suite_offset = (more_suites && failures.len() < want).then_some(next_offset);
+    let truncated = hit_deadline
+        || next_suite_offset.is_some()
+        || (counts.fail_count as usize > failures.len()
+            && start_suite == 0
+            && failures.len() >= want);
 
     Ok(Some(TestSummary {
         passed: counts.pass_count,
         failed: counts.fail_count,
         skipped: counts.skip_count,
         failures,
+        failures_loaded: true,
+        next_suite_offset,
+        truncated,
     }))
+}
+
+/// The JUnit summary of a build; `None` when the build recorded no tests.
+///
+/// Loads counts first (`failCount,passCount,skipCount`) so passing suites never
+/// transfer or parse their full case lists; when failures exist, pages suites
+/// in bounded slices under [`TEST_DISCOVERY_DEADLINE`] and stops as soon as all
+/// failures, [`MAX_TEST_CASES`], or the deadline/page budget is reached.
+pub async fn test_summary(
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+) -> JResult<Option<TestSummary>> {
+    test_failures_page(c, job, number, 0, MAX_TEST_CASES, TEST_DISCOVERY_DEADLINE).await
 }
 
 /// Start downloading one artefact (`relative_path` from

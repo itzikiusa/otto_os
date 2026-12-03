@@ -197,8 +197,37 @@ impl AgentRuntime {
     /// and the session lock, so a prompt arriving now either lands first (and
     /// the thread stays) or finds it closed.
     async fn close_if_idle(&self, id: &Id, cutoff: DateTime<Utc>) -> Result<bool> {
+        let live = if let Some(entry) = self.inner.live.get(id) {
+            Arc::clone(entry.value())
+        } else {
+            let load_lock = self.inner.loading.handle(id);
+            let _loading = load_lock.lock().await;
+            if let Some(entry) = self.inner.live.get(id) {
+                Arc::clone(entry.value())
+            } else {
+                let rec = self.inner.repo.get(id).await?;
+                if rec.closed
+                    || rec.session.status == RuntimeSessionStatus::Closed
+                    || rec.session.last_active_at >= cutoff
+                    || !rec.session.background_tasks.is_empty()
+                {
+                    return Ok(false);
+                }
+                let open = self
+                    .inner
+                    .repo
+                    .open_entities_for_recovery(std::slice::from_ref(id))
+                    .await?;
+                if open.is_empty() {
+                    self.inner.repo.set_closed(id).await?;
+                    retire(&self.inner, &rec.session);
+                    return Ok(true);
+                }
+                drop(_loading);
+                self.live(id).await?
+            }
+        };
         let closed = {
-            let live = self.live(id).await?;
             let _prompt = live.prompt_lock.lock().await;
             let mut st = live.lock();
             if !idle_enough(&st, cutoff) {

@@ -619,7 +619,8 @@ pub fn foreign_token_error() -> Error {
 
 /// `FilterLogEvents`, collecting up to `max` events across API pages the way
 /// `--max-items` does (a filtered search can return empty pages with a
-/// `nextToken`). Returns the CLI-shaped `{ events, NextToken }`.
+/// `nextToken`). Returns the CLI-shaped `{ events, NextToken }` without
+/// silently dropping events returned on the final fetched page.
 pub async fn filter_log_events(
     t: &Target,
     mut input: serde_json::Map<String, Value>,
@@ -629,7 +630,8 @@ pub async fn filter_log_events(
     let mut events: Vec<Value> = Vec::new();
     let mut next: Option<String> = None;
     for _ in 0..MAX_PAGES {
-        input.insert("limit".into(), json!((max - events.len()).clamp(1, 10_000)));
+        let remaining = max.saturating_sub(events.len()).clamp(1, 10_000);
+        input.insert("limit".into(), json!(remaining));
         let v = json_call(
             t,
             "logs",
@@ -653,12 +655,144 @@ pub async fn filter_log_events(
             _ => break,
         }
     }
-    events.truncate(max);
     let mut out = json!({ "events": events });
     if let Some(tok) = next {
         out["NextToken"] = json!(format!("{TOKEN_PREFIX}{tok}"));
     }
     Ok(out)
+}
+
+/// Typed page returned by [`describe_instances_typed`] — avoids materializing
+/// intermediate generic `serde_json::Value` trees for large EC2 fleets.
+#[derive(Debug, Clone)]
+pub struct Ec2Page {
+    pub instances: Vec<crate::ec2::Ec2Instance>,
+    pub next_token: Option<String>,
+    pub truncated: bool,
+}
+
+/// `DescribeInstances` (EC2 query protocol, XML), parsed directly into typed
+/// [`crate::ec2::Ec2Instance`] rows with bounded page count and cursor support.
+pub async fn describe_instances_typed(
+    t: &Target,
+    state: Option<&str>,
+    ids: &[&str],
+    start_token: Option<&str>,
+    max_results: Option<u32>,
+    max_pages: usize,
+) -> Result<Ec2Page> {
+    let page_limit = max_pages.max(1);
+    let page_size = max_results.unwrap_or(500).clamp(5, 1000).to_string();
+    let mut instances: Vec<crate::ec2::Ec2Instance> = Vec::new();
+    let mut token: Option<String> = start_token.filter(|s| !s.is_empty()).map(str::to_string);
+    for _ in 0..page_limit {
+        let mut form: Vec<(String, String)> = vec![
+            ("Action".into(), "DescribeInstances".into()),
+            ("Version".into(), "2016-11-15".into()),
+        ];
+        if ids.is_empty() {
+            form.push(("MaxResults".into(), page_size.clone()));
+        }
+        for (n, id) in ids.iter().enumerate() {
+            form.push((format!("InstanceId.{}", n + 1), (*id).to_string()));
+        }
+        if let Some(st) = state {
+            form.push(("Filter.1.Name".into(), "instance-state-name".into()));
+            form.push(("Filter.1.Value.1".into(), st.into()));
+        }
+        if let Some(tok) = &token {
+            form.push(("NextToken".into(), tok.clone()));
+        }
+        let body = form
+            .iter()
+            .map(|(k, v)| format!("{}={}", form_enc(k), form_enc(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let (status, text, url) = post(
+            t,
+            "ec2",
+            "application/x-www-form-urlencoded; charset=utf-8",
+            None,
+            body.into_bytes(),
+        )
+        .await?;
+        // Not XML at all: something between us and AWS answered (a proxy page).
+        let doc = roxmltree::Document::parse(&text)
+            .map_err(|e| transport_error(&url, format!("ec2: unreadable response ({e})")))?;
+        if !(200..300).contains(&status) {
+            let err = doc.descendants().find(|n| n.has_tag_name("Error"));
+            let field = |name: &str| {
+                err.and_then(|e| child(e, name))
+                    .and_then(|n| n.text())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            return Err(api_error(
+                status,
+                &field("Code"),
+                &field("Message"),
+                "DescribeInstances",
+            ));
+        }
+        let root = doc.root_element();
+        if let Some(set) = child(root, "reservationSet") {
+            for r in items(set) {
+                if let Some(iset) = child(r, "instancesSet") {
+                    for inst in items(iset) {
+                        if let Some(parsed) = instance_typed(inst) {
+                            instances.push(parsed);
+                        }
+                    }
+                }
+            }
+        }
+        token = child(root, "nextToken")
+            .and_then(|n| n.text())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if token.is_none() {
+            break;
+        }
+    }
+    let truncated = token.is_some();
+    let next_token = token.map(|tok| format!("{TOKEN_PREFIX}{tok}"));
+    Ok(Ec2Page {
+        instances,
+        next_token,
+        truncated,
+    })
+}
+
+/// One EC2 `<item>` parsed directly into [`crate::ec2::Ec2Instance`].
+fn instance_typed(i: roxmltree::Node) -> Option<crate::ec2::Ec2Instance> {
+    let instance_id = text_of(i, "instanceId")?;
+    let mut tags = std::collections::BTreeMap::new();
+    if let Some(tag_set) = child(i, "tagSet") {
+        for t in items(tag_set) {
+            if let Some(k) = text_of(t, "key") {
+                tags.insert(k, text_of(t, "value").unwrap_or_default());
+            }
+        }
+    }
+    let name = tags.get("Name").cloned();
+    let state = child(i, "instanceState")
+        .and_then(|st| text_of(st, "name"))
+        .unwrap_or_else(|| "unknown".into());
+    let az = child(i, "placement").and_then(|p| text_of(p, "availabilityZone"));
+    Some(crate::ec2::Ec2Instance {
+        instance_id,
+        name,
+        state,
+        instance_type: text_of(i, "instanceType"),
+        az,
+        private_ip: text_of(i, "privateIpAddress"),
+        public_ip: text_of(i, "ipAddress"),
+        launch_time: text_of(i, "launchTime"),
+        platform: text_of(i, "platformDetails").or_else(|| text_of(i, "platform")),
+        vpc_id: text_of(i, "vpcId"),
+        subnet_id: text_of(i, "subnetId"),
+        tags,
+    })
 }
 
 /// `DescribeInstances` (EC2 query protocol, XML), all pages, as the CLI's

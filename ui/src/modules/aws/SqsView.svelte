@@ -9,7 +9,7 @@
   // (body + attributes, FIFO fields only for `.fifo`) [Edit], Attributes,
   // Metrics (CloudWatch via MetricsPanel), Redrive (DLQ → source) [Edit].
   // Purge lives in the ⋯ menu [Edit, typed].
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { aws } from '../../lib/stores/aws.svelte';
   import { awsApi, isLoginRequired } from '../../lib/api/aws';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -34,6 +34,7 @@
   import { prettyJson, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
   import { buildSqsMessagePacket } from './agentContext';
+  import { SqsAttrManager } from './sqsAttrs';
   import type { AwsAccount, SqsMessage, SqsQueue } from '../../lib/api/types';
 
   interface Props {
@@ -63,6 +64,17 @@
   let selectedUrl = $state<string | null>(null);
   const selected = $derived(queues?.find((q) => q.url === selectedUrl) ?? null);
   const attrs = $derived(selectedUrl ? (aws.sqsAttrs[selectedUrl] ?? null) : null);
+  let attrStatus = $state<Record<string, { loading: boolean; error: string }>>({});
+  const selectedAttrState = $derived(selectedUrl ? (attrStatus[selectedUrl] ?? null) : null);
+  const attrMgr = new SqsAttrManager({
+    fetch: (id, url, rg) => awsApi.sqsAttributes(id, url, rg || undefined),
+    onCommit: (batch) => aws.commitSqsAttrs(batch, aws.accessRevision),
+    onStatusChange: (url, st) => {
+      attrStatus = { ...attrStatus, [url]: st };
+    },
+    formatError: awsLoadText,
+  });
+  onDestroy(() => attrMgr.dispose());
   type Tab = 'messages' | 'send' | 'attributes' | 'metrics' | 'redrive';
   let tab = $state<Tab>('messages');
   $effect(() => {
@@ -104,23 +116,24 @@
    *  SETTLES" gap starts after the last `aws` call — otherwise each tick
    *  restarted the fan-out from queue 0, the CLI never idled and queues past
    *  ~15-20 were never refreshed. */
-  async function load(opts: { awaitAttrs?: boolean } = {}): Promise<void> {
+  async function load(opts: { awaitAttrs?: boolean; force?: boolean } = {}): Promise<void> {
     const seq = ++loadSeq;
     const rg = rq;
+    attrMgr.cancel();
     loading = true;
     try {
       const list = await aws.loadSqsQueues(account.id, '', rg);
       if (seq !== loadSeq) return;
       error = '';
-      // Approximate counts: capped so a 500-queue account doesn't fire 500 CLI
-      // calls on open (the rest load when selected), and at most 2 in flight —
-      // each is an `aws` process, and 40 at once took every webview socket to
-      // the daemon for seconds. The list is usable while they fill in. Each
-      // call carries the region captured above and stops once superseded.
       loading = false;
       autoSelect(list);
-      const urls = list.slice(0, 40).map((q) => q.url);
-      const fan = aws.fanOutSqsAttrs(account.id, urls, rg, () => seq === loadSeq);
+      // Prioritize the selected queue and visible filtered rows first; skip
+      // fresh / already-in-flight queues so refreshes don't refetch 40 sets blindly.
+      const prioritized: string[] = [];
+      if (selectedUrl) prioritized.push(selectedUrl);
+      for (const q of shown) prioritized.push(q.url);
+      for (const q of list) prioritized.push(q.url);
+      const fan = attrMgr.fanOut(account.id, prioritized, rg, { force: opts.force });
       if (opts.awaitAttrs) await fan;
     } catch (e) {
       if (seq !== loadSeq) return;
@@ -145,6 +158,7 @@
   $effect(() => {
     void rq;
     untrack(() => {
+      attrMgr.cancel();
       keepDraft();
       selectedUrl = null;
       if (!queues) void load();
@@ -179,7 +193,7 @@
     peeking = false;
     openMsg = null;
     messages = [];
-    void aws.loadSqsAttrs(account.id, q.url, rq);
+    void attrMgr.loadOne(account.id, q.url, rq, { force: !aws.sqsAttrs[q.url] });
   }
 
   // ── messages ──
@@ -228,7 +242,7 @@
       if (selected?.url === queue.url && account.id === accountId && rq === region)
         messages = messages.filter((x) => x.message_id !== m.message_id);
       toasts.success('Message deleted');
-      void aws.loadSqsAttrs(accountId, queue.url, region);
+      void attrMgr.loadOne(accountId, queue.url, region, { force: true });
     } catch (e) {
       toastError('Couldn’t delete', e);
     }
@@ -294,7 +308,7 @@
         message_attributes: attrNames.length ? message_attributes : undefined,
       }, region || undefined);
       toasts.success('Message sent', r.message_id);
-      void aws.loadSqsAttrs(account.id, queue.url, region);
+      void attrMgr.loadOne(account.id, queue.url, region, { force: true });
     } catch (e) {
       toastError('Couldn’t send', e);
     } finally {
@@ -314,7 +328,7 @@
     try {
       await awsApi.sqsPurge(accountId, q.url, q.name, region || undefined);
       toasts.success('Purge started', 'SQS empties the queue over the next ~60 s');
-      void aws.loadSqsAttrs(accountId, q.url, region);
+      void attrMgr.loadOne(accountId, q.url, region, { force: true });
     } catch (e) { toastError('Couldn’t purge', e); }
   }
 
@@ -348,7 +362,7 @@
   function queueMenu(e: MouseEvent | KeyboardEvent, q: SqsQueue): void {
     ctxMenu.show(e, [
       { label: 'Open', icon: 'send', action: () => select(q) },
-      { label: 'Refresh counts', icon: 'refresh', action: () => void aws.loadSqsAttrs(account.id, q.url, rq) },
+      { label: 'Refresh counts', icon: 'refresh', action: () => void attrMgr.loadOne(account.id, q.url, rq, { force: true }) },
       { label: 'Copy URL', icon: 'copy', action: () => void copy(q.url, 'queue URL') },
       ...(canPurge ? [{ separator: true }, { label: 'Purge queue…', icon: 'trash', danger: true, action: () => void purge(q) }] : []),
     ]);
@@ -389,7 +403,7 @@
   {loading}
   bind:auto
   {region}
-  onrefresh={() => load({ awaitAttrs: true })}
+  onrefresh={() => load({ awaitAttrs: true, force: true })}
 >
   <RegionPicker {account} service="sqs" bind:region />
   <label class="sel">
@@ -422,13 +436,14 @@
         <VirtualList items={shown} estimateHeight={45} class="sqs-list" key={(q) => q.url} findText={queueFindText}>
           {#snippet row(q: SqsQueue)}
             {@const a = aws.sqsAttrs[q.url]}
+            {@const ast = attrStatus[q.url]}
             <div class="vrow">
               <div class="side-row two-line" class:selected={q.url === selectedUrl}>
                 <button use:rowMenu class="side-row-main sqs-row" data-side-row aria-current={q.url === selectedUrl ? 'true' : undefined} title={q.url} onclick={() => openQueue(q)} oncontextmenu={(e) => queueMenu(e, q)}>
                   <Icon name="send" size={14} />
                   <span class="side-row-text">
                     <span class="side-row-title">{q.name}</span>
-                    <span class="side-row-meta">{a ? `${a.approx_messages} avail · ${a.approx_not_visible} in-flight · ${a.approx_delayed} delayed` : '…'}</span>
+                    <span class="side-row-meta">{a ? `${a.approx_messages} avail · ${a.approx_not_visible} in-flight · ${a.approx_delayed} delayed` : ast?.error ? 'Couldn’t load counts' : '…'}</span>
                   </span>
                   <span class="side-row-trailing">
                     {#if q.fifo}<Badge tone="accent" label="FIFO" />{/if}
@@ -545,9 +560,27 @@
               </div>
             </div>
           {:else if tab === 'attributes'}
-            {#if !attrs}
+            {#if !attrs && selectedAttrState?.error}
+              <LoadState
+                what="queue attributes"
+                error={awsErrorText(selectedAttrState.error)}
+                empty
+                onretry={() => selected && void attrMgr.loadOne(account.id, selected.url, rq, { force: true })}
+              />
+            {:else if !attrs}
               <div class="pad"><Skeleton rows={6} label="queue attributes" /></div>
             {:else}
+              {#if selectedAttrState?.error}
+                <div class="pad">
+                  <LoadState
+                    variant="compact"
+                    what="queue attributes"
+                    error={awsErrorText(selectedAttrState.error)}
+                    empty={false}
+                    onretry={() => selected && void attrMgr.loadOne(account.id, selected.url, rq, { force: true })}
+                  />
+                </div>
+              {/if}
               <table class="tbl kvt">
                 <tbody>
                   {#each Object.entries(attrs.attributes).sort(([a], [b]) => a.localeCompare(b)) as [k, v] (k)}

@@ -136,17 +136,57 @@
     savedKey = draftKey(cfg);
   }
 
+  let skillsError = $state('');
+  let soulsError = $state('');
+  let skillsLoading = $state(false);
+  let soulsLoading = $state(false);
+
+  async function retrySkills(): Promise<void> {
+    const request = generation;
+    skillsLoading = true;
+    skillsError = '';
+    try {
+      const next = await contextApi.listSkills();
+      if (request === generation) skills = next;
+    } catch (e) {
+      if (request === generation) skillsError = loadErrorText(e);
+    } finally {
+      if (request === generation) skillsLoading = false;
+    }
+  }
+
+  async function retrySouls(): Promise<void> {
+    const request = generation;
+    soulsLoading = true;
+    soulsError = '';
+    try {
+      const next = await contextApi.listSouls();
+      if (request === generation) souls = next;
+    } catch (e) {
+      if (request === generation) soulsError = loadErrorText(e);
+    } finally {
+      if (request === generation) soulsLoading = false;
+    }
+  }
+
   async function load(id: string): Promise<void> {
     const request = ++generation;
     loading = true; saving = false; cfg = null; error = ''; loadError = '';
+    skillsError = ''; soulsError = '';
     try {
-      const [next, nextSkills, nextSouls] = await Promise.all([
+      const [cfgRes, skillsRes, soulsRes] = await Promise.allSettled([
         contextApi.getWorkspaceContext(id), contextApi.listSkills(), contextApi.listSouls(),
       ]);
       if (request !== generation || wsId !== id) return;
-      accept(next); skills = nextSkills; souls = nextSouls;
-    } catch (e) {
-      if (request === generation && wsId === id) loadError = loadErrorText(e);
+      if (cfgRes.status === 'rejected') {
+        loadError = loadErrorText(cfgRes.reason);
+        return;
+      }
+      accept(cfgRes.value);
+      if (skillsRes.status === 'fulfilled') skills = skillsRes.value;
+      else skillsError = loadErrorText(skillsRes.reason);
+      if (soulsRes.status === 'fulfilled') souls = soulsRes.value;
+      else soulsError = loadErrorText(soulsRes.reason);
     } finally {
       if (request === generation && wsId === id) loading = false;
     }
@@ -289,9 +329,12 @@
         <span class="lbl" id="cs-skills-lbl">Active skills</span>
         <SettingToggle label="All library skills active" hint="Uncheck to pick the skills this workspace’s agents get." checked={allSkills} onchange={(v) => toggleAllSkills(v)} />
         {#if !allSkills}
-          {#if skills.length === 0}
+          {#if skillsError}
+            <LoadState what="the skills list" variant="compact" loading={skillsLoading} error={skillsError} empty={skills.length === 0} onretry={() => void retrySkills()} />
+          {/if}
+          {#if skills.length === 0 && !skillsError}
             <span class="hint">The library has no skills yet. Add some in Settings → Context library.</span>
-          {:else}
+          {:else if skills.length > 0}
             <div class="skill-grid" role="group" aria-labelledby="cs-skills-lbl">
               {#each skills as s (s.name)}
                 <label class="skill-row" title={s.description ? `${s.name} — ${s.description}` : s.name}>
@@ -317,6 +360,9 @@
       <!-- Soul -->
       <div class="field">
         <label for="cs-soul">Soul</label>
+        {#if soulsError}
+          <LoadState what="the souls list" variant="compact" loading={soulsLoading} error={soulsError} empty={false} onretry={() => void retrySouls()} />
+        {/if}
         <select
           id="cs-soul"
           class="input soul"

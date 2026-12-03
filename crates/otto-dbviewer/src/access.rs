@@ -159,24 +159,86 @@ pub(crate) async fn check_many(
     let Ok(user) = current_user(pool, conn, user_id).await else {
         return Ok(vec![false; children.len()]);
     };
+    let live_policy = load_live_policy(pool, &conn.id).await?;
     let access = ResourceAccess::new(pool.clone());
-    if !access
-        .evaluate(&user, &target(&conn.id, None), "discover")
-        .await?
-        .allowed
+    let groups = load_groups_if_needed(pool, &user, &live_policy).await?;
+    if !ResourceAccess::evaluate_policy(
+        &user.id,
+        user.is_root,
+        user.disabled,
+        &groups,
+        &live_policy,
+        &target(&conn.id, None),
+        "discover",
+    )?
+    .allowed
     {
         return Ok(vec![false; children.len()]);
     }
     let mut out = Vec::with_capacity(children.len());
     for child in children {
-        out.push(
-            access
-                .check(&user, &target(&conn.id, child.as_deref()), operation)
-                .await
-                .is_ok(),
-        );
+        let allowed = ResourceAccess::evaluate_policy(
+            &user.id,
+            user.is_root,
+            user.disabled,
+            &groups,
+            &live_policy,
+            &target(&conn.id, child.as_deref()),
+            operation,
+        )
+        .is_ok_and(|d| d.allowed);
+        out.push(allowed);
     }
+    let _ = access;
     Ok(out)
+}
+
+async fn load_live_policy(pool: &DbPool, conn_id: &Id) -> Result<AccessPolicy> {
+    count_read();
+    otto_state::resource_access::ResourceAccessRepo::new(pool.clone())
+        .get_live_policy(ResourceKind::Connection, conn_id)
+        .await
+}
+
+async fn load_groups_if_needed(
+    pool: &DbPool,
+    user: &User,
+    policy: &AccessPolicy,
+) -> Result<Vec<Id>> {
+    if user.disabled || user.is_root || policy.mode == AccessMode::Legacy {
+        return Ok(Vec::new());
+    }
+    count_read();
+    otto_state::resource_access::ResourceAccessRepo::new(pool.clone())
+        .groups_for_user(&user.id)
+        .await
+}
+
+/// Evaluate a slice of native `(child, operation)` grants against a single live
+/// policy + user-group snapshot (never reloading SQLite policy/groups per grant).
+pub(crate) async fn verify_native_grants<'a>(
+    pool: &DbPool,
+    user: &User,
+    conn_id: &Id,
+    grants: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<bool> {
+    let live_policy = load_live_policy(pool, conn_id).await?;
+    let groups = load_groups_if_needed(pool, user, &live_policy).await?;
+    for (child, operation) in grants {
+        let decision = ResourceAccess::evaluate_policy(
+            &user.id,
+            user.is_root,
+            user.disabled,
+            &groups,
+            &live_policy,
+            &target(conn_id, Some(child)),
+            operation,
+        )?;
+        if !decision.allowed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Choose only credentials attached to matching Allow rules. Ambiguous profiles

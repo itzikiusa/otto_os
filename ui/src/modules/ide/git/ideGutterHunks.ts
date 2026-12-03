@@ -26,6 +26,18 @@ export interface IdeGutterHunk {
 }
 
 const MAX_GUTTER_HUNK_LINES = 25_000;
+const MAX_GUTTER_HUNK_BYTES = 4 * 1024 * 1024;
+
+function exceedsLineCap(text: string, maxLines: number): boolean {
+  if (text.length > MAX_GUTTER_HUNK_BYTES) return true;
+  let lines = 1;
+  let idx = -1;
+  while ((idx = text.indexOf('\n', idx + 1)) !== -1) {
+    lines++;
+    if (lines > maxLines) return true;
+  }
+  return false;
+}
 
 function formatUnifiedHunk(
   oStart0: number,
@@ -56,7 +68,8 @@ export function extractGutterHunks(
   currentText: string,
   filePath?: string,
 ): IdeGutterHunk[] {
-  if (baseText == null) return [];
+  if (baseText == null || baseText === currentText) return [];
+  if (exceedsLineCap(baseText, MAX_GUTTER_HUNK_LINES) || exceedsLineCap(currentText, MAX_GUTTER_HUNK_LINES)) return [];
   const baseSplit = splitCompareLines(baseText);
   const curSplit = splitCompareLines(currentText);
   const oldLines = baseSplit.lines;
@@ -82,6 +95,7 @@ export function extractGutterHunks(
     const baseStart = oStart0 + 1;
     const baseEnd = delCount === 0 ? oStart0 : oEnd0;
 
+    let cachedUnified: string | null = null;
     hunks.push({
       index: hunks.length,
       kind,
@@ -92,7 +106,12 @@ export function extractGutterHunks(
       baseEnd,
       addedLines,
       removedLines,
-      unifiedDiff: formatUnifiedHunk(oStart0, delCount, nStart0, insCount, removedLines, addedLines, filePath),
+      get unifiedDiff(): string {
+        if (cachedUnified === null) {
+          cachedUnified = formatUnifiedHunk(oStart0, delCount, nStart0, insCount, removedLines, addedLines, filePath);
+        }
+        return cachedUnified;
+      },
     });
   };
 

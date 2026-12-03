@@ -1,27 +1,3 @@
-<script module lang="ts">
-  /** Rendered reading-view HTML per (vault, path, hash, resolved links). */
-  const renderCache = new Map<string, string>();
-  const RENDER_CACHE_MAX = 8;
-  const RENDER_CHAR_CAP = 8 * 1024 * 1024;
-  let renderCacheChars = 0;
-
-  function cacheHtml(key: string, html: string): void {
-    const prev = renderCache.get(key);
-    if (prev !== undefined) {
-      renderCacheChars -= prev.length;
-      renderCache.delete(key);
-    }
-    renderCache.set(key, html);
-    renderCacheChars += html.length;
-    while (renderCache.size > RENDER_CACHE_MAX || (renderCacheChars > RENDER_CHAR_CAP && renderCache.size > 1)) {
-      const first = renderCache.entries().next().value;
-      if (!first) break;
-      renderCache.delete(first[0]);
-      renderCacheChars = Math.max(0, renderCacheChars - first[1].length);
-    }
-  }
-</script>
-
 <script lang="ts">
   // The note pane: breadcrumb + edit⇄split⇄read toggle, CodeMirror markdown
   // editor (autosave + wikilink completion + md-assist bar) and sanitized
@@ -29,7 +5,8 @@
   // embeds, diagrams, callouts, heading/code copy).
   import { onDestroy, untrack } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
-  import type { Completion, CompletionContext, CompletionResult } from '@codemirror/autocomplete';
+  import type { CompletionContext, CompletionResult } from '@codemirror/autocomplete';
+  import { buildHistoryMenuItems, cacheNoteHtml, getCachedNoteHtml, hasCachedNoteHtml, runVaultCompletions } from './noteViewHelpers';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Lightbox from '../../lib/components/Lightbox.svelte';
@@ -38,6 +15,7 @@
   import { vaultNote } from '../../lib/api/vault';
   import { router } from '../../lib/router.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { copyWithToast } from '../../lib/clipboard';
@@ -87,8 +65,8 @@
   let { refineShown, ontogglerefine, stats: statsProp = null }: Props = $props();
 
   const noAssetUrl = (): null => null;
-  function hydrateImages(root: ParentNode): void {
-    if (vault.current) hydrateNoteImages(root, vault.wsId, vault.current.id);
+  function hydrateImages(root: ParentNode): () => void {
+    return vault.current ? hydrateNoteImages(root, vault.wsId, vault.current.id) : () => {};
   }
 
   // -- brief "Saved" confirmation ----------------------------------------------
@@ -126,9 +104,13 @@
 
   // -- image & diagram lightbox ------------------------------------------------
   let lightbox = $state<{ src: string; alt: string; path: string | null; revoke?: boolean } | null>(null);
+  let lastZoomTrigger: HTMLElement | null = null;
   function closeLightbox(): void {
     if (lightbox?.revoke) URL.revokeObjectURL(lightbox.src);
     lightbox = null;
+    const prev = lastZoomTrigger;
+    lastZoomTrigger = null;
+    if (prev && prev.isConnected) requestAnimationFrame(() => prev.focus());
   }
 
   // -- reading view + monotonic draftRev for split preview ---------------------
@@ -205,12 +187,8 @@
         use: [ottoRefExt],
       });
     }
-    const hit = renderCache.get(key);
-    if (hit !== undefined) {
-      renderCache.delete(key);
-      renderCache.set(key, hit);
-      return hit;
-    }
+    const hit = getCachedNoteHtml(key);
+    if (hit !== undefined) return hit;
     if (rendersOffThread(n.raw)) return plainPreview(stripFrontmatter(n.raw));
     const html = renderNote(stripFrontmatter(n.raw), {
       resolve: resolverFrom(n.outgoing),
@@ -218,9 +196,16 @@
       lazyAssets: true,
       use: [ottoRefExt],
     });
-    cacheHtml(key, html);
+    cacheNoteHtml(key, html);
     return html;
   });
+
+  const isFinalRender = $derived(
+    vault.viewMode === 'edit' ||
+      !rendersOffThread(renderSource) ||
+      renderTimedOut === renderKey ||
+      (vault.viewMode === 'split' ? splitWorkerKey === renderKey && splitWorkerHtml !== null : hasCachedNoteHtml(renderKey)),
+  );
 
   // Large note in split mode: render via worker with monotonic draftRev & seq check.
   $effect(() => {
@@ -235,8 +220,11 @@
     const seq = ++splitRenderSeq;
     const outgoing = n.outgoing;
     untrack(() => {
-      void renderNoteOffThread(src, outgoing).then(({ html, timedOut }) => {
-        if (seq !== splitRenderSeq || renderKey !== key) return;
+      void renderNoteOffThread(src, outgoing, {
+        lane: 'split',
+        isStale: () => seq !== splitRenderSeq || renderKey !== key,
+      }).then(({ html, timedOut, stale }) => {
+        if (stale || seq !== splitRenderSeq || renderKey !== key) return;
         if (timedOut) {
           renderTimedOut = key;
           return;
@@ -253,18 +241,22 @@
     const key = renderKey;
     const n = vault.note;
     void renderRetry;
-    if (!key || !n || !rendersOffThread(n.raw) || renderCache.has(key) || offThreadInFlight.has(key)) return;
+    if (!key || !n || !rendersOffThread(n.raw) || hasCachedNoteHtml(key) || offThreadInFlight.has(key)) return;
     if (untrack(() => renderTimedOut) === key) return;
     const raw = n.raw, outgoing = n.outgoing;
     offThreadInFlight.add(key);
     untrack(() => {
-      void renderNoteOffThread(raw, outgoing).then(({ html, timedOut }) => {
+      void renderNoteOffThread(raw, outgoing, {
+        lane: 'read',
+        isStale: () => renderKey !== key,
+      }).then(({ html, timedOut, stale }) => {
         offThreadInFlight.delete(key);
+        if (stale) return;
         if (timedOut) {
           if (renderKey === key) renderTimedOut = key;
           return;
         }
-        cacheHtml(key, html);
+        cacheNoteHtml(key, html);
         if (renderKey === key) offThreadDone++;
       });
     });
@@ -276,17 +268,23 @@
     const path = vault.notePath ?? '';
     if (!host) return;
     let disposeCards: (() => void) | undefined;
+    let disposeImgs: (() => void) | undefined;
     untrack(() => {
       upgradeOttoRefsInDom(host);
-      hydrateImages(host);
       enhanceRenderedNoteDom(host, path);
+      disposeImgs = hydrateImages(host);
       disposeCards = hydrateOttoTransclusions(host);
     });
-    return () => disposeCards?.();
+    return () => {
+      disposeImgs?.();
+      disposeCards?.();
+    };
   });
 
   let readEl = $state<HTMLElement | undefined>();
   let editorWrapEl = $state<HTMLElement | undefined>();
+  let bodyW = $state(0);
+  const splitMax = $derived(bodyW > 0 ? Math.max(260, bodyW - 260) : 1100);
   let splitEditorW = $state(loadPaneWidth('otto.vault.splitW', 520, 260, 1100));
   let scrollSync = $state((() => {
     try { return localStorage.getItem('otto.vault.splitSync') !== 'off'; } catch { return true; }
@@ -316,9 +314,9 @@
     const req = vault.headingScrollRequest;
     if (!req) return;
     untrack(() => {
-      if (vault.viewMode === 'read' || vault.viewMode === 'split') scrollToHeading(req.text);
+      if (vault.viewMode === 'read' || vault.viewMode === 'split') scrollToHeading(req.text, req.occ ?? 0);
       if (vault.viewMode === 'edit' || vault.viewMode === 'split') {
-        const ln = findHeadingLine(vault.draft, req.text);
+        const ln = req.line ?? findHeadingLine(vault.draft, req.text, req.occ ?? 0);
         if (ln) requestAnimationFrame(() => editor?.goToLine?.(ln, 1));
       }
     });
@@ -328,13 +326,14 @@
   $effect(() => {
     const match = vault.pendingMatch;
     void rendered;
+    const finalReady = isFinalRender;
     const mode = vault.viewMode;
     if (!match || match.path !== vault.notePath) return;
     if (mode !== 'edit' && readEl) {
       const el = readEl;
       requestAnimationFrame(() => {
         highlightAndScrollFirstMatch(el, match.text);
-        if (vault.pendingMatch?.seq === match.seq) vault.pendingMatch = null;
+        if (finalReady && vault.pendingMatch?.seq === match.seq) vault.pendingMatch = null;
       });
     } else if (mode === 'edit' && editor) {
       const ln = findMatchLine(vault.draft, match.text);
@@ -348,6 +347,13 @@
     // Interactive task checkbox toggle directly in Reading view (skip transclusions).
     if (targetEl instanceof HTMLInputElement && targetEl.type === 'checkbox' && targetEl.dataset.vaultTaskIdx !== undefined) {
       if (targetEl.closest('div.note-embed')) return;
+      const previewFresh = vault.viewMode === 'split'
+        ? (splitTimer === null && splitDraft === vault.draft && (!rendersOffThread(splitDraft) || splitWorkerKey === renderKey))
+        : !vault.dirty;
+      if (!previewFresh) {
+        targetEl.checked = !targetEl.checked;
+        return;
+      }
       const idx = Number(targetEl.dataset.vaultTaskIdx);
       const next = toggleMarkdownTask(vault.draft, idx);
       if (next !== null) {
@@ -358,10 +364,12 @@
       }
       return;
     }
-    // Image Lightbox zoom on embedded images.
-    const img = targetEl.closest('img');
+    // Image Lightbox zoom on embedded images (button or img).
+    const zoomBtn = targetEl.closest('button.img-zoom-btn');
+    const img = (zoomBtn?.querySelector('img') ?? targetEl.closest('img')) as HTMLImageElement | null;
     if (img instanceof HTMLImageElement && img.src && !img.closest('a')) {
       e.preventDefault();
+      lastZoomTrigger = (zoomBtn as HTMLElement | null) ?? img;
       lightbox = { src: img.src, alt: img.alt || 'Image', path: img.getAttribute('data-asset') };
       return;
     }
@@ -427,16 +435,17 @@
   }
   function onReadOut(e: Event): void {
     const a = (e.target as HTMLElement).closest?.('a.internal-link[data-path]');
-    if (a && !a.contains((e as MouseEvent).relatedTarget as Node | null)) linkPreview.hide();
+    if (a && !a.contains((e as MouseEvent).relatedTarget as Node | null)) linkPreview.scheduleHide();
   }
   function attachReadSurface(el: HTMLElement): () => void {
     const hide = () => linkPreview.hide();
+    const schedHide = () => linkPreview.scheduleHide();
     el.addEventListener('click', onReadClick);
     el.addEventListener('keydown', onReadKeydown);
     el.addEventListener('mouseover', onReadOver);
     el.addEventListener('mouseout', onReadOut);
     el.addEventListener('focusin', onReadOver);
-    el.addEventListener('focusout', hide);
+    el.addEventListener('focusout', schedHide);
     el.addEventListener('scroll', hide, { passive: true });
     return () => {
       el.removeEventListener('click', onReadClick);
@@ -444,7 +453,7 @@
       el.removeEventListener('mouseover', onReadOver);
       el.removeEventListener('mouseout', onReadOut);
       el.removeEventListener('focusin', onReadOver);
-      el.removeEventListener('focusout', hide);
+      el.removeEventListener('focusout', schedHide);
       el.removeEventListener('scroll', hide);
     };
   }
@@ -454,12 +463,12 @@
     linkPreview.hide();
   });
 
-  function scrollToHeading(anchor: string): void {
+  function scrollToHeading(anchor: string, occ = 0): void {
     requestAnimationFrame(() => {
-      readEl?.querySelector(`#h-${CSS.escape(slugifyHeading(anchor))}`)?.scrollIntoView({
-        behavior: scrollBehavior(),
-        block: 'start',
-      });
+      const base = `h-${slugifyHeading(anchor)}`;
+      const id = occ > 0 ? `${base}--${occ + 1}` : base;
+      const target = readEl?.querySelector(`#${CSS.escape(id)}`) ?? readEl?.querySelector(`#${CSS.escape(base)}`);
+      target?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
     });
   }
 
@@ -494,45 +503,13 @@
   }
 
   // -- editor: [[wikilink]] + #tag completion -----------------------------------
-  async function vaultCompletions(cx: CompletionContext): Promise<CompletionResult | null> {
-    const wiki = cx.matchBefore(/\[\[([^\]\n]*)$/);
-    if (wiki) {
-      const q = wiki.text.slice(2);
-      if (compTimer) { clearTimeout(compTimer); compTimer = null; }
-      compAbort?.abort();
-      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      compAbort = ac;
-      const cancel = () => { if (compTimer) { clearTimeout(compTimer); compTimer = null; } ac?.abort(); };
-      cx.addEventListener('abort', cancel);
-      if (q.length > 0 && !cx.explicit) {
-        const waited = await new Promise<boolean>((resolve) => {
-          compTimer = setTimeout(() => { compTimer = null; resolve(true); }, 90);
-          ac?.signal.addEventListener('abort', () => resolve(false), { once: true });
-        });
-        if (!waited || cx.aborted || ac?.signal.aborted) return null;
-      }
-      if (cx.aborted || ac?.signal.aborted) return null;
-      const hits = await vault.switcherQuery(q, ac?.signal).catch(() => []);
-      if (cx.aborted || ac?.signal.aborted) return null;
-      const options: Completion[] = hits.slice(0, 30).map((h) => {
-        const target = h.path.replace(/\.md$/i, '');
-        const insert = h.alias ? `${target}|${h.alias}]]` : `${target}]]`;
-        return { label: h.alias ?? h.title, detail: h.path, apply: insert, type: 'text' };
-      });
-      return { from: wiki.from + 2, options, filter: false };
-    }
-    const tag = cx.matchBefore(/(?:^|\s)#([\p{L}\p{N}_\-/]*)$/u);
-    if (tag && cx.explicit !== false) {
-      const start = tag.text.indexOf('#');
-      const q = tag.text.slice(start + 1).toLowerCase();
-      const options: Completion[] = vault.tags
-        .filter((t) => t.tag.toLowerCase().startsWith(q))
-        .slice(0, 20)
-        .map((t) => ({ label: `#${t.tag}`, apply: t.tag, detail: `${t.count}`, type: 'keyword' }));
-      if (!options.length) return null;
-      return { from: tag.from + start + 1, options, filter: false };
-    }
-    return null;
+  function vaultCompletions(cx: CompletionContext): Promise<CompletionResult | null> {
+    return runVaultCompletions(cx, {
+      querySwitcher: (q, signal) => vault.switcherQuery(q, signal),
+      getTags: () => vault.tags,
+      setPending: (ac, timer) => { compAbort = ac; compTimer = timer; },
+      clearPending: () => { if (compTimer) { clearTimeout(compTimer); compTimer = null; } compAbort?.abort(); },
+    });
   }
 
   function switchMode(next: VaultNoteViewMode): void {
@@ -559,16 +536,7 @@
     e.preventDefault();
     const stack = dir === 'back' ? vault.backStack : vault.forwardStack;
     if (stack.length === 0) return;
-    const items: MenuItem[] = [];
-    for (let i = stack.length - 1; i >= Math.max(0, stack.length - 15); i--) {
-      const p = stack[i];
-      const name = (p.split('/').pop() ?? p).replace(/\.md$/i, '');
-      items.push({
-        label: name,
-        hint: p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : undefined,
-        action: () => void (dir === 'back' ? vault.navigateBackTo(i) : vault.navigateForwardTo(i)),
-      });
-    }
+    const items = buildHistoryMenuItems(stack, (i) => void (dir === 'back' ? vault.navigateBackTo(i) : vault.navigateForwardTo(i)));
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'start' });
   }
 
@@ -601,6 +569,14 @@
   const plainNoteTags = $derived(
     vault.note && (!structured || !structuredOn) ? vault.note.meta.tags : [],
   );
+  function openMoreNoteActions(e: MouseEvent): void {
+    const items: MenuItem[] = [
+      ...(structured ? [{ label: structuredOn ? 'Hide structured panels' : 'Show structured panels', icon: 'layout' as const, action: toggleStructured }] : []),
+      { label: 'Note edit history', icon: 'clock', action: () => void vault.openHistory(vault.notePath ?? '') },
+      { label: refineShown ? 'Hide Refine with Otto' : 'Refine with Otto', icon: 'sparkle', action: ontogglerefine },
+    ];
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
+  }
 </script>
 
 <svelte:window onkeydown={onKeydown} />
@@ -624,10 +600,11 @@
         {:else if vault.saveError}<button type="button" class="save-state-btn err" title={vault.saveError} onclick={() => void vault.saveNow()}>Couldn’t save · <span>Retry</span></button>
         {:else if vault.dirty}<button type="button" class="save-state-btn" title="Click to save now (⌘S)" onclick={() => void vault.saveNow()}>Unsaved</button>
         {:else if savedFlash}<span class="save-state ok">Saved</span>{/if}
-        {#if structured}<button type="button" class="mode-btn" class:refine-on={structuredOn} title={structuredOn ? 'Hide structured panels' : 'Show structured panels'} aria-label="Structured view" aria-pressed={structuredOn} onclick={toggleStructured}><Icon name="layout" size={14} /></button>{/if}
+        {#if structured}<button type="button" class="mode-btn secondary-action" class:refine-on={structuredOn} title={structuredOn ? 'Hide structured panels' : 'Show structured panels'} aria-label="Structured view" aria-pressed={structuredOn} onclick={toggleStructured}><Icon name="layout" size={14} /></button>{/if}
         {#if vault.current && vault.notePath}<CreateStoryFromNoteButton vaultId={vault.current.id} notePath={vault.notePath} raw={vault.draft} metaTitle={vault.note.meta.title} />{/if}
-        <button type="button" class="mode-btn" title="Note edit history" aria-label="Note edit history" onclick={() => void vault.openHistory(vault.notePath ?? '')}><Icon name="clock" size={14} /></button>
-        <button type="button" class="mode-btn" class:refine-on={refineShown} title="Refine with Otto" aria-label="Refine with Otto" aria-pressed={refineShown} onclick={ontogglerefine}><Icon name="sparkle" size={14} /></button>
+        <button type="button" class="mode-btn secondary-action" title="Note edit history" aria-label="Note edit history" onclick={() => void vault.openHistory(vault.notePath ?? '')}><Icon name="clock" size={14} /></button>
+        <button type="button" class="mode-btn secondary-action" class:refine-on={refineShown} title="Refine with Otto" aria-label="Refine with Otto" aria-pressed={refineShown} onclick={ontogglerefine}><Icon name="sparkle" size={14} /></button>
+        <button type="button" class="mode-btn more-action" title="More note actions" aria-label="More note actions" aria-haspopup="menu" onclick={openMoreNoteActions}><Icon name="more" size={14} /></button>
         <div class="segmented view-seg" role="group" aria-label="Note view mode" data-testid="vault-view-mode">
           <button type="button" class:active={vault.viewMode === 'edit'} aria-pressed={vault.viewMode === 'edit'} title="Edit (⌘E)" onclick={() => switchMode('edit')}>Edit</button>
           <button type="button" class:active={vault.viewMode === 'split'} aria-pressed={vault.viewMode === 'split'} title="Split edit and preview" onclick={() => switchMode('split')}>Split</button>
@@ -647,16 +624,16 @@
 
     {#if vault.viewMode === 'edit' || vault.viewMode === 'split'}
       <LazyMount lazy={VaultMarkdownBarLazy} what="formatting bar" variant="compact" props={{ editorHost: editorWrapEl, splitMode: vault.viewMode === 'split', scrollSync, ontogglesync: toggleScrollSync }} />
-      <AttachmentBar bind:this={attach} note={vault.notePath} insert={insertAttachment} />
     {/if}
-    <div class="note-body" class:split={vault.viewMode === 'split'}>
+    <AttachmentBar bind:this={attach} note={vault.notePath} insert={insertAttachment} />
+    <div class="note-body" class:split={vault.viewMode === 'split'} class:narrow={viewport.isPhone} bind:clientWidth={bodyW}>
       {#if editorEverMounted || vault.viewMode === 'edit' || vault.viewMode === 'split'}
-        <div class="editor-wrap is-md-assist" class:hidden-pane={vault.viewMode === 'read'} style:width={vault.viewMode === 'split' ? `${splitEditorW}px` : undefined} bind:this={editorWrapEl} use:fileTarget={(files, source) => attach?.add(files, source)}>
+        <div class="editor-wrap is-md-assist" class:hidden-pane={vault.viewMode === 'read'} style:width={vault.viewMode === 'split' && !viewport.isPhone ? `${Math.min(splitEditorW, splitMax)}px` : undefined} bind:this={editorWrapEl} use:fileTarget={(files, source) => attach?.add(files, source)}>
           <LazyCodeEditor bind:this={editor} path={vault.notePath ?? 'note.md'} content={vault.draft} root="" language="markdown" readOnly={false} minimal wrap completionSource={vaultCompletions} onchange={(c: string) => vault.onDraftChange(c)} />
         </div>
       {/if}
-      {#if vault.viewMode === 'split'}
-        <PaneDivider bind:width={splitEditorW} storageKey="otto.vault.splitW" label="Resize editor and preview" min={260} max={1100} defaultWidth={520} />
+      {#if vault.viewMode === 'split' && !viewport.isPhone}
+        <PaneDivider bind:width={splitEditorW} storageKey="otto.vault.splitW" label="Resize editor and preview" min={260} max={splitMax} defaultWidth={520} />
       {/if}
       {#if vault.viewMode === 'read' || vault.viewMode === 'split'}
         <div class="read md-body" bind:this={readEl} {@attach attachReadSurface}>
@@ -679,9 +656,14 @@
 
 <style>
   .note-view { display: flex; flex-direction: column; min-height: 0; height: 100%; }
-  header { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; border-bottom: 1px solid var(--border); gap: 8px; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; border-bottom: 1px solid var(--border); gap: 8px; flex-wrap: wrap; container-type: inline-size; }
+  .more-action { display: none; }
+  @container (max-width: 640px) {
+    .secondary-action { display: none; }
+    .more-action { display: inline-flex; }
+  }
   .nav-group { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
-  .crumbs { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; font-size: var(--fs-s); overflow: hidden; white-space: nowrap; }
+  .crumbs { display: flex; align-items: center; gap: 4px; min-width: 110px; flex: 1; font-size: var(--fs-s); overflow: hidden; white-space: nowrap; }
   .c { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .c.dim { flex-shrink: 100; min-width: 1.5em; }
   .crumb-btn { background: none; border: none; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: start; }
@@ -721,9 +703,18 @@
     border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent); background: var(--warning-soft);
     border-radius: var(--radius-m); font-size: var(--fs-s);
   }
-  .note-body { flex: 1; min-height: 0; display: flex; }
+  .note-body { flex: 1; min-height: 0; display: flex; container-type: inline-size; }
   .note-body.split > .editor-wrap { flex: 0 0 auto; max-width: 75%; }
   .note-body.split > .read { flex: 1 1 0; max-width: none; margin: 0; }
+  .note-body.split.narrow { flex-direction: column; }
+  .note-body.split.narrow > .editor-wrap { width: 100%; max-width: 100%; flex: 1 1 50%; border-block-end: 1px solid var(--border); }
+  .note-body.split.narrow > .read { flex: 1 1 50%; padding: 12px 14px 36px; }
+  @container (max-width: 600px) {
+    .note-body.split { flex-direction: column; }
+    .note-body.split > .editor-wrap { width: 100% !important; max-width: 100%; flex: 1 1 50%; border-block-end: 1px solid var(--border); }
+    .note-body.split > .read { flex: 1 1 50%; padding: 12px 14px 36px; }
+    .note-body.split > :global(.pane-divider) { display: none; }
+  }
   .editor-wrap { flex: 1; min-height: 0; min-width: 0; display: flex; }
   .editor-wrap.hidden-pane { display: none; }
   .editor-wrap > :global(*) { flex: 1; min-width: 0; }
@@ -761,9 +752,13 @@
   }
   .read :global(.code-copy-btn:hover) { color: var(--text); border-color: var(--accent-line); }
   .read :global(div.note-embed) { border: 1px solid var(--border); border-inline-start: 3px solid var(--accent); border-radius: var(--radius-m); padding: 8px 12px; margin: 8px 0; }
-  .read :global(div.note-embed .embed-title) { font-weight: 600; font-size: var(--fs-s); color: var(--text-dim); text-decoration: none; }
+  .read :global(div.note-embed .embed-title) { font-weight: 600; font-size: var(--fs-s); color: var(--text); text-decoration: none; }
   .read :global(div.note-embed .embed-title:hover) { text-decoration: underline; }
-  .read :global(div.note-embed.embed-error) { opacity: 0.5; }
+  .read :global(div.note-embed.embed-error) { border-inline-start-color: var(--danger); }
+  .read :global(.embed-error-row) { display: flex; align-items: center; gap: 8px; margin-top: 4px; font-size: var(--fs-xs); color: var(--danger); }
+  .read :global(.embed-retry) { border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font: inherit; font-size: var(--fs-xs); padding: 1px 8px; cursor: pointer; }
+  .read :global(button.img-zoom-btn) { display: inline-block; border: none; padding: 0; background: none; max-width: 100%; cursor: zoom-in; border-radius: var(--radius-m); }
+  .read :global(button.img-zoom-btn:focus-visible) { outline: 2px solid var(--accent-text); outline-offset: 2px; }
   .read :global(blockquote.callout) { border-inline-start: 3px solid var(--accent); background: var(--accent-soft); border-radius: var(--radius-s); padding: 8px 12px; margin: 8px 0; }
   .read :global(blockquote.callout .callout-title) { font-weight: 600; font-size: var(--fs-s); text-transform: capitalize; margin-bottom: 4px; }
   .read :global(blockquote.callout-tip), .read :global(blockquote.callout-success) { border-inline-start-color: var(--success); background: var(--success-soft); }

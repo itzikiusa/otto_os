@@ -79,14 +79,10 @@ pub fn settle_states(graph: &WorkflowGraph, states: &mut [NodeRunState], hold: &
 }
 
 /// A loop's banked active time: the sum over its inner checkpoints (G6).
-/// Uses the compact `goal_checkpoints` SQL projection (`json_extract`) so
-/// large checkpoint inputs, outputs, and logs are never fetched or parsed.
+/// Uses a single SQL `SUM(active_ms)` aggregate so checkpoint outputs and logs
+/// are never fetched or deserialized.
 pub async fn loop_active_ms(repo: &WorkflowsRepo, run_id: &Id, loop_id: &str) -> u64 {
-    let cps = repo.goal_checkpoints(run_id).await.unwrap_or_default();
-    cps.iter()
-        .filter(|c| c.loop_id == loop_id && c.node_id != loop_id)
-        .map(|c| c.active_ms)
-        .sum()
+    repo.loop_active_ms(run_id, loop_id).await.unwrap_or(0)
 }
 
 /// What Resume re-enters with.

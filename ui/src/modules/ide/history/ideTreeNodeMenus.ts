@@ -54,48 +54,67 @@ export async function promptCreateTreeEntry(
   const isDir = op === 'mkdir';
   const relLabel = ide.relativePath(baseDir);
   const displayDir = relLabel === baseDir ? ideBasename(baseDir) : relLabel || '.';
-  const name = await confirmer.promptText(
-    isDir ? `Folder name inside ${displayDir}` : `File name inside ${displayDir}`,
-    {
-      title: isDir
-        ? 'New folder'
-        : extHint === '.go'
-          ? 'New Go file'
-          : extHint === '.kt'
-            ? 'New Kotlin file'
-            : extHint === '.zig'
-              ? 'New Zig file'
-              : extHint === '.cpp'
-                ? 'New C++ file'
-                : extHint === '.hpp'
-                  ? 'New C++ header'
-                  : extHint === '.cs'
-                    ? 'New C# file'
-                    : 'New file',
-      confirmLabel: 'Create',
-      placeholder: isDir
-        ? 'pkg/handlers'
-        : extHint === '.go'
-          ? 'service.go'
-          : extHint === '.kt'
-            ? 'Service.kt'
-            : extHint === '.zig'
-              ? 'module.zig'
-              : extHint === '.cpp'
-                ? 'engine.cpp'
-                : extHint === '.hpp'
-                  ? 'engine.hpp'
-                  : extHint === '.cs'
-                    ? 'Service.cs'
-                    : 'handler.go',
-      validate: (v) => (v.includes('..') ? 'Relative parent segments (..) aren’t allowed.' : null),
-    },
-  );
-  if (!name) return;
-  const cleanName = extHint && !name.includes('.') ? `${name}${extHint}` : name;
-  const targetPath = `${baseDir.replace(/\/+$/, '')}/${cleanName.replace(/^\/+/, '')}`;
-  if (isDir) await ide.mutateFs('mkdir', targetPath);
-  else await ide.createFileWithTemplate(targetPath);
+  const normBase = baseDir.replace(/\/+$/, '');
+  const existingSiblings = (): IdeFsEntry[] =>
+    normBase === ide.target.root.replace(/\/+$/, '') ? ide.treeRootEntries : (ide.childrenByDir[normBase] ?? []);
+  let initialName = '';
+  let conflictHint = '';
+  while (true) {
+    const baseMsg = isDir ? `Folder name inside ${displayDir}` : `File name inside ${displayDir}`;
+    const name = await confirmer.promptText(
+      conflictHint ? `${conflictHint} ${baseMsg}` : baseMsg,
+      {
+        title: isDir
+          ? 'New folder'
+          : extHint === '.go'
+            ? 'New Go file'
+            : extHint === '.kt'
+              ? 'New Kotlin file'
+              : extHint === '.zig'
+                ? 'New Zig file'
+                : extHint === '.cpp'
+                  ? 'New C++ file'
+                  : extHint === '.hpp'
+                    ? 'New C++ header'
+                    : extHint === '.cs'
+                      ? 'New C# file'
+                      : 'New file',
+        confirmLabel: 'Create',
+        initial: initialName,
+        placeholder: isDir
+          ? 'pkg/handlers'
+          : extHint === '.go'
+            ? 'service.go'
+            : extHint === '.kt'
+              ? 'Service.kt'
+              : extHint === '.zig'
+                ? 'module.zig'
+                : extHint === '.cpp'
+                  ? 'engine.cpp'
+                  : extHint === '.hpp'
+                    ? 'engine.hpp'
+                    : extHint === '.cs'
+                      ? 'Service.cs'
+                      : 'handler.go',
+        validate: (v) => {
+          if (v.includes('..')) return 'Relative parent segments (..) aren’t allowed.';
+          const clean = extHint && !v.includes('.') ? `${v}${extHint}` : v;
+          if (!clean.includes('/') && existingSiblings().some((e) => e.name === clean)) {
+            return `“${clean}” already exists in ${displayDir}.`;
+          }
+          return null;
+        },
+      },
+    );
+    if (!name) return;
+    const cleanName = extHint && !name.includes('.') ? `${name}${extHint}` : name;
+    const targetPath = `${normBase}/${cleanName.replace(/^\/+/, '')}`;
+    const ok = isDir ? await ide.mutateFs('mkdir', targetPath) : await ide.createFileWithTemplate(targetPath);
+    if (ok) return;
+    // Keep the entered name visible if creation was rejected (e.g. existing file in an unloaded subfolder).
+    initialName = name;
+    conflictHint = `“${cleanName}” couldn’t be created (it may already exist).`;
+  }
 }
 
 export async function promptRenameTreeEntry(entry: IdeFsEntry): Promise<void> {

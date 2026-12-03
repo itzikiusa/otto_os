@@ -123,9 +123,9 @@
   });
 
   // First launch installs + starts the daemon in the background; retry with
-  // fast adaptive backoff so startup attaches within ~100 ms of daemon
-  // readiness even without Tauri supervisor events.
-  const OFFLINE_RETRY_MS = [120, 200, 350, 600, 1000, 2000] as const;
+  // smooth adaptive backoff so startup attaches within ~100–400 ms across the
+  // entire 0–5 s boot/migration window even without Tauri supervisor events.
+  const OFFLINE_RETRY_MS = [100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000] as const;
   $effect(() => {
     if (router.module === 'room' || auth.phase !== 'offline') return;
     let stopped = false;
@@ -203,7 +203,7 @@
     const handleDaemonReport = (report: DaemonStateMod.DaemonReport, overwrite: boolean) => {
       if (overwrite || !daemonReport) daemonReport = report;
       if (report.healthy) {
-        if (auth.phase === 'offline') void auth.boot(true);
+        if (auth.phase === 'offline' || auth.phase === 'loading') void auth.boot(true, true);
         else if (auth.phase === 'ready') window.dispatchEvent(new Event('otto:daemon-ready'));
       }
     };

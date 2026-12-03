@@ -92,6 +92,73 @@ impl Preparation {
         .map_err(|e| Error::Internal(format!("note preparation: {e}")))?
     }
 
+    /// Prepare metadata for an already-loaded note string without duplicating
+    /// `raw` into a second `Vec<u8>` or `PreparedNote.body` buffer.
+    pub async fn text_for_read(&self, rel: String, raw: String) -> Result<(PreparedNote, String)> {
+        let admission =
+            self.admission.clone().try_acquire_owned().map_err(|_| {
+                Error::Conflict("Vault indexing is busy; retry the operation".into())
+            })?;
+        let running = self
+            .running
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Internal("Vault preparation closed".into()))?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(cancelled.clone());
+        tokio::task::spawn_blocking(move || {
+            let (_admission, _running) = (admission, running);
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(Error::Conflict("note indexing canceled".into()));
+            }
+            let size = raw.len();
+            let hash = hex::encode(Sha256::digest(raw.as_bytes()));
+            let limited = size > MAX_FTS_BYTES as usize;
+            let parsed = if limited {
+                parse::ParsedNote::default()
+            } else {
+                parse::parse_note(&raw)
+            };
+            let base = rel.rsplit('/').next().unwrap_or(&rel).to_ascii_lowercase();
+            let row = NoteRow {
+                title: parse::derive_title(&parsed, &rel),
+                path: rel,
+                okf_type: parsed.okf_type,
+                description: parsed.description,
+                frontmatter_json: serde_json::to_string(&parsed.frontmatter)
+                    .unwrap_or_else(|_| "null".into()),
+                tags_json: serde_json::to_string(&parsed.tags).unwrap_or_else(|_| "[]".into()),
+                aliases_json: serde_json::to_string(&parsed.aliases)
+                    .unwrap_or_else(|_| "[]".into()),
+                headings_json: serde_json::to_string(&parsed.headings)
+                    .unwrap_or_else(|_| "[]".into()),
+                word_count: parsed.word_count as i64,
+                size: size as i64,
+                mtime_ns: 0,
+                hash,
+                reserved: matches!(base.as_str(), "index.md" | "log.md"),
+                has_frontmatter: parsed.has_frontmatter,
+                parse_error: parsed.parse_error,
+                content_index_status: if limited {
+                    ContentIndexStatus::SizeLimited
+                } else {
+                    ContentIndexStatus::Full
+                },
+            };
+            let prepared = PreparedNote {
+                row,
+                tags: parsed.tags,
+                aliases: parsed.aliases,
+                links: parsed.links,
+                body: String::new(),
+            };
+            Ok((prepared, raw))
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("note preparation: {e}")))?
+    }
+
     /// Scan-side preparation. Unlike `bytes`, this WAITS for admission: the
     /// scan is sequential and holds no buffer while queued, and failing fast
     /// here marked the whole scan incomplete whenever interactive reads were

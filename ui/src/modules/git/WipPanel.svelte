@@ -10,8 +10,9 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import { api, isAbortError } from '../../lib/api/client';
+  import { gitApi } from '../../lib/api/git';
   import type {
-    CommitConfig, CommitInfo, DiffResp, DiscardReq, DraftCommitMessageResp, FileChange, HeadRemotesResp, RepoStatusResp, StageHunkResp,
+    CommitConfig, CommitInfo, DiffResp, DiscardReq, DraftCommitMessageResp, FileChange, HeadRemotesResp, PushTarget, RepoStatusResp, StageHunkResp,
   } from '../../lib/api/types';
   import { amendPublishedAt } from './refTracking';
   import { wipDiffUrl } from './wip/wipDiffUrl';
@@ -29,14 +30,14 @@
   import { wipRowNav } from './wip/wipRowNav';
   import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, buildTree, listRows, splitPath, treeRows,
+    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, buildTree, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
+  import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { cancelDraft, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, watchComposer, writeComposer } from './commitComposer';
-  import { runPush } from './pushFlow';
+  import { formatPushTargetLabel, runPush } from './pushFlow';
 
   interface Props {
     repoId: string;
@@ -149,7 +150,7 @@
       const parked = takePendingDraft(repo);
       if (parked) { streamed = mine ? { s: subject, b: body } : null; void applyDraft(parked); }
       const running = draftInFlight(repo);
-      if (running && !drafting) { streamed = mine ? split(liveDraftText(repo)) : null; if (streamed) ({ s: subject, b: body } = streamed); void followDraft(running, repo); }
+      if (running && !drafting) { streamed = mine ? splitCommitMessage(liveDraftText(repo)) : null; if (streamed) ({ s: subject, b: body } = streamed); void followDraft(running, repo); }
       const unsink = onDraftText(repo, (t) => drafting && showStreamed(t));
       return () => { stop(); unsink(); };
     });
@@ -458,41 +459,10 @@
   }
 
   function fileMenu(e: MouseEvent, c: FileChange, section: Section): void {
-    e.preventDefault();
-    const inStaged = section === 'staged';
-    ctxMenu.show(e, [
-      {
-        label: inStaged ? 'Unstage' : 'Stage',
-        action: () => void stagePaths([c.path], !inStaged),
-      },
-      { separator: true },
-      {
-        label: inStaged ? 'Discard…' : section === 'untracked' ? 'Delete…' : 'Discard unstaged changes…',
-        icon: 'trash',
-        danger: true,
-        action: () => void discardPaths([c.path], c.path, section),
-      },
-    ]);
+    openWipFileMenu(e, c, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec));
   }
-
-  /** Right-click a folder row: Stage/Unstage or Discard every file in its subtree. */
   function folderMenu(e: MouseEvent, node: TFolder, section: Section): void {
-    e.preventDefault();
-    const paths = node.files.map((f) => f.path);
-    const n = `${plural(paths.length, 'file')}`;
-    ctxMenu.show(e, [
-      {
-        label: `${section === 'staged' ? 'Unstage' : 'Stage'} ${node.name}/ (${n})`,
-        action: () => void stagePaths(paths, section !== 'staged'),
-      },
-      { separator: true },
-      {
-        label: `Discard ${node.name}/ (${n})…`,
-        icon: 'trash',
-        danger: true,
-        action: () => void discardPaths(paths, `${node.path}/ (${n})`, section),
-      },
-    ]);
+    openWipFolderMenu(e, node, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec));
   }
 
   // ── Rows: the folder tree (default, ordered by folder) or a flat list ─────────────────────
@@ -517,13 +487,17 @@
     next.set(key, !isCollapsed(key, node));
     folds = next;
   }
-  function rowsFor(changes: FileChange[], section: Section): Row[] {
-    if (!treeView) return listRows(changes);
-    return treeRows(buildTree(changes), (n) => isCollapsed(`${section}:${n.path}`, n));
-  }
-  const unstagedRows = $derived(rowsFor(inUnstaged, 'unstaged'));
-  const untrackedRows = $derived(rowsFor(inUntracked, 'untracked'));
-  const stagedRows = $derived(rowsFor(inStaged, 'staged'));
+  // Separate tree construction/sorting from collapse projection so folder toggles
+  // only walk visible rows instead of rebuilding and re-sorting the tree.
+  const unstagedTree = $derived(treeView ? buildTree(inUnstaged) : []);
+  const untrackedTree = $derived(treeView ? buildTree(inUntracked) : []);
+  const stagedTree = $derived(treeView ? buildTree(inStaged) : []);
+  const unstagedList = $derived(!treeView ? listRows(inUnstaged) : []);
+  const untrackedList = $derived(!treeView ? listRows(inUntracked) : []);
+  const stagedList = $derived(!treeView ? listRows(inStaged) : []);
+  const unstagedRows = $derived(treeView ? treeRows(unstagedTree, (n) => isCollapsed(`unstaged:${n.path}`, n)) : unstagedList);
+  const untrackedRows = $derived(treeView ? treeRows(untrackedTree, (n) => isCollapsed(`untracked:${n.path}`, n)) : untrackedList);
+  const stagedRows = $derived(treeView ? treeRows(stagedTree, (n) => isCollapsed(`staged:${n.path}`, n)) : stagedList);
   // Each section is WINDOWED against the shared `.wp-scroll` scroller: only
   // the rows in view (+ overscan) mount, between spacers sized to the rest;
   // ⌘F searches every row.
@@ -565,8 +539,8 @@
     if (selectedPath !== null) void tick().then(() => panelEl?.querySelector('.wp-diff')?.scrollIntoView({ block: 'nearest' }));
   }
 
-  // +/− line counts per side (wip/wipLineCounts.svelte.ts).
-  const counts = wipLineCounts(() => ({ repoId, unstaged: unstaged.length, staged: staged.length, rev: [status.changes, git.liveRev[repoId]] }));
+  // +/− line counts per side (independent worktree vs index keys).
+  const counts = wipLineCounts(() => wipCountInputs(repoId, unstaged, staged, git.liveRev[repoId], status.branch, status.ahead));
   const totals = $derived(counts.totals);
 
   // Keyboard across the rows (wip/wipRowNav.ts).
@@ -662,10 +636,20 @@
     e.preventDefault();
     if (canCommit) void commit(!!pushTo);
   }
-  /** Where the primary pushes: the upstream, or origin/<branch> (publish) with a remote. */
-  const pushTo = $derived(
-    !status.branch || status.branch === '(detached)' ? null : (status.upstream ?? (remote ? `origin/${status.branch}` : null)),
-  );
+  // Resolve actual push destination (branch.<name>.pushRemote / remote.pushDefault).
+  let pushTarget = $state.raw<PushTarget | null>(null);
+  let lastPushKey = '';
+  $effect(() => {
+    const id = repoId, branch = status.branch ?? '', upstream = status.upstream ?? '';
+    if (!branch || branch === '(detached)' || (!upstream && !remote)) { lastPushKey = ''; pushTarget = null; return; }
+    const key = `${id}\0${branch}\0${upstream}\0${remote ? 1 : 0}`;
+    if (key === lastPushKey) return;
+    lastPushKey = key;
+    let alive = true;
+    gitApi.pushTarget(id).then((pt) => { if (alive && id === repoId && pt.branch === branch) pushTarget = pt; }).catch(() => { if (alive && id === repoId) { lastPushKey = ''; pushTarget = null; } });
+    return () => { alive = false; };
+  });
+  const pushTo = $derived(formatPushTargetLabel(pushTarget, status.branch, status.upstream, remote));
 
   // History opens the WIP panel on the first file's diff (once per mount).
   let firstPicked = false;
@@ -698,8 +682,10 @@
     const p = startDraft(repo, (signal) => streamCommitDraft(repo, (t) => draftText(repo, t), signal));
     await followDraft(p, repo);
   }
-  /** Split "subject\n\nbody" the way the fields hold it. */
-  function split(t: string): { s: string; b: string } { const nl = t.indexOf('\n'); return nl === -1 ? { s: t.trim(), b: '' } : { s: t.slice(0, nl).trim(), b: t.slice(nl + 1).replace(/^\s*\n/, '').trimEnd() }; }
+  function split(t: string): { s: string; b: string } {
+    const i = t.indexOf('\n');
+    return i < 0 ? { s: t, b: '' } : { s: t.slice(0, i), b: t.slice(i + 1).replace(/^\n+/, '') };
+  }
   function showStreamed(t: string): void {
     draftPreview = t;
     if (!streamed || subject !== streamed.s || body !== streamed.b) { streamed = null; previewShown = true; return; }
@@ -727,7 +713,9 @@
       await applyDraft(d);
     } catch (e) {
       const aborted = typeof isAbortError === 'function' && isAbortError(e);
-      if (alive && repo === repoId && current() && !aborted) draftError = loadErrorText(e);
+      if (alive && repo === repoId && current() && !aborted) {
+        draftError = typeof loadErrorText === 'function' ? loadErrorText(e) : 'Couldn’t draft commit message.';
+      }
       quietDraft = false;
     } finally {
       clearInterval(tick);
@@ -770,14 +758,14 @@
     if (committing) return;
     committing = true;
     let pushed: { branch: string; upstream: string | null } | null = null;
+    const submittedSubject = subject, submittedBody = body;
     try {
-      const message = subject.trim() + (body.trim() ? `\n\n${body.trim()}` : '');
+      const message = submittedSubject.trim() + (submittedBody.trim() ? `\n\n${submittedBody.trim()}` : '');
       if (virtualAll) await git.stage(repoId, inStaged.map((c) => c.path));
-      // Unknown signing default (⋯ never opened): the repo's own config decides.
       const r = await git.commit(repoId, { message, amend, sign: signCfg || signOn ? signOn : undefined });
       toasts.success('Committed', r.sha.slice(0, 8));
-      subject = '';
-      body = '';
+      if (subject === submittedSubject) subject = '';
+      if (body === submittedBody) body = '';
       draftedAt = null;
       amend = false;
       onstatus(r.status);
@@ -789,8 +777,7 @@
     } finally {
       committing = false;
     }
-    // After the panel may have closed; runPush owns its toasts and the rejected-push choice.
-    if (pushed) await runPush(repoId, pushed, onstatus);
+    if (pushed) await runPush(repoId, pushed, onstatus, { target: pushTarget ?? undefined });
   }
 </script>
 

@@ -7,7 +7,9 @@ import {
   isJsonPathQuery,
   isJsonResponse,
   PRETTY_SIZE_LIMIT,
+  prettyXmlOrHtml,
   respExt,
+  safeReindentJson,
 } from '../src/modules/api/responseSearch.ts';
 
 test('PRETTY_SIZE_LIMIT is raised to 1 MB', () => {
@@ -56,4 +58,18 @@ test('isJsonResponse and respExt classify JSON, XML, HTML and plain text', () =>
   assert.equal(isJsonResponse('application/xml', '<a/>'), false);
   assert.equal(respExt('application/xml', '<a/>'), 'xml');
   assert.equal(respExt('text/html', '<h1>Hi</h1>'), 'html');
+});
+
+test('safeReindentJson and prettyXmlOrHtml fall back on pathological nesting instead of quadratic allocation', () => {
+  const deepJson = '['.repeat(100) + '1' + ']'.repeat(100);
+  const res = safeReindentJson(deepJson, 32, 1024 * 1024);
+  assert.equal(res.fellBack, true);
+  assert.equal(res.text, deepJson);
+
+  const normalJson = safeReindentJson('{"id":9007199254740993,"ok":true}');
+  assert.equal(normalJson.fellBack, false);
+  assert.ok(normalJson.text.includes('9007199254740993'));
+
+  const deepXml = '<a>'.repeat(100) + 'x' + '</a>'.repeat(100);
+  assert.equal(prettyXmlOrHtml(deepXml, 32, 1024 * 1024), deepXml);
 });

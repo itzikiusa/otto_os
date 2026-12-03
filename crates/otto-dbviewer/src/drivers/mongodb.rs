@@ -62,6 +62,12 @@ pub struct MongoDriver {
         crate::complete::SingleFlight<SampleKey, std::result::Result<CollectionSample, String>>,
     /// Per-`cache_key` server version captured by `test`.
     server_versions: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// Shared concurrency limit for collection count estimates across expanded DBs.
+    count_limiter: counts_search::SharedCountLimiter,
+    /// Short-TTL cache for collection document-count estimates.
+    count_cache: std::sync::Mutex<counts_search::CountCacheMap>,
+    /// Short-TTL cache for non-truncated Mongo search results to reuse across typed prefixes.
+    search_cache: std::sync::Mutex<counts_search::SearchCacheMap>,
 }
 
 impl MongoDriver {
@@ -270,37 +276,17 @@ impl Driver for MongoDriver {
         filter: Option<&str>,
         counts: bool,
     ) -> Result<Vec<SchemaNode>> {
-        let nodes = self.schema_children(cfg, parent, filter).await?;
-        // Only collection listings carry a count, and only when asked: this is
-        // one `estimatedDocumentCount` round trip PER collection, which is why
-        // it is a toggle and not the default.
-        if !counts || parent.get("coll").is_some() {
-            return Ok(nodes);
-        }
-        let Some(db_name) = parent.get("db") else {
-            return Ok(nodes);
-        };
-        let client = self.connect(cfg).await?;
-        let db = client.database(db_name);
-        let mut indexed: Vec<(usize, SchemaNode)> =
-            futures_util::stream::iter(nodes.into_iter().enumerate())
-                .map(|(idx, node)| {
-                    let db = db.clone();
-                    async move {
-                        let coll: Collection<Document> = db.collection(&node.label);
-                        // Metadata estimate, never a full scan; a failure just omits it.
-                        let node = match coll.estimated_document_count().await {
-                            Ok(n) => node.with_detail(compact_count(n as i64)),
-                            Err(_) => node,
-                        };
-                        (idx, node)
-                    }
-                })
-                .buffer_unordered(8)
-                .collect()
-                .await;
-        indexed.sort_by_key(|(idx, _)| *idx);
-        Ok(indexed.into_iter().map(|(_, node)| node).collect())
+        self.schema_children_with_counts_impl(cfg, parent, filter, counts)
+            .await
+    }
+
+    async fn schema_node_counts(
+        &self,
+        cfg: &ResolvedConfig,
+        parent: &NodePath,
+        labels: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        self.schema_node_counts_impl(cfg, parent, labels).await
     }
 
     async fn search_objects(
@@ -308,79 +294,7 @@ impl Driver for MongoDriver {
         cfg: &ResolvedConfig,
         req: &ObjectSearchReq,
     ) -> Result<ObjectSearchResult> {
-        if !req.wants("collection") {
-            return Ok(ObjectSearchResult {
-                supported: true,
-                ..Default::default()
-            });
-        }
-        let client = self.connect(cfg).await?;
-        let limit = req.capped();
-        // MongoDB has no cross-database catalog: an all-scope search is one
-        // `listCollections` round trip per database. `scanned` reports the real
-        // cost back to the caller so the UI can be honest about it.
-        let dbs: Vec<String> = if req.all_schemas() {
-            let mut names = client
-                .list_database_names()
-                .await
-                .map_err(types::upstream)?;
-            names.sort();
-            names
-        } else {
-            req.schema.clone().into_iter().collect()
-        };
-        let needle = req.q.to_lowercase();
-        // Fan out `list_collection_names` across up to 8 databases concurrently
-        // (preserving deterministic sorted DB order via `buffered(8)`).
-        use futures_util::StreamExt as _;
-        let mut stream = futures_util::stream::iter(dbs)
-            .map(|db_name| {
-                let db = client.database(&db_name);
-                async move {
-                    let res = db.list_collection_names().await;
-                    (db_name, res)
-                }
-            })
-            .buffered(8);
-        let mut hits = Vec::new();
-        let mut truncated = false;
-        let mut scanned = 0usize;
-        while let Some((db_name, res)) = stream.next().await {
-            if truncated {
-                break;
-            }
-            scanned += 1;
-            let names = match res {
-                Ok(mut n) => {
-                    n.sort();
-                    n
-                }
-                // A database we cannot list (permissions) must not sink the
-                // whole search — skip it and keep going.
-                Err(_) => continue,
-            };
-            for name in names {
-                if !name.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                if hits.len() == limit {
-                    truncated = true;
-                    break;
-                }
-                hits.push(ObjectHit {
-                    schema: db_name.clone(),
-                    name: name.clone(),
-                    kind: NodeKind::Collection,
-                    path: format!("db:{db_name}/coll:{name}"),
-                });
-            }
-        }
-        Ok(ObjectSearchResult {
-            hits,
-            truncated,
-            scanned,
-            supported: true,
-        })
+        self.search_objects_impl(cfg, req).await
     }
 
     async fn object_detail(&self, cfg: &ResolvedConfig, path: &NodePath) -> Result<ObjectDetail> {
@@ -726,6 +640,14 @@ impl Driver for MongoDriver {
         let cache_key = cfg.cache_key();
         self.completions.invalidate(&cache_key);
         self.samples.invalidate_where(|(k, _, _)| *k == cache_key);
+        self.count_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(k, _, _), _| k != &cache_key);
+        self.search_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(k, _), _| k != &cache_key);
     }
 
     /// Enforced-path assembly over a service-built snapshot: the same SQL-dialect
@@ -933,7 +855,7 @@ impl Driver for MongoDriver {
             _ => unreachable!("guarded above"),
         };
 
-        let mut sink = ExportSink::new(w, format);
+        let mut sink = ExportSink::for_writer(w, format);
 
         let mut columns: Vec<String> = Vec::new();
         let mut header_written = false;
@@ -2957,8 +2879,9 @@ fn is_unauthorized(e: &impl std::fmt::Display) -> bool {
     msg.contains("Unauthorized") || msg.contains("not authorized")
 }
 
-// --- submodules: completion catalog, keyset pagination, shorthand, TLS, the Processes panel
+// --- submodules: completion catalog, lazy counts/search, keyset pagination, shorthand, TLS, the Processes panel
 mod catalog;
+mod counts_search;
 mod keyset;
 mod processes;
 mod shorthand;

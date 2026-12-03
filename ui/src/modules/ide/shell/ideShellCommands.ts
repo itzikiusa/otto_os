@@ -164,7 +164,7 @@ export const WINDOW_COMMANDS: Record<IdeShortcutId, WindowCommand | undefined> =
   extractFunction: undefined,
   inline: undefined,
   reformat: { window: true, noTerm: true, run: () => void ide.formatActiveFile(focusedPath() ?? undefined) },
-  optimizeImports: { window: true, noTerm: true, run: () => void ide.organizeImportsActiveFile() },
+  optimizeImports: { window: true, noTerm: true, run: () => void ide.organizeImportsActiveFile(focusedPath() ?? undefined) },
   toggleComment: undefined,
   duplicateLine: undefined,
   deleteLine: undefined,

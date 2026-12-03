@@ -1,7 +1,9 @@
 //! JSON-to-DTO parsers for Docker Engine API v1.47 payloads and Kiri VM state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use otto_core::{Error, Result};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::types::{
@@ -10,7 +12,7 @@ use crate::types::{
     NetworkContainerRef, NetworkSummary, PortMapping, VmResources, VolumeSummary,
 };
 
-use super::secrets::parse_env_entries;
+use super::secrets::parse_env_entries_scoped;
 
 /// Single authoritative classifier for Kiri VM state from Docker `/info` JSON.
 /// Shared by both `DockerClient::status` and `runtime::runtime_status`.
@@ -98,79 +100,174 @@ pub(super) fn extract_vm_resources(info: &Value) -> Option<VmResources> {
     None
 }
 
-pub(super) fn parse_container_summary(v: &Value) -> ContainerSummary {
-    let id = str_field(v, "Id").unwrap_or_default();
-    let name = v
-        .get("Names")
-        .and_then(|n| n.as_array())
-        .and_then(|a| a.first())
-        .and_then(|s| s.as_str())
-        .map(|s| s.trim_start_matches('/').to_string())
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct RawContainerPort {
+    #[serde(rename = "IP", default)]
+    ip: Option<String>,
+    #[serde(rename = "PrivatePort", default)]
+    private_port: u16,
+    #[serde(rename = "PublicPort", default)]
+    public_port: Option<u16>,
+    #[serde(rename = "Type", default)]
+    protocol: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawContainerNetworkSettings {
+    #[serde(
+        rename = "Networks",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    networks: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct RawContainerSummary {
+    #[serde(rename = "Id", default, deserialize_with = "deserialize_null_default")]
+    id: String,
+    #[serde(
+        rename = "Names",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    names: Vec<String>,
+    #[serde(
+        rename = "Image",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    image: String,
+    #[serde(
+        rename = "ImageID",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    image_id: String,
+    #[serde(
+        rename = "Command",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    command: String,
+    #[serde(rename = "Created", default)]
+    created: i64,
+    #[serde(
+        rename = "State",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    state: String,
+    #[serde(
+        rename = "Status",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    status: String,
+    #[serde(
+        rename = "Ports",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    ports: Vec<RawContainerPort>,
+    #[serde(
+        rename = "Labels",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    labels: BTreeMap<String, String>,
+    #[serde(
+        rename = "NetworkSettings",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    network_settings: RawContainerNetworkSettings,
+    #[serde(
+        rename = "Mounts",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    mounts: Vec<serde::de::IgnoredAny>,
+}
+
+fn convert_raw_container_summary(raw: RawContainerSummary) -> ContainerSummary {
+    let id = raw.id.trim().to_string();
+    let name = raw
+        .names
+        .into_iter()
+        .next()
+        .map(|s| s.trim().trim_start_matches('/').to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| short_id(&id));
-    let labels = parse_labels(v.get("Labels"));
+    let labels = raw.labels;
     let compose_project = labels.get("com.docker.compose.project").cloned();
     let compose_service = labels.get("com.docker.compose.service").cloned();
-    let status = str_field(v, "Status").unwrap_or_default();
+    let status = raw.status.trim().to_string();
     let health = infer_health_from_status(&status);
 
     let mut ports = Vec::new();
-    if let Some(arr) = v.get("Ports").and_then(|p| p.as_array()) {
-        let mut seen = BTreeSet::new();
-        for p in arr {
-            let private_port = p
-                .get("PrivatePort")
-                .and_then(|n| n.as_u64())
-                .and_then(|n| u16::try_from(n).ok())
-                .unwrap_or(0);
-            if private_port == 0 {
-                continue;
-            }
-            let public_port = p
-                .get("PublicPort")
-                .and_then(|n| n.as_u64())
-                .and_then(|n| u16::try_from(n).ok());
-            let protocol = str_field(p, "Type").unwrap_or_else(|| "tcp".into());
-            let ip = str_field(p, "IP");
-            let key = (private_port, public_port, protocol.clone());
-            if !seen.insert(key) {
-                continue;
-            }
-            let url = public_port
-                .filter(|_| protocol.eq_ignore_ascii_case("tcp"))
-                .map(|hp| format!("http://localhost:{hp}"));
-            ports.push(PortMapping {
-                ip,
-                private_port,
-                public_port,
-                protocol,
-                url,
-            });
+    let mut seen = BTreeSet::new();
+    for p in raw.ports {
+        if p.private_port == 0 {
+            continue;
         }
+        let protocol = p
+            .protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("tcp")
+            .to_string();
+        let ip =
+            p.ip.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        let key = (p.private_port, p.public_port, protocol.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        let url = p
+            .public_port
+            .filter(|_| protocol.eq_ignore_ascii_case("tcp"))
+            .map(|hp| format!("http://localhost:{hp}"));
+        ports.push(PortMapping {
+            ip,
+            private_port: p.private_port,
+            public_port: p.public_port,
+            protocol,
+            url,
+        });
     }
 
-    let networks = v
-        .get("NetworkSettings")
-        .and_then(|ns| ns.get("Networks"))
-        .and_then(|m| m.as_object())
-        .map(|obj| obj.keys().cloned().collect())
-        .unwrap_or_default();
-    let mounts_count = v
-        .get("Mounts")
-        .and_then(|m| m.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
+    let networks = raw.network_settings.networks.into_keys().collect();
+    let mounts_count = raw.mounts.len();
+    let state = {
+        let s = raw.state.trim();
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            s.to_ascii_lowercase()
+        }
+    };
 
     ContainerSummary {
         short_id: short_id(&id),
         id,
         name,
-        image: str_field(v, "Image").unwrap_or_default(),
-        image_id: str_field(v, "ImageID").unwrap_or_default(),
-        command: str_field(v, "Command").unwrap_or_default(),
-        created: v.get("Created").and_then(|c| c.as_i64()).unwrap_or(0),
-        state: str_field(v, "State")
-            .unwrap_or_else(|| "unknown".into())
-            .to_ascii_lowercase(),
+        image: raw.image.trim().to_string(),
+        image_id: raw.image_id.trim().to_string(),
+        command: raw.command.trim().to_string(),
+        created: raw.created,
+        state,
         status,
         health,
         compose_project,
@@ -180,6 +277,66 @@ pub(super) fn parse_container_summary(v: &Value) -> ContainerSummary {
         networks,
         mounts_count,
     }
+}
+
+/// Decode `/containers/json` directly into typed `ContainerSummary` rows without
+/// materializing an intermediate `Vec<serde_json::Value>` tree. When `body_truncated`
+/// is true (response exceeded `MAX_JSON_BODY`), recovers every complete leading
+/// container object and returns `(items, true)` instead of a cryptic JSON EOF error.
+pub(super) fn decode_containers_array(
+    body: &[u8],
+    body_truncated: bool,
+) -> Result<(Vec<ContainerSummary>, bool)> {
+    if !body_truncated {
+        let raw: Vec<RawContainerSummary> = serde_json::from_slice(body)
+            .map_err(|e| Error::Upstream(format!("parse Docker container list: {e}")))?;
+        let summaries = raw.into_iter().map(convert_raw_container_summary).collect();
+        return Ok((summaries, false));
+    }
+
+    // Truncated array: stream-decode complete elements from the leading `[`
+    // until the cut-off entry.
+    let mut pos = 0usize;
+    while pos < body.len() && body[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if body.get(pos) != Some(&b'[') {
+        return Err(Error::PayloadTooLarge(
+            "Docker container inventory exceeded 16 MiB safety limit".into(),
+        ));
+    }
+    pos += 1;
+
+    let mut summaries = Vec::new();
+    while pos < body.len() {
+        while pos < body.len() && (body[pos].is_ascii_whitespace() || body[pos] == b',') {
+            pos += 1;
+        }
+        if pos >= body.len() || body[pos] == b']' {
+            break;
+        }
+        let mut stream =
+            serde_json::Deserializer::from_slice(&body[pos..]).into_iter::<RawContainerSummary>();
+        match stream.next() {
+            Some(Ok(raw)) => {
+                let consumed = stream.byte_offset();
+                if consumed == 0 {
+                    break;
+                }
+                summaries.push(convert_raw_container_summary(raw));
+                pos += consumed;
+            }
+            Some(Err(_)) | None => break,
+        }
+    }
+
+    if summaries.is_empty() {
+        return Err(Error::PayloadTooLarge(
+            "Docker container inventory exceeded 16 MiB safety limit before a complete entry could be decoded"
+                .into(),
+        ));
+    }
+    Ok((summaries, true))
 }
 
 pub(super) fn build_compose_stacks(containers: &[ContainerSummary]) -> Vec<ComposeStackSummary> {
@@ -213,7 +370,11 @@ pub(super) fn build_compose_stacks(containers: &[ContainerSummary]) -> Vec<Compo
     map.into_values().collect()
 }
 
-pub(super) fn parse_container_detail(v: &Value, reveal_secrets: bool) -> ContainerDetail {
+pub(super) fn parse_container_detail(
+    v: &Value,
+    reveal_all: bool,
+    reveal_key: Option<&str>,
+) -> ContainerDetail {
     let id = str_field(v, "Id").unwrap_or_default();
     let name = str_field(v, "Name")
         .map(|s| s.trim_start_matches('/').to_string())
@@ -228,7 +389,7 @@ pub(super) fn parse_container_detail(v: &Value, reveal_secrets: bool) -> Contain
     let compose_service = labels.get("com.docker.compose.service").cloned();
 
     let raw_env = string_array(config, "Env");
-    let env = parse_env_entries(&raw_env, reveal_secrets);
+    let env = parse_env_entries_scoped(&raw_env, reveal_all, reveal_key);
 
     let ports = parse_inspect_ports(net_settings.get("Ports"));
     let mounts = parse_inspect_mounts(v.get("Mounts"));
@@ -486,7 +647,10 @@ pub fn parse_container_stats(container_id: &str, v: &Value) -> ContainerStatsRes
     }
 }
 
-pub(super) fn parse_image_summary(v: &Value, used_images: &BTreeSet<String>) -> ImageSummary {
+pub(super) fn parse_image_summary(
+    v: &Value,
+    used_images: Option<&BTreeSet<String>>,
+) -> ImageSummary {
     let id = str_field(v, "Id").unwrap_or_default();
     let repo_tags: Vec<String> = string_array(v, "RepoTags")
         .into_iter()
@@ -497,7 +661,13 @@ pub(super) fn parse_image_summary(v: &Value, used_images: &BTreeSet<String>) -> 
         .filter(|d| d != "<none>@<none>")
         .collect();
     let containers = v.get("Containers").and_then(|c| c.as_i64()).unwrap_or(-1);
-    let in_use = containers > 0 || used_images.contains(&id);
+    let (in_use, usage_unknown) = if containers > 0 {
+        (true, false)
+    } else if let Some(used) = used_images {
+        (used.contains(&id), false)
+    } else {
+        (false, true)
+    };
     let dangling = repo_tags.is_empty();
     ImageSummary {
         short_id: short_id(&id),
@@ -509,6 +679,7 @@ pub(super) fn parse_image_summary(v: &Value, used_images: &BTreeSet<String>) -> 
         containers,
         dangling,
         in_use,
+        usage_unknown,
     }
 }
 
@@ -530,11 +701,25 @@ pub(super) fn parse_image_inspect(v: &Value) -> ImageInspectResp {
     }
 }
 
-pub(super) fn parse_volume_summary(v: &Value) -> VolumeSummary {
-    let ref_count = v.pointer("/UsageData/RefCount").and_then(|n| n.as_i64());
+pub(super) fn parse_volume_summary(
+    v: &Value,
+    mounted_counts: Option<&HashMap<String, usize>>,
+) -> VolumeSummary {
+    let name = str_field(v, "Name").unwrap_or_default();
+    let raw_ref_count = v.pointer("/UsageData/RefCount").and_then(|n| n.as_i64());
     let size_bytes = v.pointer("/UsageData/Size").and_then(|n| n.as_i64());
+    let (ref_count, in_use, usage_unknown) = match raw_ref_count {
+        Some(n) if n >= 0 => (Some(n), n > 0, false),
+        _ => match mounted_counts {
+            Some(counts) => {
+                let n = counts.get(&name).copied().unwrap_or(0) as i64;
+                (Some(n), n > 0, false)
+            }
+            None => (None, false, true),
+        },
+    };
     VolumeSummary {
-        name: str_field(v, "Name").unwrap_or_default(),
+        name,
         driver: str_field(v, "Driver").unwrap_or_else(|| "local".into()),
         mountpoint: str_field(v, "Mountpoint").unwrap_or_default(),
         created_at: str_field(v, "CreatedAt"),
@@ -542,7 +727,8 @@ pub(super) fn parse_volume_summary(v: &Value) -> VolumeSummary {
         labels: parse_labels(v.get("Labels")),
         size_bytes,
         ref_count,
-        in_use: ref_count.unwrap_or(0) > 0,
+        in_use,
+        usage_unknown,
     }
 }
 

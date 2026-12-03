@@ -15,7 +15,6 @@ use otto_core::domain::Connection;
 use otto_core::{Error, Result};
 
 use super::READ_ONLY_CONNECTION_PREFIX;
-use crate::multirun::MultiRunPlan;
 use crate::types::{statement_is_write, Engine};
 
 /// Refuse `statement` when `conn` is read-only and the statement classifies
@@ -48,15 +47,13 @@ fn refusal(name: &str, hint: &str) -> Error {
 /// refused as a whole, before anything runs and whatever `confirm_write` says
 /// (each run would be refused by [`refuse_write`] anyway; failing up front
 /// keeps the batch all-or-nothing).
-pub(super) fn multirun_refusal(plan: &MultiRunPlan) -> Option<Error> {
-    let writes: Vec<&str> = plan
-        .runs
-        .iter()
-        .filter_map(|r| {
-            plan.targets
-                .get(r.target)
-                .filter(|t| r.is_write && t.read_only)
-        })
+pub(super) fn multirun_refusal_flags(
+    targets: &[crate::multirun::PlannedTarget],
+    runs: impl IntoIterator<Item = (usize, bool)>,
+) -> Option<Error> {
+    let writes: Vec<&str> = runs
+        .into_iter()
+        .filter_map(|(target, is_write)| targets.get(target).filter(|t| is_write && t.read_only))
         .map(|t| t.label.as_str())
         .collect();
     if writes.is_empty() {

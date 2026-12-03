@@ -10,7 +10,7 @@ use crate::decode::{
     undecoded_schema_payload,
 };
 use crate::group_lag_cache::{GroupLagCache, LAG_WAIT};
-use crate::kafka::{is_internal, KafkaClient, KafkaConnSpec, ValueMatch, MAX_CONSUME_BYTES};
+use crate::kafka::{is_internal, KafkaClient, KafkaConnSpec, MAX_CONSUME_BYTES};
 use crate::metrics::{self, ClusterMetricState};
 use crate::proxy::BrokerTunnel;
 use crate::schema_registry::SchemaRegistry;
@@ -90,6 +90,9 @@ pub struct BrokersService {
     /// one runs — or after its HTTP request was dropped — serves the cached
     /// total instead of starting a second cluster-wide ListOffsets pass.
     sweep_locks: DashMap<Id, Arc<tokio::sync::Mutex<()>>>,
+    /// Per-cluster single-flight gate for Prometheus scrapes so multiple windows
+    /// share one timed scrape and off-mutex blocking parse.
+    prom_locks: DashMap<Id, Arc<tokio::sync::Mutex<()>>>,
     /// `(cluster, topic)` → (fetched_at, cleanup.policy). The policy almost
     /// never changes; the Topics tab refreshes counts every 5 s and used to
     /// re-describe 50 topic configs serially each time.
@@ -156,6 +159,7 @@ impl BrokersService {
             tunnel_locks: DashMap::new(),
             samplers: DashMap::new(),
             sweep_locks: DashMap::new(),
+            prom_locks: DashMap::new(),
             policy_cache: DashMap::new(),
             group_denied: DashMap::new(),
             group_lags: Arc::default(),
@@ -363,6 +367,7 @@ impl BrokersService {
         self.repo.delete(id).await?;
         self.evict(id);
         self.samplers.remove(id);
+        self.prom_locks.remove(id);
         self.policy_cache.retain(|(cid, _), _| cid != id);
         Ok(())
     }
@@ -398,6 +403,7 @@ impl BrokersService {
         tokio::task::spawn_blocking(move || drop(evicted));
         self.policy_cache.retain(|(cid, _), _| cid != id);
         self.samplers.remove(id);
+        self.prom_locks.remove(id);
         // Re-probe group access after a credential/config change.
         self.group_denied.remove(id);
         self.group_lags.forget_cluster(id);
@@ -789,6 +795,34 @@ impl BrokersService {
         Ok(out)
     }
 
+    /// Fetch ONLY `cleanup.policy` for the requested topic names (reusing the
+    /// 10-minute `policy_cache` and batching misses via `DescribeConfigs`),
+    /// without running watermark sweeps. Used by the UI policy filter across
+    /// unvisited pages.
+    pub async fn batch_topic_policies(
+        &self,
+        id: &Id,
+        names: Vec<String>,
+    ) -> Result<std::collections::HashMap<String, TopicStats>> {
+        if names.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let (client, _) = self.client_for(id).await?;
+        let mut policies = self.cleanup_policies(id, &client, &names).await;
+        let mut out = std::collections::HashMap::with_capacity(names.len());
+        for name in &names {
+            out.insert(
+                name.clone(),
+                TopicStats {
+                    message_count: -1,
+                    cleanup_policy: policies.remove(name).flatten(),
+                    msg_per_sec: None,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     /// `cleanup.policy` per topic from the 10-minute cache, fetching all misses
     /// in one batched DescribeConfigs. Denied/failed topics are cached as
     /// `None` too, so a principal without DESCRIBE_CONFIGS isn't re-probed
@@ -879,6 +913,7 @@ impl BrokersService {
             .await
             .map_err(join)?;
         let mut groups = self.note_group_result(id, res)?;
+        self.group_lags.store_catalog(id, &groups);
         let (meta, commits, wms) = (client.clone(), client.clone(), client);
         self.group_lags
             .fill_batched(
@@ -891,6 +926,54 @@ impl BrokersService {
             )
             .await;
         Ok(groups)
+    }
+
+    /// Discover groups, store the catalog generation for delta polling, and
+    /// return the initial catalog + lag sequence.
+    pub async fn list_groups_catalog(&self, id: &Id) -> Result<GroupCatalogResp> {
+        if self.group_denied.contains_key(id) {
+            return Err(Error::Forbidden(crate::kafka::GROUP_ACL_DENIED.to_string()));
+        }
+        let (client, _) = self.client_for(id).await?;
+        let lister = client.clone();
+        let res = tokio::task::spawn_blocking(move || lister.list_groups())
+            .await
+            .map_err(join)?;
+        let mut groups = self.note_group_result(id, res)?;
+        let generation = self.group_lags.store_catalog(id, &groups);
+        let (meta, commits, wms) = (client.clone(), client.clone(), client);
+        self.group_lags
+            .fill_batched(
+                id,
+                &mut groups,
+                move || meta.lag_partitions(),
+                move |g, parts| commits.group_committed_offsets(g, parts),
+                move |targets| wms.batch_watermarks(targets),
+                LAG_WAIT,
+            )
+            .await;
+        let seq = self.group_lags.current_seq();
+        let lag_pending = groups.iter().any(|g| g.lag_pending);
+        Ok(GroupCatalogResp {
+            generation,
+            seq,
+            lag_pending,
+            groups,
+        })
+    }
+
+    /// Incremental lag updates landed since `since` for a previously discovered
+    /// catalog generation, without re-running broker group discovery.
+    pub fn list_groups_deltas(
+        &self,
+        id: &Id,
+        expected_gen: Option<u64>,
+        since: u64,
+    ) -> Result<GroupLagDeltasResp> {
+        if self.group_denied.contains_key(id) {
+            return Err(Error::Forbidden(crate::kafka::GROUP_ACL_DENIED.to_string()));
+        }
+        Ok(self.group_lags.deltas_since(id, expected_gen, since))
     }
 
     pub async fn describe_group(&self, id: &Id, group: &str) -> Result<GroupDetail> {
@@ -1008,6 +1091,23 @@ impl BrokersService {
         let (_lease, registry) = self.client_for(id).await?;
         match registry {
             Some(reg) => reg.subjects().await,
+            None => Err(Error::Invalid(
+                "no schema registry configured for this cluster".into(),
+            )),
+        }
+    }
+
+    pub async fn schema_subjects_page(
+        &self,
+        id: &Id,
+        offset: usize,
+        limit: usize,
+        query: Option<&str>,
+        summary_only: bool,
+    ) -> Result<SchemaSubjectsPage> {
+        let (_lease, registry) = self.client_for(id).await?;
+        match registry {
+            Some(reg) => reg.subjects_page(offset, limit, query, summary_only).await,
             None => Err(Error::Invalid(
                 "no schema registry configured for this cluster".into(),
             )),
@@ -1237,34 +1337,71 @@ impl BrokersService {
             .collect())
     }
 
-    /// The alerts with their CURRENT lag, evaluated now: one `describe_group`
-    /// (committed offsets vs high watermarks — the consumer-groups view's lag)
-    /// per distinct group that has an ENABLED alert, at most
-    /// [`LAG_ALERT_MAX_GROUPS`] groups, all within [`LAG_ALERT_EVAL_TIMEOUT`].
-    /// A group that fails, is denied or runs out of time leaves its alerts
-    /// unevaluated (`current_lag` absent) rather than failing the list. There
-    /// is no background evaluator: alerts are evaluated when they are listed.
+    /// The alerts with their CURRENT lag, evaluated now using the
+    /// all-committed-offsets fast path per enabled group and ONE shared
+    /// `batch_watermarks` call across all alerted groups' committed partitions,
+    /// capped at [`LAG_ALERT_MAX_GROUPS`] groups and [`LAG_ALERT_EVAL_TIMEOUT`].
     pub async fn evaluate_lag_alerts(&self, cluster_id: &Id) -> Result<Vec<LagAlert>> {
         let ops = self
             .ops
             .as_ref()
             .ok_or_else(|| Error::Internal("ops repo not initialised".into()))?;
         let rows = ops.list_alerts(cluster_id).await?;
-        let groups: std::collections::BTreeSet<String> = rows
+        let groups: Vec<String> = rows
             .iter()
             .filter(|r| r.enabled)
             .map(|r| r.group_name.clone())
+            .collect::<std::collections::BTreeSet<String>>()
+            .into_iter()
+            .take(LAG_ALERT_MAX_GROUPS)
             .collect();
         let mut lags = std::collections::HashMap::new();
-        let eval = async {
-            // Sequential: each describe opens a group consumer on the pooled client.
-            for group in groups.iter().take(LAG_ALERT_MAX_GROUPS) {
-                if let Ok(detail) = self.describe_group(cluster_id, group).await {
-                    lags.extend(group_topic_lags(&detail));
+        if !groups.is_empty() && !self.group_denied.contains_key(cluster_id) {
+            if let Ok((client, _)) = self.client_for(cluster_id).await {
+                let eval = tokio::task::spawn_blocking(move || {
+                    let deadline = Instant::now() + LAG_ALERT_EVAL_TIMEOUT;
+                    let mut parts_cache: Option<Vec<(String, i32)>> = None;
+                    type GroupCommitEntry = (String, Vec<(String, i32, i64)>);
+                    let mut group_commits: Vec<GroupCommitEntry> = Vec::with_capacity(groups.len());
+                    for group in groups {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        match client.group_committed_offsets_lazy(&group, &mut parts_cache) {
+                            Ok(commits) if !commits.is_empty() => {
+                                group_commits.push((group, commits));
+                            }
+                            Ok(_) => {}
+                            Err(Error::Forbidden(_)) => break,
+                            Err(_) => {}
+                        }
+                    }
+                    if group_commits.is_empty() || Instant::now() >= deadline {
+                        return std::collections::HashMap::new();
+                    }
+                    let unique_parts: std::collections::BTreeSet<(String, i32)> = group_commits
+                        .iter()
+                        .flat_map(|(_, cs)| cs.iter().map(|(t, p, _)| (t.clone(), *p)))
+                        .collect();
+                    let targets: Vec<(&str, i32)> =
+                        unique_parts.iter().map(|(t, p)| (t.as_str(), *p)).collect();
+                    let wm = client.batch_watermarks(&targets);
+                    let mut out = std::collections::HashMap::new();
+                    for (group, commits) in group_commits {
+                        for (topic, partition, current) in commits {
+                            if let Some(&(_, high)) = wm.get(&(topic.clone(), partition)) {
+                                *out.entry(format!("{group}:{topic}")).or_insert(0) +=
+                                    (high - current).max(0);
+                            }
+                        }
+                    }
+                    out
+                });
+                if let Ok(Ok(computed)) = tokio::time::timeout(LAG_ALERT_EVAL_TIMEOUT, eval).await {
+                    lags = computed;
                 }
             }
-        };
-        let _ = tokio::time::timeout(LAG_ALERT_EVAL_TIMEOUT, eval).await;
+        }
         Ok(rows
             .into_iter()
             .map(|r| lag_alert_from_row(r, &lags))
@@ -1321,16 +1458,21 @@ impl BrokersService {
         opts: &ConsumeOpts,
     ) -> Result<ConsumeResp> {
         let (client, registry) = self.client_for(id).await?;
+        let req2 = bounded_consume_req(req);
+        let scan_deadline =
+            Instant::now() + Duration::from_millis(req2.max_wait_ms.unwrap_or(5000));
+        let exact_targets = opts.exact_offsets.clone();
         let raw = {
             let client = client.clone();
             let t = topic.to_string();
-            let req2 = bounded_consume_req(req);
             let starts: Option<std::collections::HashMap<i32, i64>> = opts
                 .start_offsets
                 .as_ref()
                 .map(|v| v.iter().map(|s| (s.partition, s.offset)).collect());
             // A value filter runs IN the scan (only matches count toward the
-            // limit), decoding each value the way the response will.
+            // limit), decoding each value the way the response will, resolving
+            // schema IDs in bounded batches before `scan_deadline` and reusing
+            // decoded matches in `decode_batch`.
             let filter = req2
                 .value_filter
                 .as_deref()
@@ -1339,23 +1481,27 @@ impl BrokersService {
             let reg = registry.clone();
             let rt = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                let pred = filter.map(|f| value_filter_predicate(f, req2.decode, reg, rt));
-                client.consume_raw_filtered(
+                if let Some(targets) = exact_targets {
+                    return client.consume_exact_offsets(&t, &targets, Some(MAX_CONSUME_BYTES));
+                }
+                let pred = filter.map(|f| value_filter_batch(f, req2.decode, reg, rt));
+                client.consume_raw_with_filter_batch(
                     &t,
                     &req2,
                     starts.as_ref(),
                     Some(MAX_CONSUME_BYTES),
-                    pred.as_ref().map(|p| p as ValueMatch<'_>),
+                    pred.as_ref()
+                        .map(|p| p as crate::kafka::BatchValueFilter<'_>),
                 )
             })
             .await
             .map_err(join)??
         };
 
-        // Resolve every registry schema this batch references (keys always
-        // try Avro; values when Auto/Avro is requested) — a handful of ids.
-        // Lookups run concurrently; failed ids are negatively cached, so a
-        // topic whose keys only look framed costs no round trip per tail tick.
+        // Resolve any remaining registry schema ids this batch references (keys
+        // always try Avro; values when Auto/Avro is requested and not already
+        // decoded during the value-filter scan). Bounded by `scan_deadline` so
+        // stalled registries never overrun the peek budget.
         let mut schemas = BatchSchemas::default();
         if let Some(reg) = &registry {
             let value_avro = matches!(req.decode, ValueFormat::Auto | ValueFormat::Avro);
@@ -1364,14 +1510,18 @@ impl BrokersService {
                 if let Some((sid, _)) = m.key.as_deref().and_then(confluent_frame) {
                     ids.insert(sid);
                 }
-                if value_avro {
+                if value_avro && m.decoded_value.is_none() {
                     if let Some((sid, _)) = m.value.as_deref().and_then(confluent_frame) {
                         ids.insert(sid);
                     }
                 }
             }
-            schemas.avro = reg.parsed_schemas_by_ids(ids.iter().copied()).await;
-            schemas.note_non_avro(reg, ids);
+            if !ids.is_empty() {
+                schemas.avro = reg
+                    .parsed_schemas_by_ids_until(ids.iter().copied(), Some(scan_deadline))
+                    .await;
+                schemas.note_non_avro(reg, ids);
+            }
         }
 
         let req = req.clone();
@@ -1392,22 +1542,90 @@ impl BrokersService {
         })
         .await?;
 
-        // Retain the same transport while the HTTP metrics scrape is running.
+        // Share one timed Prometheus sample per cluster and parse on a blocking
+        // worker outside `state`'s mutex.
         let socks = lease.tunnel.as_ref().map(|t| t.socks_url());
-        let prom = match &lease.metrics {
-            Some((url, skip_verify)) if !url.is_empty() => {
-                metrics::scrape(url, *skip_verify, socks.as_deref())
-                    .await
-                    .ok()
+        if let Some((url, skip_verify)) = lease.metrics.clone().filter(|(u, _)| !u.is_empty()) {
+            scrape_prom_if_due(
+                open_lock(&self.prom_locks, id),
+                state.clone(),
+                url,
+                skip_verify,
+                socks,
+            )
+            .await;
+        } else {
+            let mut guard = state
+                .lock()
+                .map_err(|_| Error::Internal("metrics lock".into()))?;
+            if guard.needs_prom_scrape() {
+                guard.store_prom_sample(None);
             }
-            _ => None,
-        };
+        }
 
         let mut guard = state
             .lock()
             .map_err(|_| Error::Internal("metrics lock".into()))?;
-        Ok(guard.build_cached(prom.as_deref()))
+        Ok(guard.build_cached_shared())
     }
+}
+
+/// Share one timed Prometheus scrape per cluster and parse the exposition text
+/// on a blocking worker outside `ClusterMetricState`'s mutex.
+async fn scrape_prom_if_due(
+    gate: Arc<tokio::sync::Mutex<()>>,
+    state: Arc<Mutex<ClusterMetricState>>,
+    url: String,
+    skip_verify: bool,
+    socks: Option<String>,
+) {
+    scrape_prom_with(gate, state, || async move {
+        metrics::scrape(&url, skip_verify, socks.as_deref()).await
+    })
+    .await;
+}
+
+/// [`scrape_prom_if_due`] over an injectable fetch (the SSRF-guarded HTTP
+/// scrape in production), so the single-flight behavior is testable without a
+/// loopback endpoint the guard would refuse.
+async fn scrape_prom_with<F, Fut>(
+    gate: Arc<tokio::sync::Mutex<()>>,
+    state: Arc<Mutex<ClusterMetricState>>,
+    fetch: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let due = |st: &Arc<Mutex<ClusterMetricState>>| {
+        st.lock().map(|g| g.needs_prom_scrape()).unwrap_or(true)
+    };
+    if !due(&state) {
+        return;
+    }
+    let _guard = match gate.clone().try_lock_owned() {
+        Ok(g) => g,
+        Err(_) => {
+            let cold = state.lock().map(|g| !g.has_prom_sample()).unwrap_or(false);
+            if cold {
+                drop(gate.lock().await);
+            }
+            return;
+        }
+    };
+    if !due(&state) {
+        return;
+    }
+    let scraped = fetch().await.ok();
+    let agg = match scraped {
+        Some(text) => tokio::task::spawn_blocking(move || metrics::aggregate_prometheus(&text))
+            .await
+            .ok(),
+        None => None,
+    };
+    state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .store_prom_sample(agg);
 }
 
 /// Run the cluster-wide watermark `sweep` if the cached total is stale, at most
@@ -1557,36 +1775,51 @@ fn decode_kv_preview(
     Some(crate::decode::decode_payload_preview(Some(bytes), fmt))
 }
 
-/// The scan-loop predicate for a `value_filter` (already lowercased): decode
-/// the raw value exactly as [`decode_batch`] will and match case-insensitively,
-/// so an Avro / JSON / text match anywhere in the scanned range is found. A
-/// registry-framed value resolves its schema on first sight of the id (the
-/// scan runs on a blocking thread, so it blocks on the runtime; ids are cached
-/// per scan, failed ones too via the registry's negative cache).
-fn value_filter_predicate(
+/// Batch scan-loop evaluator for a `value_filter` (already lowercased):
+/// resolves unseen Confluent schema IDs in one bounded batch honoring `deadline`,
+/// decodes each candidate value once, and returns `Some(decoded)` on a match so
+/// `decode_batch` reuses it without decoding or searching a second time.
+fn value_filter_batch(
     filter: String,
     decode: ValueFormat,
     registry: Option<Arc<SchemaRegistry>>,
     rt: tokio::runtime::Handle,
-) -> impl Fn(Option<&[u8]>) -> bool {
+) -> impl Fn(&[Option<&[u8]>], Instant) -> Vec<Option<DecodedPayload>> {
     let schemas = std::cell::RefCell::new(BatchSchemas::default());
     let seen = std::cell::RefCell::new(std::collections::HashSet::new());
-    move |bytes: Option<&[u8]>| {
-        let Some(bytes) = bytes else { return false };
+    move |payloads: &[Option<&[u8]>], deadline: Instant| {
         if let Some(reg) = registry.as_ref() {
             if matches!(decode, ValueFormat::Auto | ValueFormat::Avro) {
-                if let Some((sid, _)) = confluent_frame(bytes) {
-                    if seen.borrow_mut().insert(sid) {
-                        let got = rt.block_on(reg.parsed_schemas_by_ids([sid]));
-                        let mut s = schemas.borrow_mut();
-                        s.avro.extend(got);
-                        s.note_non_avro(reg, [sid]);
+                let mut unseen = Vec::new();
+                {
+                    let mut seen_mut = seen.borrow_mut();
+                    for bytes in payloads.iter().flatten() {
+                        if let Some((sid, _)) = confluent_frame(bytes) {
+                            if seen_mut.insert(sid) {
+                                unseen.push(sid);
+                            }
+                        }
                     }
+                }
+                if !unseen.is_empty() && Instant::now() < deadline {
+                    let got = rt.block_on(
+                        reg.parsed_schemas_by_ids_until(unseen.iter().copied(), Some(deadline)),
+                    );
+                    let mut s = schemas.borrow_mut();
+                    s.avro.extend(got);
+                    s.note_non_avro(reg, unseen);
                 }
             }
         }
-        decode_kv(Some(bytes), decode, &schemas.borrow())
-            .is_some_and(|v| contains_ci(&v.text, filter.as_str()))
+        let s = schemas.borrow();
+        payloads
+            .iter()
+            .map(|&bytes| {
+                let bytes = bytes?;
+                let decoded = decode_kv(Some(bytes), decode, &s)?;
+                contains_ci(&decoded.text, filter.as_str()).then_some(decoded)
+            })
+            .collect()
     }
 }
 
@@ -1600,7 +1833,8 @@ fn decode_batch(
     preview: bool,
 ) -> ConsumeResp {
     // key_filter is applied server-side in consume_raw (raw bytes, pre-decode)
-    // so we only post-filter on value here, which requires decoding first.
+    // so we only post-filter on value here when `m.decoded_value` was not
+    // already produced during the scan.
     let value_filter = req.value_filter.as_ref().map(|s| s.to_lowercase());
     // Server-side PII masking when the caller opts in: key text, value text and
     // header values run through `otto_core::redact::redact_text` before leaving
@@ -1617,16 +1851,22 @@ fn decode_batch(
     let mut messages = Vec::with_capacity(raw.messages.len());
     for m in raw.messages {
         let key = decode_kv(m.key.as_deref(), ValueFormat::Auto, schemas);
-        let value = if fast_preview {
-            decode_kv_preview(m.value.as_deref(), req.decode, schemas)
+        let value = if let Some(pre_decoded) = m.decoded_value {
+            // Reused from the value-filter scan — already matched and decoded.
+            Some(pre_decoded)
         } else {
-            decode_kv(m.value.as_deref(), req.decode, schemas)
-        };
-        if let Some(f) = &value_filter {
-            if !value.as_ref().is_some_and(|v| contains_ci(&v.text, f)) {
-                continue;
+            let decoded = if fast_preview {
+                decode_kv_preview(m.value.as_deref(), req.decode, schemas)
+            } else {
+                decode_kv(m.value.as_deref(), req.decode, schemas)
+            };
+            if let Some(f) = &value_filter {
+                if !decoded.as_ref().is_some_and(|v| contains_ci(&v.text, f)) {
+                    continue;
+                }
             }
-        }
+            decoded
+        };
         let mut msg = KafkaMessage {
             partition: m.partition,
             offset: m.offset,
@@ -1671,6 +1911,7 @@ fn decode_batch(
         masked,
         scanned,
         scan_capped,
+        next_offsets: raw.next_offsets,
     }
 }
 
@@ -1861,6 +2102,7 @@ const LAG_ALERT_EVAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A described group's lag summed per topic, keyed `"{group}:{topic}"` (the
 /// `lag_alert_from_row` convention). Only topics the group has committed on.
+#[cfg(test)]
 fn group_topic_lags(detail: &GroupDetail) -> std::collections::HashMap<String, i64> {
     let mut out = std::collections::HashMap::new();
     for o in &detail.offsets {
@@ -2122,6 +2364,7 @@ mod replay_integrity_tests {
                 value: None,
                 headers: vec![],
                 size: 0,
+                decoded_value: None,
             })
             .collect();
         let selected = replay_selection(
@@ -2621,5 +2864,29 @@ mod lag_alert_eval_tests {
         assert_eq!(disabled.breach_lag, None);
         let unknown = lag_alert_from_row(row("orders", "other", 1, true), &lags);
         assert_eq!((unknown.current_lag, unknown.breach_lag), (None, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prometheus_scrape_shares_one_timed_sample_across_concurrent_readers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let state = Arc::new(Mutex::new(ClusterMetricState::default()));
+        let fetch = |hits: Arc<AtomicUsize>| {
+            move || async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok("redpanda_memory_allocated_memory{shard=\"0\"} 2048\n".to_string())
+            }
+        };
+        tokio::join!(
+            scrape_prom_with(gate.clone(), state.clone(), fetch(hits.clone())),
+            scrape_prom_with(gate.clone(), state.clone(), fetch(hits.clone())),
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let m = state.lock().unwrap().build_cached_shared();
+        assert!(m.prometheus_available);
+        assert_eq!(m.brokers.len(), 1);
+        assert_eq!(m.brokers[0].memory_used_bytes, Some(2048.0));
     }
 }

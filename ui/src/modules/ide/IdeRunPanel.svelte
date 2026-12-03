@@ -28,6 +28,7 @@
   } from './ideStore.svelte';
   import { ideAgent } from './store/ideAgentController.svelte';
   import IdeConsoleView, { type ConsoleLineInput } from './debug/IdeConsoleView.svelte';
+  import IdeRunTestDetailCard from './debug/IdeRunTestDetailCard.svelte';
   import { stripAnsiCodes } from './debug/ideLogParser';
   import {
     browserPresetForDevice,
@@ -137,17 +138,43 @@
     return today ? when.toLocaleTimeString(undefined, { timeStyle: 'short' }) : when.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
   }
 
-  function sessionResult(s: IdeTestSession): string {
-    const failed = s.tests.filter((t) => t.status === 'failed').length;
-    return `${failed > 0 ? `${failed} failed` : 'passed'} · ${s.tests.length} tests`;
+  type CompactTestSession = IdeTestSession & {
+    failed_count?: number;
+    passed_count?: number;
+    total_count?: number;
+  };
+
+  function sessionResult(s: CompactTestSession): string {
+    const failed = typeof s.failed_count === 'number' ? s.failed_count : s.tests.filter((t) => t.status === 'failed').length;
+    const total = typeof s.total_count === 'number' ? s.total_count : s.tests.length;
+    return `${failed > 0 ? `${failed} failed` : 'passed'} · ${total} tests`;
+  }
+
+  async function selectHistorySession(s: CompactTestSession, parentRunId: string): Promise<void> {
+    if (allRuns.some((r) => r.id === s.run_id)) {
+      selectedRunId = s.run_id;
+      historySession = null;
+      listMode = 'tests';
+      return;
+    }
+    if (s.tests.length === 0 && (s.total_count ?? 0) > 0) {
+      try {
+        const detail = await api.get<{ run?: IdeRunState; session?: IdeTestSession }>(`/ide/runs/${encodeURIComponent(parentRunId)}/history/${encodeURIComponent(s.run_id)}`);
+        if (detail.session?.tests) { historySession = detail.session; listMode = 'tests'; return; }
+        if (detail.run?.tests) { historySession = { ...s, tests: detail.run.tests }; listMode = 'tests'; return; }
+      } catch { /* fall back to summary */ }
+    }
+    historySession = s;
+    listMode = 'tests';
   }
 
   async function openHistory(e: MouseEvent): Promise<void> {
     if (!shownRun) return;
+    const parentId = shownRun.id;
     const anchor = e.currentTarget as HTMLElement;
-    let sessions: IdeTestSession[];
+    let sessions: CompactTestSession[];
     try {
-      sessions = (await api.get<IdeTestHistoryResp>(`/ide/runs/${encodeURIComponent(shownRun.id)}/history`)).sessions;
+      sessions = (await api.get<IdeTestHistoryResp>(`/ide/runs/${encodeURIComponent(parentId)}/history`)).sessions;
     } catch (err) {
       toastError('Couldn’t load test history', err);
       return;
@@ -156,22 +183,14 @@
       ctxMenu.showAt(anchor, [{ label: 'No finished test sessions yet', disabled: true, action: () => {} }]);
       return;
     }
-    const current = historySession?.run_id ?? shownRun.id;
+    const current = historySession?.run_id ?? parentId;
     ctxMenu.showAt(
       anchor,
       sessions.map((s) => ({
         label: sessionTime(s),
         hint: sessionResult(s),
         checked: s.run_id === current,
-        action: () => {
-          if (allRuns.some((r) => r.id === s.run_id)) {
-            selectedRunId = s.run_id;
-            historySession = null;
-          } else {
-            historySession = s;
-          }
-          listMode = 'tests';
-        },
+        action: () => { void selectHistorySession(s, parentId); },
       })),
     );
   }
@@ -186,13 +205,22 @@
   const shownRun = $derived(
     allRuns.find((r) => r.id === selectedRunId) ?? ide.activeRun ?? allRuns[0] ?? null,
   );
-  const isRunning = $derived(shownRun?.status === 'running');
+  const shownRunCwd = $derived.by((): string | null => {
+    if (!shownRun) return null;
+    const memo = ide.envState.runLaunchById[shownRun.id] ?? ide.envState.lastRunLaunch;
+    return memo?.cwd ?? memo?.adhoc?.cwd ?? null;
+  });
+  const isRunning = $derived(!historySession && shownRun?.status === 'running');
 
   const runBadge = $derived.by((): { label: string; tone: BadgeTone; live: boolean; dot: boolean } => {
-    if (!shownRun) return { label: 'Idle', tone: 'neutral', live: false, dot: false };
-    if (shownRun.status === 'running') return { label: 'Running', tone: 'info', live: true, dot: true };
-    if (shownRun.status === 'passed') return { label: 'Passed', tone: 'ok', live: false, dot: true };
-    if (shownRun.status === 'failed') return { label: `Failed${failedReason(shownRun)}`, tone: 'bad', live: false, dot: true };
+    const src = historySession ?? shownRun;
+    if (!src) return { label: 'Idle', tone: 'neutral', live: false, dot: false };
+    if (src.status === 'running') return { label: 'Running', tone: 'info', live: true, dot: true };
+    if (src.status === 'passed') return { label: 'Passed', tone: 'ok', live: false, dot: true };
+    if (src.status === 'failed') {
+      const reason = historySession ? '' : failedReason(shownRun!);
+      return { label: `Failed${reason}`, tone: 'bad', live: false, dot: true };
+    }
     return { label: 'Stopped', tone: 'neutral', live: false, dot: false };
   });
 
@@ -483,6 +511,18 @@
     if (t.file) void ide.openFile(t.file, { line: t.line ?? 1 });
   }
 
+  const selectedTestEntry = $derived.by((): { test: IdeTestResult; key: string } | null => {
+    if (!selectedTestKey) return null;
+    for (const g of suiteGroups) {
+      for (let i = 0; i < g.items.length; i++) {
+        const t = g.items[i];
+        const k = testKey(t, i);
+        if (k === selectedTestKey) return { test: t, key: k };
+      }
+    }
+    return null;
+  });
+
   function toggleSuite(suite: string): void {
     collapsedSuites = { ...collapsedSuites, [suite]: !collapsedSuites[suite] };
   }
@@ -517,9 +557,12 @@
         <span class="run-title ellipsis" title={shownRun.title}>{shownRun.title}</span>
       {/if}
 
-      <Badge tone={runBadge.tone} label={runBadge.label} dot={runBadge.dot} live={runBadge.live} status={shownRun.status} />
-      <Badge tone="neutral" variant="outline" label={shownRun.runner} />
-      {#if historySession}<Badge tone="neutral" variant="outline" label={`History · ${sessionTime(historySession)}`} />{/if}
+      <Badge tone={runBadge.tone} label={runBadge.label} dot={runBadge.dot} live={runBadge.live} status={(historySession ?? shownRun).status} />
+      <Badge tone="neutral" variant="outline" label={(historySession ?? shownRun).runner} />
+      {#if historySession}
+        <Badge tone="neutral" variant="outline" label={`History · ${sessionTime(historySession)}`} />
+        <button type="button" class="run-pane-toggle" title="Return to latest run" onclick={() => (historySession = null)}>Latest</button>
+      {/if}
       {#if hasCoverage}
         <button type="button" class="run-pane-toggle" class:is-on={coverageShown} aria-pressed={coverageShown} title={coverageShown ? 'Show the test results' : 'Show the coverage of each file'} onclick={toggleCoverageView} data-testid="ide-run-coverage-toggle">
           <Icon name="shield" size={12} /><span>{shownRun.coverage_summary ?? `${shownRun.coverage_pct?.toFixed(1)}% lines`}</span>
@@ -679,7 +722,23 @@
           </ListPane>
         {/snippet}
         <section class="run-log-pane" aria-label="Console output">
-          <IdeConsoleView sessionKey={historySession ? `history:${historySession.run_id}` : shownRun.id} lines={historySession ? [] : consoleLines} emptyText={historySession ? 'Test history keeps the results, not the console output.' : isRunning ? 'Waiting for process output…' : 'Process finished with no console output.'} />
+          {#if phone && selectedTestEntry}
+            {@const sel = selectedTestEntry}
+            {@const selPlan = sel.test.status === 'failed' ? (failedDebugPlanByTest.get(sel.test) ?? null) : null}
+            <IdeRunTestDetailCard
+              test={sel.test}
+              cleanMsg={cleanTestMsg(sel.test)}
+              canRunActions={ide.hasTarget && !ide.collabIsGuest}
+              {isRunning}
+              hasDebugPlan={Boolean(selPlan)}
+              debugging={ide.debugLoading || debuggingTestKey !== null}
+              onopenfile={() => { if (sel.test.file) void ide.openFile(sel.test.file, { line: sel.test.line ?? 1 }); }}
+              onrerun={() => rerunSingleTest(sel.test)}
+              ondebug={() => { if (selPlan) void debugFailedTest(selPlan, sel.key); }}
+              onfixagent={() => ideAgent.attachTestFailure(sel.test, (historySession ? [] : (shownRun?.output ?? [])).map((line) => stripAnsiCodes(line)), { openPanel: true })}
+            />
+          {/if}
+          <IdeConsoleView cwd={shownRunCwd} sessionKey={historySession ? `history:${historySession.run_id}` : shownRun.id} lines={historySession ? [] : consoleLines} emptyText={historySession ? 'Archived test history stores test results only; console output and coverage are unavailable.' : isRunning ? 'Waiting for process output…' : 'Process finished with no console output.'} />
         </section>
       </ListDetail>
     </div>

@@ -11,7 +11,10 @@ use otto_core::Error;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::sse_framing::{build_debug_sse_response, build_run_sse_response};
+use super::sse_framing::{
+    build_debug_delta_sse_response, build_debug_sse_response, build_run_delta_sse_response,
+    build_run_sse_response,
+};
 use super::ApiResult;
 use crate::dap::DapStartContext;
 use crate::types::{
@@ -286,17 +289,33 @@ pub(super) async fn get_run(
     Ok(Json(IdeRunResp { run }))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct StreamDeltaQuery {
+    #[serde(default)]
+    pub deltas: bool,
+}
+
 pub(super) async fn stream_run_events(
     State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(run_id): Path<String>,
+    Query(q): Query<StreamDeltaQuery>,
 ) -> ApiResult<Response> {
+    let envs = ctx.ide().environments.clone();
+    let rid = run_id.clone();
+    if q.deltas {
+        let (initial, rx) = ctx
+            .ide()
+            .environments
+            .subscribe_run_deltas_for_user(&user, &run_id)?;
+        return Ok(build_run_delta_sse_response(initial, rx, move || {
+            envs.get_run_for_user(&user, &rid, None).ok()
+        }));
+    }
     let (initial, rx) = ctx
         .ide()
         .environments
         .subscribe_run_for_user(&user, &run_id)?;
-    let envs = ctx.ide().environments.clone();
-    let rid = run_id.clone();
     Ok(build_run_sse_response(initial, rx, move || {
         envs.get_run_for_user(&user, &rid, None).ok()
     }))
@@ -493,12 +512,19 @@ pub(super) async fn stream_debug_events(
     State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
+    Query(q): Query<StreamDeltaQuery>,
 ) -> ApiResult<Response> {
     ctx.ide().authorize_debug_session(&user, &id)?;
-    let rx = ctx.ide().dap.subscribe_events(&id)?;
-    let initial = ctx.ide().dap.get_session(&id)?;
     let dap = ctx.ide().clone();
     let sid = id.clone();
+    if q.deltas {
+        let (initial, rx) = ctx.ide().dap.subscribe_deltas(&id)?;
+        return Ok(build_debug_delta_sse_response(initial, rx, move || {
+            dap.dap.get_session(&sid).ok()
+        }));
+    }
+    let rx = ctx.ide().dap.subscribe_events(&id)?;
+    let initial = ctx.ide().dap.get_session(&id)?;
     Ok(build_debug_sse_response(initial, rx, move || {
         dap.dap.get_session(&sid).ok()
     }))

@@ -472,20 +472,20 @@ impl Store {
         Ok(())
     }
 
-    /// Publish one complete derived note atomically. No per-link auto-commits.
-    pub(crate) async fn index_note(
+    pub(crate) async fn index_note_delta(
         &self,
         vault: i64,
         note: &crate::prepare::PreparedNote,
         incoming: &[(i64, Option<String>)],
         fts: FtsIndexing,
+        rewrite_tags_links: bool,
     ) -> Result<()> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(dberr("vault.index.begin"))?;
-        Self::index_note_conn(&mut tx, vault, note, incoming, fts).await?;
+        Self::index_note_conn(&mut tx, vault, note, incoming, fts, rewrite_tags_links).await?;
         tx.commit().await.map_err(dberr("vault.index.commit"))?;
         #[cfg(test)]
         self.index_commits
@@ -507,7 +507,7 @@ impl Store {
             .await
             .map_err(dberr("vault.index.begin"))?;
         for note in notes {
-            Self::index_note_conn(&mut tx, vault, note, &[], fts).await?;
+            Self::index_note_conn(&mut tx, vault, note, &[], fts, true).await?;
         }
         tx.commit().await.map_err(dberr("vault.index.commit"))?;
         #[cfg(test)]
@@ -522,50 +522,53 @@ impl Store {
         note: &crate::prepare::PreparedNote,
         incoming: &[(i64, Option<String>)],
         fts: FtsIndexing,
+        rewrite_tags_links: bool,
     ) -> Result<()> {
         Self::upsert_note_conn(tx, vault, &note.row).await?;
-        for sql in [
-            "DELETE FROM vault_tags WHERE vault_id=? AND path=?",
-            "DELETE FROM vault_links WHERE vault_id=? AND src_path=?",
-        ] {
-            sqlx::query(sql)
-                .bind(vault)
-                .bind(&note.row.path)
-                .execute(&mut *tx)
-                .await
-                .map_err(dberr("vault.index.clear"))?;
-        }
-        for chunk in note.tags.chunks(200) {
-            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "INSERT INTO vault_tags(vault_id,tag,path) ",
-            );
-            qb.push_values(chunk, |mut b, tag| {
-                b.push_bind(vault).push_bind(tag).push_bind(&note.row.path);
-            });
-            qb.build()
-                .execute(&mut *tx)
-                .await
-                .map_err(dberr("vault.index.tags"))?;
-        }
-        for (chunk_idx, chunk) in note.links.chunks(100).enumerate() {
-            let base_pos = chunk_idx * 100;
-            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "INSERT INTO vault_links(vault_id,src_path,raw_target,dst_path,kind,anchor,alias,pos) ",
-            );
-            qb.push_values(chunk.iter().enumerate(), |mut b, (offset, link)| {
-                b.push_bind(vault)
-                    .push_bind(&note.row.path)
-                    .push_bind(&link.raw_target)
-                    .push_bind(&link.dst_path)
-                    .push_bind(&link.kind)
-                    .push_bind(&link.anchor)
-                    .push_bind(&link.alias)
-                    .push_bind((base_pos + offset) as i64);
-            });
-            qb.build()
-                .execute(&mut *tx)
-                .await
-                .map_err(dberr("vault.index.links"))?;
+        if rewrite_tags_links {
+            for sql in [
+                "DELETE FROM vault_tags WHERE vault_id=? AND path=?",
+                "DELETE FROM vault_links WHERE vault_id=? AND src_path=?",
+            ] {
+                sqlx::query(sql)
+                    .bind(vault)
+                    .bind(&note.row.path)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(dberr("vault.index.clear"))?;
+            }
+            for chunk in note.tags.chunks(200) {
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "INSERT INTO vault_tags(vault_id,tag,path) ",
+                );
+                qb.push_values(chunk, |mut b, tag| {
+                    b.push_bind(vault).push_bind(tag).push_bind(&note.row.path);
+                });
+                qb.build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(dberr("vault.index.tags"))?;
+            }
+            for (chunk_idx, chunk) in note.links.chunks(100).enumerate() {
+                let base_pos = chunk_idx * 100;
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "INSERT INTO vault_links(vault_id,src_path,raw_target,dst_path,kind,anchor,alias,pos) ",
+                );
+                qb.push_values(chunk.iter().enumerate(), |mut b, (offset, link)| {
+                    b.push_bind(vault)
+                        .push_bind(&note.row.path)
+                        .push_bind(&link.raw_target)
+                        .push_bind(&link.dst_path)
+                        .push_bind(&link.kind)
+                        .push_bind(&link.anchor)
+                        .push_bind(&link.alias)
+                        .push_bind((base_pos + offset) as i64);
+                });
+                qb.build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(dberr("vault.index.links"))?;
+            }
         }
         if !incoming.is_empty() {
             // Group incoming link rewrites by destination path so a rename or
@@ -921,6 +924,31 @@ impl Store {
         .await
         .map_err(dberr("vault.linking_sources"))?;
         Ok(rows.iter().map(|r| r.get("src_path")).collect())
+    }
+
+    /// Batched `linking_sources` for folder renames so K moved files don't issue K queries.
+    pub async fn linking_sources_batch(&self, vault: i64, paths: &[String]) -> Result<Vec<String>> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in paths.chunks(400) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT DISTINCT src_path FROM vault_links WHERE vault_id = ",
+            );
+            qb.push_bind(vault).push(" AND dst_path IN (");
+            let mut sep = qb.separated(", ");
+            for p in chunk {
+                sep.push_bind(p);
+            }
+            qb.push(")");
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("vault.linking_sources_batch"))?;
+            for r in rows {
+                out.insert(r.get::<String, _>("src_path"));
+            }
+        }
+        Ok(out.into_iter().collect())
     }
 
     /// Link rows whose lower-cased raw target contains `needle` (ASCII,
@@ -1611,7 +1639,41 @@ impl Store {
         }
     }
 
+    /// Notes for OKF validation: bounded keyset page so large vaults don't
+    /// materialize every frontmatter and heading JSON blob in memory at once.
+    pub async fn okf_rows_batch(
+        &self,
+        vault: i64,
+        after_path: &str,
+        limit: i64,
+    ) -> Result<Vec<OkfNoteRow>> {
+        let rows = sqlx::query(
+            "SELECT path, okf_type, frontmatter_json, headings_json, reserved, \
+             has_frontmatter, parse_error FROM vault_notes \
+             WHERE vault_id = ? AND path > ? ORDER BY path LIMIT ?",
+        )
+        .bind(vault)
+        .bind(after_path)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("vault.okf_rows_batch"))?;
+        Ok(rows
+            .iter()
+            .map(|r| OkfNoteRow {
+                path: r.get("path"),
+                okf_type: r.get("okf_type"),
+                frontmatter_json: r.get("frontmatter_json"),
+                headings_json: r.get("headings_json"),
+                reserved: r.get::<i64, _>("reserved") != 0,
+                has_frontmatter: r.get::<i64, _>("has_frontmatter") != 0,
+                parse_error: r.get::<i64, _>("parse_error") != 0,
+            })
+            .collect())
+    }
+
     /// Notes for OKF validation: everything the DB knows, one pass.
+    #[allow(dead_code)]
     pub async fn okf_rows(&self, vault: i64) -> Result<Vec<OkfNoteRow>> {
         let rows = sqlx::query(
             "SELECT path, okf_type, frontmatter_json, headings_json, reserved, \

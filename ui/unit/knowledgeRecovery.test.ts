@@ -6,6 +6,7 @@ import ts from 'typescript';
 import { webcrypto } from 'node:crypto';
 import { deferred, loadSource } from './sourceHarness.ts';
 import { unwrapListing } from '../src/lib/listingPage.ts';
+import { isTypingTarget } from '../src/modules/snip/snipToolbar.ts';
 
 /** The REAL issue client (lib/api/issues.ts) over the test's `get` stub, so a
  *  fixture sees the exact (encoded) URLs the components request. */
@@ -42,7 +43,7 @@ test('a draft without a source revision becomes dirty after typing', () => {
 function snip(overrides: Record<string, unknown>) {
   return functions(snipFile, ['copyNow', 'drainPersistence', 'approveLeave'], {
     img: {}, annos: [], savedHash: '[]', copyTimer: null, copyInFlight: null,
-    copyAgain: false, copyState: 'idle', snipId: 'snip', leavePending: null, allowClose: false,
+    copyAgain: false, copyState: 'idle', snipId: 'snip', leavePending: null, allowClose: false, deleting: false,
     annosHash: JSON.stringify, uploadNeeded: (a: unknown, saved: string) => JSON.stringify(a) === saved ? null : JSON.stringify(a),
     flatten: async () => new Blob(), toasts: { error() {} }, toastError() {}, commitText() {},
     loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
@@ -74,6 +75,7 @@ test('a failed snip copy says what to do next (ux-design-6-07)', async () => {
 test('keyboard Copy explicitly recopies unchanged content', () => {
   let explicit = false;
   const s = functions(snipFile, ['onKeydown'], { confirmer: {open:false}, textDraft:null, canvasEl:{}, selected:null,
+    isTypingTarget, window: { getSelection: () => null },
     copyNow: (value: boolean) => { explicit = value; } });
   s.onKeydown({key:'c',metaKey:true,ctrlKey:false,target:{},preventDefault(){}});
   assert.equal(explicit, true);

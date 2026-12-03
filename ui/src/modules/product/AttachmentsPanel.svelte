@@ -12,7 +12,7 @@
   import { toastError } from '../../lib/toastError';
   import { toasts } from '../../lib/toast.svelte';
   import { kindLabel } from '../../lib/labels';
-  import { AttachmentUrls } from './attachmentUrls.svelte';
+  import { acquireStoryAttachments, observeNearViewport, type AttachmentUrls } from './attachmentUrls.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -35,9 +35,11 @@
   let localAtts = $state<ProductAttachment[]>([]);
   let localAttLoading = $state(false);
 
-  // Authed object-URL cache for previews (attachmentUrls.svelte.ts, shared
-  // with OverviewTab's body preview): urls / loading / errors by id.
-  const atts = new AttachmentUrls();
+  const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+  // Shared story-scoped ref-counted object-URL cache (shared with OverviewTab).
+  let lease = acquireStoryAttachments(product.selectedId);
+  let atts = $state<AttachmentUrls>(lease.cache);
 
   // Upload-in-progress count (for optimistic thumbnails & concurrent paste/drop).
   let uploadingCount = $state(0);
@@ -53,18 +55,17 @@
   // ── Lifecycle ─────────────────────────────────────────────────────────────
 
   $effect(() => {
-    // Re-load when selectedId changes (product.selectedId as a reactive read).
-    product.selectedId;
-    // Revoke + forget the previous story's URLs (a fetch still in flight for
-    // it frees its blob when it settles).
-    atts.reset();
+    const sid = product.selectedId;
+    lease.release();
+    lease = acquireStoryAttachments(sid);
+    atts = lease.cache;
     localAtts = [];
     void loadAttachments();
   });
 
   $effect(() => {
-    // Cleanup on unmount: revoke any URLs accumulated since the last story change.
-    return () => atts.dispose();
+    // Cleanup on unmount: release this panel's hold on the story's URLs.
+    return () => lease.release();
   });
 
   // ── Helpers ───────────────────────────────────────────────────────────────
@@ -95,9 +96,10 @@
       const list = await product.listAttachments();
       if (!owns()) return;
       localAtts = list;
-      // Eagerly fetch preview URLs for images.
-      for (const att of list) {
-        if (att.mime.startsWith('image/')) void loadAttUrl(att.id);
+      if (typeof IntersectionObserver === 'undefined') {
+        for (const att of list) {
+          if (att.mime.startsWith('image/')) void loadAttThumb(att.id);
+        }
       }
     } catch (e) {
       if (owns()) loadError = loadErrorText(e);
@@ -106,9 +108,18 @@
     }
   }
 
-  /** Fetch an authed blob URL for one attachment (cached, idempotent). */
+  /** Fetch a bounded thumbnail URL for an attachment card. */
+  async function loadAttThumb(id: string): Promise<void> {
+    await atts.loadThumb(id);
+  }
+
+  /** Fetch an authed full-resolution blob URL on demand (PDFs, downloads, retry). */
   async function loadAttUrl(id: string): Promise<void> {
     await atts.load(id);
+  }
+
+  function observeThumb(el: HTMLElement, id: string) {
+    return observeNearViewport(el, () => void loadAttThumb(id));
   }
 
   /**
@@ -127,8 +138,11 @@
   ): Promise<ProductAttachment> {
     const targetStoryId = opts.storyId ?? product.selectedId;
     if (!targetStoryId) throw new Error('No story selected');
-    const mime = blob.type || 'application/octet-stream';
     const filename = opts.filename ?? (blob instanceof File ? blob.name : `file-${Date.now()}`);
+    if (blob.size > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`“${filename}” is ${formatBytes(blob.size)}, which exceeds the 25 MB limit.`);
+    }
+    const mime = blob.type || 'application/octet-stream';
     const kind = opts.kind ?? (mime.startsWith('image/') ? 'image' : undefined);
     uploadingCount++;
     try {
@@ -136,8 +150,8 @@
       const att = await product.uploadAttachment({ filename, mime, kind, data_b64 }, targetStoryId);
       if (product.selectedId === targetStoryId) {
         localAtts = [att, ...localAtts];
-        // Eagerly load preview for images.
-        if (mime.startsWith('image/')) void loadAttUrl(att.id);
+        // Load thumbnail preview for newly uploaded images.
+        if (mime.startsWith('image/')) void loadAttThumb(att.id);
         onAttachmentCreated?.(att);
       }
       return att;
@@ -302,11 +316,12 @@
 
           <!-- Preview area -->
           {#if att.mime.startsWith('image/')}
-            <div class="att-preview">
-              {#if atts.urls[att.id]}
+            {@const previewSrc = atts.thumbs[att.id] ?? atts.urls[att.id]}
+            <div class="att-preview" use:observeThumb={att.id}>
+              {#if previewSrc}
                 <img
                   class="att-img"
-                  src={atts.urls[att.id]}
+                  src={previewSrc}
                   alt={att.filename}
                 />
               {:else if atts.loading[att.id]}
@@ -316,12 +331,12 @@
                   what={att.filename}
                   error={atts.errors[att.id]}
                   empty
-                  onretry={() => loadAttUrl(att.id)}
+                  onretry={() => loadAttThumb(att.id)}
                 />
               {:else}
                 <button
                   class="att-load-btn"
-                  onclick={() => loadAttUrl(att.id)}
+                  onclick={() => loadAttThumb(att.id)}
                 >
                   Load preview
                 </button>

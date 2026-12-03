@@ -67,3 +67,40 @@ test('Run is held for a required field or a template value', () => {
   assert.match(startProblem(fields, state, buildInput(fields, state))!, /placeholder in “repo”/);
   assert.equal(startProblem(fields, { values: { ticket: 'X-1' }, extra: {} }, { ticket: 'X-1' }), null);
 });
+
+test('P0: Only this page strips external result-routing keys even when present in JSON extra', () => {
+  const fields = startFields({});
+  const parsed = fromJson(fields, JSON.stringify({
+    pr: '#99',
+    result_channel: 'slack',
+    result_chat: 'C999',
+    result_thread: '123.45',
+    result_webhook: 'https://hooks.example/x',
+    chat_updates: 'per_step',
+  }));
+  assert.ok(!('error' in parsed));
+  const payload = buildInput(fields, parsed, null);
+  assert.deepEqual(payload, { pr: '#99' });
+  for (const k of ['result_channel', 'result_chat', 'result_thread', 'result_webhook', 'chat_updates']) {
+    assert.ok(!(k in payload), `${k} stripped when Only this page is selected`);
+  }
+});
+
+test('JSON types (boolean, number, object, array) are preserved when round-tripping configured fields', () => {
+  const fields = startFields({
+    inputs: [
+      { key: 'dry_run', label: 'Dry run' },
+      { key: 'retries', label: 'Retries' },
+      { key: 'opts', label: 'Options' },
+      { key: 'goals', label: 'Goals', multiline: true },
+    ],
+  });
+  const input = { dry_run: true, retries: 3, opts: { strict: false, tags: ['a', 'b'] }, goals: ['g1', 'g2'] };
+  const parsed = fromJson(fields, JSON.stringify(input));
+  assert.ok(!('error' in parsed));
+  const rebuilt = buildInput(fields, parsed, null);
+  assert.strictEqual(rebuilt.dry_run, true);
+  assert.strictEqual(rebuilt.retries, 3);
+  assert.deepEqual(rebuilt.opts, { strict: false, tags: ['a', 'b'] });
+  assert.deepEqual(rebuilt.goals, ['g1', 'g2']);
+});

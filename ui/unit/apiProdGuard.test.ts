@@ -1,6 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isMutatingApiCall, isProdApiEnv } from '../src/modules/api/prodGuard.ts';
+import {
+  classifyProdTarget,
+  isMutatingApiCall,
+  isProdApiEnv,
+  isProdApiUrl,
+  resolveTemplateUrl,
+  scriptMayAlterRequest,
+} from '../src/modules/api/prodGuard.ts';
 
 test('isProdApiEnv detects production environment names without false positives', () => {
   assert.equal(isProdApiEnv('Production'), true);
@@ -36,4 +43,41 @@ test('isMutatingApiCall flags mutating HTTP/SSE verbs and all gRPC calls', () =>
   assert.equal(isMutatingApiCall({ kind: 'sse', method: 'GET' }), false);
   assert.equal(isMutatingApiCall({ kind: 'sse', method: 'POST' }), true);
   assert.equal(isMutatingApiCall({ kind: 'websocket', method: 'GET' }), false);
+});
+
+test('isProdApiUrl detects production hosts while excluding local and non-prod hosts', () => {
+  assert.equal(isProdApiUrl('https://api.prod.example.com/v1/orders'), true);
+  assert.equal(isProdApiUrl('wss://live.payments.company.io/stream'), true);
+  assert.equal(isProdApiUrl('https://billing-prd.internal/charge'), true);
+  assert.equal(isProdApiUrl('https://staging.example.com/v1/orders'), false);
+  assert.equal(isProdApiUrl('https://preprod.example.com/v1/orders'), false);
+  assert.equal(isProdApiUrl('http://localhost:8080/prod'), false);
+  assert.equal(isProdApiUrl('http://127.0.0.1:9000/api'), false);
+  assert.equal(isProdApiUrl('https://prod-staging.example.com/v1'), false);
+});
+
+test('classifyProdTarget resolves template URLs and flags pre-request scripts that can mutate requests', () => {
+  const directProd = classifyProdTarget({
+    envName: null,
+    url: 'https://{{host}}/orders',
+    vars: { host: 'api.prod.acme.io' },
+    kind: 'http',
+    method: 'DELETE',
+  });
+  assert.equal(directProd.isProd, true);
+  assert.equal(directProd.mayMutate, true);
+  assert.equal(directProd.resolvedUrl, 'https://api.prod.acme.io/orders');
+
+  const scriptedGet = classifyProdTarget({
+    envName: 'Production',
+    url: 'https://api.acme.io/items',
+    kind: 'http',
+    method: 'GET',
+    preRequestScript: 'pm.request.method = "DELETE";',
+  });
+  assert.equal(scriptedGet.isProd, true);
+  assert.equal(scriptedGet.scriptCanAlterRequest, true);
+  assert.equal(scriptedGet.mayMutate, true);
+  assert.equal(scriptMayAlterRequest('console.log("hi")'), false);
+  assert.equal(resolveTemplateUrl('{{base}}/x', { base: 'https://a.test' }), 'https://a.test/x');
 });

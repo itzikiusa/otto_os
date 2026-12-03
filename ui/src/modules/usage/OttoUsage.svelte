@@ -8,6 +8,7 @@
   import Switch from '../../lib/components/Switch.svelte';
   import { formatCount as fmt, formatBytes, formatSeconds, type MetricChartPoint } from '../../lib/metric-format';
   import { ottoTelemetry as t } from './ottoTelemetryStore.svelte';
+  import { scrollFocus } from './scrollFocus';
   import { usageUi } from './usageUiState.svelte';
 
   $effect(() => {
@@ -21,16 +22,6 @@
       (Math.min(t.operationPage, operationPages - 1) + 1) * 50,
     ),
   );
-  function scrollFocus(node: HTMLElement) {
-    const update = () => {
-      if (node.scrollWidth > node.clientWidth + 1) node.tabIndex = 0;
-      else node.removeAttribute('tabindex');
-    };
-    const observer = new ResizeObserver(update);
-    observer.observe(node);
-    if (node.firstElementChild) observer.observe(node.firstElementChild);
-    return { destroy: () => observer.disconnect() };
-  }
   const date = (n: number | null | undefined) => (n ? new Date(n * 1000).toLocaleString() : 'Not yet');
   const active = $derived(t.suggestions.filter((s) => !s.dismissed));
   const resources = $derived.by(() => {

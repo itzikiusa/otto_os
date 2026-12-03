@@ -47,15 +47,21 @@
   let copyBtnEl = $state<HTMLButtonElement | undefined>(undefined);
   let width = $state(460);
   let pos = $state<AnchorPlacement>({ left: 12, top: 12, maxH: 380 });
+  let showFullHunk = $state(false);
 
   const clampedIndex = $derived(hunks.length > 0 ? Math.max(0, Math.min(hunkIndex, hunks.length - 1)) : 0);
   const hunk = $derived<IdeGutterHunk | null>(hunks[clampedIndex] ?? null);
   const title = $derived(hunk ? formatHunkTitle(hunk) : 'Git hunk');
   const fileBase = $derived(ideBasename(path));
-  const previewRemoved = $derived(hunk ? hunk.removedLines.slice(0, 12) : []);
-  const previewAdded = $derived(hunk ? hunk.addedLines.slice(0, 12) : []);
-  const hiddenRemoved = $derived(hunk ? Math.max(0, hunk.removedLines.length - previewRemoved.length) : 0);
-  const hiddenAdded = $derived(hunk ? Math.max(0, hunk.addedLines.length - previewAdded.length) : 0);
+  const previewRemoved = $derived(hunk ? (showFullHunk ? hunk.removedLines : hunk.removedLines.slice(0, 12)) : []);
+  const previewAdded = $derived(hunk ? (showFullHunk ? hunk.addedLines : hunk.addedLines.slice(0, 12)) : []);
+  const hiddenRemoved = $derived(hunk && !showFullHunk ? Math.max(0, hunk.removedLines.length - previewRemoved.length) : 0);
+  const hiddenAdded = $derived(hunk && !showFullHunk ? Math.max(0, hunk.addedLines.length - previewAdded.length) : 0);
+
+  $effect(() => {
+    void clampedIndex;
+    showFullHunk = false;
+  });
 
   function closePopover(restoreFocus = true): void {
     onclose();
@@ -81,11 +87,30 @@
   });
 
   $effect(() => {
+    const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         closePopover(true);
+        return;
+      }
+      if (e.key === 'Tab' && popEl) {
+        const list = Array.from(popEl.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.tabIndex >= 0 && el.offsetParent !== null);
+        if (list.length === 0) { e.preventDefault(); return; }
+        const first = list[0];
+        const last = list[list.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !popEl.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     const onResize = (): void => updatePlacement();
@@ -200,6 +225,13 @@
         {/each}
         {#if hiddenAdded > 0}
           <div class="gh-more dim">… {plural(hiddenAdded, 'more added line')}</div>
+        {/if}
+        {#if hiddenRemoved > 0 || hiddenAdded > 0}
+          <div class="gh-more-actions">
+            <button type="button" class="btn small ghost" onclick={() => (showFullHunk = true)} data-testid="ide-git-hunk-show-full">
+              Show full hunk ({plural(hiddenRemoved + hiddenAdded, 'more line')})
+            </button>
+          </div>
         {/if}
       </div>
 
@@ -332,6 +364,10 @@
     padding-block: var(--sp-1);
     padding-inline: var(--sp-3);
     font-size: var(--fs-xs);
+  }
+  .gh-more-actions {
+    padding-block: var(--sp-1);
+    padding-inline: var(--sp-3);
   }
   .gh-foot {
     display: flex;

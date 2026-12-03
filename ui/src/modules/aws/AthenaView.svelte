@@ -11,9 +11,11 @@
   // status bar (state · scanned bytes · $5/TB estimate · Cancel) and a History
   // tab. Status is polled every 1 s while QUEUED/RUNNING.
   import { onDestroy, untrack } from 'svelte';
-  import type { Completion, CompletionContext, CompletionResult } from '@codemirror/autocomplete';
+  import type { CompletionContext, CompletionResult } from '@codemirror/autocomplete';
   import { aws } from '../../lib/stores/aws.svelte';
   import { awsApi, isLoginRequired } from '../../lib/api/aws';
+  import { api } from '../../lib/api/client';
+  import { exportCsv } from '../../lib/components/exporters';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -33,7 +35,18 @@
   import { statusPollMs } from '../../lib/pollBackoff';
   import { confirmProd, isProdEnv } from '../../lib/confirmProd';
   import { athenaIsRead, athenaLeadKeyword } from './athena-sql';
-  import type { AthenaExecution, AthenaQueryState, AthenaTable, AwsAccount, QueryResult } from '../../lib/api/types';
+  import {
+    appendAthenaPage,
+    buildAthenaCompletions,
+    createAthenaPages,
+    currentAthenaPage,
+    hasNextAthenaPage,
+    hasPrevAthenaPage,
+    resolveAthenaCompletion,
+    stepAthenaPage,
+    type AthenaPageState,
+  } from './athenaResults';
+  import type { AthenaExecution, AthenaQueryState, AthenaTable, AthenaWorkgroup, AwsAccount } from '../../lib/api/types';
 
   interface Props {
     account: AwsAccount;
@@ -83,14 +96,40 @@
   let qstate = $state<AthenaQueryState | null>(null);
   let scanned = $state(0);
   let execMs = $state(0);
-  let result = $state<QueryResult | null>(null);
-  let resultNextToken = $state<string | null>(null);
+  let pageState = $state<AthenaPageState | null>(null);
+  const currentPage = $derived(currentAthenaPage(pageState));
+  const result = $derived(currentPage?.result ?? null);
+  const hasPrevPage = $derived(hasPrevAthenaPage(pageState));
+  const hasNextPage = $derived(hasNextAthenaPage(pageState));
   let loadingMoreRows = $state(false);
   let resultError = $state<string | null>(null);
   let ranSql = $state('');
   let submitting = $state(false);
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   const running = $derived(qstate === 'QUEUED' || qstate === 'RUNNING' || submitting);
+  /** Lazily loaded workgroup details (`${rq}:${wgName}`) so catalog startup skips 20 GetWorkGroup calls. */
+  type WorkgroupExt = AthenaWorkgroup & { details_loaded?: boolean };
+  let wgDetails = $state<Record<string, { output_location?: string | null; loaded: boolean }>>({});
+  const wgDetailKey = (name: string): string => `${rq}:${name}`;
+  function workgroupLabel(w: WorkgroupExt): string {
+    const d = wgDetails[wgDetailKey(w.name)];
+    const loaded = d?.loaded ?? Boolean(w.details_loaded || w.output_location);
+    const outLoc = d?.loaded ? d.output_location : w.output_location;
+    return loaded && !outLoc ? `${w.name} (no output location)` : w.name;
+  }
+  async function loadWorkgroupDetail(name: string, targetRegion: string): Promise<void> {
+    if (!name) return;
+    const key = `${targetRegion}:${name}`;
+    if (wgDetails[key]?.loaded) return;
+    try {
+      const r = await api.get<WorkgroupExt>(
+        `/aws/accounts/${encodeURIComponent(account.id)}/athena/workgroups/${encodeURIComponent(name)}${targetRegion ? `?region=${encodeURIComponent(targetRegion)}` : ''}`,
+      );
+      wgDetails = { ...wgDetails, [key]: { output_location: r.output_location ?? null, loaded: true } };
+    } catch {
+      /* best-effort metadata; start_query validates server-side */
+    }
+  }
 
   type Tab = 'results' | 'history';
   let tab = $state<Tab>('results');
@@ -186,6 +225,12 @@
     };
   });
   $effect(() => {
+    const wg = workgroup;
+    const rg = rq;
+    if (!wg) return;
+    untrack(() => void loadWorkgroupDetail(wg, rg));
+  });
+  $effect(() => {
     if (workgroup) writeKey(WG_KEY, workgroup);
     if (database) writeKey(DB_KEY, database);
   });
@@ -205,60 +250,10 @@
     return q && !db.toLowerCase().includes(q) ? ts.filter((t) => t.name.toLowerCase().includes(q)) : ts;
   }
 
-  // ── completion from the tree ──
-  const KEYWORDS = [
-    'SELECT', 'FROM', 'WHERE', 'GROUP BY', 'ORDER BY', 'LIMIT', 'JOIN', 'LEFT JOIN', 'INNER JOIN', 'ON', 'AS',
-    'AND', 'OR', 'NOT', 'IN', 'IS NULL', 'IS NOT NULL', 'DISTINCT', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX',
-    'HAVING', 'UNION ALL', 'WITH', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'CAST', 'DATE', 'TIMESTAMP',
-    'SHOW TABLES', 'SHOW DATABASES', 'DESCRIBE', 'CREATE TABLE', 'MSCK REPAIR TABLE', 'UNNEST', 'CROSS JOIN',
-    'date_trunc', 'date_add', 'from_unixtime', 'to_unixtime', 'json_extract_scalar', 'approx_distinct',
-    'regexp_like', 'split_part', 'lower', 'upper', 'coalesce', 'try_cast', 'element_at', 'cardinality',
-  ];
-  const KEYWORD_COMPLETIONS: Completion[] = KEYWORDS.map((k) => ({ label: k, type: 'keyword', boost: -1 }));
-  // Memoize unqualified completions so CodeMirror doesn't walk the entire
-  // catalog on every keystroke.
-  const unqualifiedCompletions = $derived.by<Completion[]>(() => {
-    const options: Completion[] = [];
-    const cat = catalog;
-    if (cat) {
-      for (const d of cat.databases) options.push({ label: d, type: 'namespace', detail: 'database' });
-      for (const t of cat.tables[database] ?? []) {
-        options.push({ label: t.name, type: 'class', detail: `table · ${database}`, boost: 1 });
-        for (const c of t.columns) options.push({ label: c.name, type: 'property', detail: `${t.name}.${c.type}` });
-      }
-      for (const [db, ts] of Object.entries(cat.tables)) {
-        if (db === database) continue;
-        for (const t of ts) options.push({ label: t.name, type: 'class', detail: `table · ${db}`, apply: `${db}.${t.name}` });
-      }
-    }
-    return options.concat(KEYWORD_COMPLETIONS);
-  });
-  const TOKEN_RE = /[\w.]*$/;
+  // ── completion from the tree (memoized) ──
+  const unqualifiedCompletions = $derived(buildAthenaCompletions(catalog, database));
   function completionSource(ctx: CompletionContext): CompletionResult | null {
-    const before = ctx.matchBefore(TOKEN_RE);
-    const word = before?.text ?? '';
-    if (!ctx.explicit && word.length === 0) return null;
-    const dot = word.lastIndexOf('.');
-    const qualifier = dot >= 0 ? word.slice(0, dot) : '';
-    const from = before ? before.from + (dot >= 0 ? dot + 1 : 0) : ctx.pos;
-    if (!qualifier) {
-      return unqualifiedCompletions.length ? { from, options: unqualifiedCompletions, validFor: /^[\w]*$/ } : null;
-    }
-    const options: Completion[] = [];
-    const cat = catalog;
-    if (cat) {
-      // `db.` → tables of that db; `table.` / `db.table.` → columns.
-      const q = qualifier.split('.');
-      const dbName = q.length === 2 ? q[0] : cat.databases.includes(q[0]) ? q[0] : database;
-      const tableName = q.length === 2 ? q[1] : cat.databases.includes(q[0]) ? null : q[0];
-      if (tableName) {
-        const t = (cat.tables[dbName] ?? []).find((x) => x.name === tableName);
-        for (const c of t?.columns ?? []) options.push({ label: c.name, type: 'property', detail: c.type, boost: 2 });
-      } else {
-        for (const t of cat.tables[dbName] ?? []) options.push({ label: t.name, type: 'class', detail: t.type ?? 'table', boost: 2 });
-      }
-    }
-    return options.length ? { from, options, validFor: /^[\w]*$/ } : null;
+    return resolveAthenaCompletion(ctx, catalog, database, unqualifiedCompletions);
   }
 
   // ── run / poll ──
@@ -290,10 +285,15 @@
       if (!ok || running) return;
     }
     const seq = ++executionGeneration;
+    stopPoll();
+    // Clear the previous execution id BEFORE submitting so clicking Cancel
+    // while submitting never targets the previous query execution.
+    qid = null;
+    qRegion = '';
+    qstate = null;
     submitting = true;
     resultError = null;
-    result = null;
-    resultNextToken = null;
+    pageState = null;
     loadingMoreRows = false;
     scanned = 0;
     execMs = 0;
@@ -368,11 +368,11 @@
         return;
       }
       if (s.state === 'SUCCEEDED') {
-        result = s.result ?? { columns: [], rows: [], stats: { duration_ms: execMs, row_count: 0 }, truncated: false };
-        if (typeof resultNextToken !== 'undefined') resultNextToken = s.next_token ?? null;
+        const first = s.result ?? { columns: [], rows: [], stats: { duration_ms: execMs, row_count: 0 }, truncated: false };
+        pageState = createAthenaPages(first, s.next_token ?? null);
       } else {
         resultError = `${s.state}${s.reason ? `: ${s.reason}` : ''}`;
-        if (typeof resultNextToken !== 'undefined') resultNextToken = null;
+        pageState = null;
       }
       void loadHistory();
     } catch (e) {
@@ -383,32 +383,44 @@
     }
   }
 
-  async function loadNextPage(): Promise<void> {
-    if (!qid || !resultNextToken || loadingMoreRows) return;
+  function prevPage(): void {
+    if (pageState) pageState = stepAthenaPage(pageState, -1);
+  }
+
+  async function nextPage(): Promise<void> {
+    if (!pageState || loadingMoreRows) return;
+    if (pageState.currentIndex < pageState.pages.length - 1) {
+      pageState = stepAthenaPage(pageState, 1);
+      return;
+    }
+    const token = currentPage?.nextToken ?? null;
+    if (!qid || !token) return;
     const id = qid;
     const seq = executionGeneration;
     const requestedRegion = qRegion;
-    const token = resultNextToken;
     loadingMoreRows = true;
     try {
       const s = await awsApi.athenaStatus(account.id, id, token, undefined, requestedRegion || undefined);
       if (qid !== id || seq !== executionGeneration) return;
-      if (s.result && result) {
-        const mergedRows = result.rows.concat(s.result.rows);
-        result = {
-          ...result,
-          rows: mergedRows,
-          truncated: Boolean(s.next_token),
-          stats: { ...result.stats, row_count: mergedRows.length },
-        };
+      if (s.result && pageState) {
+        pageState = appendAthenaPage(pageState, s.result, s.next_token ?? null);
       }
-      resultNextToken = s.next_token ?? null;
     } catch (e) {
       if (qid !== id || seq !== executionGeneration) return;
       toastError('Couldn’t load the next page', e);
     } finally {
       if (qid === id && seq === executionGeneration) loadingMoreRows = false;
     }
+  }
+
+  function exportPageCsv(): void {
+    const r = result;
+    if (!r || !r.rows.length) return;
+    const num = currentPage?.pageNumber ?? 1;
+    exportCsv(
+      r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c.name, row[i]]))),
+      `athena-${(qid ?? 'results').slice(0, 8)}-p${num}.csv`,
+    );
   }
 
   function checkAgain(): void {
@@ -418,7 +430,9 @@
   }
 
   async function cancel(): Promise<void> {
-    if (!qid) {
+    const targetId = qid;
+    const targetRegion = qRegion;
+    if (!targetId) {
       if (submitting) {
         executionGeneration++;
         submitting = false;
@@ -428,7 +442,7 @@
       return;
     }
     try {
-      await awsApi.athenaCancel(account.id, qid, qRegion || undefined);
+      await awsApi.athenaCancel(account.id, targetId, targetRegion || undefined);
       toasts.info('Cancel requested');
     } catch (e) {
       toastError('Couldn’t cancel', e);
@@ -484,9 +498,8 @@
     qid = x.id;
     qstate = x.state;
     ranSql = x.query;
-    result = null;
-    if (typeof resultNextToken !== 'undefined') resultNextToken = null;
-    if (typeof loadingMoreRows !== 'undefined') loadingMoreRows = false;
+    pageState = null;
+    loadingMoreRows = false;
     resultError = null;
     scanned = x.data_scanned_bytes ?? 0;
     execMs = x.execution_ms ?? 0;
@@ -625,7 +638,7 @@
       <RegionPicker {account} service="athena" bind:region />
       <label class="sel"><span class="lbl">Workgroup</span>
         <select bind:value={workgroup} aria-label="Workgroup">
-          {#each catalog?.workgroups ?? [] as w (w.name)}<option value={w.name} disabled={w.state !== 'ENABLED'}>{w.name}{w.output_location ? '' : ' (no output location)'}</option>{/each}
+          {#each catalog?.workgroups ?? [] as w (w.name)}<option value={w.name} disabled={w.state !== 'ENABLED'}>{workgroupLabel(w)}</option>{/each}
         </select>
       </label>
       <label class="sel"><span class="lbl">Database</span>
@@ -680,10 +693,17 @@
         <span class="dim">≈ <strong>{athenaCostUsd(scanned)}</strong> <span title="$5 per TB scanned, 10 MB minimum">@ $5/TB</span></span>
         {#if execMs}<span class="dim">{fmtMs(execMs)}</span>{/if}
         {#if qid}<button class="link mono" onclick={() => qid && void copy(qid, 'execution id')} title="Copy execution id">{qid.slice(0, 8)}…</button>{/if}
-        {#if resultNextToken && tab === 'results'}
-          <button type="button" class="btn small" disabled={loadingMoreRows} onclick={() => void loadNextPage()}>
-            {loadingMoreRows ? 'Loading next page…' : 'Load next page'}
-          </button>
+        {#if currentPage && tab === 'results'}
+          {#if hasPrevPage || hasNextPage}
+            <span class="dim">Page {currentPage.pageNumber}</span>
+            <button type="button" class="btn small" disabled={!hasPrevPage || loadingMoreRows} onclick={prevPage}>Prev</button>
+            <button type="button" class="btn small" disabled={!hasNextPage || loadingMoreRows} onclick={() => void nextPage()}>
+              {loadingMoreRows ? 'Loading page…' : 'Next page'}
+            </button>
+          {/if}
+          {#if result?.rows.length}
+            <button type="button" class="icon-btn" onclick={exportPageCsv} aria-label="Export page as CSV" title="Export current page as CSV"><Icon name="download" size={13} /></button>
+          {/if}
         {/if}
       {:else}
         <span class="dim">{canRun ? 'Write a query and press ⌘↵.' : 'You can browse the catalog and history; running queries needs Edit on Athena.'}</span>

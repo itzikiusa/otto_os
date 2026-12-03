@@ -366,10 +366,11 @@ pub struct CancelOutcome {
     pub status: CancelStatus,
 }
 
+mod export_ops;
 mod finished;
-use finished::{ensure_finished_janitor, outcome_bytes, FinishedStore, FINISHED_MAX_BYTES};
+use finished::{ensure_finished_janitor, FinishedStore};
 #[cfg(test)]
-use finished::{FINISHED_MAX, FINISHED_TTL};
+use finished::{FINISHED_MAX, FINISHED_MAX_BYTES, FINISHED_TTL};
 
 #[derive(Clone)]
 pub struct DbViewerService {
@@ -394,10 +395,6 @@ pub struct DbViewerService {
     /// keyed by `query_id`, kept for [`FINISHED_TTL`] so the client can
     /// re-attach ([`Self::query_status`]) after navigating away.
     finished: Arc<std::sync::Mutex<FinishedStore>>,
-    /// Immutable `Arc<QueryResult>` payloads for parked detached queries so
-    /// re-attach clones an `Arc` in O(1) and releases the mutex before JSON
-    /// serialization/offloading (G19).
-    finished_arcs: Arc<std::sync::Mutex<HashMap<String, Arc<QueryResult>>>>,
     /// The driver cache key each connection last resolved to. Driver caches are
     /// keyed by [`ResolvedConfig::cache_key`], not connection id, so this map is
     /// what lets the service (a) tear a connection's pool down on an explicit
@@ -627,7 +624,6 @@ impl DbViewerService {
             close_phase_timeout: Duration::from_secs(5),
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             finished: Arc::new(std::sync::Mutex::new(FinishedStore::default())),
-            finished_arcs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             active_keys: Arc::new(std::sync::Mutex::new(HashMap::new())),
             completion_secrets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             enforced_completions: Arc::new(
@@ -882,19 +878,16 @@ impl DbViewerService {
             return Ok(());
         }
         let grants = r.with_lifecycle(r.driver.native_grants(&r.config)).await?;
-        for grant in grants {
-            let decision = otto_rbac::resource_access::ResourceAccess::new(self.connections.pool())
-                .evaluate(
-                    &user,
-                    &crate::access::target(conn_id, Some(&grant.child)),
-                    grant.operation,
-                )
-                .await?;
-            if !decision.allowed {
-                return Err(crate::native_access::setup_error(
-                    "credential privileges exceed the caller's current database/operation scope",
-                ));
-            }
+        if grants.is_empty() {
+            return Ok(());
+        }
+        let pairs = grants.iter().map(|g| (g.child.as_str(), g.operation));
+        if !crate::access::verify_native_grants(&self.connections.pool(), &user, conn_id, pairs)
+            .await?
+        {
+            return Err(crate::native_access::setup_error(
+                "credential privileges exceed the caller's current database/operation scope",
+            ));
         }
         Ok(())
     }
@@ -1985,6 +1978,43 @@ impl DbViewerService {
         Ok(result)
     }
 
+    pub async fn schema_node_counts(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        path: &str,
+        labels: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        if labels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let child = crate::access::child(Some(path));
+        let mut r = self
+            .resolve(conn_id, user_id, child.as_deref(), "db_browse")
+            .await?;
+        let node = NodePath::parse(path);
+        let node_ref = &node;
+        let result = self
+            .read_with_auth_retry(
+                conn_id,
+                user_id,
+                child.as_deref(),
+                "db_browse",
+                &mut r,
+                |r| async move {
+                    r.driver
+                        .schema_node_counts(&r.config, node_ref, labels)
+                        .await
+                },
+            )
+            .await?;
+        if r.enforced {
+            self.authorize_snap(&r.snap, user_id, Some(path), "db_browse")
+                .await?;
+        }
+        Ok(result)
+    }
+
     /// Find objects by name without expanding the tree. A blank needle returns
     /// nothing rather than the entire catalog.
     pub async fn search_objects(
@@ -2670,43 +2700,11 @@ impl DbViewerService {
                 .execute_recorded(r, &cid, &uid, &req_owned, &token, record, pre)
                 .await;
             if let Err(result) = out_tx.send(result) {
-                let outcome = result.map_err(|e| e.to_string());
-                let (bytes, now) = (outcome_bytes(&outcome), Instant::now());
-                let (park_outcome, shared_arc) = match outcome {
-                    Ok(res) => (Ok(QueryResult::empty()), Some(Arc::new(res))),
-                    Err(e) => (Err(e), None),
-                };
-                let kept: Option<std::collections::HashSet<String>> =
-                    svc.finished.lock().ok().map(|mut store| {
-                        store.park(qid.clone(), cid, park_outcome, now);
-                        let old_bytes = store
-                            .map
-                            .get_mut(&qid)
-                            .map(|e| std::mem::replace(&mut e.bytes, bytes));
-                        if let Some(old) = old_bytes {
-                            store.total = store.total.saturating_sub(old) + bytes;
-                        }
-                        while store.map.len() > 1 && store.total > FINISHED_MAX_BYTES {
-                            let oldest = store
-                                .map
-                                .iter()
-                                .filter(|(k, _)| k.as_str() != qid.as_str())
-                                .min_by_key(|(_, f)| f.at)
-                                .map(|(k, _)| k.clone());
-                            let Some(oldest) = oldest else { break };
-                            if let Some(f) = store.map.remove(&oldest) {
-                                store.total = store.total.saturating_sub(f.bytes);
-                            }
-                        }
-                        store.map.keys().cloned().collect()
-                    });
-                if let Ok(mut arcs) = svc.finished_arcs.lock() {
-                    if let Some(arc) = shared_arc {
-                        arcs.insert(qid, arc);
-                    }
-                    if let Some(keep) = kept {
-                        arcs.retain(|k, _| keep.contains(k));
-                    }
+                let outcome: std::result::Result<Arc<QueryResult>, String> =
+                    result.map(Arc::new).map_err(|e| e.to_string());
+                let now = Instant::now();
+                if let Ok(mut store) = svc.finished.lock() {
+                    store.park(qid, cid, outcome, now);
                 }
                 ensure_finished_janitor(&svc.finished);
             }
@@ -2999,22 +2997,12 @@ impl DbViewerService {
             store
                 .get(query_id, conn_id, Instant::now())
                 .map(|f| match &f.outcome {
-                    Ok(res) if res.rows.is_empty() && res.columns.is_empty() => Ok(None),
-                    Ok(res) => Ok(Some(res.clone())),
+                    Ok(res) => Ok(Arc::clone(res)),
                     Err(e) => Err(e.clone()),
                 })
         });
         Ok(match outcome {
-            Some(Ok(inline_res)) => {
-                let shared = self
-                    .finished_arcs
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(query_id).cloned())
-                    .or_else(|| inline_res.map(Arc::new))
-                    .unwrap_or_else(|| Arc::new(QueryResult::empty()));
-                SharedQueryStatus::done_ok(shared)
-            }
+            Some(Ok(shared)) => SharedQueryStatus::done_ok(shared),
             Some(Err(e)) => SharedQueryStatus::done_err(e),
             None => SharedQueryStatus::unknown(),
         })
@@ -3085,202 +3073,6 @@ impl DbViewerService {
     /// the wall-clock duration.
     ///
     /// `user_id` is recorded in history like a normal run.
-    async fn prepare_export(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        statement: &str,
-        node: Option<&str>,
-        format: crate::export::ExportFormat,
-    ) -> Result<(Option<String>, Resolved)> {
-        if format.is_binary() {
-            let conn = self.connections.get(conn_id).await?;
-            if !matches!(Engine::from_kind(conn.kind), Some(Engine::Clickhouse)) {
-                return Err(Error::Invalid(
-                    "Parquet, Arrow and ORC exports are available for ClickHouse connections"
-                        .into(),
-                ));
-            }
-        }
-        let canonical = crate::access::canonical_node(node);
-        let node = canonical.as_deref();
-        self.guard_export(conn_id, user_id, statement, node).await?;
-        let child = crate::access::child(node);
-        let mut r = self
-            .resolve(conn_id, user_id, child.as_deref(), "db_export")
-            .await?;
-        force_read_only_execution(&mut r.config.params);
-        self.verify_native(conn_id, user_id, &r).await?;
-        Ok((canonical, r))
-    }
-
-    async fn record_export_history(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        statement: &str,
-        elapsed: u64,
-        result: &Result<crate::export::ExportCounts>,
-    ) {
-        let (ok, rows, err) = match result {
-            Ok(c) => (true, c.rows as i64, None),
-            Err(e) => (false, 0, Some(e.to_string())),
-        };
-        let _ = self
-            .repo
-            .add_history(
-                conn_id,
-                user_id,
-                statement,
-                ok,
-                elapsed as i64,
-                rows,
-                err.as_deref(),
-            )
-            .await;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn export_to_path(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        statement: &str,
-        node: Option<&str>,
-        format: crate::export::ExportFormat,
-        max_rows: Option<usize>,
-        dest: &std::path::Path,
-    ) -> Result<(crate::export::ExportCounts, u64)> {
-        let stage = crate::export::export_staging_path(dest);
-        self.export_to_path_staged(
-            conn_id, user_id, statement, node, format, max_rows, dest, &stage,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn export_to_path_staged(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        statement: &str,
-        node: Option<&str>,
-        format: crate::export::ExportFormat,
-        max_rows: Option<usize>,
-        dest: &std::path::Path,
-        stage: &std::path::Path,
-    ) -> Result<(crate::export::ExportCounts, u64)> {
-        self.require_local_path_access(conn_id, user_id).await?;
-        let (canonical, r) = self
-            .prepare_export(conn_id, user_id, statement, node, format)
-            .await?;
-        let node = canonical.as_deref();
-        let started = Instant::now();
-        let raw = self
-            .monitor_export(
-                conn_id,
-                user_id,
-                statement,
-                node,
-                &r,
-                r.driver
-                    .export_to_path(&r.config, statement, node, format, max_rows, stage),
-            )
-            .await;
-        let result = crate::export::finalize_staged_export(raw, stage, dest).await;
-        let elapsed = started.elapsed().as_millis() as u64;
-        self.record_export_history(conn_id, user_id, statement, elapsed, &result)
-            .await;
-        result.map(|counts| (counts, elapsed))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn export_to_writer(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        statement: &str,
-        node: Option<&str>,
-        format: crate::export::ExportFormat,
-        max_rows: Option<usize>,
-        w: impl Into<crate::export::ExportWriter> + Send,
-    ) -> Result<(crate::export::ExportCounts, u64)> {
-        let w = w.into();
-        let (canonical, r) = self
-            .prepare_export(conn_id, user_id, statement, node, format)
-            .await?;
-        let node = canonical.as_deref();
-        let started = Instant::now();
-        let result = self
-            .monitor_export(
-                conn_id,
-                user_id,
-                statement,
-                node,
-                &r,
-                r.driver
-                    .export_to_writer(&r.config, statement, node, format, max_rows, w),
-            )
-            .await;
-        let elapsed = started.elapsed().as_millis() as u64;
-        self.record_export_history(conn_id, user_id, statement, elapsed, &result)
-            .await;
-        result.map(|counts| (counts, elapsed))
-    }
-
-    /// Pre-flight the export write-guard *without* running the export — lets the
-    /// streaming `/db/export` handler reject a guarded write with a clean HTTP
-    /// error before it has committed to a 200 streaming response. (An export is a
-    /// read; a write/DDL on a guarded connection is refused, `confirm_write`
-    /// implicitly false — there is no export confirmation path.)
-    pub async fn guard_export(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        statement: &str,
-        node: Option<&str>,
-    ) -> Result<()> {
-        let snap = self.access_snapshot(conn_id).await?;
-        self.guard_export_snap(&snap, user_id, statement, node)
-            .await
-    }
-
-    /// [`Self::guard_export`] against one loaded [`AccessSnapshot`].
-    async fn guard_export_snap(
-        &self,
-        snap: &AccessSnapshot,
-        user_id: &Id,
-        statement: &str,
-        node: Option<&str>,
-    ) -> Result<()> {
-        let guard_req = QueryRequest {
-            statement: statement.to_string(),
-            node: node.map(str::to_string),
-            ..QueryRequest::default()
-        };
-        self.authorize_snap(snap, user_id, node, "db_export")
-            .await?;
-        // An export RE-RUNS the statement (S16-303): "Export all rows…" on an
-        // `UPDATE … RETURNING *` grid would apply the write a second time. On
-        // EVERY connection — not only guarded/enforced ones — an export must
-        // be a read; there is no confirm path.
-        let engine = Engine::from_kind(snap.conn.kind)
-            .ok_or_else(|| Error::Invalid("not a database".into()))?;
-        ensure_export_read_only(engine, statement)?;
-        if snap.enforced() {
-            let engine = Engine::from_kind(snap.conn.kind)
-                .ok_or_else(|| Error::Invalid("not a database".into()))?;
-            if !crate::access::only_reads(&crate::access::operations(engine, statement)?) {
-                return Err(Error::Forbidden(
-                    "exports must contain only read queries".into(),
-                ));
-            }
-        }
-        self.execution_access_snap(snap, user_id, &guard_req)
-            .await?;
-        Self::guard_write_conn(&snap.conn, &guard_req)
-    }
-
     /// Import a local file into an existing table/collection. Parses the file,
     /// then imports per engine — respecting the write guard + `confirm_write` on
     /// every engine:
@@ -3568,23 +3360,32 @@ impl DbViewerService {
                 let started = Instant::now();
                 let mut counts = ImportCounts::default();
                 let mut failure: Option<Error> = None;
+                let batch_sz = batch_size.max(1);
                 if !parsed.columns.is_empty() {
-                    for chunk in parsed.rows.chunks(batch_size.max(1)) {
+                    let mut rows = std::mem::take(&mut parsed.rows);
+                    let mut start = 0usize;
+                    while start < rows.len() {
                         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                             failure = Some(Error::Conflict("import was canceled".into()));
                             break;
                         }
+                        let end = (start + batch_sz).min(rows.len());
                         let req = QueryRequest {
                             statement: crate::import::build_insert_batch(
                                 table,
                                 &parsed.columns,
-                                chunk,
+                                &rows[start..end],
                                 flavor,
                             ),
                             node: node.map(str::to_owned),
                             confirm_write,
                             ..QueryRequest::default()
                         };
+                        // Free consumed rows in place once encoded into SQL so memory drops per batch.
+                        for row in &mut rows[start..end] {
+                            *row = Vec::new();
+                        }
+                        start = end;
                         // Routes through guard_write. A guarded connection
                         // without confirm_write fails here with write_blocked: 409.
                         let step = self.run_with(conn_id, user_id, &req, false, false);
@@ -3637,19 +3438,14 @@ impl DbViewerService {
                 };
                 self.guard_write(conn_id, &guard_req).await?;
                 // Mongo is schemaless: coerce CSV/TSV string cells to inferred
-                // types (numbers/bools/null). NDJSON/JSON already carry types.
-                let rows: Vec<Vec<serde_json::Value>> = if matches!(
+                // types (numbers/bools/null) in place to avoid duplicating the table.
+                if matches!(
                     format,
                     crate::import::ImportFormat::Csv | crate::import::ImportFormat::Tsv
                 ) {
-                    parsed
-                        .rows
-                        .iter()
-                        .map(|r| r.iter().map(crate::import::coerce_scalar).collect())
-                        .collect()
-                } else {
-                    std::mem::take(&mut parsed.rows)
-                };
+                    crate::import::coerce_rows_in_place(&mut parsed.rows);
+                }
+                let rows = std::mem::take(&mut parsed.rows);
                 self.authorize(conn_id, user_id, node, "db_data").await?;
                 let child = crate::access::child(node);
                 let r = self
@@ -4366,8 +4162,8 @@ mod tests {
 
     // ---- FinishedStore: parked outcomes for detached-query re-attach ------
 
-    fn ok_result() -> QueryResult {
-        QueryResult::empty()
+    fn ok_result() -> Arc<QueryResult> {
+        Arc::new(QueryResult::empty())
     }
 
     #[test]
@@ -4427,12 +4223,15 @@ mod tests {
                 serde_json::Value::String("x".repeat(1024 * 1024));
                 cells
             ]];
-            r
+            Arc::new(r)
         };
         let mut store = FinishedStore::default();
         let base = Instant::now();
+        let arc0 = big(16);
+        let weak0 = Arc::downgrade(&arc0);
+        store.park("q0".into(), "c".into(), Ok(arc0), base);
         // 3 × ~16 MB > 32 MB: the oldest goes even though the count cap is far.
-        for i in 0..3u64 {
+        for i in 1..3u64 {
             store.park(
                 format!("q{i}"),
                 "c".into(),
@@ -4442,12 +4241,20 @@ mod tests {
         }
         let now = base + Duration::from_secs(1);
         assert!(store.get("q0", &"c".to_string(), now).is_none());
-        assert!(store.get("q2", &"c".to_string(), now).is_some());
+        assert!(weak0.upgrade().is_none(), "evicted body must be dropped");
+        let q2_weak = match store.get("q2", &"c".to_string(), now).map(|f| &f.outcome) {
+            Some(Ok(arc)) => Arc::downgrade(arc),
+            _ => panic!("expected q2"),
+        };
         assert!(store.total <= FINISHED_MAX_BYTES);
-        // A sweep past the TTL frees everything without a status probe.
+        // A sweep past the TTL frees everything (including Arc bodies) without a status probe.
         store.prune(base + FINISHED_TTL + Duration::from_secs(1));
         assert!(store.map.is_empty());
         assert_eq!(store.total, 0);
+        assert!(
+            q2_weak.upgrade().is_none(),
+            "expired body must be dropped on prune"
+        );
     }
 
     // ---- RC2: node → schema derivation -----------------------------------

@@ -559,13 +559,16 @@ async fn execute_session_turn(
         .map(|s| s.completed_turns)
         .unwrap_or(0);
     let user_baseline = before_submit.as_ref().map(|s| s.user_turns).unwrap_or(0);
-    let codex_baseline = if provider == "codex" {
+    let (codex_baseline, codex_baseline_path) = if provider == "codex" {
         match manager.activity_artifact(&sid).await {
-            Some(path) => codex_baseline_ordinal(path).await,
-            None => 0,
+            Some(path) => {
+                let base = codex_baseline(path.clone()).await;
+                (base, Some(path))
+            }
+            None => (crate::turn_oracle::CodexBaseline::default(), None),
         }
     } else {
-        0
+        (crate::turn_oracle::CodexBaseline::default(), None)
     };
 
     let phase = |p: crate::turn_oracle::Phase| {
@@ -670,6 +673,7 @@ async fn execute_session_turn(
             &mut opts,
             baseline,
             codex_baseline,
+            codex_baseline_path,
             deadline,
             tail,
         )
@@ -812,7 +816,8 @@ async fn oracle_watch(
     stuck_after: Duration,
     opts: &mut TurnOpts,
     baseline: usize,
-    codex_baseline: u64,
+    codex_baseline: crate::turn_oracle::CodexBaseline,
+    codex_baseline_path: Option<std::path::PathBuf>,
     deadline: Instant,
     claude_tail: Option<crate::turn_oracle::ClaudeTail>,
 ) -> otto_core::Result<String> {
@@ -830,7 +835,7 @@ async fn oracle_watch(
     let mut clock = oracle::OracleClock::default();
     let mut oopts = oracle::OracleOpts {
         baseline_turns: baseline,
-        baseline_ordinal: codex_baseline,
+        baseline_ordinal: codex_baseline.ordinal,
         ..Default::default()
     };
     // The rollout/transcript, looked up lazily: codex/agy mint their session id
@@ -904,6 +909,16 @@ async fn oracle_watch(
                     if t.path() == p.as_path() && t.after_ordinal() == oopts.baseline_ordinal =>
                 {
                     Some(t)
+                }
+                _ if codex_baseline_path.as_deref() == Some(p.as_path())
+                    && oopts.baseline_ordinal == codex_baseline.ordinal =>
+                {
+                    Some(oracle::CodexTail::at(
+                        p,
+                        oopts.baseline_ordinal,
+                        codex_baseline.byte_offset,
+                        codex_baseline.ino,
+                    ))
                 }
                 _ => Some(oracle::CodexTail::new(p, oopts.baseline_ordinal)),
             },
@@ -1075,16 +1090,11 @@ async fn oracle_watch(
     }
 }
 
-/// The codex rollout's highest ordinal right after the submit — the baseline a
-/// resumed rollout's prior `task_complete` sits under. One whole-file read,
-/// off the runtime.
-async fn codex_baseline_ordinal(p: std::path::PathBuf) -> u64 {
-    crate::offload::blocking(move || {
-        std::fs::read_to_string(&p)
-            .map(|c| crate::turn_oracle::codex_last_ordinal(&c))
-            .unwrap_or(0)
-    })
-    .await
+/// The codex rollout's highest ordinal + EOF checkpoint right after the
+/// submit — avoids both whole-file `String` reads and re-parsing historical
+/// lines on `CodexTail::poll`.
+async fn codex_baseline(p: std::path::PathBuf) -> crate::turn_oracle::CodexBaseline {
+    crate::offload::blocking(move || crate::turn_oracle::codex_baseline(&p)).await
 }
 
 /// Newest `subagents/*.jsonl` mtime. A grandchild still writing resets the

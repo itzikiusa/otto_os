@@ -9,8 +9,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-use crate::graph::ancestors;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueClass {
@@ -140,17 +138,73 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
 
 type Push<'a> = dyn FnMut(Option<&str>, Option<&str>, &str, String, IssueClass) + 'a;
 
+/// Precompute transitive ancestors once per DAG so `graph_rules` performs
+/// O(1) reachability checks instead of rebuilding reverse-edge maps per pair.
+fn all_ancestors(graph: &WorkflowGraph) -> HashMap<&str, HashSet<&str>> {
+    let mut preds: HashMap<&str, Vec<&str>> = HashMap::with_capacity(graph.nodes.len());
+    let mut indegree: HashMap<&str, usize> = HashMap::with_capacity(graph.nodes.len());
+    let mut succs: HashMap<&str, Vec<&str>> = HashMap::with_capacity(graph.nodes.len());
+    for n in &graph.nodes {
+        indegree.insert(n.id.as_str(), 0);
+    }
+    for e in &graph.edges {
+        if indegree.contains_key(e.source.as_str()) && indegree.contains_key(e.target.as_str()) {
+            preds
+                .entry(e.target.as_str())
+                .or_default()
+                .push(e.source.as_str());
+            succs
+                .entry(e.source.as_str())
+                .or_default()
+                .push(e.target.as_str());
+            *indegree.get_mut(e.target.as_str()).unwrap() += 1;
+        }
+    }
+    let mut queue: std::collections::VecDeque<&str> = indegree
+        .iter()
+        .filter(|(_, &d)| d == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    let mut ancestors_map: HashMap<&str, HashSet<&str>> = HashMap::with_capacity(graph.nodes.len());
+    while let Some(u) = queue.pop_front() {
+        let mut set = HashSet::new();
+        if let Some(ps) = preds.get(u) {
+            for &p in ps {
+                set.insert(p);
+                if let Some(p_anc) = ancestors_map.get(p) {
+                    set.extend(p_anc.iter().copied());
+                }
+            }
+        }
+        ancestors_map.insert(u, set);
+        if let Some(ss) = succs.get(u) {
+            for &v in ss {
+                if let Some(d) = indegree.get_mut(v) {
+                    *d -= 1;
+                    if *d == 0 {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+    ancestors_map
+}
+
 /// Rules over the graph's shape: `continue_from`, the review a posting step
 /// reads, and conditions on `run.repos` beside a repos writer.
 fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
-    let node = |id: &str| graph.nodes.iter().find(|n| n.id == id);
-    let related =
-        |a: &str, b: &str| ancestors(graph, a).contains(b) || ancestors(graph, b).contains(a);
+    let by_id: HashMap<&str, &WorkflowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let ancestors_map = all_ancestors(graph);
+    let empty_set: HashSet<&str> = HashSet::new();
+    let up_of = |id: &str| ancestors_map.get(id).unwrap_or(&empty_set);
+    let related = |a: &str, b: &str| up_of(a).contains(b) || up_of(b).contains(a);
     let mut continuers: HashMap<&str, Vec<&str>> = HashMap::new();
     for n in &graph.nodes {
-        let up = ancestors(graph, &n.id);
+        let up = up_of(&n.id);
         if let Some(from) = str_param(&n.params, "continue_from") {
-            let message = match node(from) {
+            let message = match by_id.get(from).copied() {
                 _ if n.kind != "agent_prompt" => Some("continue_from is only for Agent steps.".to_string()),
                 Some(src) if !up.contains(from) || src.kind != "agent_prompt" => {
                     Some(format!("continue_from must name an earlier Agent step this one depends on; '{from}' is not."))
@@ -169,11 +223,11 @@ fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
         if n.kind == "post_review_comments" {
             let review = match str_param(&n.params, "review_from") {
                 Some(from) => {
-                    up.contains(from) && node(from).is_some_and(|r| r.kind == "review_run")
+                    up.contains(from) && by_id.get(from).is_some_and(|r| r.kind == "review_run")
                 }
                 None => up
                     .iter()
-                    .any(|a| node(a).is_some_and(|r| r.kind == "review_run")),
+                    .any(|a| by_id.get(a).is_some_and(|r| r.kind == "review_run")),
             };
             if !review {
                 push(
@@ -201,17 +255,15 @@ fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
         }
     }
     for (from, steps) in continuers {
-        for (i, a) in steps.iter().enumerate() {
-            for b in &steps[i + 1..] {
-                if !related(a, b) {
-                    push(
-                        Some(b),
-                        None,
-                        "continue_from",
-                        format!("'{a}' and '{b}' both continue '{from}' and can run at the same time; a thread takes one turn at a time."),
-                        IssueClass::Save,
-                    );
-                }
+        for (j, &b) in steps.iter().enumerate().skip(1) {
+            if let Some(&a) = steps[..j].iter().find(|&&a| !related(a, b)) {
+                push(
+                    Some(b),
+                    None,
+                    "continue_from",
+                    format!("'{a}' and '{b}' both continue '{from}' and can run at the same time; a thread takes one turn at a time."),
+                    IssueClass::Save,
+                );
             }
         }
     }

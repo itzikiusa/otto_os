@@ -30,13 +30,14 @@
 </script>
 
 <DetailsCard label="Usage details" {floating} testid="usage-details">
+  {#if admin}
   <div class="dc-group" aria-label="Budgets">
     <span class="dc-cap">Budgets</span>
     {#if budgets && budgets.rows.length > 0}
       {#if spendUnavailable}<p class="dc-note dc-warn">Spend unavailable: the usage engine couldn’t report spend for this window.</p>{/if}
       {#each budgets.rows as r (r.scope + ':' + r.key)}
         {@const name = r.scope === 'workspace' ? wsName(r.key) : (r.label ?? r.key)}
-        {@const fc = spendUnavailable ? null : computeBudgetForecast(r, { windowDays: budgets.config.window_days, daily: usage.summary?.daily, dailyModels: usage.summary?.daily_models })}
+        {@const fc = spendUnavailable ? null : computeBudgetForecast(r, { windowDays: budgets.config.window_days, summaryDays: usage.summary?.days, daily: usage.summary?.daily, dailyModels: usage.summary?.daily_models })}
         {@const pct = Math.max(0, Math.round(r.used_fraction * 100))}
         {@const meterVal = Math.min(100, pct)}
         {@const overBudget = r.exceeded || pct > 100}
@@ -77,6 +78,7 @@
       {#if admin}<button class="dc-row" onclick={() => (usageUi.budgetsOpen = true)}><Icon name="plus" size={13} /><span class="dc-label">Edit budgets</span></button>{/if}
     {/if}
   </div>
+  {/if}
 
   {#if admin && status}
     <div class="dc-group" aria-label="System load">

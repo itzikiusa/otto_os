@@ -204,8 +204,17 @@ export function splitStreamingMarkdown(md: string): StreamingMdSplit {
   return { blocks, tail: md.slice(lastCut), openFence };
 }
 
+export interface StreamingRenderParts {
+  blocks: string[];
+  openFence: { lang: string; code: string } | null;
+}
+
 export interface StreamingBlocksRenderer {
   (md: string): string[];
+  /** Structured streaming blocks: settled HTML blocks plus any open code fence
+   *  kept as plain text so callers can append to a stable text node without
+   *  re-escaping or reparsing growing code HTML on every delta. */
+  parts(md: string): StreamingRenderParts;
   /** The answer is done: its streamed blocks when together they are `whole`
    *  (so their DOM stays), else `[whole]`. The memo is let go either way. */
   finish(md: string, whole: string): string[];
@@ -247,6 +256,30 @@ export function streamingBlocksRenderer(render: (md: string) => string): Streami
     if (tail) out.push(renderTail(tail, openFence));
     return out;
   }) as StreamingBlocksRenderer;
+
+  next.parts = (md: string): StreamingRenderParts => {
+    const { blocks, tail, openFence } = advanceStreamingMarkdown(md, cursor);
+    const out = blocks.map((b, i) => {
+      if (memo[i]?.md !== b) memo[i] = { md: b, html: render(b) };
+      return memo[i].html;
+    });
+    memo = memo.slice(0, blocks.length);
+    if (!tail) return { blocks: out, openFence: null };
+    if (!openFence) {
+      out.push(render(tail));
+      return { blocks: out, openFence: null };
+    }
+    const before = openFence.start > 0 ? tail.slice(0, openFence.start) : '';
+    if (before) {
+      if (before !== cachedBeforeFenceMd) {
+        cachedBeforeFenceMd = before;
+        cachedBeforeFenceHtml = render(before);
+      }
+      out.push(cachedBeforeFenceHtml);
+    }
+    const trimmedLang = openFence.lang.trim().split(/\s+/)[0] ?? '';
+    return { blocks: out, openFence: { lang: trimmedLang, code: tail.slice(openFence.bodyStart) } };
+  };
 
   next.finish = (md, whole) => {
     const { blocks, tail } = advanceStreamingMarkdown(md, cursor);

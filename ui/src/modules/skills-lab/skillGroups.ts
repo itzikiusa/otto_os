@@ -100,19 +100,41 @@ export function normalizeBody(s: string): string {
     .trim();
 }
 
-// groupSkills re-runs on every landed provider body; without a memo each run
-// re-normalized BOTH sides of every comparable pair — O(N²) over the drift
-// check. Keyed by the body string itself (engines cache a string's hash, so a
-// repeat lookup of the same string is O(1)); bounded.
+// Instead of caching whole normalized body strings (which retains full
+// documents in memory), store a fast 64-bit digest + length under a byte budget
+// on keys. Any key larger than MAX_MEMO_KEY_BYTES skips the memo altogether.
 const normMemo = new Map<string, string>();
-const NORM_MEMO_MAX = 8000;
-function normalizedOnce(s: string): string {
+let normMemoBytes = 0;
+const NORM_MEMO_MAX_ENTRIES = 1000;
+const NORM_MEMO_MAX_BYTES = 512 * 1024;
+const NORM_MEMO_MAX_KEY = 64 * 1024;
+
+function fnv1aPair(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${text.length}:${h1.toString(36)}:${h2.toString(36)}`;
+}
+
+function normalizedDigestOnce(s: string): string {
   const hit = normMemo.get(s);
   if (hit !== undefined) return hit;
-  const n = normalizeBody(s);
-  if (normMemo.size >= NORM_MEMO_MAX) normMemo.clear();
-  normMemo.set(s, n);
-  return n;
+  const digest = fnv1aPair(normalizeBody(s));
+  if (s.length <= NORM_MEMO_MAX_KEY) {
+    if (normMemo.size >= NORM_MEMO_MAX_ENTRIES || normMemoBytes + s.length > NORM_MEMO_MAX_BYTES) {
+      normMemo.clear();
+      normMemoBytes = 0;
+    }
+    normMemo.set(s, digest);
+    normMemoBytes += s.length;
+  }
+  return digest;
 }
 
 function orderOf(s: VariantSource): number {
@@ -197,6 +219,9 @@ export function groupSkills(
         // Edited since Otto installed it, whatever `version:` says.
         drift.push(`Library copy was edited since it was installed from bundled v${bun.bundledVersion}`);
         driftedSources.push('bundled');
+      } else if (bun.bundledState === 'verification_failed') {
+        drift.push('Library copy could not be verified on disk');
+        driftedSources.push('bundled');
       }
     }
 
@@ -220,7 +245,7 @@ export function groupSkills(
         unknown = true;
         continue;
       }
-      if (normalizedOnce(b) !== normalizedOnce(refBody)) {
+      if (normalizedDigestOnce(b) !== normalizedDigestOnce(refBody)) {
         drift.push(`${sourceLabel(v.source)} copy differs from ${sourceLabel(reference)}`);
         driftedSources.push(v.source);
       }

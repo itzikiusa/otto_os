@@ -222,6 +222,14 @@
     const id = home.zoomedId;
     return id && home.active?.boxes.some((b) => b.id === id) ? id : null;
   });
+  let visitedViews = $state<Set<string>>(new Set());
+  $effect(() => {
+    const id = home.active?.id;
+    if (!id) return;
+    if (!untrack(() => visitedViews.has(id))) {
+      visitedViews = new Set(untrack(() => visitedViews)).add(id);
+    }
+  });
 </script>
 
 <svelte:window onkeydown={onKey} />
@@ -245,7 +253,7 @@
          too: the zoomed box fills the desk and everything else is hidden,
          inert and paused — no second copy, no re-fetch. -->
     <div class="desk" class:phone={viewport.isPhone} class:zooming={!!zoomId}>
-      <div class="today" hidden={!!zoomId} inert={!!zoomId}><HomeToday /></div>
+      <div class="today" hidden={!!zoomId} inert={!!zoomId}><HomeToday paused={!!zoomId} /></div>
       <div class="pinned-head read-col" hidden={!!zoomId} inert={!!zoomId}>
         <h2 class="pinned-title">Pinned</h2>
         <div class="spaces-bar">
@@ -343,15 +351,17 @@
             {:else}
               {#each v.boxes as b, i (b.id)}
                 {@const z = isActive && zoomId === b.id}
-                {#if HomeBoxView.component}
-                  {@const Box = HomeBoxView.component}
-                  <Box box={b} viewId={v.id} index={i} count={v.boxes.length} zoomed={z} covered={isActive && !!zoomId && !z} active={isActive && (!zoomId || z)} ondragbox={(id) => (dragId = id)} ondropon={dropOn} />
-                {:else}
-                  <div class="box-ph" style:grid-column={viewport.isPhone ? null : `span ${b.w}`} style:grid-row="span {b.h}">
-                    {#if HomeBoxView.error}
-                      <LoadState what="the widget" variant="compact" error={HomeBoxView.error} empty={false} onretry={() => HomeBoxView.retry()} />
-                    {/if}
-                  </div>
+                {#if isActive || visitedViews.has(v.id)}
+                  {#if HomeBoxView.component}
+                    {@const Box = HomeBoxView.component}
+                    <Box box={b} viewId={v.id} index={i} count={v.boxes.length} zoomed={z} covered={isActive && !!zoomId && !z} active={isActive && (!zoomId || z)} ondragbox={(id) => (dragId = id)} ondropon={dropOn} />
+                  {:else}
+                    <div class="box-ph" style:grid-column={viewport.isPhone ? null : `span ${b.w}`} style:grid-row="span {b.h}">
+                      {#if HomeBoxView.error}
+                        <LoadState what="the widget" variant="compact" error={HomeBoxView.error} empty={false} onretry={() => HomeBoxView.retry()} />
+                      {/if}
+                    </div>
+                  {/if}
                 {/if}
               {/each}
             {/if}

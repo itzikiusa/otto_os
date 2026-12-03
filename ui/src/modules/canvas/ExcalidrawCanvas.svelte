@@ -29,6 +29,11 @@
   import type { CanvasDoc } from '../../lib/canvas/types';
   import { docFromAssist } from './assistDoc';
   import { buildExcalidrawElements, isSimplified } from '../../lib/excalidraw/excalidraw-build';
+  import { announceShown } from '../../lib/announce.svelte';
+  import { loadErrorText } from '../../lib/loadError';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import Modal from '../../lib/components/Modal.svelte';
+  import { copyText } from '../../lib/clipboard';
   import { filesForSave, releaseFiles, resolveFiles, sha256Hex } from './canvasFiles';
   import type { ExFile } from './canvasFileRefs';
 
@@ -54,6 +59,13 @@
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let suppressTimer: ReturnType<typeof setTimeout> | null = null;
   let apiReady = $state(false);
+  let mountPhase = $state<'loading' | 'ready' | 'error'>('loading');
+  let mountError = $state<string | null>(null);
+  let parseError = $state<string | null>(null);
+  let rawSourceOpen = $state(false);
+  let failedFileIds = $state<string[]>([]);
+  let retryingFiles = $state(false);
+  let lastRawFiles: Record<string, ExFile> | null = null;
   let destroyed = false;
   let generating = $state(false);
   let suppressSave: false | 'load' | 'transient' = false;
@@ -193,17 +205,52 @@
     return safeRestore(routeArrows(els));
   }
 
+  function handleFailedFiles(ids: string[]): void {
+    if (!destroyed) failedFileIds = ids;
+  }
+
+  async function retryFailedImages(): Promise<void> {
+    if (retryingFiles || !lastRawFiles || !failedFileIds.length) return;
+    retryingFiles = true;
+    try {
+      const subset: Record<string, ExFile> = {};
+      for (const id of failedFileIds) {
+        if (lastRawFiles[id]) subset[id] = lastRawFiles[id];
+      }
+      await resolveFiles(subset, knownFiles, fileOwner, new Set(), {
+        onBatch: (batch) => {
+          if (excaliApi && !destroyed) applyResolvedFiles(batch);
+        },
+        onFailed: handleFailedFiles,
+      });
+    } finally {
+      retryingFiles = false;
+    }
+  }
+
   // Load a source string into the live editor, replacing the scene + auto-fit.
   function loadScene(source: string): void {
     const ex = liveApi;
     if (!ex) return;
+    const trimmed = (source ?? '').trim();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let raw: any = null;
-    try {
-      raw = JSON.parse(source);
-    } catch {
-      raw = null;
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || ('elements' in parsed && !Array.isArray(parsed.elements))) {
+          parseError = 'Malformed Excalidraw scene: expected a JSON object with an elements array.';
+          lastApplied = source;
+          return;
+        }
+        raw = parsed;
+      } catch (e) {
+        parseError = `Malformed Excalidraw JSON: ${loadErrorText(e)}`;
+        lastApplied = source;
+        return;
+      }
     }
+    parseError = null;
     const elements = normalizeScene(raw);
     suppressSave = 'load';
     try {
@@ -212,10 +259,16 @@
       // the immutable file route; files the editor already holds aren't
       // fetched again.
       if (raw?.files && typeof raw.files === 'object') {
+        lastRawFiles = raw.files as Record<string, ExFile>;
         const have = new Set(Object.keys(ex.getFiles?.() ?? {}));
-        void resolveFiles(raw.files, knownFiles, fileOwner, have).then((files) => {
-          if (files.length && liveApi === ex) ex.addFiles?.(files);
+        void resolveFiles(lastRawFiles, knownFiles, fileOwner, have, {
+          onBatch: (batch) => {
+            if (batch.length && liveApi === ex) ex.addFiles?.(batch);
+          },
+          onFailed: handleFailedFiles,
         });
+      } else {
+        failedFileIds = [];
       }
       ex.updateScene({ elements, appState: persistedAppState(raw) });
       if (elements.length) ex.scrollToContent(elements, { fitToContent: true, animate: false });
@@ -458,24 +511,42 @@
   }
 
   function initialData() {
+    const trimmed = (canvas.source ?? '').trim();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let raw: any = null;
-    try {
-      raw = canvas.source ? JSON.parse(canvas.source) : null;
-    } catch {
-      raw = null;
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || ('elements' in parsed && !Array.isArray(parsed.elements))) {
+          parseError = 'Malformed Excalidraw scene: expected a JSON object with an elements array.';
+          lastApplied = canvas.source ?? '';
+          pendingInitialFiles = null;
+          return { elements: [], appState: persistedAppState(null), scrollToContent: false };
+        }
+        raw = parsed;
+      } catch (e) {
+        parseError = `Malformed Excalidraw JSON: ${loadErrorText(e)}`;
+        lastApplied = canvas.source ?? '';
+        pendingInitialFiles = null;
+        return { elements: [], appState: persistedAppState(null), scrollToContent: false };
+      }
     }
+    parseError = null;
     const elements = normalizeScene(raw);
     lastApplied = canvas.source ?? '';
-    // Stream embedded image files via addFiles once the editor mounts instead
-    // of blocking the first paint on every remote/cached image fetch.
+    // Stream embedded image files via addFiles in bounded waves so early images
+    // register right away and slow fetches don't block the board.
     if (raw?.files && typeof raw.files === 'object' && Object.keys(raw.files).length > 0) {
-      pendingInitialFiles = resolveFiles(raw.files, knownFiles, fileOwner);
-      void pendingInitialFiles.then((files) => {
-        if (excaliApi && !destroyed) applyResolvedFiles(files);
+      lastRawFiles = raw.files as Record<string, ExFile>;
+      pendingInitialFiles = resolveFiles(lastRawFiles, knownFiles, fileOwner, new Set(), {
+        onBatch: (batch) => {
+          if (excaliApi && !destroyed) applyResolvedFiles(batch);
+        },
+        onFailed: handleFailedFiles,
       });
     } else {
       pendingInitialFiles = null;
+      failedFileIds = [];
     }
     return {
       elements,
@@ -484,46 +555,60 @@
     };
   }
 
-  onMount(async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const w = window as any;
-    if (!w.EXCALIDRAW_ASSET_PATH) {
-      // Fonts are served by Otto (vite.config.ts `excalidrawFonts`), not a CDN.
-      w.EXCALIDRAW_ASSET_PATH = `${import.meta.env.BASE_URL}assets/excalidraw/`;
+  async function mountExcalidraw(): Promise<void> {
+    mountPhase = 'loading';
+    mountError = null;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const w = window as any;
+      if (!w.EXCALIDRAW_ASSET_PATH) {
+        // Fonts are served by Otto (vite.config.ts `excalidrawFonts`), not a CDN.
+        w.EXCALIDRAW_ASSET_PATH = `${import.meta.env.BASE_URL}assets/excalidraw/`;
+      }
+      const [React, { createRoot }, Ex] = await Promise.all([
+        import('react'),
+        import('react-dom/client'),
+        import('@excalidraw/excalidraw'),
+        import('@excalidraw/excalidraw/index.css'),
+      ]);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      restore = (Ex as any).restoreElements ?? null;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      sceneVersionOf = (Ex as any).getSceneVersion ?? null;
+      if (destroyed || !host) return;
+      root?.unmount();
+      root = createRoot(host);
+      const init = initialData();
+      root.render(
+        React.createElement(Ex.Excalidraw, {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          excalidrawAPI: (a: any) => {
+            excaliApi = a;
+            liveApi = a;
+            apiReady = !!a;
+            if (a && pendingInitialFiles) {
+              pendingInitialFiles = null;
+            }
+          },
+          initialData: init,
+          onChange: onSceneChange,
+          theme: ui.resolvedScheme,
+          name: canvas.scene?.title ?? 'Canvas',
+          viewModeEnabled: readonly,
+          UIOptions: { canvasActions: { loadScene: false } },
+        }),
+      );
+      mountPhase = 'ready';
+    } catch (e) {
+      if (!destroyed) {
+        mountError = loadErrorText(e);
+        mountPhase = 'error';
+      }
     }
-    const [React, { createRoot }, Ex] = await Promise.all([
-      import('react'),
-      import('react-dom/client'),
-      import('@excalidraw/excalidraw'),
-      import('@excalidraw/excalidraw/index.css'),
-    ]);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    restore = (Ex as any).restoreElements ?? null;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    sceneVersionOf = (Ex as any).getSceneVersion ?? null;
-    if (destroyed || !host) return;
-    root = createRoot(host);
-    root.render(
-      React.createElement(Ex.Excalidraw, {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        excalidrawAPI: (a: any) => {
-          excaliApi = a;
-          liveApi = a;
-          apiReady = !!a;
-          if (a && pendingInitialFiles) {
-            const p = pendingInitialFiles;
-            pendingInitialFiles = null;
-            void p.then((files) => applyResolvedFiles(files));
-          }
-        },
-        initialData: initialData(),
-        onChange: onSceneChange,
-        theme: ui.resolvedScheme,
-        name: canvas.scene?.title ?? 'Canvas',
-        viewModeEnabled: readonly,
-        UIOptions: { canvasActions: { loadScene: false } },
-      }),
-    );
+  }
+
+  onMount(() => {
+    void mountExcalidraw();
   });
 
   onDestroy(() => {
@@ -551,16 +636,103 @@
   });
 </script>
 
-<div class="excali" bind:this={host}></div>
+<div class="excali-wrap">
+  {#if parseError}
+    <div class="excali-banner err" use:announceShown={{ text: parseError, assertive: true }} data-testid="excalidraw-parse-error">
+      <span>{parseError}</span>
+      <button type="button" class="btn small" onclick={() => (rawSourceOpen = true)}>View source</button>
+    </div>
+  {:else if failedFileIds.length > 0}
+    <div class="excali-banner warn" data-testid="excalidraw-files-error">
+      <LoadState
+        what="board images"
+        variant="compact"
+        loading={retryingFiles}
+        error={`${failedFileIds.length} board ${failedFileIds.length === 1 ? 'image' : 'images'} couldn’t load.`}
+        empty
+        onretry={() => void retryFailedImages()}
+      />
+    </div>
+  {/if}
+  {#if mountPhase !== 'ready'}
+    <div class="excali-state">
+      <LoadState
+        what="Excalidraw board"
+        variant="page"
+        loading={mountPhase === 'loading'}
+        error={mountError}
+        empty
+        onretry={() => void mountExcalidraw()}
+      />
+    </div>
+  {/if}
+  <div class="excali" bind:this={host}></div>
+</div>
+
+{#if rawSourceOpen}
+  <Modal title="Raw Excalidraw source" width={680} onclose={() => (rawSourceOpen = false)}>
+    <pre class="raw-src">{canvas.source ?? ''}</pre>
+    {#snippet footer()}
+      <button type="button" class="btn" onclick={() => void copyText(canvas.source ?? '').then((ok) => ok && toasts.success('Copied raw source'))}>Copy source</button>
+      <button type="button" class="btn primary" onclick={() => (rawSourceOpen = false)}>Close</button>
+    {/snippet}
+  </Modal>
+{/if}
 
 <style>
-  .excali {
+  .excali-wrap {
     width: 100%;
     height: 100%;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+  }
+  .excali-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 12px;
+    font-size: var(--fs-s);
+    border-block-end: 1px solid var(--border);
+  }
+  .excali-banner.err {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  .excali-banner.warn {
+    background: var(--warning-soft);
+    color: var(--warning);
+  }
+  .excali-state {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg);
+  }
+  .excali {
+    flex: 1 1 auto;
+    width: 100%;
     min-height: 0;
     position: relative;
   }
   .excali :global(.excalidraw) {
     height: 100%;
+  }
+  .raw-src {
+    margin: 0;
+    max-height: 55vh;
+    overflow: auto;
+    padding: 10px;
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    white-space: pre-wrap;
+    word-break: break-word;
   }
 </style>

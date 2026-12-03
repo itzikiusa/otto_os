@@ -12,7 +12,7 @@
   class="rt-plan"
   class:on
   aria-pressed={on}
-  title="Plan first: the agent researches and proposes, and changes nothing (⇧⇥)"
+  title="Plan first: the agent researches and proposes, and changes nothing (⌃⇧P)"
   data-testid="runtime-plan"
   {disabled}
   onclick={() => (runtimeThreads.planIds[id] = !on)}

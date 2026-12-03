@@ -89,32 +89,37 @@ pub fn codex_rollout_path(psid: &str) -> Option<std::path::PathBuf> {
 
 /// [`codex_rollout_path`] under an explicit sessions root.
 pub fn codex_rollout_path_under(root: &std::path::Path, psid: &str) -> Option<std::path::PathBuf> {
+    use std::sync::{Mutex as StdMutex, OnceLock};
+    static PATH_CACHE: OnceLock<
+        StdMutex<std::collections::HashMap<(std::path::PathBuf, String), std::path::PathBuf>>,
+    > = OnceLock::new();
+
     #[allow(clippy::disallowed_methods)] // sync helper: blocking by contract — async callers offload it
     fn walk(dir: &std::path::Path, suffix: &str, depth: usize) -> Option<std::path::PathBuf> {
         if depth > 5 {
             return None;
         }
-        // Newest date dirs first: the rollout we want is almost always recent.
-        let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
-        entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
-        for entry in entries {
+        // Check leaf files immediately without sorting; sort only subdirs newest-first.
+        let mut subdirs = Vec::new();
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
             let path = entry.path();
             match entry.file_type() {
-                Ok(ft) if ft.is_dir() => {
-                    if let Some(p) = walk(&path, suffix, depth + 1) {
-                        return Some(p);
-                    }
-                }
-                Ok(_) => {
+                Ok(ft) if ft.is_dir() => subdirs.push((entry.file_name(), path)),
+                Ok(_)
                     if path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(suffix))
-                    {
-                        return Some(path);
-                    }
+                        .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(suffix)) =>
+                {
+                    return Some(path);
                 }
-                Err(_) => {}
+                _ => {}
+            }
+        }
+        subdirs.sort_by_key(|(name, _)| std::cmp::Reverse(name.clone()));
+        for (_, sub) in subdirs {
+            if let Some(p) = walk(&sub, suffix, depth + 1) {
+                return Some(p);
             }
         }
         None
@@ -122,7 +127,25 @@ pub fn codex_rollout_path_under(root: &std::path::Path, psid: &str) -> Option<st
     if psid.is_empty() {
         return None;
     }
-    walk(root, &format!("-{psid}.jsonl"), 0)
+    let cache = PATH_CACHE.get_or_init(|| StdMutex::new(std::collections::HashMap::new()));
+    let key = (root.to_path_buf(), psid.to_string());
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        if hit.is_file() {
+            return Some(hit);
+        }
+    }
+    let found = walk(root, &format!("-{psid}.jsonl"), 0)?;
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 1024 {
+        map.clear();
+    }
+    map.insert(key, found.clone());
+    Some(found)
 }
 
 /// Normalize raw PTY input bytes into the plain text codex will record as the
@@ -202,6 +225,7 @@ struct CaptureProbe {
     generation: Arc<()>,
     first_at: Option<std::time::SystemTime>,
     raw: Vec<u8>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 /// Outcome of one [`pick_codex_rollout`] pass.
@@ -220,138 +244,6 @@ enum RolloutPick {
 /// Minimum normalized characters before typed-prompt content is trusted to
 /// confirm or contradict a candidate rollout.
 const CAPTURE_PROBE_MIN_CHARS: usize = 16;
-
-/// One scan-and-pick pass over the unclaimed top-level rollouts for `cwd`
-/// at/after `floor`.
-///
-/// `probe` is the normalized text of the first input THIS session's PTY
-/// received (None when unknown, or when this is the only in-flight capture for
-/// the cwd and content arbitration is unnecessary). Rules:
-/// - a candidate whose first `user_message` matches the probe is CONFIRMED —
-///   the oldest confirmed candidate wins;
-/// - a candidate whose message clearly differs is someone else's conversation
-///   and is excluded outright;
-/// - with no usable probe, a SOLE candidate is claimed (the common single-spawn
-///   case) but multiple candidates are refused as [`RolloutPick::Ambiguous`] —
-///   the 2026-07-21 cross-wire incident was the old code claiming the oldest of
-///   many and resuming other sessions' conversations.
-fn pick_codex_rollout(
-    sessions_root: &std::path::Path,
-    cwd: &str,
-    floor: std::time::SystemTime,
-    claimed: &std::collections::HashSet<&str>,
-    probe: Option<&str>,
-) -> RolloutPick {
-    let mut candidates: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = Vec::new();
-    for path in recent_codex_rollouts(sessions_root, floor) {
-        let Some((session_id, mtime)) = codex_rollout_match(&path, cwd) else {
-            continue;
-        };
-        if claimed.contains(session_id.as_str()) {
-            continue;
-        }
-        candidates.push((mtime, session_id, path));
-    }
-    if candidates.is_empty() {
-        return RolloutPick::Nothing;
-    }
-    let probe = probe.filter(|p| p.chars().count() >= CAPTURE_PROBE_MIN_CHARS);
-    let Some(probe) = probe else {
-        return match candidates.len() {
-            1 => RolloutPick::Claim(candidates.remove(0).1),
-            _ => RolloutPick::Ambiguous,
-        };
-    };
-    // Content arbitration: compare the probe against each candidate's first
-    // user_message over their common prefix (bounded, char-safe).
-    let mut confirmed: Vec<(std::time::SystemTime, String)> = Vec::new();
-    let mut inconclusive: Vec<String> = Vec::new();
-    for (mtime, sid, path) in candidates {
-        match codex_rollout_first_user_message(&path) {
-            Some(msg) => {
-                let msg = normalize_pty_input(msg.as_bytes());
-                let a: Vec<char> = probe.chars().take(120).collect();
-                let b: Vec<char> = msg.chars().take(120).collect();
-                let n = a.len().min(b.len());
-                if n >= CAPTURE_PROBE_MIN_CHARS && a[..n] == b[..n] {
-                    confirmed.push((mtime, sid));
-                }
-                // else: recorded prompt clearly differs → excluded.
-            }
-            None => inconclusive.push(sid),
-        }
-    }
-    confirmed.sort_by_key(|(t, _)| *t);
-    if let Some((_, sid)) = confirmed.into_iter().next() {
-        return RolloutPick::Claim(sid);
-    }
-    match inconclusive.len() {
-        0 => RolloutPick::Nothing,
-        // A single not-yet-flushed-message candidate: claim it (transient
-        // window; also keeps capture working if codex stops recording
-        // user_message events).
-        1 => RolloutPick::Claim(inconclusive.remove(0)),
-        _ => RolloutPick::Ambiguous,
-    }
-}
-
-/// True when the rollout file for `psid` is being actively written by some
-/// process right now (size/mtime advances across a short settle window).
-/// `ensure_live` uses this as a resume-fork guard: `codex resume <psid>` on a
-/// conversation that is still live in another PTY forks it — the incident's
-/// "duplicated sessions".
-async fn rollout_actively_written(
-    sessions_root: &std::path::Path,
-    psid: &str,
-    settle: Duration,
-) -> bool {
-    #[allow(clippy::disallowed_methods)] // sync helper: blocking by contract — async callers offload it
-    fn find(dir: &std::path::Path, psid: &str, depth: usize) -> Option<std::path::PathBuf> {
-        if depth > 5 {
-            return None;
-        }
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(ft) if ft.is_dir() => {
-                    if let Some(p) = find(&path, psid, depth + 1) {
-                        return Some(p);
-                    }
-                }
-                Ok(_)
-                    if path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.contains(psid) && n.ends_with(".jsonl")) =>
-                {
-                    return Some(path);
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-    // The recursive walk (up to 5 levels of `~/.codex/sessions`) is sync fs
-    // work: keep it off the runtime worker.
-    let (root, id) = (sessions_root.to_path_buf(), psid.to_string());
-    let Some(path) = tokio::task::spawn_blocking(move || find(&root, &id, 0))
-        .await
-        .ok()
-        .flatten()
-    else {
-        return false;
-    };
-    let stat = |p: std::path::PathBuf| async move {
-        tokio::fs::metadata(p)
-            .await
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()))
-    };
-    let before = stat(path.clone()).await;
-    tokio::time::sleep(settle).await;
-    let after = stat(path).await;
-    before != after
-}
 
 /// Recursively collect `*.jsonl` rollout files under `root` modified at/after
 /// `cutoff`. Bounded depth (the layout is `YYYY/MM/DD/`); date directories
@@ -1197,6 +1089,10 @@ pub struct SessionManager {
     /// Serializes the best-effort `meta.pty_cols/pty_rows` writes of
     /// [`Self::resize_pty`] so they can never land out of order.
     size_persist: Arc<tokio::sync::Mutex<()>>,
+    /// Coalesces rapid resize drags into one pending metadata write per session.
+    size_persist_pending: Arc<DashMap<Id, Arc<std::sync::atomic::AtomicBool>>>,
+    /// Per-session spawn counter watch so exited terminal viewers wake on respawn.
+    spawn_watches: Arc<DashMap<Id, tokio::sync::watch::Sender<u64>>>,
     /// Last time somebody USED each session — typed into it, attached or
     /// detached a terminal, pinged a chat. With the PTY's own last-output time
     /// it orders the live-session cap's least-recently-used eviction.
@@ -1316,6 +1212,7 @@ pub struct SessionManager {
     /// Cached 5-field admission policy snapshot (re-read at most once per TTL).
     admission_policy_cache:
         std::sync::RwLock<Option<(std::time::Instant, crate::admission::AdmissionPolicy)>>,
+    admission_policy_fill: tokio::sync::Mutex<()>,
 }
 
 impl SessionManager {
@@ -1341,6 +1238,8 @@ impl SessionManager {
             passive_resume: Arc::new(DashMap::new()),
             retiring: Arc::new(DashMap::new()),
             size_persist: Arc::new(tokio::sync::Mutex::new(())),
+            size_persist_pending: Arc::new(DashMap::new()),
+            spawn_watches: Arc::new(DashMap::new()),
             last_touch: Arc::new(DashMap::new()),
             turn_marks: Default::default(),
             repo,
@@ -1379,6 +1278,7 @@ impl SessionManager {
             holders: None,
             admission: Arc::new(crate::admission::AdmissionGate::os()),
             admission_policy_cache: std::sync::RwLock::new(None),
+            admission_policy_fill: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1775,43 +1675,22 @@ impl SessionManager {
             .map(std::path::PathBuf::from)
             .unwrap_or_default();
         let data_dir = self.sandbox_data_dir(&home);
-        // Resolve the git dir so commits in a worktree (whose .git lives outside
-        // cwd) still work. Best-effort; absent for non-repos.
-        let mut extra: Vec<std::path::PathBuf> = Vec::new();
-        if let Some(gitdir) = resolve_git_common_dir(&cwd).await {
-            extra.push(gitdir);
-        }
-        // A named-account session's CLI home lives under the data dir
-        // (`provider-accounts/<id>`), which the profile otherwise write-denies;
-        // `for_agent` re-opens an extra inside the data dir — only this one.
-        if let Some(account_home) = self.provider_home(session) {
-            extra.push(account_home);
-        }
-        let mut policy = sandbox_policy(&cwd, &home, &data_dir, &extra, network, forced);
-        // Provider CLI homes outside `data_dir` (`CODEX_HOME` shadow bundle,
-        // custom `CLAUDE_CONFIG_DIR` like `~/.claude-work`, `GEMINI_CLI_HOME`):
-        // re-open each one minus its executable config / hook / skill files.
-        for dir in self.custom_provider_homes(session, spec, &home) {
-            policy = policy.allow_provider_home_safe(&dir, &home, &data_dir, forced);
-        }
-        // Package managers / build tools cache into a private per-session dir
-        // (under temp, which is writable): the user's shared caches hold code
-        // unsandboxed programs run later, so they are not writable roots.
-        // Every session's MCP launcher files (tokens, Keychain-resolved env)
-        // live in `<tmp>/otto-mcp`, which `for_agent` closes: this one reads
-        // only its own there, and its cwd's launcher env files unless it is
-        // read-only (untrusted input never gets the user's server secrets).
-        let mut own = vec![format!("{}.", session.id)];
-        if !forced {
-            own.push(crate::mcp::launcher_env_prefix(&session.cwd));
-        }
-        policy = policy.private_dir(&std::env::temp_dir().join("otto-mcp"), &own);
-        let cache = agent_cache_dir(&session.id);
-        otto_sandbox::seed_agent_cache(&cache, &home, |k| std::env::var(k).ok());
-        spec.env.extend(otto_sandbox::agent_cache_env(&cache));
-        let (program, args) = policy.wrap(&spec.program, &spec.args);
-        spec.program = program;
-        spec.args = args;
+        let account_home = self.provider_home(session);
+        let custom_homes = self.custom_provider_homes(session, spec, &home);
+        let mcp_prefix = crate::mcp::launcher_env_prefix(&session.cwd);
+        runtime_spawn::wrap_process_sandbox(
+            spec,
+            cwd,
+            home,
+            data_dir,
+            account_home,
+            custom_homes,
+            session.id.clone(),
+            mcp_prefix,
+            network,
+            forced,
+        )
+        .await;
         tracing::info!(
             session = %session.id,
             provider = %session.provider,
@@ -2493,6 +2372,7 @@ impl SessionManager {
             self.spawn_session_id_capture(&session);
         }
         self.live.insert(session.id.clone(), Arc::clone(&handle));
+        self.notify_spawn(&session.id, handle.spawn_seq());
         self.publish_grid(&session.id);
         self.start_status_task(&session, handle, false);
         let _ = self.events.send(Event::SessionCreated {
@@ -2551,6 +2431,7 @@ impl SessionManager {
         let codex_root = self.codex_root_for(session);
         let probe = CaptureProbe::default();
         let generation = Arc::clone(&probe.generation);
+        let probe_notify = Arc::clone(&probe.notify);
         let resume_locks = Arc::clone(&self.resume_locks);
         probes.insert(id.clone(), probe);
         *in_flight.entry(cwd.clone()).or_insert(0) += 1;
@@ -2558,12 +2439,25 @@ impl SessionManager {
             let started = std::time::Instant::now();
             let mut captured: Option<String> = None;
             let mut logged_ambiguous = false;
-            // Waiting for the first input costs one map lookup per tick; the
-            // scans after it back off (review S1-28): each one walks the
-            // rollout dir and reads files, and loads every claimed id.
             let mut pause = Duration::from_millis(500);
+            #[cfg(not(test))]
+            const PRE_INPUT_WAIT: Duration = Duration::from_secs(60);
+            #[cfg(test)]
+            const PRE_INPUT_WAIT: Duration = Duration::from_millis(200);
             loop {
-                tokio::time::sleep(pause).await;
+                // Before first input, sleep on `probe_notify` instead of
+                // waking every 500 ms across idle unprompted sessions.
+                let waiting_input = probes.get(&id).is_some_and(|p| {
+                    Arc::ptr_eq(&p.generation, &generation) && p.first_at.is_none()
+                });
+                if waiting_input {
+                    tokio::select! {
+                        _ = probe_notify.notified() => {}
+                        _ = tokio::time::sleep(PRE_INPUT_WAIT) => {}
+                    }
+                } else {
+                    tokio::time::sleep(pause).await;
+                }
                 // Snapshot the probe (guard must not be held across awaits).
                 let Some((first_at, probe_text)) = probes
                     .get(&id)
@@ -2588,17 +2482,34 @@ impl SessionManager {
                 let floor = first_at
                     .checked_sub(Duration::from_secs(2))
                     .unwrap_or(std::time::UNIX_EPOCH);
-                // Content arbitration is only needed while OTHER same-cwd
-                // captures race us; alone, the sole-candidate path is exact and
-                // tolerant of probe-garbling edits (arrow keys etc.).
                 let contended = in_flight.get(&cwd).map(|v| *v).unwrap_or(1) > 1;
                 let probe = contended.then_some(probe_text.as_str());
                 if !matches!(provider.as_str(), "codex" | "agy") {
                     break;
                 }
-                // Serialize persistence with restart/removal. A replacement
-                // probe belongs to a different process even though the Otto
-                // session ID is unchanged; never claim its predecessor's ID.
+                // Run filesystem discovery OUTSIDE `resume_lock` and
+                // `codex_capture_lock` so concurrent spawns scan in parallel.
+                let pre = {
+                    let provider = provider.clone();
+                    let codex_root = codex_root.clone();
+                    let cwd = cwd.clone();
+                    tokio::task::spawn_blocking(move || match provider.as_str() {
+                        "codex" => Ok(discover_codex_candidates(&codex_root, &cwd, floor)),
+                        _ => Err(scan_agy_conversation(
+                            &agy_cli_root(),
+                            &cwd,
+                            floor,
+                            &std::collections::HashSet::new(),
+                        )),
+                    })
+                    .await
+                    .ok()
+                };
+                let has_candidates = match &pre {
+                    Some(Ok(c)) => !c.is_empty(),
+                    Some(Err(opt)) => opt.is_some(),
+                    None => false,
+                };
                 let resume_lock = session_lock(&resume_locks, &id);
                 let _resume_guard = resume_lock.lock().await;
                 if !probes
@@ -2607,10 +2518,18 @@ impl SessionManager {
                 {
                     break;
                 }
+                if !has_candidates {
+                    if let Ok(current) = repo.get(&id).await {
+                        if current.provider_session_id.is_some() {
+                            captured = current.provider_session_id;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
                 let _guard = lock.lock().await;
-                // Reopen-time capture may have assigned an ID while this task
-                // waited for the lifecycle lock, without replacing its probe.
-                // Never reinterpret the remaining rollout as our conversation.
                 match repo.get(&id).await {
                     Ok(current) if current.provider_session_id.is_some() => {
                         captured = current.provider_session_id;
@@ -2623,30 +2542,29 @@ impl SessionManager {
                     }
                 }
                 let claimed_rows = repo.provider_session_ids().await.unwrap_or_default();
-                // Directory walks + file reads: off the async workers.
-                let pick = {
-                    let provider = provider.clone();
-                    let codex_root = codex_root.clone();
-                    let cwd = cwd.clone();
-                    let probe = probe.map(str::to_owned);
-                    tokio::task::spawn_blocking(move || {
-                        let claimed: std::collections::HashSet<&str> =
-                            claimed_rows.iter().map(String::as_str).collect();
-                        match provider.as_str() {
-                            "codex" => pick_codex_rollout(
-                                &codex_root,
-                                &cwd,
-                                floor,
-                                &claimed,
-                                probe.as_deref(),
-                            ),
-                            _ => scan_agy_conversation(&agy_cli_root(), &cwd, floor, &claimed)
+                let pick = match pre {
+                    Some(Ok(candidates)) => {
+                        let probe = probe.map(str::to_owned);
+                        tokio::task::spawn_blocking(move || {
+                            let claimed: std::collections::HashSet<&str> =
+                                claimed_rows.iter().map(String::as_str).collect();
+                            arbitrate_codex_candidates(candidates, &claimed, probe.as_deref())
+                        })
+                        .await
+                        .unwrap_or(RolloutPick::Nothing)
+                    }
+                    _ => {
+                        let cwd = cwd.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let claimed: std::collections::HashSet<&str> =
+                                claimed_rows.iter().map(String::as_str).collect();
+                            scan_agy_conversation(&agy_cli_root(), &cwd, floor, &claimed)
                                 .map(RolloutPick::Claim)
-                                .unwrap_or(RolloutPick::Nothing),
-                        }
-                    })
-                    .await
-                    .unwrap_or(RolloutPick::Nothing)
+                                .unwrap_or(RolloutPick::Nothing)
+                        })
+                        .await
+                        .unwrap_or(RolloutPick::Nothing)
+                    }
                 };
                 match pick {
                     RolloutPick::Claim(psid) => {
@@ -3131,6 +3049,20 @@ impl SessionManager {
             .subscribe()
     }
 
+    pub fn spawn_watch(&self, id: &Id) -> tokio::sync::watch::Receiver<u64> {
+        let initial = self.live.get(id).map(|h| h.spawn_seq()).unwrap_or(0);
+        self.spawn_watches
+            .entry(id.clone())
+            .or_insert_with(|| tokio::sync::watch::channel(initial).0)
+            .subscribe()
+    }
+
+    fn notify_spawn(&self, id: &Id, spawn_seq: u64) {
+        if let Some(tx) = self.spawn_watches.get(id) {
+            let _ = tx.send(spawn_seq);
+        }
+    }
+
     /// Fire the forced-disconnect signal for `id`: every attached viewer that
     /// subscribed via [`Self::evict_signal`] is dropped. A no-op when no sender
     /// exists (no one ever subscribed); the "no receivers" send error is ignored
@@ -3205,9 +3137,12 @@ impl SessionManager {
             // process is done (or the claim is corrected).
             if self.cli_family(&session.provider) == "codex" {
                 if let Some(psid) = &session.provider_session_id {
+                    let persisted = self.repo.transcript_path(id).await.ok().flatten();
+                    let known = persisted.as_deref().map(std::path::Path::new);
                     if rollout_actively_written(
                         &self.codex_root_for(&session),
                         psid,
+                        known,
                         Duration::from_millis(750),
                     )
                     .await
@@ -3300,11 +3235,14 @@ impl SessionManager {
             .map(|e| (e.key().clone(), e.value().pid(), e.value().spawn_seq()))
             .collect();
         {
-            // Backoff + eligibility entries die with their session / spawn.
+            let live_ids: std::collections::HashSet<&Id> =
+                snapshot.iter().map(|(id, ..)| id).collect();
+            let live_spawns: std::collections::HashSet<(&Id, u64)> =
+                snapshot.iter().map(|(id, _, seq)| (id, *seq)).collect();
             let mut m = nested_misses().lock().unwrap_or_else(|p| p.into_inner());
-            m.retain(|(sid, _), _| snapshot.iter().any(|(id, ..)| id == sid));
+            m.retain(|(sid, _), _| live_ids.contains(sid));
             let mut e = nested_eligible().lock().unwrap_or_else(|p| p.into_inner());
-            e.retain(|(sid, seq), _| snapshot.iter().any(|(id, _, s)| id == sid && s == seq));
+            e.retain(|(sid, seq), _| live_spawns.contains(&(sid, *seq)));
         }
         // Only agent-kind shells can host a nested agent: learn each spawn's
         // kind once, and skip the whole-box `ps` when no live shell exists.
@@ -3339,10 +3277,10 @@ impl SessionManager {
         if live.is_empty() {
             return 0;
         }
-        // `ps -axo …` for the whole box: off the runtime (see `process_table_async`).
         let table = tokio::task::spawn_blocking(crate::nested::process_table)
             .await
             .unwrap_or_default();
+        let proc_index = crate::nested::ProcessIndex::new(&table);
         let mut captured = 0;
         for (id, pid) in live {
             let Some(pid) = pid else { continue };
@@ -3356,7 +3294,7 @@ impl SessionManager {
             if session.kind != SessionKind::Agent || session.provider != "shell" {
                 continue;
             }
-            let Some((proc, provider)) = crate::nested::find_nested_agent(pid, &table) else {
+            let Some((proc, provider)) = proc_index.find_nested_agent(pid) else {
                 continue;
             };
             // Already captured THIS launch? `nested_pid` pins the capture to one
@@ -3500,6 +3438,50 @@ impl SessionManager {
     /// the same cwd cannot both claim the same rollout. Claimed-id lookup
     /// failures fail closed (`None`).
     async fn late_capture_provider_id(&self, session: &Session) -> Option<String> {
+        let floor = std::time::SystemTime::from(session.created_at)
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let family = self.cli_family(&session.provider);
+        let (provider, sid) = (family.clone(), session.id.clone());
+        let (session_cwd, codex_root) = (session.cwd.clone(), self.codex_root_for(session));
+        let probe_text =
+            (self.capture_probes.get(&session.id)).map(|p| normalize_pty_input(&p.raw));
+        // Run filesystem walk OUTSIDE `codex_capture_lock` so concurrent
+        // reopens do not block each other on disk traversal.
+        enum Pre {
+            Codex(String, Vec<CodexCandidate>),
+            Agy(String),
+            None,
+        }
+        let pre = tokio::task::spawn_blocking(move || {
+            let cwd = std::fs::canonicalize(&session_cwd)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(session_cwd);
+            match provider.as_str() {
+                "codex" => {
+                    let candidates = discover_codex_candidates(&codex_root, &cwd, floor);
+                    if candidates.is_empty() {
+                        Pre::None
+                    } else {
+                        Pre::Codex(cwd, candidates)
+                    }
+                }
+                "agy" => {
+                    let empty = std::collections::HashSet::new();
+                    if scan_agy_conversation(&agy_cli_root(), &cwd, floor, &empty).is_some() {
+                        Pre::Agy(cwd)
+                    } else {
+                        Pre::None
+                    }
+                }
+                _ => Pre::None,
+            }
+        })
+        .await
+        .ok()?;
+        if matches!(pre, Pre::None) {
+            return None;
+        }
         let _guard = self.codex_capture_lock.lock().await;
         let claimed_rows = match self.repo.provider_session_ids().await {
             Ok(rows) => rows,
@@ -3511,32 +3493,12 @@ impl SessionManager {
                 return None;
             }
         };
-        let floor = std::time::SystemTime::from(session.created_at)
-            .checked_sub(Duration::from_secs(2))
-            .unwrap_or(std::time::UNIX_EPOCH);
-        let family = self.cli_family(&session.provider);
-        let (provider, sid) = (family.clone(), session.id.clone());
-        let (session_cwd, codex_root) = (session.cwd.clone(), self.codex_root_for(session));
-        let probe_text =
-            (self.capture_probes.get(&session.id)).map(|p| normalize_pty_input(&p.raw));
-        // The rollout walk (every `YYYY/MM/DD` dir since `created_at`, plus
-        // candidate heads) runs off the runtime like the spawn-time capture;
-        // the capture lock stays held so claims still serialize.
         let psid = tokio::task::spawn_blocking(move || {
             let claimed: std::collections::HashSet<&str> =
                 claimed_rows.iter().map(String::as_str).collect();
-            let cwd = std::fs::canonicalize(&session_cwd)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or(session_cwd);
-            match provider.as_str() {
-                "codex" => {
-                    match pick_codex_rollout(
-                        &codex_root,
-                        &cwd,
-                        floor,
-                        &claimed,
-                        probe_text.as_deref(),
-                    ) {
+            match pre {
+                Pre::Codex(cwd, candidates) => {
+                    match arbitrate_codex_candidates(candidates, &claimed, probe_text.as_deref()) {
                         RolloutPick::Claim(sid) => Some(sid),
                         RolloutPick::Ambiguous => {
                             tracing::warn!(
@@ -3548,8 +3510,8 @@ impl SessionManager {
                         RolloutPick::Nothing => None,
                     }
                 }
-                "agy" => scan_agy_conversation(&agy_cli_root(), &cwd, floor, &claimed),
-                _ => None,
+                Pre::Agy(cwd) => scan_agy_conversation(&agy_cli_root(), &cwd, floor, &claimed),
+                Pre::None => None,
             }
         })
         .await
@@ -3828,6 +3790,7 @@ impl SessionManager {
             if room > 0 {
                 probe.raw.extend_from_slice(&data[..data.len().min(room)]);
             }
+            probe.notify.notify_waiters();
         }
         // Never a blocking `write_all` on a tokio worker: a child that stops
         // reading its tty used to park one worker per keystroke/paste until
@@ -3871,13 +3834,50 @@ impl SessionManager {
         // writes are serialized on `size_persist`, and each one persists the
         // handle's grid AS OF ITS TURN, not the value it was spawned with —
         // the last write to run always stores the latest size.
-        self.persist_grid(id, handle);
+        self.schedule_persist_grid(id, handle);
         Ok(())
+    }
+
+    /// Debounce grid-size DB persistence across interactive drag-resize bursts
+    /// while preserving generation and latest-size ordering guarantees.
+    fn schedule_persist_grid(&self, id: &Id, handle: &Arc<PtyHandle>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = self
+            .size_persist_pending
+            .entry(id.clone())
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .value()
+            .clone();
+        if flag.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let repo = self.repo.clone();
+        let sid = id.clone();
+        let handle = Arc::clone(handle);
+        let live = Arc::clone(&self.live);
+        let lifecycle = self.resume_lock(id);
+        let order = Arc::clone(&self.size_persist);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            flag.store(false, Ordering::Release);
+            let _lifecycle = lifecycle.lock().await;
+            if live
+                .get(&sid)
+                .is_none_or(|current| current.spawn_seq() != handle.spawn_seq())
+            {
+                return;
+            }
+            let _turn = order.lock().await;
+            let (cols, rows) = handle.size();
+            let patch = serde_json::json!({ "pty_cols": cols, "pty_rows": rows });
+            let _ = repo.merge_meta(&sid, &patch).await;
+        });
     }
 
     /// The lifecycle lock covers the generation check AND write: a restart
     /// cannot publish a new handle between them. A delayed predecessor write
     /// must never overwrite the replacement process's saved grid.
+    #[cfg(test)]
     fn persist_grid(&self, id: &Id, handle: &Arc<PtyHandle>) -> tokio::task::JoinHandle<()> {
         let repo = self.repo.clone();
         let sid = id.clone();
@@ -4104,9 +4104,9 @@ impl SessionManager {
         let Some(pid) = self.live.get(id).and_then(|e| e.value().pid()) else {
             return false;
         };
-        let before = descendant_cpu_ms(pid, &process_table_async().await);
+        let before = descendant_cpu_ms(pid, &process_table_cached_async().await);
         tokio::time::sleep(Duration::from_millis(750)).await;
-        let after = descendant_cpu_ms(pid, &process_table_async().await);
+        let after = descendant_cpu_ms(pid, &process_table_cached_async().await);
         // ≥30ms over 750ms ≈ a real job burning CPU; idle MCP helpers accrue ~0.
         after > before.saturating_add(30)
     }
@@ -4669,6 +4669,10 @@ impl SessionManager {
                 return 0;
             }
         };
+        let mut claude_indexes: std::collections::HashMap<
+            std::path::PathBuf,
+            Arc<crate::lifecycle::ClaudeProjectIndex>,
+        > = std::collections::HashMap::new();
         let mut pruned = 0;
         for s in candidates {
             // Never use the default CLI's history to declare a named account's
@@ -4691,10 +4695,20 @@ impl SessionManager {
             };
             let family = self.cli_family(&s.provider);
             let claude_dir = self.providers.claude_config_dir_for(&s.provider, home);
-            let verdict = crate::lifecycle::check_resumability_with_claude_dir_async(
-                home, &family, &s.cwd, psid, claude_dir,
-            )
-            .await;
+            let verdict = if family == "claude" {
+                crate::lifecycle::check_claude_resumability_cached(
+                    &mut claude_indexes,
+                    home,
+                    psid,
+                    claude_dir,
+                )
+                .await
+            } else {
+                crate::lifecycle::check_resumability_with_claude_dir_async(
+                    home, &family, &s.cwd, psid, claude_dir,
+                )
+                .await
+            };
             match verdict {
                 crate::lifecycle::Resumability::Gone => match self.remove(&s.id).await {
                     Ok(()) => {
@@ -4919,6 +4933,8 @@ impl SessionManager {
         self.last_touch.remove(id);
         self.viewed.remove(id);
         self.size_owner.remove(id);
+        self.size_persist_pending.remove(id);
+        self.spawn_watches.remove(id);
         self.grids.remove(id);
         // Also ends a pending provider-id capture task (it exits on the missing
         // probe entry at its next poll).
@@ -5213,6 +5229,7 @@ impl SessionManager {
             self.spawn_session_id_capture(&session);
         }
         self.live.insert(id.clone(), Arc::clone(&handle));
+        self.notify_spawn(id, handle.spawn_seq());
         self.publish_grid(id);
         self.repo.update_status(id, SessionStatus::Running).await?;
         let _ = self.events.send(Event::SessionStatus {
@@ -5350,6 +5367,7 @@ impl SessionManager {
         let pid = handle.pid();
         let handle = Arc::new(handle);
         self.live.insert(sid.clone(), Arc::clone(&handle));
+        self.notify_spawn(&sid, handle.spawn_seq());
         self.publish_grid(&sid);
         // Not activity: a restart must not reset the idle clock (A14).
         if let Err(e) = self
@@ -5765,6 +5783,7 @@ impl SessionManager {
             // Unviewed-history cap (UNVIEWED_HISTORY_AFTER): one in-memory map
             // read per tick; `attach` restores the full cap.
             let mut unviewed_since: Option<std::time::Instant> = None;
+            let mut unviewed_capped = false;
             let mut interval = tokio::time::interval(STATUS_TICK);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -5772,10 +5791,12 @@ impl SessionManager {
                     _ = interval.tick() => {
                         if attached.get(&id).is_some_and(|n| *n > 0) {
                             unviewed_since = None;
-                        } else {
+                            unviewed_capped = false;
+                        } else if !unviewed_capped {
                             let since = *unviewed_since.get_or_insert_with(std::time::Instant::now);
                             if since.elapsed() >= UNVIEWED_HISTORY_AFTER {
                                 handle.set_history_cap(otto_pty::UNVIEWED_SCROLLBACK_LINES);
+                                unviewed_capped = true;
                             }
                         }
                         let next = classifier.next(current).await;
@@ -6062,7 +6083,12 @@ mod background_archive;
 mod cli_flags;
 #[path = "manager/codex_rollout.rs"]
 mod codex_rollout;
+#[cfg(test)]
 use codex_rollout::codex_rollout_first_user_message;
+use codex_rollout::{
+    arbitrate_codex_candidates, discover_codex_candidates, pick_codex_rollout,
+    rollout_actively_written, CodexCandidate,
+};
 #[path = "manager/ide_terminal_env.rs"]
 mod ide_terminal_env;
 #[path = "manager/input_timeout.rs"]
@@ -6076,7 +6102,7 @@ mod otto_tools_env;
 mod proc_cpu;
 #[cfg(test)]
 use proc_cpu::{cpu_verdict, parse_ps_time_ms, LazyProcTable};
-use proc_cpu::{descendant_cpu_ms, process_table_async, CpuVerdict, SweepCpu};
+use proc_cpu::{descendant_cpu_ms, process_table_cached_async, CpuVerdict, SweepCpu};
 #[path = "manager/provider_titles.rs"]
 mod provider_titles;
 #[path = "manager/resources.rs"]

@@ -3,6 +3,7 @@
 //! writes/execution require `Editor` (global connections: root only) — the same
 //! model as `otto-connections`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -321,6 +322,7 @@ pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
             "/connections/{id}/db/schema/children",
             post(schema_children),
         )
+        .route("/connections/{id}/db/schema/counts", post(schema_counts))
         .route("/connections/{id}/db/search-objects", post(search_objects))
         .route("/connections/{id}/db/object", post(object_detail))
         .route("/connections/{id}/db/schema-graph", post(schema_graph))
@@ -347,6 +349,7 @@ pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
         .route("/connections/{id}/db/nl-to-sql", post(nl_to_sql))
         .route("/connections/{id}/db/history", get(history))
         .route("/connections/{id}/db/history/{entry}", get(history_entry))
+        .route("/db/history", get(all_history))
         // Daemon-level probe (no `{id}` — the binary is per-machine, not
         // per-connection): is the `mongosh` CLI available for script runs?
         .route("/db/mongosh", get(mongosh_info))
@@ -1001,21 +1004,38 @@ async fn run_query(
     Ok(result_response(result).await)
 }
 
-/// Results with at least this many cells are serialized on the blocking pool.
+/// Results with at least this many cells OR estimated bytes are serialized on
+/// the blocking pool so narrow high-byte payloads do not block Tokio workers.
 const OFF_RUNTIME_SERIALIZE_CELLS: usize = 50_000;
+const OFF_RUNTIME_SERIALIZE_BYTES: usize = 512 * 1024;
+
+fn should_offload_serialize(result: &crate::types::QueryResult) -> bool {
+    let mut cells = 0usize;
+    let mut bytes = 0usize;
+    for part in std::iter::once(result).chain(result.more_results.iter()) {
+        cells = cells.saturating_add(part.rows.len().saturating_mul(part.columns.len().max(1)));
+        if cells >= OFF_RUNTIME_SERIALIZE_CELLS {
+            return true;
+        }
+        for row in &part.rows {
+            bytes = bytes.saturating_add(16);
+            for cell in row {
+                bytes = bytes.saturating_add(crate::types::approx_json_len(cell));
+                if bytes >= OFF_RUNTIME_SERIALIZE_BYTES {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 /// JSON-encode a query result. A big one (up to the 32 MB response budget) is
 /// tens to hundreds of ms of serde work; doing it on a runtime worker stalled
 /// every other request queued there, so large results serialize on the blocking
 /// pool. Small results keep the plain inline `Json` path.
 async fn result_response(result: crate::types::QueryResult) -> Response {
-    let cells = result.rows.len() * result.columns.len().max(1)
-        + result
-            .more_results
-            .iter()
-            .map(|r| r.rows.len() * r.columns.len().max(1))
-            .sum::<usize>();
-    if cells < OFF_RUNTIME_SERIALIZE_CELLS {
+    if !should_offload_serialize(&result) {
         return Json(result).into_response();
     }
     match tokio::task::spawn_blocking(move || serde_json::to_vec(&result)).await {
@@ -1233,18 +1253,11 @@ async fn query_status(
 }
 
 async fn query_status_response(status: crate::service::SharedQueryStatus) -> Response {
-    let cells = status
+    let offload = status
         .result
         .as_deref()
-        .map(|r| {
-            r.rows.len() * r.columns.len().max(1)
-                + r.more_results
-                    .iter()
-                    .map(|m| m.rows.len() * m.columns.len().max(1))
-                    .sum::<usize>()
-        })
-        .unwrap_or(0);
-    if cells < OFF_RUNTIME_SERIALIZE_CELLS {
+        .is_some_and(should_offload_serialize);
+    if !offload {
         return Json(status).into_response();
     }
     match tokio::task::spawn_blocking(move || serde_json::to_vec(&status)).await {
@@ -1280,6 +1293,9 @@ struct ExportReq {
     /// Optional row cap; absent = every row.
     #[serde(default)]
     max_rows: Option<usize>,
+    /// Apply server-side PII masking (`otto_core::redact`) to exported cells.
+    #[serde(default)]
+    mask: Option<bool>,
 }
 
 /// Export a query result as a browser file download, **streaming**
@@ -1335,6 +1351,7 @@ async fn export_query(
     // reader makes the driver's row loop wait instead of the daemon queueing
     // the whole uncapped result. The response body is the receiver.
     let (w, rx) = crate::export::ExportWriter::channel();
+    let w = w.with_masked(req.mask == Some(true));
     // A mid-stream failure arrives after the last chunk: the writer is dropped
     // when the driver returns (ending `rx`), then the error is sent here.
     let (err_tx, err_rx) = tokio::sync::oneshot::channel::<String>();
@@ -1404,6 +1421,9 @@ struct ExportToPathReq {
     /// file and return a `file_exists:` error line so the UI can ask first (#63).
     #[serde(default)]
     overwrite: Option<bool>,
+    /// Apply server-side PII masking (`otto_core::redact`) to exported cells.
+    #[serde(default)]
+    mask: Option<bool>,
 }
 
 /// Expand a leading `~` / `~/` to the daemon user's home — the shared strict
@@ -1485,6 +1505,7 @@ async fn export_to_path(
     let statement = req.statement.clone();
     let format = req.format;
     let max_rows = req.max_rows;
+    let mask = req.mask == Some(true);
     let uid = user.id.clone();
     let conn_id = id.clone();
     let dest_task = dest.clone();
@@ -1499,13 +1520,14 @@ async fn export_to_path(
     // re-checks `confirm_write` there (S6-304).
     tokio::spawn(otto_core::auth::carry_request_credential(
         crate::export::scope_export_overwrite(overwrite, async move {
-            let export = db.export_to_path_staged(
+            let export = db.export_to_path_staged_masked(
                 &conn_id,
                 &uid,
                 &statement,
                 node.as_deref(),
                 format,
                 max_rows,
+                mask,
                 &dest_task,
                 &stage_task,
             );
@@ -1850,6 +1872,165 @@ async fn history_entry(
         .get_history(&id, &user.id, &entry, user.is_root)
         .await?;
     Ok(Json(row).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct SchemaCountsReq {
+    path: String,
+    #[serde(default)]
+    labels: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SchemaCountEntry {
+    label: String,
+    detail: String,
+}
+
+async fn schema_counts(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<SchemaCountsReq>,
+) -> ApiResult<Response> {
+    let conn = ctx.db().get_connection(&id).await?;
+    check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer).await?;
+    let pairs = ctx
+        .db()
+        .schema_node_counts(&id, &user.id, &req.path, &req.labels)
+        .await?;
+    let counts: Vec<SchemaCountEntry> = pairs
+        .into_iter()
+        .map(|(label, detail)| SchemaCountEntry { label, detail })
+        .collect();
+    Ok(Json(serde_json::json!({ "counts": counts })).into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AllHistoryQuery {
+    workspace_id: Option<Id>,
+    connection_id: Option<Id>,
+    connection_ids: Option<String>,
+    search: Option<String>,
+    before_created_at: Option<String>,
+    before_id: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AllHistoryConnSummary {
+    id: Id,
+    name: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AllHistoryCursor {
+    before_created_at: String,
+    before_id: Id,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AllHistoryResp {
+    items: Vec<AllHistoryItem>,
+    connections: Vec<AllHistoryConnSummary>,
+    next_cursor: Option<AllHistoryCursor>,
+    skipped: usize,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AllHistoryItem {
+    #[serde(flatten)]
+    entry: otto_state::HistoryEntry,
+    #[serde(rename = "connName")]
+    conn_name: String,
+}
+
+async fn all_history(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(q): Query<AllHistoryQuery>,
+) -> ApiResult<Response> {
+    let mut candidates: Vec<Connection> = Vec::new();
+    if let Some(cid) = q.connection_id.as_ref() {
+        if let Ok(c) = ctx.db().get_connection(cid).await {
+            candidates.push(c);
+        }
+    } else if let Some(ids_csv) = q.connection_ids.as_deref().filter(|s| !s.trim().is_empty()) {
+        for raw_id in ids_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(50)
+        {
+            let cid = Id::from(raw_id);
+            if !candidates.iter().any(|c| c.id == cid) {
+                if let Ok(c) = ctx.db().get_connection(&cid).await {
+                    candidates.push(c);
+                }
+            }
+        }
+    } else if let Some(ws) = q.workspace_id.as_ref() {
+        candidates = ctx.db().list_visible_connections(ws, &user.id).await?;
+    }
+
+    let mut authorized = Vec::new();
+    let mut names: HashMap<Id, String> = HashMap::new();
+    let mut skipped = 0usize;
+    for conn in candidates {
+        if check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer)
+            .await
+            .is_err()
+            || ctx
+                .db()
+                .authorize(&conn.id, &user.id, None, "db_query")
+                .await
+                .is_err()
+        {
+            skipped += 1;
+            continue;
+        }
+        names.insert(conn.id.clone(), conn.name.clone());
+        authorized.push(AllHistoryConnSummary {
+            id: conn.id,
+            name: conn.name,
+        });
+    }
+    let conn_ids: Vec<Id> = authorized.iter().map(|c| c.id.clone()).collect();
+    let limit = q.limit.unwrap_or(100).clamp(1, 200);
+    let (entries, has_more) = ctx
+        .db()
+        .list_merged_history(
+            &conn_ids,
+            &user.id,
+            user.is_root,
+            q.search.as_deref(),
+            q.before_created_at.as_deref(),
+            q.before_id.as_deref(),
+            limit,
+        )
+        .await?;
+    let next_cursor = if has_more {
+        entries.last().map(|last| AllHistoryCursor {
+            before_created_at: last.created_at.to_rfc3339(),
+            before_id: last.id.clone(),
+        })
+    } else {
+        None
+    };
+    let items = entries
+        .into_iter()
+        .map(|entry| {
+            let conn_name = names.get(&entry.connection_id).cloned().unwrap_or_default();
+            AllHistoryItem { entry, conn_name }
+        })
+        .collect();
+    Ok(Json(AllHistoryResp {
+        items,
+        connections: authorized,
+        next_cursor,
+        skipped,
+    })
+    .into_response())
 }
 
 /// `GET /db/mongosh` — whether the `mongosh` CLI is on the daemon's PATH (and

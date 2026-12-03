@@ -11,7 +11,7 @@ import type { Feature } from '../../lib/api/types';
 import { spaces } from '../../lib/stores/spaces.svelte';
 import { registerHomePort } from '../../lib/uiCommands/homePort';
 import { ws } from '../../lib/stores/workspace.svelte';
-import { probeSeedData, seedBoxes, type SeedBox } from './seed';
+import type { SeedBox } from './seed';
 
 export const MAX_VIEWS = 4;
 export const MAX_BOXES = 8;
@@ -166,17 +166,26 @@ class HomeStore {
       const def = kindDef(b.kind);
       return { id: uid(), kind: b.kind, w: def.w, h: def.h, config: b.config };
     };
-    const view: HomeView = { id: uid(), name: 'Overview', boxes: seedBoxes(can, { clusters: false, dashboardId: null }).map(toBox) };
+    const view: HomeView = { id: uid(), name: 'Overview', boxes: [] };
     this.views = [view];
     this.activeIndex = 0;
     this.persist();
     if (!can('kubernetes') && !can('database')) return;
     const seeded = JSON.stringify(view.boxes);
-    void probeSeedData(ws.currentId, can).then((data) => {
-      const cur = this.views;
-      if (cur.length !== 1 || cur[0].id !== view.id || JSON.stringify(cur[0].boxes) !== seeded) return;
-      const extra = seedBoxes(can, data).filter((b) => b.kind !== 'sessions').map(toBox);
-      if (extra.length) this.patchView(view.id, (x) => ({ ...x, boxes: [...x.boxes, ...extra].slice(0, MAX_BOXES) }));
+    void import('./seed').then(({ probeSeedData, seedBoxes }) => {
+      const runProbe = (targetWs: string | null) => {
+        void probeSeedData(targetWs, can).then((data) => {
+          const cur = this.views;
+          if (cur.length !== 1 || cur[0].id !== view.id || JSON.stringify(cur[0].boxes) !== seeded) return;
+          if (ws.currentId !== targetWs) {
+            runProbe(ws.currentId);
+            return;
+          }
+          const extra = seedBoxes(can, data).filter((b) => b.kind !== 'sessions').map(toBox);
+          if (extra.length) this.patchView(view.id, (x) => ({ ...x, boxes: [...x.boxes, ...extra].slice(0, MAX_BOXES) }));
+        });
+      };
+      runProbe(ws.currentId);
     });
   }
 

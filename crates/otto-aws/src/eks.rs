@@ -27,11 +27,34 @@ pub struct EksCluster {
     pub endpoint: Option<String>,
     pub arn: Option<String>,
     pub created_at: Option<String>,
+    /// True when discovery listed this cluster name without running
+    /// `describe-cluster` yet (clusters beyond the initial enrichment cap).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub details_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClustersResp {
     pub clusters: Vec<EksCluster>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ClustersQuery {
+    pub region: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub max: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NodegroupError {
+    pub name: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -49,6 +72,13 @@ pub struct Nodegroup {
 pub struct ClusterDetail {
     pub cluster: Value,
     pub nodegroups: Vec<Nodegroup>,
+    /// Per-nodegroup describe failures so failed reads never look like a
+    /// Fargate-only cluster with zero managed node groups.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nodegroup_errors: Vec<NodegroupError>,
+    /// True when the cluster has more node groups than `DESCRIBE_CAP`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nodegroups_truncated: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -113,6 +143,7 @@ pub fn normalize_cluster(v: &Value) -> Option<EksCluster> {
         endpoint: s(c, "endpoint"),
         arn: s(c, "arn"),
         created_at: s(c, "createdAt"),
+        details_pending: false,
     })
 }
 
@@ -160,69 +191,147 @@ pub async fn list_clusters(
     a: &AwsAccountRow,
     region: Option<&str>,
 ) -> Result<ClustersResp> {
+    list_clusters_paged(
+        svc,
+        a,
+        &ClustersQuery {
+            region: region.map(str::to_string),
+            token: None,
+            max: None,
+        },
+    )
+    .await
+}
+
+pub async fn list_clusters_paged(
+    svc: &AwsService,
+    a: &AwsAccountRow,
+    q: &ClustersQuery,
+) -> Result<ClustersResp> {
     use futures_util::StreamExt as _;
 
+    let region = q.region.as_deref();
+    let max_num = q.max.unwrap_or(100).clamp(1, 100);
+    let raw_token = q.token.as_deref().filter(|t| !t.is_empty());
+    if let Some(t) = raw_token {
+        crate::cli::reject_url_param_expansion("token", t)?;
+    }
+    let native_tok = raw_token.and_then(crate::native::native_token);
+    let is_cli_token = raw_token.is_some() && native_tok.is_none();
+
     let native = svc.native_target(a, region).await?;
-    let v = match &native {
-        Some(t) => {
-            match crate::native::fallback(crate::native::eks_list_clusters(t, None).await)? {
+    let v = if !is_cli_token {
+        match &native {
+            Some(t) => match crate::native::fallback(
+                crate::native::eks_list_clusters_paged(t, Some(max_num), native_tok).await,
+            )? {
                 Some(v) => {
                     svc.touch(a).await;
-                    v
+                    Some(v)
                 }
-                None => svc.run_json(a, region, &["eks", "list-clusters"]).await?,
-            }
+                None => None,
+            },
+            None => None,
         }
-        None => svc.run_json(a, region, &["eks", "list-clusters"]).await?,
+    } else {
+        None
     };
-    let names: Vec<String> = cluster_names(&v).into_iter().take(DESCRIBE_CAP).collect();
-    let clusters: Vec<EksCluster> = futures_util::stream::iter(names)
-        .map(|name| {
-            let native = native.as_ref();
-            async move {
-                let res = match native {
-                    Some(t) => {
-                        match crate::native::fallback(
-                            crate::native::eks_describe_cluster(t, &name).await,
-                        ) {
-                            Ok(Some(v)) => Ok(v),
-                            Ok(None) => {
-                                svc.run_json(
-                                    a,
-                                    region,
-                                    &["eks", "describe-cluster", "--name", &name],
-                                )
-                                .await
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    None => {
-                        svc.run_json(a, region, &["eks", "describe-cluster", "--name", &name])
-                            .await
-                    }
-                };
-                match res {
-                    Ok(d) => normalize_cluster(&d),
-                    Err(e) => {
-                        tracing::warn!(cluster = %name, "eks describe-cluster failed: {e}");
-                        Some(EksCluster {
-                            name,
-                            status: "UNKNOWN".into(),
-                            version: None,
-                            endpoint: None,
-                            arn: None,
-                            created_at: None,
-                        })
-                    }
-                }
+    let v = match v {
+        Some(v) => v,
+        None => {
+            if native_tok.is_some() {
+                return Err(crate::native::foreign_token_error());
             }
-        })
-        .buffered(8)
-        .filter_map(|c| async move { c })
-        .collect()
-        .await;
-    Ok(ClustersResp { clusters })
+            let max_s = max_num.to_string();
+            let token_arg;
+            let mut args: Vec<&str> = vec!["eks", "list-clusters", "--max-items", &max_s];
+            if let Some(t) = raw_token {
+                token_arg = format!("--starting-token={t}");
+                args.push(token_arg.as_str());
+            }
+            svc.run_json(a, region, &args).await?
+        }
+    };
+
+    let next_token = s(&v, "nextToken")
+        .or_else(|| s(&v, "NextToken"))
+        .filter(|t| !t.is_empty());
+    let truncated = next_token.is_some();
+    let mut all_names = cluster_names(&v);
+    let overflow_names = if all_names.len() > DESCRIBE_CAP {
+        all_names.split_off(DESCRIBE_CAP)
+    } else {
+        Vec::new()
+    };
+
+    let mut described: Vec<(usize, Option<EksCluster>)> =
+        futures_util::stream::iter(all_names.into_iter().enumerate())
+            .map(|(idx, name)| {
+                let native = native.as_ref();
+                async move {
+                    let res = match native {
+                        Some(t) => {
+                            match crate::native::fallback(
+                                crate::native::eks_describe_cluster(t, &name).await,
+                            ) {
+                                Ok(Some(v)) => Ok(v),
+                                Ok(None) => {
+                                    svc.run_json(
+                                        a,
+                                        region,
+                                        &["eks", "describe-cluster", "--name", &name],
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        None => {
+                            svc.run_json(a, region, &["eks", "describe-cluster", "--name", &name])
+                                .await
+                        }
+                    };
+                    let row = match res {
+                        Ok(d) => normalize_cluster(&d),
+                        Err(e) => {
+                            tracing::warn!(cluster = %name, "eks describe-cluster failed: {e}");
+                            Some(EksCluster {
+                                name,
+                                status: "UNKNOWN".into(),
+                                version: None,
+                                endpoint: None,
+                                arn: None,
+                                created_at: None,
+                                details_pending: false,
+                            })
+                        }
+                    };
+                    (idx, row)
+                }
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+    described.sort_unstable_by_key(|(idx, _)| *idx);
+    let mut clusters: Vec<EksCluster> = described.into_iter().filter_map(|(_, c)| c).collect();
+    // Preserve every discovered cluster past the initial detail cap so none are
+    // hidden; the UI enriches visible or selected rows on demand.
+    for name in overflow_names {
+        clusters.push(EksCluster {
+            name,
+            status: "UNKNOWN".into(),
+            version: None,
+            endpoint: None,
+            arn: None,
+            created_at: None,
+            details_pending: true,
+        });
+    }
+    Ok(ClustersResp {
+        clusters,
+        next_token,
+        truncated,
+    })
 }
 
 pub async fn describe_cluster(
@@ -285,70 +394,102 @@ pub async fn describe_cluster(
         .get("cluster")
         .cloned()
         .ok_or_else(|| Error::NotFound(format!("eks cluster {name}")))?;
-    let names: Vec<String> = ng
+    let raw_ng_names: Vec<String> = ng
         .get("nodegroups")
         .and_then(|n| n.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|n| n.as_str().map(str::to_string))
-                .take(DESCRIBE_CAP)
                 .collect()
         })
         .unwrap_or_default();
-    let nodegroups: Vec<Nodegroup> = futures_util::stream::iter(names)
-        .map(|g| {
-            let native = native.as_ref();
-            async move {
-                let res = match native {
-                    Some(t) => {
-                        match crate::native::fallback(
-                            crate::native::eks_describe_nodegroup(t, name, &g).await,
-                        ) {
-                            Ok(Some(v)) => Ok(v),
-                            Ok(None) => {
-                                svc.run_json(
-                                    a,
-                                    region,
-                                    &[
-                                        "eks",
-                                        "describe-nodegroup",
-                                        "--cluster-name",
-                                        name,
-                                        "--nodegroup-name",
-                                        &g,
-                                    ],
-                                )
-                                .await
+    let nodegroups_truncated = raw_ng_names.len() > DESCRIBE_CAP
+        || s(&ng, "nextToken")
+            .or_else(|| s(&ng, "NextToken"))
+            .is_some_and(|t| !t.is_empty());
+    let names: Vec<String> = raw_ng_names.into_iter().take(DESCRIBE_CAP).collect();
+    let mut outcomes: Vec<(usize, std::result::Result<Nodegroup, NodegroupError>)> =
+        futures_util::stream::iter(names.into_iter().enumerate())
+            .map(|(idx, g)| {
+                let native = native.as_ref();
+                async move {
+                    let res = match native {
+                        Some(t) => {
+                            match crate::native::fallback(
+                                crate::native::eks_describe_nodegroup(t, name, &g).await,
+                            ) {
+                                Ok(Some(v)) => Ok(v),
+                                Ok(None) => {
+                                    svc.run_json(
+                                        a,
+                                        region,
+                                        &[
+                                            "eks",
+                                            "describe-nodegroup",
+                                            "--cluster-name",
+                                            name,
+                                            "--nodegroup-name",
+                                            &g,
+                                        ],
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
                             }
-                            Err(e) => Err(e),
                         }
-                    }
-                    None => {
-                        svc.run_json(
-                            a,
-                            region,
-                            &[
-                                "eks",
-                                "describe-nodegroup",
-                                "--cluster-name",
-                                name,
-                                "--nodegroup-name",
-                                &g,
-                            ],
-                        )
-                        .await
-                    }
-                };
-                res.ok().and_then(|v| normalize_nodegroup(&v))
-            }
-        })
-        .buffered(8)
-        .filter_map(|n| async move { n })
-        .collect()
-        .await;
+                        None => {
+                            svc.run_json(
+                                a,
+                                region,
+                                &[
+                                    "eks",
+                                    "describe-nodegroup",
+                                    "--cluster-name",
+                                    name,
+                                    "--nodegroup-name",
+                                    &g,
+                                ],
+                            )
+                            .await
+                        }
+                    };
+                    let item = match res {
+                        Ok(v) => normalize_nodegroup(&v).ok_or_else(|| NodegroupError {
+                            name: g.clone(),
+                            message: "describe-nodegroup returned an empty payload".into(),
+                        }),
+                        Err(e) => {
+                            tracing::warn!(cluster = %name, nodegroup = %g, "eks describe-nodegroup failed: {e}");
+                            let message = match e {
+                                Error::Invalid(m)
+                                | Error::Forbidden(m)
+                                | Error::Upstream(m)
+                                | Error::Internal(m) => m,
+                                other => other.to_string(),
+                            };
+                            Err(NodegroupError { name: g, message })
+                        }
+                    };
+                    (idx, item)
+                }
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+    outcomes.sort_unstable_by_key(|(idx, _)| *idx);
+    let mut nodegroups = Vec::new();
+    let mut nodegroup_errors = Vec::new();
+    for (_, outcome) in outcomes {
+        match outcome {
+            Ok(n) => nodegroups.push(n),
+            Err(e) => nodegroup_errors.push(e),
+        }
+    }
     Ok(ClusterDetail {
         cluster,
         nodegroups,
+        nodegroup_errors,
+        nodegroups_truncated,
     })
 }
 

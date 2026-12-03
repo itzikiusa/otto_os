@@ -23,6 +23,12 @@ pub const INSIGHTS_LIMIT_CAP: u32 = 10_000;
 pub const INSIGHTS_MAX_RANGE_MS: i64 = 31 * 24 * 3600 * 1000;
 /// At most this many log groups per Insights query (service limit is 50).
 pub const INSIGHTS_MAX_GROUPS: usize = 50;
+/// Cap distinct columns materialized into the dense Insights table so mixed
+/// sparse log schemas cannot multiply memory quadratically.
+pub const INSIGHTS_MAX_COLUMNS: usize = 200;
+/// Cap total dense output cells (`rows * columns`) materialized from one
+/// Insights response; rows past this budget are omitted with explicit metadata.
+pub const INSIGHTS_MAX_CELLS: usize = 500_000;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LogGroup {
@@ -149,6 +155,15 @@ pub struct InsightsResultsResp {
     pub records_scanned: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes_scanned: Option<f64>,
+    /// Rows omitted because the dense output exceeded [`INSIGHTS_MAX_CELLS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated_rows: Option<usize>,
+    /// Distinct fields omitted because the schema exceeded [`INSIGHTS_MAX_COLUMNS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated_columns: Option<usize>,
+    /// Human-readable explanation when columns or rows were capped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -346,7 +361,9 @@ pub fn normalize_events(v: &Value) -> EventsResp {
 
 /// `get-query-results` → `QueryResult`. Columns are the union of field names
 /// in first-seen order, minus the internal `@ptr` pointer.
-/// O(R × C) via a field-name → column-index map instead of per-cell linear scans.
+/// O(R × C) via a field-name → column-index map instead of per-cell linear scans,
+/// bounded by [`INSIGHTS_MAX_COLUMNS`] and [`INSIGHTS_MAX_CELLS`] so sparse mixed
+/// log schemas cannot inflate into a multi-million-cell dense matrix.
 pub fn normalize_insights(v: &Value) -> InsightsResultsResp {
     let status = s(v, "status").unwrap_or_else(|| "Unknown".into());
     let done = matches!(
@@ -360,20 +377,31 @@ pub fn normalize_insights(v: &Value) -> InsightsResultsResp {
         .unwrap_or_default();
     let mut columns: Vec<String> = Vec::new();
     let mut col_idx: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut omitted_cols: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for row in &raw_rows {
         for cell in row.iter() {
             if let Some(f) = cell.get("field").and_then(|f| f.as_str()) {
-                if f != "@ptr" && !col_idx.contains_key(f) {
+                if f == "@ptr" || col_idx.contains_key(f) {
+                    continue;
+                }
+                if columns.len() < INSIGHTS_MAX_COLUMNS {
                     let idx = columns.len();
                     col_idx.insert(f, idx);
                     columns.push(f.to_string());
+                } else {
+                    omitted_cols.insert(f);
                 }
             }
         }
     }
     let num_cols = columns.len();
-    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(raw_rows.len());
-    for row in &raw_rows {
+    let max_rows = INSIGHTS_MAX_CELLS
+        .checked_div(num_cols)
+        .map_or(raw_rows.len(), |m| m.max(1));
+    let take_rows = raw_rows.len().min(max_rows);
+    let omitted_rows = raw_rows.len().saturating_sub(take_rows);
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(take_rows);
+    for row in raw_rows.iter().take(take_rows) {
         let mut out_row = vec![Value::Null; num_cols];
         for cell in row.iter() {
             if let Some(f) = cell.get("field").and_then(|f| f.as_str()) {
@@ -388,6 +416,21 @@ pub fn normalize_insights(v: &Value) -> InsightsResultsResp {
         }
         rows.push(out_row);
     }
+    let truncated_columns = (!omitted_cols.is_empty()).then_some(omitted_cols.len());
+    let truncated_rows = (omitted_rows > 0).then_some(omitted_rows);
+    let truncated = truncated_columns.is_some() || truncated_rows.is_some();
+    let truncation_reason = match (truncated_rows, truncated_columns) {
+        (Some(r), Some(c)) => Some(format!(
+            "Output capped at {INSIGHTS_MAX_COLUMNS} columns and {INSIGHTS_MAX_CELLS} cells ({r} rows and {c} fields omitted) — project explicit fields in your query."
+        )),
+        (Some(r), None) => Some(format!(
+            "Output capped at {INSIGHTS_MAX_CELLS} cells ({r} rows omitted) — add a `fields` projection or lower `limit`."
+        )),
+        (None, Some(c)) => Some(format!(
+            "Output capped at {INSIGHTS_MAX_COLUMNS} columns ({c} additional fields omitted) — project explicit fields in your query."
+        )),
+        (None, None) => None,
+    };
     let stat = |k: &str| {
         v.get("statistics")
             .and_then(|st| st.get(k))
@@ -411,11 +454,14 @@ pub fn normalize_insights(v: &Value) -> InsightsResultsResp {
                 bytes_read: bytes_scanned.map(|b| b as u64),
             },
             rows,
-            truncated: false,
+            truncated,
         },
         records_matched: stat("recordsMatched"),
         records_scanned: stat("recordsScanned"),
         bytes_scanned,
+        truncated_rows,
+        truncated_columns,
+        truncation_reason,
     }
 }
 
@@ -774,6 +820,31 @@ mod tests {
         let running = normalize_insights(&serde_json::json!({"status":"Running","results":[]}));
         assert!(!running.done);
         assert!(running.result.columns.is_empty());
+        assert!(!running.result.truncated);
+    }
+
+    #[test]
+    fn sparse_insights_results_are_capped_with_truncation_metadata() {
+        // Construct > INSIGHTS_MAX_COLUMNS distinct sparse fields across rows.
+        let results: Vec<Value> = (0..(INSIGHTS_MAX_COLUMNS + 25))
+            .map(|i| {
+                serde_json::json!([
+                    {"field": format!("f_{i}"), "value": "v"},
+                    {"field": "@ptr", "value": "ignored"}
+                ])
+            })
+            .collect();
+        let r = normalize_insights(&serde_json::json!({
+            "status": "Complete",
+            "results": results,
+        }));
+        assert_eq!(r.result.columns.len(), INSIGHTS_MAX_COLUMNS);
+        assert!(r.result.truncated);
+        assert_eq!(r.truncated_columns, Some(25));
+        assert!(r
+            .truncation_reason
+            .as_deref()
+            .is_some_and(|m| m.contains("25")));
     }
 
     #[test]

@@ -315,14 +315,16 @@ struct Cached<T> {
     built_at: Instant,
     /// [`COMPLETION_TTL`], or [`COMPLETION_NEGATIVE_TTL`] for a failed build.
     ttl: Duration,
+    bytes: usize,
 }
 
 impl<T> Cached<T> {
-    fn new(value: Arc<T>, ttl: Duration) -> Self {
+    fn new(value: Arc<T>, ttl: Duration, bytes: usize) -> Self {
         Self {
             value,
             built_at: Instant::now(),
             ttl,
+            bytes,
         }
     }
 
@@ -330,6 +332,31 @@ impl<T> Cached<T> {
         self.built_at.elapsed() < self.ttl
     }
 }
+
+pub(crate) fn fields_bytes(fields: &[FieldSnap]) -> usize {
+    std::mem::size_of_val(fields)
+        + fields
+            .iter()
+            .map(|f| f.name.len() + f.ty.as_ref().map_or(0, String::len))
+            .sum::<usize>()
+}
+
+pub(crate) fn snapshot_bytes(snap: &SchemaSnapshot) -> usize {
+    let dbs: usize = snap.databases.iter().map(|d| d.len() + 24).sum();
+    let objs: usize = snap
+        .objects
+        .iter()
+        .map(|o| o.name.len() + std::mem::size_of::<ObjectSnap>() + fields_bytes(&o.fields))
+        .sum();
+    let routines: usize = snap
+        .routines
+        .iter()
+        .map(|r| r.name.len() + std::mem::size_of::<RoutineSnap>())
+        .sum();
+    64 + dbs + objs + routines
+}
+
+const DEFAULT_COMPLETION_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// A driver-owned cache of completion snapshots, keyed by connection + database.
 ///
@@ -341,6 +368,8 @@ pub struct CompletionCache {
     ttl: Duration,
     /// Optional snapshot/field-map entry ceiling for the enforced service cache.
     capacity: Option<usize>,
+    /// Byte ceiling across cached snapshots and field lists.
+    max_bytes: Option<usize>,
     snapshots: Mutex<HashMap<SnapKey, Cached<SchemaSnapshot>>>,
     /// Mongo only: a collection's sampled field paths, cached independently of
     /// the (cheap) collection list so we sample only what's actually in context.
@@ -378,6 +407,7 @@ impl CompletionCache {
         Self {
             ttl,
             capacity: Some(DEFAULT_COMPLETION_CAPACITY),
+            max_bytes: Some(DEFAULT_COMPLETION_MAX_BYTES),
             snapshots: Mutex::default(),
             fields: Mutex::default(),
             building: Mutex::default(),
@@ -462,11 +492,12 @@ impl CompletionCache {
         snap: SchemaSnapshot,
         ttl: Duration,
     ) -> Arc<SchemaSnapshot> {
+        let bytes = snapshot_bytes(&snap);
         let value = Arc::new(snap);
         let key = (cache_key.to_string(), db.to_string());
         let mut snapshots = self.snapshots.lock().unwrap();
-        prune_for_insert(&mut snapshots, &key, self.capacity);
-        snapshots.insert(key, Cached::new(value.clone(), ttl));
+        prune_for_insert(&mut snapshots, &key, self.capacity, self.max_bytes, bytes);
+        snapshots.insert(key, Cached::new(value.clone(), ttl, bytes));
         value
     }
 
@@ -485,10 +516,11 @@ impl CompletionCache {
         } else {
             COMPLETION_NEGATIVE_TTL
         };
+        let bytes = db.as_ref().map_or(0, String::len) + 32;
         let key = cache_key.to_string();
         let mut first_db = self.first_db.lock().unwrap();
-        prune_for_insert(&mut first_db, &key, self.capacity);
-        first_db.insert(key, Cached::new(Arc::new(db), ttl));
+        prune_for_insert(&mut first_db, &key, self.capacity, None, bytes);
+        first_db.insert(key, Cached::new(Arc::new(db), ttl, bytes));
     }
 
     /// A collection's cached field paths (Mongo), or `None`.
@@ -504,6 +536,26 @@ impl CompletionCache {
             .map(|c| c.value.clone())
     }
 
+    /// Collect any fresh cached field lists belonging to `(cache_key, db)`.
+    pub fn cached_fields_for_db(
+        &self,
+        cache_key: &str,
+        db: &str,
+        max_tables: usize,
+    ) -> Vec<(String, Arc<Vec<FieldSnap>>)> {
+        let map = self.fields.lock().unwrap();
+        let mut out = Vec::new();
+        for ((k, d, obj), entry) in map.iter() {
+            if k == cache_key && d == db && entry.fresh() && !entry.value.is_empty() {
+                out.push((obj.clone(), entry.value.clone()));
+                if out.len() >= max_tables {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     pub fn put_fields(
         &self,
         cache_key: &str,
@@ -511,11 +563,23 @@ impl CompletionCache {
         object: &str,
         fields: Vec<FieldSnap>,
     ) -> Arc<Vec<FieldSnap>> {
+        self.put_fields_ttl(cache_key, db, object, fields, self.ttl)
+    }
+
+    pub fn put_fields_ttl(
+        &self,
+        cache_key: &str,
+        db: &str,
+        object: &str,
+        fields: Vec<FieldSnap>,
+        ttl: Duration,
+    ) -> Arc<Vec<FieldSnap>> {
+        let bytes = fields_bytes(&fields);
         let value = Arc::new(fields);
         let key = (cache_key.to_string(), db.to_string(), object.to_string());
-        let mut fields = self.fields.lock().unwrap();
-        prune_for_insert(&mut fields, &key, self.capacity);
-        fields.insert(key, Cached::new(value.clone(), self.ttl));
+        let mut map = self.fields.lock().unwrap();
+        prune_for_insert(&mut map, &key, self.capacity, self.max_bytes, bytes);
+        map.insert(key, Cached::new(value.clone(), ttl, bytes));
         value
     }
 
@@ -556,11 +620,12 @@ impl CompletionCache {
         } else {
             self.ttl
         };
+        let bytes = fields_bytes(&fields);
         let value = Arc::new(fields);
         {
-            let mut fields = self.fields.lock().unwrap();
-            prune_for_insert(&mut fields, &key, self.capacity);
-            fields.insert(key.clone(), Cached::new(value.clone(), ttl));
+            let mut map = self.fields.lock().unwrap();
+            prune_for_insert(&mut map, &key, self.capacity, self.max_bytes, bytes);
+            map.insert(key.clone(), Cached::new(value.clone(), ttl, bytes));
         }
         drop(guard);
         self.fields_building.lock().unwrap().remove(&key);
@@ -619,17 +684,44 @@ fn prune_for_insert<K: Eq + std::hash::Hash + Clone, V>(
     entries: &mut HashMap<K, Cached<V>>,
     key: &K,
     capacity: Option<usize>,
+    max_bytes: Option<usize>,
+    incoming_bytes: usize,
 ) {
-    let Some(capacity) = capacity else { return };
-    if entries.contains_key(key) || entries.len() < capacity {
+    let over_cap = capacity.is_some_and(|cap| !entries.contains_key(key) && entries.len() >= cap);
+    let current_bytes: usize = if max_bytes.is_some() {
+        entries
+            .iter()
+            .filter(|(k, _)| *k != key)
+            .map(|(_, v)| v.bytes)
+            .sum()
+    } else {
+        0
+    };
+    let over_bytes =
+        max_bytes.is_some_and(|limit| current_bytes.saturating_add(incoming_bytes) > limit);
+    if !over_cap && !over_bytes {
         return;
     }
     entries.retain(|_, value| value.fresh());
-    while entries.len() >= capacity {
+    loop {
+        let count_bad =
+            capacity.is_some_and(|cap| !entries.contains_key(key) && entries.len() >= cap);
+        let bytes_bad = max_bytes.is_some_and(|limit| {
+            let sum: usize = entries
+                .iter()
+                .filter(|(k, _)| *k != key)
+                .map(|(_, v)| v.bytes)
+                .sum();
+            !entries.is_empty() && sum.saturating_add(incoming_bytes) > limit
+        });
+        if !count_bad && !bytes_bad {
+            break;
+        }
         let oldest = entries
             .iter()
+            .filter(|(k, _)| *k != key)
             .min_by_key(|(_, value)| value.built_at)
-            .map(|(key, _)| key.clone());
+            .map(|(k, _)| k.clone());
         if let Some(oldest) = oldest {
             entries.remove(&oldest);
         } else {
@@ -693,7 +785,7 @@ impl<K: std::hash::Hash + Eq + Clone, V> SingleFlight<K, V> {
             // Sweep expired entries on insert so a long session browsing many
             // collections doesn't keep every stale sample resident.
             map.retain(|_, c| c.fresh());
-            map.insert(key.clone(), Cached::new(value.clone(), ttl));
+            map.insert(key.clone(), Cached::new(value.clone(), ttl, 0));
         }
         drop(guard);
         self.gates

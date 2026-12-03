@@ -480,40 +480,52 @@ impl AgentRuntime {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        let st = live.lock();
-        let busy = is_busy(&st);
-        let snap = st.proj.snapshot();
-        let session = st.session.clone();
-        drop(st);
-        let mut turns: Vec<&ProviderTurn> = snap.turns.iter().collect();
-        turns.sort_by_key(|t| std::cmp::Reverse(t.ordinal));
-        let answer = |t: &ProviderTurn| {
-            snap.turn_items
-                .iter()
-                .filter(|i| i.turn_id.as_ref() == Some(&t.id) && i.parent_item_id.is_none())
-                .filter_map(|i| match &i.kind {
-                    TurnItemKind::AssistantMessage { text, .. } if !text.trim().is_empty() => {
-                        Some(text.as_str())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        };
-        let last = turns.first().copied();
-        let text = turns
-            .iter()
-            .map(|t| answer(t))
-            .find(|t| !t.is_empty())
-            .unwrap_or_default();
-        Ok(PeerReply {
-            peer: Self::peer_info(&session, id),
-            busy,
-            background_tasks: session.background_tasks.len().min(u32::MAX as usize) as u32,
-            turn_status: last
+        let (peer, busy, background_tasks, turn_status, text) = {
+            let st = live.lock();
+            let busy = is_busy(&st);
+            let peer = Self::peer_info(&st.session, id);
+            let background_tasks = st.session.background_tasks.len().min(u32::MAX as usize) as u32;
+            let turn_status = st
+                .proj
+                .turn_entries
+                .last()
+                .and_then(|e| st.proj.turns.get(&e.id))
                 .filter(|t| t.status.is_terminal())
                 .and_then(|t| serde_json::to_value(t.status).ok())
-                .and_then(|v| v.as_str().map(str::to_string)),
+                .and_then(|v| v.as_str().map(str::to_string));
+            let mut text = String::new();
+            for entry in st.proj.turn_entries.iter().rev() {
+                let Some(ids) = st.proj.items_by_turn.get(&entry.id) else {
+                    continue;
+                };
+                let mut parts: Vec<(u32, &str)> = ids
+                    .iter()
+                    .filter_map(|iid| st.proj.items.get(iid))
+                    .filter(|i| i.parent_item_id.is_none())
+                    .filter_map(|i| match &i.kind {
+                        TurnItemKind::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                            Some((i.ordinal, text.as_str()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    parts.sort_by_key(|(ord, _)| *ord);
+                    text = parts
+                        .into_iter()
+                        .map(|(_, s)| s)
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    break;
+                }
+            }
+            (peer, busy, background_tasks, turn_status, text)
+        };
+        Ok(PeerReply {
+            peer,
+            busy,
+            background_tasks,
+            turn_status,
             text,
         })
     }

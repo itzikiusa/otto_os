@@ -4827,7 +4827,9 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "bytes",
  "chrono",
+ "futures-util",
  "http-body-util",
  "otto-agent-run",
  "otto-context",
@@ -5063,6 +5065,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dashmap",
+ "futures-util",
  "http-body-util",
  "libc",
  "otto-core",
@@ -5112,11 +5115,13 @@ name = "otto-skills"
 version = "0.7.0"
 dependencies = [
  "axum",
+ "hex",
  "include_dir",
  "otto-context",
  "otto-core",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
 ]

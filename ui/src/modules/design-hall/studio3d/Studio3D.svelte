@@ -78,6 +78,7 @@
   import { loadBrandKit, modelScope, type BrandKit } from './sources';
   import { openArtifact } from '../nav';
   import { library } from '../library.svelte';
+  import { createStore } from '../create/createStore.svelte';
   import { policyLabel, type LinkRow } from '../model';
   import { turnOutcome, type AssistSelection } from '../assist/model';
 
@@ -364,6 +365,7 @@
   }
   $effect(() => () => {
     destroyed = true;
+    optAbort?.abort();
     models.release();
   });
   /** This editor’s hold on its model blobs (released on unmount, above). */
@@ -371,6 +373,11 @@
 
   const genCtx = $derived<Gen3dContext>({ cloudKeys: {}, canEdit: !readonly, busy: !!agent, dirty });
   let genKind = $state<Gen3dKind | null>(null);
+  const active3dJob = $derived(createStore.activeJobForArtifact(artifact.id));
+  $effect(() => {
+    const wid = artifact.workspace_id;
+    untrack(() => void createStore.resume(wid));
+  });
 
   async function startAssist(prompt: string, mode: 'generate' | 'refine', label: string): Promise<void> {
     try {
@@ -457,19 +464,39 @@
   }
 
   let opt = $state<OptimizeState | null>(null);
+  let optAbort: AbortController | null = null;
   let savingGlb = $state(false);
+  function closeOptimize(): void {
+    optAbort?.abort();
+    optAbort = null;
+    opt = null;
+  }
   async function optimize(): Promise<void> {
     if (!requireViewport('Web optimization')) return;
-    opt = { phase: 'running' };
+    optAbort?.abort();
+    const ac = new AbortController();
+    optAbort = ac;
+    opt = { phase: 'running', stage: 'Exporting scene geometry…' };
     try {
       const root = vp!.contentRoot();
       if (!root) throw new Error('The viewport isn’t ready yet');
       const glb = await exportObjectToGlb(root);
+      if (ac.signal.aborted) return;
       const { optimizeGlb } = await import('../../../lib/design/scene3d/optimize');
-      const result = await optimizeGlb(await glb.arrayBuffer());
-      opt = { phase: 'done', result };
+      const result = await optimizeGlb(await glb.arrayBuffer(), undefined, {
+        signal: ac.signal,
+        onProgress: (stage) => {
+          if (!destroyed && optAbort === ac && opt?.phase === 'running') {
+            opt = { phase: 'running', stage };
+          }
+        },
+      });
+      if (!ac.signal.aborted && optAbort === ac) opt = { phase: 'done', result };
     } catch (e) {
-      opt = { phase: 'error', error: errText(e) };
+      if (ac.signal.aborted || (e instanceof Error && e.name === 'AbortError')) return;
+      if (optAbort === ac) opt = { phase: 'error', error: errText(e) };
+    } finally {
+      if (optAbort === ac) optAbort = null;
     }
   }
   async function saveOptimized(): Promise<void> {
@@ -675,6 +702,13 @@
         {#if agent}
           <span class="agent" use:announceShown={`Otto · ${agent.label}…`} data-testid="s3d-agent"><span class="pulse" aria-hidden="true"></span> Otto · {agent.label}…</span>
           {#if agent.error}<LoadState what="Otto’s progress" errorTitle="Can’t read Otto’s progress" variant="compact" error={agent.error} empty onretry={() => void poll()} />{/if}
+        {:else if active3dJob && !genKind}
+          <span class="agent" data-testid="s3d-gen-job">
+            <span class="pulse" aria-hidden="true"></span>
+            Generating “{active3dJob.title}” · {active3dJob.progress_pct}%
+            <button type="button" class="btn small ghost" onclick={() => (genKind = 'text')}>Progress</button>
+            <button type="button" class="btn small ghost" onclick={() => void createStore.stop(active3dJob.id)}>Cancel</button>
+          </span>
         {:else if agentDraft && head}
           <span class="draft-banner" data-testid="s3d-draft" use:announceShown={`Showing v${head.seq} draft by Otto, not approved`}>
             <Icon name="sparkle" size={12} /> Showing <strong>v{head.seq} draft</strong> by Otto · not approved
@@ -721,6 +755,7 @@
           onriginfo={(r) => { rigInfo = r; if (animClipIndex >= r.clips.length) animClipIndex = 0; }}
           onchange={edit}
           resolveAttachment={resolveModelRef}
+          releaseAttachment={models.releaseRef}
         />
         {/key}
         {#if comments}
@@ -818,7 +853,7 @@
   oncloseproviders={() => (providersOpen = false)}
   onproviderschanged={() => { void mapi.list3dProviders().then((ps) => { if (!destroyed) mediaProviders = ps; }, () => {}); }}
   oncloseexportws={() => (exportWsOpen = false)}
-  oncloseopt={() => (opt = null)}
+  oncloseopt={closeOptimize}
   ondownloadopt={(bytes, name) => saveBlob(new Blob([bytes.slice()], { type: 'model/gltf-binary' }), name)}
   onsaveopt={() => void saveOptimized()}
 />

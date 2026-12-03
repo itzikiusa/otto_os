@@ -31,6 +31,8 @@
   });
   const filtered = $derived(matchInfo.lines);
   const text = $derived(filtered.join('\n'));
+  const hasHiddenLines = $derived(matchInfo.active || logs.length > WINDOW);
+  const fullText = $derived(hasHiddenLines ? logs.join('\n') : text);
   const summary = $derived.by(() => {
     if (matchInfo.active) {
       if (matchInfo.totalMatches > WINDOW) {
@@ -70,9 +72,14 @@
       />
       <button type="button" class="btn small" aria-pressed={wrap} onclick={() => (wrap = !wrap)}>Wrap</button>
       <button type="button" class="btn small" aria-pressed={follow} onclick={() => (follow = !follow)}>Follow</button>
-      <button type="button" class="btn small" onclick={() => void copyWithToast(text, 'Step log')}>
-        <Icon name="copy" size={12} />Copy log
+      <button type="button" class="btn small" disabled={filtered.length === 0} onclick={() => void copyWithToast(text, 'Shown log lines')}>
+        <Icon name="copy" size={12} />Copy shown lines
       </button>
+      {#if hasHiddenLines}
+        <button type="button" class="btn small" onclick={() => void copyWithToast(fullText, 'Full step log')}>
+          <Icon name="copy" size={12} />Copy full log
+        </button>
+      {/if}
     </div>
     {#if filtered.length}
       <pre class="log-pre" class:nowrap={!wrap} bind:this={preEl} onscroll={onScroll}>{text}</pre>

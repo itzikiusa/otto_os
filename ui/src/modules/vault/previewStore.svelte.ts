@@ -8,9 +8,19 @@ import type { VaultNote } from '../../lib/api/types';
 import { previewText } from './structuredNote';
 import { vault } from './vault.svelte';
 
-const cache = new Map<string, Promise<VaultNote>>();
+export interface PreviewSummary {
+  title: string;
+  type: string | null;
+  text: string;
+  bytes: number;
+}
+
+const cache = new Map<string, { promise: Promise<PreviewSummary>; bytes: number; notePrefix: string }>();
 const CACHE_MAX = 100;
+const CACHE_BYTE_CAP = 512 * 1024;
+let totalBytes = 0;
 const DELAY_MS = 300;
+const HIDE_DELAY_MS = 160;
 /** The popover's id: the hovered / focused anchor points `aria-describedby`
  *  at it while it shows, so a screen reader reads the preview with the link
  *  (accessibility-responsive-6-07). */
@@ -28,22 +38,63 @@ export interface PreviewState {
   state: 'loading' | 'ok' | 'error';
 }
 
-function load(path: string): Promise<VaultNote> {
-  const v = vault.current!;
-  const key = `${vault.wsId}:${v.id}:${vault.status?.generation ?? vault.status?.last_scan_at ?? ""}:${path}`;
-  let p = cache.get(key);
-  if (!p) {
-    p = vaultNote(vault.wsId, v.id, path);
-    p.catch(() => { if (cache.get(key) === p) cache.delete(key); });
-    cache.set(key, p);
-    while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!);
+function evictOverflow(): void {
+  while (cache.size > CACHE_MAX || (totalBytes > CACHE_BYTE_CAP && cache.size > 1)) {
+    const first = cache.entries().next().value;
+    if (!first) break;
+    cache.delete(first[0]);
+    totalBytes = Math.max(0, totalBytes - first[1].bytes);
   }
-  return p;
+}
+
+function load(path: string): Promise<PreviewSummary> {
+  const v = vault.current!;
+  const notePrefix = `${vault.wsId}:${v.id}:${path}:`;
+  const key = `${notePrefix}${vault.status?.generation ?? vault.status?.last_scan_at ?? ''}`;
+  const hit = cache.get(key);
+  if (hit) {
+    cache.delete(key);
+    cache.set(key, hit);
+    return hit.promise;
+  }
+  // Drop any older generation entry for the same note so stale versions don't linger.
+  for (const [k, existing] of cache) {
+    if (existing.notePrefix === notePrefix) {
+      cache.delete(k);
+      totalBytes = Math.max(0, totalBytes - existing.bytes);
+    }
+  }
+  const entry: { promise: Promise<PreviewSummary>; bytes: number; notePrefix: string } = {
+    bytes: 0,
+    notePrefix,
+    promise: vaultNote(vault.wsId, v.id, path).then((n: VaultNote) => {
+      const title = n.meta.title;
+      const type = n.meta.okf_type;
+      const text = n.meta.description || previewText(n.raw);
+      const bytes = (title.length + (type?.length ?? 0) + text.length) * 2 + 128;
+      if (cache.get(key) === entry) {
+        totalBytes += bytes - entry.bytes;
+        entry.bytes = bytes;
+        evictOverflow();
+      }
+      return { title, type, text, bytes };
+    }),
+  };
+  entry.promise.catch(() => {
+    if (cache.get(key) === entry) {
+      cache.delete(key);
+      totalBytes = Math.max(0, totalBytes - entry.bytes);
+    }
+  });
+  cache.set(key, entry);
+  evictOverflow();
+  return entry.promise;
 }
 
 class LinkPreview {
   current = $state<PreviewState | null>(null);
   #timer: ReturnType<typeof setTimeout> | undefined;
+  #hideTimer: ReturnType<typeof setTimeout> | undefined;
   #generation = 0;
   #anchor: Element | null = null;
 
@@ -54,8 +105,22 @@ class LinkPreview {
     anchor?.setAttribute?.('aria-describedby', LINK_PREVIEW_ID);
   }
 
+  cancelHide(): void {
+    clearTimeout(this.#hideTimer);
+    this.#hideTimer = undefined;
+  }
+
+  scheduleHide(): void {
+    clearTimeout(this.#hideTimer);
+    this.#hideTimer = setTimeout(() => {
+      this.#hideTimer = undefined;
+      this.hide();
+    }, HIDE_DELAY_MS);
+  }
+
   show(anchor: Element, path: string | null | undefined): void {
     clearTimeout(this.#timer);
+    this.cancelHide();
     const request = ++this.#generation;
     this.current = null;
     this.#describe(null);
@@ -71,9 +136,9 @@ class LinkPreview {
       };
       this.#describe(anchor);
       load(path).then(
-        (n) => {
+        (s) => {
           if (!current() || this.current?.path !== path) return;
-          this.current = { ...this.current, title: n.meta.title, type: n.meta.okf_type, text: n.meta.description || previewText(n.raw), state: 'ok' };
+          this.current = { ...this.current, title: s.title, type: s.type, text: s.text, state: 'ok' };
         },
         () => {
           if (current() && this.current?.path === path) this.current = { ...this.current, state: 'error' };
@@ -87,6 +152,7 @@ class LinkPreview {
   hide(): void {
     this.#generation++;
     clearTimeout(this.#timer);
+    this.cancelHide();
     this.current = null;
     this.#describe(null);
   }

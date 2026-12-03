@@ -16,9 +16,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use otto_core::domain::User;
 use otto_core::{new_id, Error, Result};
 use tokio::sync::broadcast;
+
+/// Pre-encoded SSE frame shared across all subscribers of a collaboration room.
+#[derive(Clone, Debug)]
+pub struct SharedCollabFrame {
+    pub frame: Bytes,
+    pub is_room_closed: bool,
+}
 
 pub(crate) use self::ops::redact_guest_debug_snapshot;
 use self::ops::{ct_eq_32, mint_hex_secret_64, now_rfc3339, sha256_bytes};
@@ -103,6 +111,7 @@ pub(super) struct RoomState {
     pub(super) created_at: String,
     pub(super) last_activity_at: Instant,
     pub(super) events_tx: broadcast::Sender<IdeCollabEvent>,
+    pub(super) frames_tx: broadcast::Sender<SharedCollabFrame>,
     /// Content bytes of the most recent sends (newest last), so the unread
     /// tail of the event ring can be priced — see [`MAX_ROOM_EVENT_BYTES`].
     pub(super) sent_sizes: VecDeque<usize>,
@@ -152,17 +161,45 @@ impl RoomState {
         room
     }
 
-    /// Send `ev`, recording its content size for [`Self::pinned_event_bytes`].
+    /// Send `ev`, recording its content size for [`Self::pinned_event_bytes`] and
+    /// encoding one shared SSE `Bytes` frame when any HTTP subscriber is attached.
     pub(super) fn send_event(&mut self, ev: IdeCollabEvent) {
         let size = match &ev {
             IdeCollabEvent::BufferUpdated { content, .. } => content.len(),
+            IdeCollabEvent::BufferPatched { edits, .. } => {
+                edits.iter().map(|e| e.insert.len()).sum()
+            }
             _ => 0,
         };
         if self.sent_sizes.len() >= BROADCAST_CAPACITY {
             self.sent_sizes.pop_front();
         }
         self.sent_sizes.push_back(size);
-        let _ = self.events_tx.send(ev);
+        if self.frames_tx.receiver_count() > 0 {
+            let is_room_closed = matches!(ev, IdeCollabEvent::RoomClosed { .. });
+            let frame = crate::http::sse_framing::format_collab_event_frame(&ev);
+            let _ = self.frames_tx.send(SharedCollabFrame {
+                frame,
+                is_room_closed,
+            });
+        }
+        if self.events_tx.receiver_count() > 0 {
+            let _ = self.events_tx.send(ev);
+        }
+    }
+
+    pub(super) fn broadcast_removed_closed(room: RoomState, room_id: String) {
+        let ev = IdeCollabEvent::RoomClosed { room_id };
+        if room.frames_tx.receiver_count() > 0 {
+            let frame = crate::http::sse_framing::format_collab_event_frame(&ev);
+            let _ = room.frames_tx.send(SharedCollabFrame {
+                frame,
+                is_room_closed: true,
+            });
+        }
+        if room.events_tx.receiver_count() > 0 {
+            let _ = room.events_tx.send(ev);
+        }
     }
 
     /// Content bytes the ring holds for a reader that has not caught up: the
@@ -170,7 +207,7 @@ impl RoomState {
     /// every receiver has seen it). Sends that bypass `send_event` only make
     /// this overestimate.
     pub(super) fn pinned_event_bytes(&self) -> usize {
-        let queued = self.events_tx.len();
+        let queued = self.events_tx.len().max(self.frames_tx.len());
         self.sent_sizes.iter().rev().take(queued).sum()
     }
 
@@ -288,9 +325,7 @@ impl CollabHub {
             .collect();
         for id in expired {
             if let Some(removed) = rooms.remove(&id) {
-                let _ = removed
-                    .events_tx
-                    .send(IdeCollabEvent::RoomClosed { room_id: id });
+                RoomState::broadcast_removed_closed(removed, id);
             }
         }
     }
@@ -366,6 +401,7 @@ impl CollabHub {
         let last_debug_id = initial_debug.as_ref().map(|d| d.id.clone());
         let active_debug = initial_debug.as_ref().map(ops::redact_guest_debug_snapshot);
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (frames_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let share_hash = format!("#/ide?collab={room_id}&token={invite_token}");
         let state = RoomState {
             id: room_id.clone(),
@@ -386,6 +422,7 @@ impl CollabHub {
             created_at: now,
             last_activity_at: now_inst,
             events_tx,
+            frames_tx,
             sent_sizes: VecDeque::new(),
         };
 
@@ -404,9 +441,7 @@ impl CollabHub {
                 break;
             };
             if let Some(removed) = guard.remove(&oldest_id) {
-                let _ = removed
-                    .events_tx
-                    .send(IdeCollabEvent::RoomClosed { room_id: oldest_id });
+                RoomState::broadcast_removed_closed(removed, oldest_id);
             }
         }
         guard.insert(room_id, state);
@@ -517,9 +552,7 @@ impl CollabHub {
             ));
         }
         if let Some(removed) = guard.remove(room_id) {
-            let _ = removed.events_tx.send(IdeCollabEvent::RoomClosed {
-                room_id: room_id.to_string(),
-            });
+            RoomState::broadcast_removed_closed(removed, room_id.to_string());
         }
         Ok(())
     }

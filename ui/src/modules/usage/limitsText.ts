@@ -60,11 +60,25 @@ export function windowReset(w: WindowLimit, now: number): boolean {
   return at !== null && at <= now;
 }
 
-/** Show "Limit reached": on a fresh reading, or on an old one while a used-up
- *  window has not reset yet (usage only grows until then, so it still holds). */
+/** Show "Limit reached": while an exhausted window has not passed its reset
+ *  (even on an older reading), or as a fallback on a fresh reading for
+ *  providers that do not report exhausted windows / reset times. Once every
+ *  exhausted window has reset, stop claiming new turns are blocked even if the
+ *  snapshot itself is still fresh. */
 export function limitReachedShown(a: Pick<AccountLimits, 'limit_reached' | 'windows'>, stale: boolean, now: number): boolean {
   if (!a.limit_reached) return false;
-  return !stale || a.windows.some((w) => w.left_percent === 0 && ms(w.resets_at) !== null && !windowReset(w, now));
+  const exhausted = a.windows.filter((w) => w.left_percent === 0 || w.used_percent === 100);
+  if (exhausted.some((w) => !windowReset(w, now) && (!stale || ms(w.resets_at) !== null))) {
+    return true;
+  }
+  if (exhausted.length > 0 && exhausted.every((w) => windowReset(w, now))) {
+    return false;
+  }
+  if (stale) return false;
+  if (a.windows.length > 0 && a.windows.every((w) => windowReset(w, now))) {
+    return false;
+  }
+  return true;
 }
 
 /** The percent line for one window. */

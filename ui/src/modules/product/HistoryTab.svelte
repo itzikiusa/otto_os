@@ -33,8 +33,10 @@
     { id: 'watch', label: 'Watch' },
   ];
 
+  const HISTORY_PAGE = 100;
   let selectedSection = $state<SectionFilter>('all');
   let loaded = $state(false);
+  let visibleLimit = $state(HISTORY_PAGE);
 
   const story = $derived(product.detail?.story ?? null);
 
@@ -43,6 +45,7 @@
     product.selectedId;
     loaded = false;
     loadError = null;
+    visibleLimit = HISTORY_PAGE;
     void doLoad('all');
     selectedSection = 'all';
   });
@@ -72,15 +75,18 @@
   async function onSectionChange(e: Event): Promise<void> {
     const val = (e.target as HTMLSelectElement).value as SectionFilter;
     selectedSection = val;
+    visibleLimit = HISTORY_PAGE;
     await doLoad(val);
   }
 
-  // Newest first (already from API but sort defensively)
-  const events = $derived(
-    [...product.events].sort(
-      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-    ),
-  );
+  // Newest first: parse timestamps once per event instead of inside the comparator,
+  // and render a bounded slice so long stories stay responsive.
+  const events = $derived.by(() => {
+    const keyed = product.events.map((ev) => ({ ev, ts: Date.parse(ev.created_at) || 0 }));
+    keyed.sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : b.ev.id.localeCompare(a.ev.id)));
+    return keyed.map((k) => k.ev);
+  });
+  const shownEvents = $derived(events.slice(0, visibleLimit));
 
   // Sections are kinds, not states: every section reads as a neutral chip with
   // its kind icon (components.md §4 — no per-source hues).
@@ -134,7 +140,7 @@
         <div class="muted">No events yet{selectedSection !== 'all' ? ` in ${sectionLabel(selectedSection)}` : ''}.</div>
       {/snippet}
         <div class="timeline">
-          {#each events as ev (ev.id)}
+          {#each shownEvents as ev (ev.id)}
             <div class="event-row">
               <!-- Connector line -->
               <div class="ev-line-col">
@@ -157,6 +163,13 @@
               </div>
             </div>
           {/each}
+          {#if events.length > visibleLimit}
+            <div class="hist-more">
+              <button type="button" class="btn small ghost" onclick={() => (visibleLimit += HISTORY_PAGE)}>
+                Show older events ({events.length - visibleLimit} remaining)
+              </button>
+            </div>
+          {/if}
         </div>
     
     </LoadState>

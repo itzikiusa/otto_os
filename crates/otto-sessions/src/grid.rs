@@ -6,7 +6,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::extract::ws::{Message, WebSocket};
 use dashmap::DashMap;
 use otto_core::Id;
 use otto_pty::PtyHandle;
@@ -126,32 +125,20 @@ pub(crate) async fn next_grid(rx: &mut Option<watch::Receiver<GridState>>) -> Op
     }
 }
 
-/// Send the current grid (`force`), or only a pending change — before a
-/// snapshot taken at that grid, so the client never judges it against the
-/// old one.
-pub(crate) async fn send_grid(
+/// Extract the grid frame text (`force`, or only if pending change) without
+/// performing network I/O, for the decoupled WS writer path.
+pub(crate) fn take_grid_frame(
     rx: &mut Option<watch::Receiver<GridState>>,
-    socket: &mut WebSocket,
     conn_id: u64,
     force: bool,
-) -> Result<(), ()> {
-    let Some(r) = rx.as_mut() else { return Ok(()) };
+) -> Option<String> {
+    let r = rx.as_mut()?;
     if !force && !r.has_changed().unwrap_or(false) {
-        return Ok(());
+        return None;
     }
     let g = *r.borrow_and_update();
-    let frame = grid_frame(g, conn_id);
-    // Bounded like every other terminal-socket write (`ws::send_frame`): a
-    // viewer that vanished without a FIN must not park the select! loop —
-    // and with it the liveness, evict and re-auth arms — for minutes.
-    match tokio::time::timeout(SEND_GRID_TIMEOUT, socket.send(Message::Text(frame.into()))).await {
-        Ok(Ok(())) => Ok(()),
-        _ => Err(()),
-    }
+    Some(grid_frame(g, conn_id))
 }
-
-/// Same bound as `ws::SEND_TIMEOUT`.
-const SEND_GRID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(test)]
 mod tests {

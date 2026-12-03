@@ -28,11 +28,13 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { isAbortError } from '../../lib/api/client';
-  import { k8sApi } from '../../lib/api/k8s';
+  import { fetchResourceSections, type K8sResourceDetailExt } from '../../lib/k8s/extApi';
+  import { resolveDrawerTab } from '../../lib/k8s/viewState';
   import { k8s, type K8sDrawerTab } from '../../lib/stores/k8s.svelte';
-  import type { K8sContainer, K8sResourceDetail, K8sResourceKind, K8sRow } from '../../lib/api/types';
+  import type { K8sContainer, K8sEvent, K8sResourceKind, K8sRow } from '../../lib/api/types';
   import type { ActionDef } from './actions';
   import { actionsFor } from './actions';
+  import { isPending, pendingActionLabel } from './actionPending.svelte';
   import { clusterContext, kubectlDescribeCmd, kubectlExecCmd, kubectlGetCmd, kubectlLogsCmd } from './cliSnippet';
   import { clipLongScalars, formatAge, formatBytes, formatMillicores, healthTone, kindDef, podContainers, rowAge } from './k8s-util';
   import { workloadKindFor } from './podHttp';
@@ -142,6 +144,9 @@
       : []),
     ...(canHttp ? [{ id: 'http' as const, label: 'HTTP' }] : []),
   ].filter(t => t.id === 'logs' ? canLogs : t.id === 'terminal' ? canExec : t.id === 'metrics' ? canOperation('metrics') : true));
+  /** Resolve the remembered tab against the current target & permissions so
+   *  moving from e.g. a Pod Terminal to a Service falls back to Overview. */
+  const activeTab = $derived(resolveDrawerTab(tab, TABS));
   /** Container names across the workload’s pod template (Logs container filter). */
   const templateContainers = $derived.by((): K8sContainer[] => {
     if (isPod || !detail) return [];
@@ -153,12 +158,39 @@
   });
 
   let current: AbortController | null = null;
-  let detail = $state<K8sResourceDetail | null>(null);
+  let detail = $state<K8sResourceDetailExt | null>(null);
   let detailError = $state('');
   let detailLoading = $state(false);
+  // Lazy section state: Describe & Events only fetch when their tabs open
+  // (never on Overview open), and carry their own independent error + Retry.
+  let describeText = $state('');
+  let describeLoaded = $state(false);
+  let describeLoading = $state(false);
+  let describeError = $state('');
+  let describeAbort: AbortController | null = null;
+
+  let eventsList = $state<K8sEvent[]>([]);
+  let eventsLoaded = $state(false);
+  let eventsLoading = $state(false);
+  let eventsError = $state('');
+  let eventsAbort: AbortController | null = null;
+
   // Derived from the pod manifest `/resource` already returns (was a second
   // `/containers` call → another `kubectl get pod -o json` per open).
   const containers = $derived<K8sContainer[]>(isPod && detail ? podContainers(detail.manifest) : []);
+  const objectUid = $derived((detail?.manifest as { metadata?: { uid?: string } } | null)?.metadata?.uid ?? '');
+
+  function applyLegacySections(d: K8sResourceDetailExt): void {
+    // Backwards-compatible with older daemons that ignore `?sections=` and return all three.
+    if (!d.sections) {
+      describeText = d.describe ?? '';
+      describeLoaded = true;
+      describeError = d.describe_error ?? '';
+      eventsList = d.events ?? [];
+      eventsLoaded = true;
+      eventsError = d.events_error ?? '';
+    }
+  }
 
   async function load(quiet = false): Promise<void> {
     const ac = new AbortController();
@@ -173,10 +205,11 @@
     const k = kind;
     const n = ns;
     const nm = name;
-    await k8sApi
-      .resource(cid, k, n, nm, sig)
+    await fetchResourceSections(cid, k, n, nm, ['manifest'], undefined, sig)
       .then((d) => {
-        if (!sig.aborted) detail = d;
+        if (sig.aborted) return;
+        detail = d;
+        applyLegacySections(d);
       })
       .catch((e) => {
         if (!sig.aborted && !isAbortError(e)) detailError = loadErrorText(e);
@@ -184,6 +217,54 @@
       .finally(() => {
         if (!sig.aborted) detailLoading = false;
       });
+  }
+
+  async function loadDescribe(force = false): Promise<void> {
+    if (!force && (describeLoaded || describeLoading)) return;
+    describeAbort?.abort();
+    const ac = new AbortController();
+    describeAbort = ac;
+    describeLoading = true;
+    describeError = '';
+    try {
+      const d = await fetchResourceSections(clusterId, kind, ns, name, ['describe'], undefined, ac.signal);
+      if (ac.signal.aborted) return;
+      if (d.describe_error) {
+        describeError = d.describe_error;
+        describeLoaded = false;
+      } else {
+        describeText = d.describe ?? '';
+        describeLoaded = true;
+      }
+    } catch (e) {
+      if (!ac.signal.aborted && !isAbortError(e)) describeError = loadErrorText(e);
+    } finally {
+      if (describeAbort === ac) describeLoading = false;
+    }
+  }
+
+  async function loadEvents(force = false): Promise<void> {
+    if (!force && (eventsLoaded || eventsLoading)) return;
+    eventsAbort?.abort();
+    const ac = new AbortController();
+    eventsAbort = ac;
+    eventsLoading = true;
+    eventsError = '';
+    try {
+      const d = await fetchResourceSections(clusterId, kind, ns, name, ['events'], objectUid || undefined, ac.signal);
+      if (ac.signal.aborted) return;
+      if (d.events_error) {
+        eventsError = d.events_error;
+        eventsLoaded = false;
+      } else {
+        eventsList = d.events ?? [];
+        eventsLoaded = true;
+      }
+    } catch (e) {
+      if (!ac.signal.aborted && !isAbortError(e)) eventsError = loadErrorText(e);
+    } finally {
+      if (eventsAbort === ac) eventsLoading = false;
+    }
   }
 
   function retry(): void {
@@ -197,7 +278,18 @@
     current?.abort();
     refreshing = true;
     try {
-      await load(true);
+      const tasks: Promise<void>[] = [load(true)];
+      if (activeTab === 'describe') tasks.push(loadDescribe(true));
+      else {
+        describeLoaded = false;
+        describeError = '';
+      }
+      if (activeTab === 'events') tasks.push(loadEvents(true));
+      else {
+        eventsLoaded = false;
+        eventsError = '';
+      }
+      await Promise.all(tasks);
     } finally {
       refreshing = false;
     }
@@ -211,9 +303,8 @@
   });
 
   // Rapid target changes (j/k with the drawer open — ~30 Hz on key repeat,
-  // each re-keying this drawer) settle for 150 ms before the get + describe +
-  // events kubectl calls go out; the overview renders from the row meanwhile.
-  // A deliberate open (nothing mounted just before) loads at once.
+  // each re-keying this drawer) settle for 150 ms before the manifest GET
+  // goes out; the overview renders from the row meanwhile.
   $effect(() => {
     void clusterId;
     void kind;
@@ -223,6 +314,18 @@
     untrack(() => {
       current?.abort();
       current = null;
+      describeAbort?.abort();
+      describeAbort = null;
+      eventsAbort?.abort();
+      eventsAbort = null;
+      describeText = '';
+      describeLoaded = false;
+      describeLoading = false;
+      describeError = '';
+      eventsList = [];
+      eventsLoaded = false;
+      eventsLoading = false;
+      eventsError = '';
       const now = performance.now();
       const rapid = now - lastMountAt < 400;
       lastMountAt = now;
@@ -238,7 +341,23 @@
     return () => {
       if (timer) clearTimeout(timer);
       current?.abort();
+      describeAbort?.abort();
+      eventsAbort?.abort();
     };
+  });
+
+  // Fetch Describe / Events lazily only when their tab is active.
+  $effect(() => {
+    const t = activeTab;
+    if (t === 'describe') untrack(() => void loadDescribe());
+    else if (t === 'events') untrack(() => void loadEvents());
+  });
+
+  // Keep the parent's remembered tab valid once the target's capabilities/manifest settle.
+  $effect(() => {
+    if (activeTab !== tab && !detailLoading) {
+      untrack(() => ontab(activeTab));
+    }
   });
 
   // The tabs past Overview / Describe / Events (and the yaml serializer) load on
@@ -252,7 +371,7 @@
   let toYaml = $state.raw<((v: unknown, o: { lineWidth: number }) => string) | null>(null);
   $effect(() => {
     // A chunk that won't load (offline, a deploy replaced it) shows JSON — valid YAML too — not an endless skeleton.
-    if (tab === 'manifest' && !toYaml) void import('yaml')
+    if (activeTab === 'manifest' && !toYaml) void import('yaml')
         .then((m) => (toYaml = m.stringify))
         .catch(() => (toYaml = (v) => JSON.stringify(v, null, 2)));
   });
@@ -352,8 +471,8 @@
 
   const statusTone = $derived(row ? healthTone(row.health, row.status) : 'neutral');
   let eventsWarnOnly = $state(false);
-  const warningEventsCount = $derived((detail?.events ?? []).filter((e) => e.type !== 'Normal').length);
-  const visibleEvents = $derived(eventsWarnOnly ? (detail?.events ?? []).filter((e) => e.type !== 'Normal') : (detail?.events ?? []));
+  const warningEventsCount = $derived(eventsList.filter((e) => e.type !== 'Normal').length);
+  const visibleEvents = $derived(eventsWarnOnly ? eventsList.filter((e) => e.type !== 'Normal') : eventsList);
 
 </script>
 
@@ -362,7 +481,7 @@
      header, Refresh its one action, "Copy as kubectl" its ⋯. -->
 <DetailPane open module="kubernetes" pane="resource" title="{def.singular} details" {onclose} menu={kubectlItems} legacy={{ w: 'otto_k8s_drawer_w' }} testid="k8s-drawer">
   {#snippet views()}
-    <Tabs size="s" label="Detail tabs" idBase="k8s" tabs={TABS} value={tab} onchange={ontab} />
+    <Tabs size="s" label="Detail tabs" idBase="k8s" tabs={TABS} value={activeTab} onchange={ontab} />
   {/snippet}
   {#snippet action()}
     <button class="icon-btn" onclick={() => void refresh()} disabled={refreshing} aria-label="Refresh details" title="Refresh details" data-testid="k8s-drawer-refresh"><Icon name="refresh" size={14} /></button>
@@ -374,8 +493,8 @@
     {#if row}<Badge tone={statusTone} label={row.status} dot live={statusTone === 'info'} />{/if}
   </div>
 
-  <div class="dr-body" role="tabpanel" id="k8s-panel-{tab}" aria-labelledby="k8s-tab-{tab}">
-    {#if tab === 'overview'}
+  <div class="dr-body" role="tabpanel" id="k8s-panel-{activeTab}" aria-labelledby="k8s-tab-{activeTab}">
+    {#if activeTab === 'overview'}
       <div class="ov">
         {#if row}
           {#if isPod || selector || (canEdit && actions.length)}
@@ -392,8 +511,9 @@
               {/if}
               {#if canEdit}
                 {#each actions as a (a.id + a.label)}
-                  <button class="btn small" class:danger={a.danger} onclick={() => onaction(a, row)}>
-                    {#if a.icon}<Icon name={a.icon} size={12} />{/if}{a.label}
+                  {@const busy = isPending(clusterId, kind, row.namespace, row.name, a.id)}
+                  <button class="btn small" class:danger={a.danger} disabled={busy} aria-busy={busy} onclick={() => onaction(a, row)}>
+                    {#if a.icon}<Icon name={a.icon} size={12} />{/if}{busy ? pendingActionLabel(a) : a.label}
                   </button>
                 {/each}
               {/if}
@@ -440,7 +560,7 @@
           <div class="dim">This object isn’t in the current list any more. The manifest / describe tabs show its last known state, if the API still has it.</div>
         {/if}
       </div>
-    {:else if tab === 'manifest'}
+    {:else if activeTab === 'manifest'}
       {#if detailLoading || !toYaml}<div class="pad"><Skeleton rows={8} height={16} /></div>
       {:else if detailError}<div class="pad"><LoadState what="this object" variant="compact" error={detailError} empty={true} onretry={retry} /></div>
       {:else}
@@ -454,23 +574,23 @@
           {/key}
         </div>
       {/if}
-    {:else if tab === 'describe'}
-      {#if detailLoading}<div class="pad"><Skeleton rows={8} height={16} /></div>
-      {:else if detailError}<div class="pad"><LoadState what="this object" variant="compact" error={detailError} empty={true} onretry={retry} /></div>
+    {:else if activeTab === 'describe'}
+      {#if describeLoading}<div class="pad"><Skeleton rows={8} height={16} /></div>
+      {:else if describeError}<div class="pad"><LoadState what="describe output" variant="compact" error={describeError} empty={true} onretry={() => void loadDescribe(true)} /></div>
       {:else}
         <div class="code-tools">
           <span class="dim mono">kubectl describe {def.singular.toLowerCase()} {name}</span>
-          <button class="btn small" onclick={() => void copyOrSay(detail?.describe ?? '', 'describe output')}><Icon name="copy" size={12} /> Copy</button>
+          <button class="btn small" onclick={() => void copyOrSay(describeText, 'describe output')}><Icon name="copy" size={12} /> Copy</button>
         </div>
-        <pre class="describe mono">{detail?.describe ?? ''}</pre>
+        <pre class="describe mono">{describeText}</pre>
       {/if}
-    {:else if tab === 'events'}
-      {#if detailLoading}<div class="pad"><Skeleton rows={4} height={22} /></div>
-      {:else if detailError}<div class="pad"><LoadState what="this object" variant="compact" error={detailError} empty={true} onretry={retry} /></div>
-      {:else if !detail?.events.length}<div class="dim pad">No events for this object.</div>
+    {:else if activeTab === 'events'}
+      {#if eventsLoading}<div class="pad"><Skeleton rows={4} height={22} /></div>
+      {:else if eventsError}<div class="pad"><LoadState what="events" variant="compact" error={eventsError} empty={true} onretry={() => void loadEvents(true)} /></div>
+      {:else if !eventsList.length}<div class="dim pad">No events for this object.</div>
       {:else}
         <div class="code-tools">
-          <span class="dim">{visibleEvents.length} of {detail.events.length} events</span>
+          <span class="dim">{visibleEvents.length} of {eventsList.length} events</span>
           <button type="button" class="pill-toggle" class:on={eventsWarnOnly} aria-pressed={eventsWarnOnly} onclick={() => (eventsWarnOnly = !eventsWarnOnly)}>
             Warnings only{#if warningEventsCount} ({warningEventsCount}){/if}
           </button>
@@ -494,17 +614,17 @@
         </table>
         {/if}
       {/if}
-    {:else if tab === 'pods'}
+    {:else if activeTab === 'pods'}
       <LazyMount lazy={PodsLazy} what="the pods" variant="panel" props={{ clusterId, ns, selector, canEdit: canExec, onopenpod: (pod: string, t?: K8sDrawerTab) => onopenpod?.(ns, pod, t) }} />
-    {:else if tab === 'logs' && !isPod && canLogs}
+    {:else if activeTab === 'logs' && !isPod && canLogs}
       <LazyMount lazy={LogsLazy} what="the logs" variant="panel" props={{ clusterId, ns, selector, title: name, containers: templateContainers, onopenpod: (pod: string) => onopenpod?.(ns, pod, 'logs') }} />
-    {:else if tab === 'logs' && canLogs}
+    {:else if activeTab === 'logs' && canLogs}
       <LazyMount lazy={LogsLazy} what="the logs" variant="panel" props={{ clusterId, ns, pod: name, containers }} />
-    {:else if tab === 'terminal' && canExec}
+    {:else if activeTab === 'terminal' && canExec}
       <LazyMount lazy={ExecLazy} what="the terminal" variant="panel" props={{ clusterId, ns, pod: name, containers, autoOpen: autoExec, onautoopened: onautoexec }} />
-    {:else if tab === 'metrics' && canOperation('metrics')}
+    {:else if activeTab === 'metrics' && canOperation('metrics')}
       <LazyMount lazy={MetricsLazy} what="the metrics" variant="panel" props={{ clusterId, ns, pod: name, workload: httpWorkload?.name ?? '' }} />
-    {:else if tab === 'http' && canHttp}
+    {:else if activeTab === 'http' && canHttp}
       {#if detailLoading && !detail}<div class="pad"><Skeleton rows={4} height={22} /></div>
       {:else}
         <LazyMount lazy={HttpLazy} what="the HTTP panel" variant="panel" props={{ clusterId, ns, pod: isPod ? name : undefined, workload: httpWorkload, manifest: detail?.manifest ?? null, canMutate: canEdit && canExec }} />

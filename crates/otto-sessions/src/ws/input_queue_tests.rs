@@ -274,7 +274,13 @@ async fn deferred_input_is_bounded_and_keeps_order() {
     // Everything behind a deferred frame is deferred too: order is kept.
     d.push(&q, vec![1; INPUT_DEFER_BYTES - 1], true, None);
     d.push(&q, vec![2], true, None);
-    assert_eq!(d.jobs.len(), 2);
+    // A frame past the coalesce limit is deferred in `INPUT_COALESCE_BYTES`
+    // chunks (the last of which is the single trailing byte).
+    let big = INPUT_DEFER_BYTES - 1;
+    assert_eq!(d.jobs.len(), big.div_ceil(INPUT_COALESCE_BYTES) + 1);
+    assert_eq!(d.bytes, big + 1);
+    assert_eq!(d.jobs.front().unwrap().bytes[0], 1);
+    assert_eq!(d.jobs.back().unwrap().bytes, vec![2]);
     assert!(!d.reading(), "the deferral bound pauses reading");
 }
 
@@ -306,4 +312,16 @@ async fn emulator_replies_never_coalesce_with_typing_and_a_failed_typing_write_r
     }
     // Only the three failed TYPING writes revert the size claim.
     assert_eq!(*reverts.lock().unwrap(), vec![Some(7); 3]);
+}
+
+#[tokio::test]
+async fn deferred_input_splits_large_paste_at_coalesce_limit() {
+    let gate = Arc::new(Semaphore::new(0));
+    let (q, _res, _writes, _) = gated(gate, false);
+    let mut d = DeferredInput::default();
+    d.push(&q, vec![0; INPUT_BUDGET_BYTES], true, None);
+    d.push(&q, vec![b'x'; INPUT_COALESCE_BYTES + 17], true, None);
+    assert_eq!(d.jobs.len(), 2);
+    assert_eq!(d.jobs[0].bytes.len(), INPUT_COALESCE_BYTES);
+    assert_eq!(d.jobs[1].bytes.len(), 17);
 }

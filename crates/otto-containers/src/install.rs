@@ -13,8 +13,9 @@
 //!    wrapper.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -23,16 +24,55 @@ use otto_core::{Error, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 
 const DEFAULT_FEED_ARM64: &str = "https://download.runkiri.com/latest-mac-arm64.json";
 const DEFAULT_FEED_X86_64: &str = "https://download.runkiri.com/latest-mac-x86_64.json";
 
 const FEED_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(target_os = "macos")]
+const CODESIGN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FEED_BYTES: usize = 64 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_EXTRACTED_TOTAL_BYTES: usize = 192 * 1024 * 1024;
 const MAX_TAR_ENTRIES: usize = 4096;
+
+static STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct StageDirGuard {
+    path: PathBuf,
+}
+
+impl StageDirGuard {
+    async fn create(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir)
+            .await
+            .map_err(|e| Error::Internal(format!("create {}: {e}", data_dir.display())))?;
+        let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = data_dir.join(format!(".kiri-stage-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&path)
+            .await
+            .map_err(|e| Error::Internal(format!("create staging dir {}: {e}", path.display())))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StageDirGuard {
+    #[allow(clippy::disallowed_methods)] // best-effort cleanup of private staging dir on Drop
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct StagedKiriPaths {
+    binary: PathBuf,
+    guest_files: Vec<(String, PathBuf)>,
+}
 
 const GUEST_ASSET_NAMES: &[&str] = &[
     "Image",
@@ -250,9 +290,13 @@ async fn provision_inner(
         }
     };
 
+    let stage = StageDirGuard::create(data_dir).await?;
+    let archive_path = stage.path().join("archive.tar.gz");
+
     guard.set_progress("Downloading embedded Kiri runtime…");
-    let (archive_bytes, actual_sha256) = download_capped_hashed(
+    let actual_sha256 = download_to_staging_file(
         &archive_url,
+        &archive_path,
         DOWNLOAD_TIMEOUT,
         MAX_ARCHIVE_BYTES,
         checksum.is_some(),
@@ -270,12 +314,18 @@ async fn provision_inner(
     }
 
     guard.set_progress("Extracting headless Kiri runtime and guest assets…");
-    let extracted = tokio::task::spawn_blocking(move || extract_kiri_tar_gz(&archive_bytes))
-        .await
-        .map_err(|e| Error::Internal(format!("tar extraction task failed: {e}")))??;
+    let extract_dir = stage.path().join("extracted");
+    let archive_for_task = archive_path.clone();
+    let staged = tokio::task::spawn_blocking(move || {
+        extract_kiri_tar_gz_to_dir(&archive_for_task, &extract_dir)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("tar extraction task failed: {e}")))??;
+    // Remove the compressed archive immediately before moving extracted files.
+    let _ = fs::remove_file(&archive_path).await;
 
     guard.set_progress("Installing embedded Kiri into Otto data directory…");
-    let installed_bin = install_extracted_files(data_dir, &extracted).await?;
+    let installed_bin = install_staged_files(data_dir, &staged).await?;
 
     guard.set_progress("Verifying virtualization code signature…");
     ensure_macos_virtualization_signature(&installed_bin).await?;
@@ -393,6 +443,66 @@ async fn download_capped_hashed(
     Ok((out, digest))
 }
 
+async fn download_to_staging_file(
+    url: &str,
+    dest_path: &Path,
+    timeout: Duration,
+    max_bytes: usize,
+    compute_sha256: bool,
+) -> Result<Option<String>> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent("Otto-Containers/1.0")
+        .build()
+        .map_err(|e| Error::Internal(format!("build HTTP client: {e}")))?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| Error::Upstream(format!("download failed ({url}): {e}")))?;
+    if !resp.status().is_success() {
+        return Err(Error::Upstream(format!(
+            "download returned HTTP {} ({url})",
+            resp.status().as_u16()
+        )));
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(Error::PayloadTooLarge(format!(
+                "download size {len} exceeds cap ({max_bytes} bytes)"
+            )));
+        }
+    }
+    let mut file = fs::File::create(dest_path)
+        .await
+        .map_err(|e| Error::Internal(format!("create {}: {e}", dest_path.display())))?;
+    let mut written: usize = 0;
+    let mut hasher = compute_sha256.then(Sha256::new);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| Error::Upstream(format!("read download chunk: {e}")))?
+    {
+        if written.saturating_add(chunk.len()) > max_bytes {
+            let _ = fs::remove_file(dest_path).await;
+            return Err(Error::PayloadTooLarge(format!(
+                "download exceeded cap ({max_bytes} bytes)"
+            )));
+        }
+        if let Some(h) = hasher.as_mut() {
+            h.update(&chunk);
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| Error::Internal(format!("write {}: {e}", dest_path.display())))?;
+        written += chunk.len();
+    }
+    file.flush()
+        .await
+        .map_err(|e| Error::Internal(format!("flush {}: {e}", dest_path.display())))?;
+    Ok(hasher.map(|h| hex::encode(h.finalize())))
+}
+
 async fn install_from_local_dir(data_dir: &Path, source_dir: &Path) -> Result<PathBuf> {
     if !source_dir.is_absolute()
         || source_dir
@@ -429,10 +539,6 @@ async fn install_from_local_dir(data_dir: &Path, source_dir: &Path) -> Result<Pa
         ))
     })?;
 
-    let binary = fs::read(&src_bin)
-        .await
-        .map_err(|e| Error::Internal(format!("read {}: {e}", src_bin.display())))?;
-
     let guest_candidates = [
         source_dir.join("guest"),
         source_dir.join("runtime/guest"),
@@ -440,7 +546,7 @@ async fn install_from_local_dir(data_dir: &Path, source_dir: &Path) -> Result<Pa
         source_dir.join("Kiri.app/Contents/Resources/guest"),
         source_dir.join("guest/out"),
     ];
-    let mut guest_files = Vec::new();
+    let mut guest_paths = Vec::new();
     for gdir in guest_candidates {
         if fs::metadata(&gdir)
             .await
@@ -450,72 +556,89 @@ async fn install_from_local_dir(data_dir: &Path, source_dir: &Path) -> Result<Pa
             for &name in GUEST_ASSET_NAMES {
                 let p = gdir.join(name);
                 if fs::metadata(&p).await.map(|m| m.is_file()).unwrap_or(false) {
-                    let bytes = fs::read(&p)
-                        .await
-                        .map_err(|e| Error::Internal(format!("read {}: {e}", p.display())))?;
-                    guest_files.push((name.to_string(), bytes));
+                    guest_paths.push((name.to_string(), p));
                 }
             }
-            if !guest_files.is_empty() {
+            if !guest_paths.is_empty() {
                 break;
             }
         }
     }
 
-    let extracted = ExtractedKiri {
-        binary,
-        guest_files,
+    let staged = StagedKiriPaths {
+        binary: src_bin,
+        guest_files: guest_paths,
     };
-    let installed_bin = install_extracted_files(data_dir, &extracted).await?;
+    let installed_bin = install_staged_files(data_dir, &staged).await?;
     ensure_macos_virtualization_signature(&installed_bin).await?;
     Ok(installed_bin)
 }
 
-async fn install_extracted_files(data_dir: &Path, extracted: &ExtractedKiri) -> Result<PathBuf> {
+async fn install_staged_files(data_dir: &Path, staged: &StagedKiriPaths) -> Result<PathBuf> {
     let bin_dir = data_dir.join("bin");
     fs::create_dir_all(&bin_dir)
         .await
         .map_err(|e| Error::Internal(format!("create {}: {e}", bin_dir.display())))?;
     let bin_target = bin_dir.join("kiri");
-    atomic_write(&bin_target, &extracted.binary, true).await?;
+    atomic_copy_file(&staged.binary, &bin_target, true).await?;
 
-    if !extracted.guest_files.is_empty() {
+    if !staged.guest_files.is_empty() {
         let guest_dir = data_dir.join("runtime").join("guest");
         fs::create_dir_all(&guest_dir)
             .await
             .map_err(|e| Error::Internal(format!("create {}: {e}", guest_dir.display())))?;
-        for (name, bytes) in &extracted.guest_files {
-            atomic_write(&guest_dir.join(name), bytes, false).await?;
+        for (name, src_path) in &staged.guest_files {
+            atomic_copy_file(src_path, &guest_dir.join(name), false).await?;
         }
     }
     Ok(bin_target)
 }
 
-async fn atomic_write(target: &Path, bytes: &[u8], executable: bool) -> Result<()> {
+async fn atomic_copy_file(src: &Path, target: &Path, executable: bool) -> Result<()> {
     let parent = target
         .parent()
-        .ok_or_else(|| Error::Internal("atomic_write target missing parent".into()))?;
+        .ok_or_else(|| Error::Internal("atomic_copy_file target missing parent".into()))?;
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("asset");
-    let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes)
+    let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut reader = fs::File::open(src)
         .await
-        .map_err(|e| Error::Internal(format!("write {}: {e}", tmp.display())))?;
+        .map_err(|e| Error::Internal(format!("open {}: {e}", src.display())))?;
+    let mut writer = fs::File::create(&tmp)
+        .await
+        .map_err(|e| Error::Internal(format!("create {}: {e}", tmp.display())))?;
+    let copy_res = tokio::io::copy(&mut reader, &mut writer).await;
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(Error::Internal(format!(
+            "copy {} -> {}: {e}",
+            src.display(),
+            tmp.display()
+        )));
+    }
+    if let Err(e) = writer.flush().await {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(Error::Internal(format!("flush {}: {e}", tmp.display())));
+    }
+    drop(writer);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = if executable { 0o755 } else { 0o644 };
-        fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
-            .await
-            .map_err(|e| Error::Internal(format!("chmod {}: {e}", tmp.display())))?;
+        if let Err(e) = fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).await {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(Error::Internal(format!("chmod {}: {e}", tmp.display())));
+        }
     }
     #[cfg(not(unix))]
     let _ = executable;
-    fs::rename(&tmp, target)
-        .await
-        .map_err(|e| Error::Internal(format!("rename {}: {e}", target.display())))?;
+    if let Err(e) = fs::rename(&tmp, target).await {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(Error::Internal(format!("rename {}: {e}", target.display())));
+    }
     Ok(())
 }
 
@@ -544,23 +667,63 @@ fn keep_signature(entitled: bool, verifies: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-async fn signature_ok(codesign: &Path, bin_path: &Path) -> bool {
-    let run = |args: &[&str]| {
-        let mut c = tokio::process::Command::new(codesign);
-        c.args(args).arg(bin_path);
-        async move { c.output().await.ok() }
-    };
-    let entitled = run(&["-d", "--entitlements", "-"])
-        .await
-        .is_some_and(|out| {
-            let all = [out.stdout, out.stderr].concat();
-            out.status.success()
-                && String::from_utf8_lossy(&all).contains("com.apple.security.virtualization")
-        });
-    let verifies = run(&["--verify"])
-        .await
-        .is_some_and(|out| out.status.success());
-    keep_signature(entitled, verifies)
+async fn run_codesign_bounded(
+    codesign: &Path,
+    args: &[&std::ffi::OsStr],
+    timeout: Duration,
+    phase: &str,
+) -> Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new(codesign);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| Error::Upstream(format!("failed to spawn codesign during {phase}: {e}")))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(Error::Upstream(format!(
+            "codesign failed during {phase}: {e}"
+        ))),
+        Err(_) => Err(Error::Upstream(format!(
+            "codesign timed out after {}s during {phase} (child terminated)",
+            timeout.as_secs().max(1)
+        ))),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn signature_ok(codesign: &Path, bin_path: &Path, timeout: Duration) -> Result<bool> {
+    use std::ffi::OsStr;
+    let ent_out = run_codesign_bounded(
+        codesign,
+        &[
+            OsStr::new("-d"),
+            OsStr::new("--entitlements"),
+            OsStr::new("-"),
+            bin_path.as_os_str(),
+        ],
+        timeout,
+        "entitlement inspection",
+    )
+    .await?;
+    let all = [ent_out.stdout, ent_out.stderr].concat();
+    let entitled = ent_out.status.success()
+        && String::from_utf8_lossy(&all).contains("com.apple.security.virtualization");
+    if !entitled {
+        return Ok(false);
+    }
+    let verify_out = run_codesign_bounded(
+        codesign,
+        &[OsStr::new("--verify"), bin_path.as_os_str()],
+        timeout,
+        "signature verification",
+    )
+    .await?;
+    Ok(keep_signature(entitled, verify_out.status.success()))
 }
 
 #[cfg(target_os = "macos")]
@@ -577,35 +740,56 @@ async fn read_magic_header(bin_path: &Path) -> [u8; 4] {
 
 #[cfg(target_os = "macos")]
 async fn sign_for_virtualization(codesign: &Path, bin_path: &Path) -> Result<()> {
+    sign_for_virtualization_with_timeout(codesign, bin_path, CODESIGN_TIMEOUT).await
+}
+
+#[cfg(target_os = "macos")]
+async fn sign_for_virtualization_with_timeout(
+    codesign: &Path,
+    bin_path: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    use std::ffi::OsStr;
     // Only codesign Mach-O binaries; scripts (e.g. unit test fixtures) skip cleanly.
     // Read only the 4-byte magic header instead of loading the entire binary into RAM.
     let header = read_magic_header(bin_path).await;
-    if !is_macho_binary(&header) || signature_ok(codesign, bin_path).await {
+    if !is_macho_binary(&header) || signature_ok(codesign, bin_path, timeout).await? {
         return Ok(());
     }
     // Write temporary entitlements plist beside the binary and ad-hoc sign.
     let parent = bin_path.parent().unwrap_or_else(|| Path::new("/tmp"));
-    let plist = parent.join(format!(".kiri-entitlements-{}.plist", std::process::id()));
+    let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let plist = parent.join(format!(
+        ".kiri-entitlements-{}-{seq}.plist",
+        std::process::id()
+    ));
     fs::write(&plist, KIRI_ENTITLEMENTS_PLIST)
         .await
         .map_err(|e| Error::Internal(format!("write entitlements plist: {e}")))?;
-    let status = tokio::process::Command::new(codesign)
-        .args(["--force", "--sign", "-", "--entitlements"])
-        .arg(&plist)
-        .arg(bin_path)
-        .output()
-        .await;
+    let sign_res = run_codesign_bounded(
+        codesign,
+        &[
+            OsStr::new("--force"),
+            OsStr::new("--sign"),
+            OsStr::new("-"),
+            OsStr::new("--entitlements"),
+            plist.as_os_str(),
+            bin_path.as_os_str(),
+        ],
+        timeout,
+        "ad-hoc virtualization signing",
+    )
+    .await;
     let _ = fs::remove_file(&plist).await;
-    if let Ok(out) = status {
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(Error::Upstream(format!(
-                "codesign virtualization entitlement failed: {}",
-                stderr.trim()
-            )));
-        }
+    let out = sign_res?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(Error::Upstream(format!(
+            "codesign virtualization entitlement failed: {}",
+            stderr.trim()
+        )));
     }
-    if !signature_ok(codesign, bin_path).await {
+    if !signature_ok(codesign, bin_path, timeout).await? {
         return Err(Error::Upstream(format!(
             "the Kiri runtime at {} does not pass `codesign --verify` even after re-signing it, so macOS would stop it at start",
             bin_path.display()
@@ -626,6 +810,141 @@ fn is_macho_binary(bytes: &[u8]) -> bool {
             | [0xCA, 0xFE, 0xBA, 0xBE]
             | [0xBE, 0xBA, 0xFE, 0xCA]
     )
+}
+
+/// Disk-streaming `.tar.gz` extractor for embedded Kiri artifacts.
+/// Streams the compressed archive from disk and writes each allowlisted entry
+/// directly to a staging file using a 64 KiB copy buffer, avoiding holding both
+/// the compressed tarball and uncompressed assets in RAM simultaneously.
+fn extract_kiri_tar_gz_to_dir(archive_path: &Path, out_dir: &Path) -> Result<StagedKiriPaths> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| Error::Internal(format!("create {}: {e}", out_dir.display())))?;
+    let file = std::fs::File::open(archive_path)
+        .map_err(|e| Error::Internal(format!("open {}: {e}", archive_path.display())))?;
+    let mut decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, file));
+    let mut header = [0u8; 512];
+    let mut binary: Option<PathBuf> = None;
+    let mut guest_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut total_extracted: usize = 0;
+    let mut entries_seen: usize = 0;
+    let mut pax_path: Option<String> = None;
+
+    loop {
+        if !read_exact_or_eof(&mut decoder, &mut header)? {
+            break;
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        entries_seen += 1;
+        if entries_seen > MAX_TAR_ENTRIES {
+            return Err(Error::Invalid(format!(
+                "tar archive exceeds max entry count ({MAX_TAR_ENTRIES})"
+            )));
+        }
+
+        let size = parse_tar_octal(&header[124..136])? as usize;
+        let typeflag = header[156];
+        let raw_name = match pax_path.take() {
+            Some(p) => p,
+            None => parse_tar_name(&header),
+        };
+
+        if typeflag == b'x' || typeflag == b'g' {
+            let data = read_tar_payload(&mut decoder, size, 64 * 1024)?;
+            if typeflag == b'x' {
+                pax_path = parse_pax_path(&data);
+            }
+            continue;
+        }
+        if typeflag == b'L' {
+            let data = read_tar_payload(&mut decoder, size, 64 * 1024)?;
+            let text = String::from_utf8_lossy(&data);
+            pax_path = Some(text.trim_end_matches('\0').to_string());
+            continue;
+        }
+
+        let clean = validate_tar_entry_path(&raw_name)?;
+        if matches!(typeflag, b'1' | b'2') && classify_tar_target(&clean).is_some() {
+            return Err(Error::Invalid(format!(
+                "tar archive contains disallowed link entry: `{clean}`"
+            )));
+        }
+
+        let is_regular = typeflag == 0 || typeflag == b'0';
+        let target = if is_regular {
+            classify_tar_target(&clean)
+        } else {
+            None
+        };
+
+        if let Some(kind) = target {
+            if total_extracted.saturating_add(size) > MAX_EXTRACTED_TOTAL_BYTES {
+                return Err(Error::PayloadTooLarge(format!(
+                    "extracted Kiri assets exceed cap ({MAX_EXTRACTED_TOTAL_BYTES} bytes)"
+                )));
+            }
+            match kind {
+                TarTarget::Binary => {
+                    let dest = out_dir.join("kiri");
+                    copy_tar_payload_to_file(&mut decoder, size, &dest)?;
+                    total_extracted = total_extracted.saturating_add(size);
+                    binary = Some(dest);
+                }
+                TarTarget::GuestAsset(name) => {
+                    if !guest_files.iter().any(|(n, _)| n == &name) {
+                        let guest_out = out_dir.join("guest");
+                        std::fs::create_dir_all(&guest_out).map_err(|e| {
+                            Error::Internal(format!("create {}: {e}", guest_out.display()))
+                        })?;
+                        let dest = guest_out.join(&name);
+                        copy_tar_payload_to_file(&mut decoder, size, &dest)?;
+                        total_extracted = total_extracted.saturating_add(size);
+                        guest_files.push((name, dest));
+                    } else {
+                        skip_tar_payload(&mut decoder, size)?;
+                    }
+                }
+            }
+        } else {
+            skip_tar_payload(&mut decoder, size)?;
+        }
+    }
+
+    let binary = binary.ok_or_else(|| {
+        Error::Invalid(
+            "Kiri archive did not contain a `kiri` binary (`kiri`, `bin/kiri`, or `Contents/MacOS/kiri`)"
+                .into(),
+        )
+    })?;
+    Ok(StagedKiriPaths {
+        binary,
+        guest_files,
+    })
+}
+
+fn copy_tar_payload_to_file<R: Read>(r: &mut R, size: usize, dest: &Path) -> Result<()> {
+    let mut out = std::fs::File::create(dest)
+        .map_err(|e| Error::Internal(format!("create {}: {e}", dest.display())))?;
+    let mut remaining = size;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        r.read_exact(&mut buf[..want])
+            .map_err(|e| Error::Invalid(format!("unexpected EOF reading tar entry: {e}")))?;
+        out.write_all(&buf[..want])
+            .map_err(|e| Error::Internal(format!("write {}: {e}", dest.display())))?;
+        remaining -= want;
+    }
+    out.flush()
+        .map_err(|e| Error::Internal(format!("flush {}: {e}", dest.display())))?;
+    let pad = (512 - (size % 512)) % 512;
+    if pad > 0 {
+        let mut sink = [0u8; 512];
+        r.read_exact(&mut sink[..pad])
+            .map_err(|e| Error::Invalid(format!("unexpected EOF reading tar padding: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Pure-Rust, traversal-safe `.tar.gz` extractor for embedded Kiri artifacts.
@@ -946,5 +1265,23 @@ mod signature_tests {
         fs::write(&script, "#!/bin/sh\n").await.unwrap();
         sign_for_virtualization(&codesign, &script).await.unwrap();
         assert!(!dir.path().join("log").exists());
+    }
+
+    #[tokio::test]
+    async fn hanging_codesign_is_bounded_and_returns_signing_timeout_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let hanging = dir.path().join("codesign");
+        fs::write(&hanging, "#!/bin/sh\nsleep 30\n").await.unwrap();
+        fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+        let err = sign_for_virtualization_with_timeout(
+            &hanging,
+            &macho(dir.path()).await,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("codesign timed out"), "{err}");
     }
 }

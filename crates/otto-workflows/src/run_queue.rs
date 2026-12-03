@@ -89,18 +89,7 @@ pub fn gate_for(lane: Option<&str>) -> &'static tokio::sync::Semaphore {
     }
 }
 
-/// `ids` minus the long lane's runs (a read error counts as normal).
-async fn normal_lane(repo: &WorkflowsRepo, ids: Vec<String>) -> Vec<String> {
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if repo.run_lane(&id).await.ok().flatten().as_deref() != Some("long") {
-            out.push(id);
-        }
-    }
-    out
-}
-
-/// Whether a run admitted now starts or queues, from the persisted run states:
+/// Whether a run admitted now starts or queues, from one indexed SQLite snapshot:
 /// queued = fresh `pending` rows with no step progress; executing = the other
 /// live runs, minus those parked on an approval (which hand their slot back).
 /// `exclude` drops a run that was already inserted (a trigger reads this after
@@ -111,22 +100,20 @@ pub async fn slot_outlook_now(
     cap: usize,
     exclude: Option<&str>,
 ) -> Option<SlotOutlook> {
-    let queued: std::collections::HashSet<String> =
-        normal_lane(repo, repo.queued_run_ids().await.ok()?)
-            .await
-            .into_iter()
-            .filter(|id| Some(id.as_str()) != exclude)
-            .collect();
-    let mut executing = 0;
-    for id in normal_lane(repo, repo.list_active_run_ids_global().await.ok()?).await {
-        if queued.contains(&id) || Some(id.as_str()) == exclude {
+    let rows = repo.active_run_queue_snapshot().await.ok()?;
+    let mut queued = 0usize;
+    let mut executing = 0usize;
+    for r in rows {
+        if r.lane.as_deref() == Some("long") || Some(r.id.as_str()) == exclude {
             continue;
         }
-        if let Ok(Some((_, waiting_approval))) = repo.run_status(&id).await {
-            executing += usize::from(!waiting_approval);
+        if r.is_queued {
+            queued += 1;
+        } else {
+            executing += usize::from(!r.waiting_approval);
         }
     }
-    Some(slot_outlook(executing, queued.len(), cap))
+    Some(slot_outlook(executing, queued, cap))
 }
 
 /// One of a workspace's queued runs and its place in the daemon-wide line
@@ -159,23 +146,33 @@ pub fn places(line: &[String], mine: &std::collections::HashSet<String>) -> Vec<
         .collect()
 }
 
-/// Build the [`QueueView`] of `workspace_id`.
+/// Build the [`QueueView`] of `workspace_id` from a single indexed snapshot.
 pub async fn queue_view(
     repo: &WorkflowsRepo,
     workspace_id: &otto_core::Id,
 ) -> otto_core::Result<QueueView> {
-    let all = repo.queued_run_ids().await?;
-    let mine = repo
-        .list_active_runs(workspace_id)
-        .await?
-        .into_iter()
-        .map(|r| r.run_id)
-        .collect();
-    // A place is counted within the run's own lane (DR-111).
-    let normal = normal_lane(repo, all.clone()).await;
-    let long: Vec<String> = all.into_iter().filter(|id| !normal.contains(id)).collect();
-    let mut queued = places(&normal, &mine);
-    queued.extend(places(&long, &mine));
+    let rows = repo.active_run_queue_snapshot().await?;
+    let mut normal_pos = 0usize;
+    let mut long_pos = 0usize;
+    let mut queued = Vec::new();
+    for r in rows {
+        if !r.is_queued {
+            continue;
+        }
+        let position = if r.lane.as_deref() == Some("long") {
+            long_pos += 1;
+            long_pos
+        } else {
+            normal_pos += 1;
+            normal_pos
+        };
+        if r.workspace_id == *workspace_id {
+            queued.push(QueuedPlace {
+                run_id: r.id,
+                position,
+            });
+        }
+    }
     Ok(QueueView {
         max_parallel_runs: max_parallel_runs(),
         queued,

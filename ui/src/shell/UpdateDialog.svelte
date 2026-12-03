@@ -186,7 +186,15 @@
         {/if}
         <div class="impact" data-testid="restart-impact">
           {#if updates.impactError}
-            <p class="err" use:announceShown={{ text: `Couldn’t count what a restart ends: ${updates.impactError}`, assertive: true }}>Couldn’t count what a restart ends: {updates.impactError}</p>
+            <LoadState
+              what="restart impact"
+              variant="compact"
+              errorTitle="Couldn’t count what a restart ends"
+              error={updates.impactError}
+              loading={rechecking}
+              empty
+              onretry={() => void updates.loadImpact()}
+            />
           {:else if !updates.impact}
             <p class="dim">Counting what keeps running…</p>
           {:else}

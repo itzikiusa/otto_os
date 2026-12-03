@@ -227,6 +227,7 @@ mod tests {
                 value: Some(vec![42]),
                 headers: vec![],
                 size: 1,
+                decoded_value: None,
             })
             .collect();
         let sent = std::cell::RefCell::new(Vec::new());
@@ -302,6 +303,7 @@ mod tests {
                 value: Some(vec![1]),
                 headers: vec![],
                 size: 1,
+                decoded_value: None,
             })
             .collect();
         let started = std::sync::Mutex::new(None::<Id>);

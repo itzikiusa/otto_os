@@ -244,3 +244,47 @@ test('a re-boot whose impersonation token expired lands on the admin, not sign-i
   assert.equal(h.auth.phase, 'ready');
   assert.equal(h.auth.me.id, 'root');
 });
+
+test('forced boot(true, true) aborts a stalled cold /meta and attaches immediately', async () => {
+  let metaCalls = 0;
+  let meCalls = 0;
+  let abortedFirst = false;
+  const firstMetaStarted = deferred<void>();
+  const api = {
+    get: (path: string, signal?: AbortSignal) => {
+      if (path === '/meta') {
+        metaCalls += 1;
+        if (metaCalls === 1) {
+          firstMetaStarted.resolve();
+          signal?.addEventListener('abort', () => { abortedFirst = true; });
+          return new Promise(() => {}); // stalled pre-restart connection
+        }
+        return Promise.resolve({ needs_onboarding: false });
+      }
+      if (path === '/auth/me') {
+        meCalls += 1;
+        return meCalls === 1
+          ? new Promise(() => {})
+          : Promise.resolve(me('root'));
+      }
+      return Promise.resolve({ capabilities: {} });
+    },
+  };
+  const { auth } = loadSource(new URL('../src/lib/stores/auth.svelte.ts', import.meta.url), {
+    '../api/client': {
+      api, ApiError, UNAUTHORIZED_EVENT: 'otto:unauthorized', setAltLoopbackBase() {},
+      getToken: () => 'tok', setToken() {},
+      getImpersonationToken: () => null, setImpersonationToken() {},
+    },
+    '../storage': { lsGet: () => null, lsSet() {}, lsRemove() {}, ssGet: () => null, ssSet() {}, ssRemove() {} },
+  });
+  const first = auth.boot();
+  await firstMetaStarted.promise;
+  assert.equal(auth.phase, 'loading');
+  // Supervisor reports daemon healthy while first /meta is stuck → force retry.
+  await auth.boot(true, true);
+  await first;
+  assert.equal(abortedFirst, true, 'stalled pre-restart /meta was aborted');
+  assert.equal(metaCalls, 2, 'immediately retried against the healthy daemon');
+  assert.equal(auth.phase, 'ready');
+});

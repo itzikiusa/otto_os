@@ -56,11 +56,16 @@
   }
   let searchQuery = $state('');
   let branches = $state.raw<RefBranch[]>([]);
+  let branchesLoading = $state(false);
   let commits = $state.raw<CommitInfo[]>([]);
+  let logLimit = $state(LOG_LIMIT);
+  let logRetryTick = $state(0);
+  let diffRetryTick = $state(0);
   let logLoading = $state(false);
   let logError = $state<string | null>(null);
   let selectedSha = $state<string | null>(null);
   let commitDiff = $state.raw<DiffResp | null>(null);
+  let commitDiffSha = $state<string | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let fileMode = $state<'history' | 'blame'>('history');
@@ -88,6 +93,7 @@
     void git.refsRev[repoId];
     if (mode !== 'log') return;
     let canceled = false;
+    branchesLoading = true;
     void gitApi.readRefs(repoId).then(
       (res) => {
         if (canceled || !res.refs) return;
@@ -96,20 +102,29 @@
       () => {
         if (!canceled) branches = [];
       },
-    );
+    ).finally(() => { if (!canceled) branchesLoading = false; });
     return () => {
       canceled = true;
     };
   });
 
+  $effect(() => {
+    void branchFilter;
+    void repo.id;
+    logLimit = LOG_LIMIT;
+  });
+
   // Load commit history for either repo-wide Log or file History.
   $effect(() => {
     void refreshTick;
+    void logRetryTick;
     const repoId = repo.id;
     void git.refsRev[repoId];
     const curMode = mode;
     const fPath = relFilePath;
     const bFilter = branchFilter;
+    const limit = logLimit;
+    const targetBranch = bFilter !== '__all__' && bFilter !== '__head__' ? branches.find((b) => b.name === bFilter) : null;
 
     if (curMode === 'file' && (!fPath || fileMode === 'blame')) {
       commits = [];
@@ -117,16 +132,21 @@
       logError = null;
       return;
     }
+    if (curMode === 'log' && bFilter !== '__all__' && bFilter !== '__head__' && !targetBranch && branchesLoading) {
+      logLoading = true;
+      return;
+    }
 
     const ctl = new AbortController();
     logLoading = true;
     logError = null;
+    const untilParam = targetBranch?.sha ? `&until=${encodeURIComponent(targetBranch.sha)}` : '';
     const url =
       curMode === 'file' && fPath
-        ? `/repos/${encodeURIComponent(repoId)}/log?all=true&limit=150&skip=0&follow=true&path=${encodeURIComponent(fPath)}`
+        ? `/repos/${encodeURIComponent(repoId)}/log?all=true&limit=${Math.min(limit, 150)}&skip=0&follow=true&path=${encodeURIComponent(fPath)}`
         : bFilter === '__head__'
-          ? `/repos/${encodeURIComponent(repoId)}/log?limit=${LOG_LIMIT}&skip=0`
-          : `/repos/${encodeURIComponent(repoId)}/log?all=true&limit=${LOG_LIMIT}&skip=0`;
+          ? `/repos/${encodeURIComponent(repoId)}/log?limit=${limit}&skip=0`
+          : `/repos/${encodeURIComponent(repoId)}/log?all=true&limit=${limit}&skip=0${untilParam}`;
 
     api
       .get<CommitInfo[]>(url, ctl.signal)
@@ -150,27 +170,36 @@
   });
 
   // Filter commits by selected branch ancestry + text query.
-  const filteredCommits = $derived.by((): CommitInfo[] => {
+  const branchScoped = $derived.by((): { items: CommitInfo[]; truncatedBranch: boolean } => {
     let list = commits;
+    let truncatedBranch = false;
     if (mode === 'log' && branchFilter !== '__all__' && branchFilter !== '__head__') {
       const targetBranch = branches.find((b) => b.name === branchFilter);
-      if (targetBranch?.sha) {
-        const bySha = new Map<string, CommitInfo>();
-        for (let i = 0; i < list.length; i++) bySha.set(list[i].sha, list[i]);
-        if (bySha.has(targetBranch.sha)) {
-          const reachable = new Set<string>();
-          const stack = [targetBranch.sha];
-          while (stack.length > 0) {
-            const cur = stack.pop()!;
-            if (reachable.has(cur)) continue;
-            reachable.add(cur);
-            const node = bySha.get(cur);
-            if (node) for (let p = 0; p < node.parents.length; p++) stack.push(node.parents[p]);
+      if (!targetBranch?.sha) return { items: [], truncatedBranch: false };
+      const bySha = new Map<string, CommitInfo>();
+      for (let i = 0; i < list.length; i++) bySha.set(list[i].sha, list[i]);
+      if (!bySha.has(targetBranch.sha)) return { items: [], truncatedBranch: false };
+      const reachable = new Set<string>();
+      const stack = [targetBranch.sha];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (reachable.has(cur)) continue;
+        reachable.add(cur);
+        const node = bySha.get(cur);
+        if (node) {
+          for (let p = 0; p < node.parents.length; p++) {
+            if (!bySha.has(node.parents[p])) truncatedBranch = true;
+            stack.push(node.parents[p]);
           }
-          list = list.filter((c) => reachable.has(c.sha));
         }
       }
+      list = list.filter((c) => reachable.has(c.sha));
     }
+    return { items: list, truncatedBranch };
+  });
+
+  const filteredCommits = $derived.by((): CommitInfo[] => {
+    const list = branchScoped.items;
     const q = searchQuery.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
@@ -182,6 +211,10 @@
     );
   });
 
+  const canLoadMoreCommits = $derived(
+    !logLoading && !logError && mode === 'log' && (commits.length >= logLimit || branchScoped.truncatedBranch),
+  );
+
   const selectedCommit = $derived(
     filteredCommits.find((c) => c.sha === selectedSha) ??
       commits.find((c) => c.sha === selectedSha) ??
@@ -190,16 +223,20 @@
 
   // Load diff of the selected commit (scoped to `relFilePath` in file history mode).
   $effect(() => {
+    void diffRetryTick;
     const repoId = repo.id;
     const sha = selectedCommit?.sha ?? null;
     const fPath = mode === 'file' ? relFilePath : null;
     if (!sha || (mode === 'file' && fileMode === 'blame')) {
       commitDiff = null;
+      commitDiffSha = null;
       diffLoading = false;
       diffError = null;
       return;
     }
     const ctl = new AbortController();
+    commitDiff = null;
+    commitDiffSha = null;
     diffLoading = true;
     diffError = null;
     const pathParam = fPath ? `&path=${encodeURIComponent(fPath)}` : '&summary=true';
@@ -209,11 +246,14 @@
         ctl.signal,
       )
       .then((d) => {
-        if (!ctl.signal.aborted) commitDiff = d;
+        if (ctl.signal.aborted) return;
+        commitDiff = d;
+        commitDiffSha = sha;
       })
       .catch((e: unknown) => {
         if (ctl.signal.aborted || isAbortError(e)) return;
         commitDiff = null;
+        commitDiffSha = null;
         diffError = loadErrorText(e);
       })
       .finally(() => {
@@ -322,7 +362,7 @@
           </div>
         </div>{/snippet}
 
-          <LoadState what="commits" loading={logLoading} error={logError} empty={filteredCommits.length === 0} variant="compact">
+          <LoadState what="commits" loading={logLoading} error={logError} empty={filteredCommits.length === 0} variant="compact" onretry={() => (logRetryTick += 1)}>
             {#snippet emptyView()}
               <EmptyState
                 icon="commit"
@@ -351,6 +391,11 @@
                 </button>
               </div>
             {/each}
+            {#if canLoadMoreCommits}
+              <div class="gl-load-more">
+                <button type="button" class="btn small ghost" onclick={() => (logLimit += LOG_LIMIT)} data-testid="ide-git-load-more">Load older commits</button>
+              </div>
+            {/if}
           </LoadState>
       </ListPane>
       {/snippet}
@@ -378,17 +423,18 @@
             {/if}
           </header>
 
+          {@const resolvedDiff = commitDiff && commitDiffSha === selectedCommit.sha ? commitDiff : null}
           <div class="gl-diff-body">
-            <LoadState what="commit diff" loading={diffLoading && !commitDiff} error={diffError} empty={!commitDiff || commitDiff.files.length === 0} variant="panel">
+            <LoadState what="commit diff" loading={diffLoading || !resolvedDiff && !diffError} error={diffError} empty={!resolvedDiff || resolvedDiff.files.length === 0} variant="panel" onretry={() => (diffRetryTick += 1)}>
               {#snippet emptyView()}
                 <EmptyState icon="commit" title="Empty commit diff" body="This commit did not modify any tracked file lines." headingLevel={2} />
               {/snippet}
-              {#if commitDiff}
+              {#if resolvedDiff && commitDiffSha}
                 <DiffViewer
-                  diff={commitDiff}
+                  diff={resolvedDiff}
                   repoId={repo.id}
-                  loadFile={repoDiffFileLoader(repo.id, `commit:${selectedCommit.sha}`)}
-                  stateKey={`${repo.id}:${selectedCommit.sha}:${relFilePath ?? 'all'}`}
+                  loadFile={repoDiffFileLoader(repo.id, `commit:${commitDiffSha}`)}
+                  stateKey={`${repo.id}:${commitDiffSha}:${relFilePath ?? 'all'}`}
                 />
               {/if}
             </LoadState>
@@ -417,4 +463,5 @@
   .gl-head-subject { flex: 1; font-size: var(--fs-xs); font-weight: 600; }
   .gl-head-author { font-size: var(--fs-xs); max-inline-size: 180px; }
   .gl-diff-body { flex: 1; min-block-size: 0; overflow: auto; }
+  .gl-load-more { display: flex; justify-content: center; padding: var(--sp-2); }
 </style>

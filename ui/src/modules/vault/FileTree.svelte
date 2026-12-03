@@ -126,7 +126,11 @@
   function clearSelection(): void {
     selected.clear();
     anchorSelectPath = null;
+    trashFailures = [];
   }
+
+  let trashFailures = $state<{ path: string; reason: string }[]>([]);
+  let trashingBulk = $state(false);
 
   $effect(() => {
     void vault.current?.id;
@@ -160,11 +164,18 @@
     clearSelection();
   }
 
-  function groupTrash(): void {
+  async function groupTrash(): Promise<void> {
     const paths = [...selected];
-    if (paths.length === 0) return;
-    clearSelection();
-    void vault.trashMany(paths);
+    if (paths.length === 0 || trashingBulk) return;
+    trashingBulk = true;
+    trashFailures = [];
+    try {
+      const { moved, failed } = await vault.trashMany(paths);
+      for (const p of moved) selected.delete(p);
+      trashFailures = failed;
+    } finally {
+      trashingBulk = false;
+    }
   }
 
   function isActive(n: TreeNode): boolean {
@@ -421,9 +432,10 @@
   <button
     type="button"
     class="icon-btn"
+    disabled={trashingBulk}
     aria-label="Move selected to trash"
     title="Move {selected.size} selected to trash"
-    onclick={groupTrash}
+    onclick={() => void groupTrash()}
   ><Icon name="trash" size={13} /></button>
 {/snippet}
 
@@ -437,7 +449,7 @@
     { separator: true },
     { label: 'Sort: Name A–Z', checked: sortMode === 'name-asc', action: () => setSort('name-asc') },
     { label: 'Sort: Name Z–A', checked: sortMode === 'name-desc', action: () => setSort('name-desc') },
-    { label: 'Sort: Modified ↓', checked: sortMode === 'mtime-desc', action: () => setSort('mtime-desc') },
+    { label: 'Sort: Recently opened', checked: sortMode === 'mtime-desc', action: () => setSort('mtime-desc') },
     { separator: true },
     { label: 'Rescan vault', icon: 'refresh', action: () => void vault.rescan() },
   ]}
@@ -555,6 +567,22 @@
     {#if rootDropOver}Move to vault root{/if}
   </div>
 
+  {#if trashFailures.length > 0}
+    <div class="trash-fail-bar">
+      <LoadState
+        variant="compact"
+        what="selected items"
+        errorTitle={`Couldn’t move ${trashFailures.length} ${trashFailures.length === 1 ? 'item' : 'items'} (kept selected)`}
+        error={trashFailures.slice(0, 3).map((f) => `${f.path}: ${f.reason}`).join(' · ')}
+        empty
+        onretry={() => void groupTrash()}
+      >
+        {#snippet errorActions()}
+          <button type="button" class="btn small ghost" onclick={() => (trashFailures = [])}>Dismiss</button>
+        {/snippet}
+      </LoadState>
+    </div>
+  {/if}
   {#if selected.size > 0}
     <div class="sel-bar">
       <div class="sel-row">
@@ -601,6 +629,7 @@
   }
   .root-drop.over { border-top-color: var(--accent-text); background: var(--accent-soft); color: var(--accent-text); padding: 6px 8px; }
   .sel-bar { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); background: var(--surface); }
+  .trash-fail-bar { padding: 4px 8px; border-top: 1px solid var(--border); }
   .sel-row { display: flex; align-items: center; gap: 6px; }
   .sel-count { margin-inline: 8px auto; font-size: var(--fs-m); font-weight: 600; }
   .sel-input {

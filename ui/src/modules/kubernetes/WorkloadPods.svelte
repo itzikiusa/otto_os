@@ -9,12 +9,15 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import VirtualList from '../../lib/components/VirtualList.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { isAbortError } from '../../lib/api/client';
   import { k8sApi } from '../../lib/api/k8s';
+  import { resourcesPollMs, resourcesValidator } from '../../lib/k8s/resourcePoll';
   import type { K8sRow } from '../../lib/api/types';
   import type { K8sDrawerTab } from '../../lib/stores/k8s.svelte';
   import { formatAge, formatBytes, formatMillicores, healthTone, rowAge } from './k8s-util';
+  import { reuseByKey } from './monitor/monitor-util';
 
   interface Props {
     clusterId: string;
@@ -25,23 +28,41 @@
   }
   let { clusterId, ns, selector, canEdit, onopenpod }: Props = $props();
 
-  const REFRESH_MS = 10_000;
-  let pods: K8sRow[] = $state([]);
+  const ROW_H = 28;
+  let pods = $state.raw<K8sRow[]>([]);
   let hasMetrics = $state(false);
   let loading = $state(true);
   let error = $state('');
   let abort: AbortController | null = null;
+  let validator: string | null = null;
+  let lastLoadMs = 0;
+
+  const podKey = (p: K8sRow): string => `${p.namespace}/${p.name}`;
 
   async function load(quiet = false): Promise<void> {
     abort?.abort();
     const ac = new AbortController();
     abort = ac;
     if (!quiet) loading = true;
+    const started = Date.now();
     try {
-      const r = await k8sApi.resources(clusterId, 'pods', { ns, label: selector }, ac.signal);
+      const r = await k8sApi.resourcesIfChanged(
+        clusterId,
+        'pods',
+        { ns, label: selector },
+        validator,
+        ac.signal,
+      );
       if (ac.signal.aborted) return;
-      pods = [...r.items].sort((a, b) => a.name.localeCompare(b.name));
-      hasMetrics = r.has_metrics;
+      lastLoadMs = Date.now() - started;
+      if (r.notModified) {
+        error = '';
+        return;
+      }
+      const sorted = [...r.data.items].sort((a, b) => a.name.localeCompare(b.name));
+      pods = reuseByKey(pods, sorted, podKey);
+      hasMetrics = r.data.has_metrics;
+      validator = resourcesValidator(r.etag, r.data.version);
       error = '';
     } catch (e) {
       if (ac.signal.aborted || isAbortError(e)) return;
@@ -58,9 +79,16 @@
     // A different cluster/namespace/selector must not show the previous one's pods.
     untrack(() => {
       pods = [];
+      validator = null;
+      lastLoadMs = 0;
       void load();
     });
-    const t = pollWhileVisible(() => load(true), { ms: REFRESH_MS, immediate: false });
+    const t = pollWhileVisible(() => load(true), {
+      get ms() {
+        return resourcesPollMs(pods.length, lastLoadMs);
+      },
+      immediate: false,
+    });
     return () => {
       t.stop();
       abort?.abort();
@@ -103,27 +131,31 @@
         {#if hasMetrics}<span class="num">CPU</span><span class="num">MEM</span>{/if}
         <span class="num">Age</span><span></span>
       </div>
-      {#each pods as p (p.name)}
-        {@const tone = healthTone(p.health, p.status)}
-        <!-- The row itself is not interactive: the pod name is the open control (a
-             real <button>, Enter + Space), and Logs / Shell are its siblings —
-             never nested inside another interactive element. -->
-        <div class="wp-row" class:metrics={hasMetrics}>
-          <button type="button" class="wp-name mono ell" title="Open {p.name}" onclick={() => onopenpod(p.name)}>{p.name}</button>
-          <span class="num mono">{p.ready ?? ''}</span>
-          <span class="wp-status"><Badge {tone} dot live={tone === 'info'}><span class="ell">{p.status}</span></Badge></span>
-          <span class="num mono" class:warn={(p.restarts ?? 0) > 0}>{p.restarts ?? ''}</span>
-          {#if hasMetrics}
-            <span class="num mono">{p.cpu == null ? '' : formatMillicores(p.cpu)}</span>
-            <span class="num mono">{p.mem == null ? '' : formatBytes(p.mem)}</span>
-          {/if}
-          <span class="num mono">{formatAge(rowAge(p))}</span>
-          <span class="acts">
-            <button class="icon-btn" onclick={() => onopenpod(p.name, 'logs')} title="Logs of {p.name}" aria-label="Logs of {p.name}"><Icon name="file" size={12} /></button>
-            {#if canEdit}<button class="icon-btn" onclick={() => onopenpod(p.name, 'terminal')} title="Shell into {p.name}" aria-label="Shell into {p.name}"><Icon name="terminal" size={12} /></button>{/if}
-          </span>
-        </div>
-      {/each}
+      <div class="wp-body">
+        <VirtualList items={pods} estimateHeight={ROW_H} key={podKey} class="wp-vlist">
+          {#snippet row(p)}
+            {@const tone = healthTone(p.health, p.status)}
+            <!-- The row itself is not interactive: the pod name is the open control (a
+                 real <button>, Enter + Space), and Logs / Shell are its siblings —
+                 never nested inside another interactive element. -->
+            <div class="wp-row" class:metrics={hasMetrics} style="height:{ROW_H}px">
+              <button type="button" class="wp-name mono ell" title="Open {p.name}" onclick={() => onopenpod(p.name)}>{p.name}</button>
+              <span class="num mono">{p.ready ?? ''}</span>
+              <span class="wp-status"><Badge {tone} dot live={tone === 'info'}><span class="ell">{p.status}</span></Badge></span>
+              <span class="num mono" class:warn={(p.restarts ?? 0) > 0}>{p.restarts ?? ''}</span>
+              {#if hasMetrics}
+                <span class="num mono">{p.cpu == null ? '' : formatMillicores(p.cpu)}</span>
+                <span class="num mono">{p.mem == null ? '' : formatBytes(p.mem)}</span>
+              {/if}
+              <span class="num mono">{formatAge(rowAge(p))}</span>
+              <span class="acts">
+                <button class="icon-btn" onclick={() => onopenpod(p.name, 'logs')} title="Logs of {p.name}" aria-label="Logs of {p.name}"><Icon name="file" size={12} /></button>
+                {#if canEdit}<button class="icon-btn" onclick={() => onopenpod(p.name, 'terminal')} title="Shell into {p.name}" aria-label="Shell into {p.name}"><Icon name="terminal" size={12} /></button>{/if}
+              </span>
+            </div>
+          {/snippet}
+        </VirtualList>
+      </div>
   
   </LoadState>
 </div>
@@ -132,8 +164,20 @@
   .wp {
     display: flex;
     flex-direction: column;
+    height: 100%;
     min-height: 0;
     font-size: var(--fs-s);
+  }
+  .wp-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .wp-body :global(.wp-vlist) {
+    flex: 1;
+    min-height: 0;
+    height: 100%;
   }
   .wp-sum {
     display: flex;

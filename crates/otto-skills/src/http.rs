@@ -27,8 +27,8 @@ use otto_core::Error;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bundled_body, bundled_file, bundled_files, install_into, install_state, list_bundled,
-    InstallState,
+    bundled_body, bundled_file, bundled_files, install_into, install_state, install_state_fresh,
+    list_bundled, InstallState,
 };
 
 // ---------------------------------------------------------------------------
@@ -204,6 +204,10 @@ fn state_view(st: Option<InstallState>) -> (String, Option<u32>) {
         }
         Some(InstallState::Ahead { installed, .. }) => ("ahead".to_string(), Some(installed)),
         Some(InstallState::Modified { installed, .. }) => ("modified".to_string(), Some(installed)),
+        Some(InstallState::VerificationFailed { installed, .. }) => (
+            "verification_failed".to_string(),
+            (installed > 0).then_some(installed),
+        ),
     }
 }
 
@@ -347,7 +351,7 @@ fn install_many_into_dirs(
         if category.is_some_and(|c| b.category != c) {
             continue;
         }
-        match install_state(library, &b.name) {
+        match install_state_fresh(library, &b.name) {
             Some(InstallState::UpToDate { .. }) => {
                 // Reconcile the provider mirrors: a copy that already matches
                 // is not rewritten; one the person edited is kept aside first.
@@ -381,6 +385,13 @@ fn install_many_into_dirs(
             // The person's edits: never overwritten by a bulk install.
             Some(InstallState::Modified { .. }) if !force => {
                 out.modified.push(b.name);
+                continue;
+            }
+            Some(InstallState::VerificationFailed { .. }) => {
+                out.failed.push(InstallFailure {
+                    name: b.name,
+                    error: "could not verify installed skill files on disk".to_string(),
+                });
                 continue;
             }
             _ => {}
@@ -440,8 +451,8 @@ fn install_one_into_dirs(
     // An edited copy is always backed up, whatever the caller asked.
     let backup = backup
         || matches!(
-            install_state(library, name),
-            Some(InstallState::Modified { .. })
+            install_state_fresh(library, name),
+            Some(InstallState::Modified { .. } | InstallState::VerificationFailed { .. })
         );
 
     if backup && installed_dir.exists() {

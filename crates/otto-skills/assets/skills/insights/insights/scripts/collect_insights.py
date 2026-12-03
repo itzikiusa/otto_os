@@ -69,12 +69,17 @@ matching the original's graceful behavior so a headless scheduler never crashes.
 
 import argparse
 import calendar
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 import glob
 import heapq
 import json
 import os
 import re
 import sys
+import tempfile
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -902,6 +907,51 @@ def _parse_claude_jsonl(path, project_dir, start, end):
 
 
 # ----------------------------------------------------------------------------- codex collector (BASIC)
+_CODEX_COVERAGE_MAX = 10000
+
+
+def _atomic_write_json(path, payload):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _load_json_dict(path):
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _codex_dir_date(path):
+    try:
+        rel = os.path.relpath(path, CODEX_SESSIONS_DIR)
+    except ValueError:
+        return None
+    parts = rel.split(os.sep)
+    if len(parts) < 4:
+        return None
+    y, m, d = parts[0], parts[1], parts[2]
+    if len(y) == 4 and len(m) == 2 and len(d) == 2 and y.isdigit() and m.isdigit() and d.isdigit():
+        try:
+            return datetime(int(y), int(m), int(d)).date()
+        except ValueError:
+            return None
+    return None
+
+
 def collect_codex(start, end, extra_facets_dir=None):
     """Parse ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl into basic metrics.
 
@@ -916,10 +966,78 @@ def collect_codex(start, end, extra_facets_dir=None):
     sessions = []
     if not os.path.isdir(CODEX_SESSIONS_DIR):
         return sessions
+
+    cache_dir = os.path.join(HISTORY_ROOT, ".cache")
+    cov_path = os.path.join(cache_dir, "codex_coverage.json")
+    win_tag = f"{start.strftime('%Y%m%d%H%M%S')}_{end.strftime('%Y%m%d%H%M%S')}"
+    win_path = os.path.join(cache_dir, f"codex_win_{win_tag}.json")
+
+    coverage = _load_json_dict(cov_path)
+    win_cache = _load_json_dict(win_path)
+    cov_dirty = False
+    win_dirty = False
+    start_pad = start.timestamp() - 3600.0
+    end_pad = end.timestamp() + 3600.0
+    max_dir_date = (end + timedelta(days=1)).date()
+
     for jf in glob.glob(
         os.path.join(CODEX_SESSIONS_DIR, "*", "*", "*", "rollout-*.jsonl")
     ):
-        meta = _parse_codex_jsonl(jf, start, end)
+        dir_date = _codex_dir_date(jf)
+        if dir_date is not None and dir_date > max_dir_date:
+            continue
+        try:
+            st = os.stat(jf)
+            rpath = os.path.realpath(jf)
+        except OSError:
+            continue
+        mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))
+        size = st.st_size
+
+        w_entry = win_cache.get(rpath)
+        if (
+            isinstance(w_entry, dict)
+            and w_entry.get("mtime_ns") == mtime_ns
+            and w_entry.get("size") == size
+        ):
+            meta = w_entry.get("meta")
+        else:
+            c_entry = coverage.get(rpath)
+            if (
+                isinstance(c_entry, dict)
+                and c_entry.get("mtime_ns") == mtime_ns
+                and c_entry.get("size") == size
+            ):
+                min_ts = c_entry.get("min_ts")
+                max_ts = c_entry.get("max_ts")
+                if (min_ts is None and max_ts is None) or (
+                    isinstance(min_ts, (int, float))
+                    and isinstance(max_ts, (int, float))
+                    and (max_ts < start_pad or min_ts > end_pad)
+                ):
+                    continue
+
+            cov_out = {}
+            meta = _parse_codex_jsonl(jf, start, end, coverage_out=cov_out)
+            if cov_out:
+                if len(coverage) >= _CODEX_COVERAGE_MAX and rpath not in coverage:
+                    coverage.clear()
+                coverage[rpath] = {
+                    "mtime_ns": mtime_ns,
+                    "size": size,
+                    "min_ts": cov_out.get("min_ts"),
+                    "max_ts": cov_out.get("max_ts"),
+                }
+                cov_dirty = True
+            if len(win_cache) >= _CODEX_COVERAGE_MAX and rpath not in win_cache:
+                win_cache.clear()
+            win_cache[rpath] = {
+                "mtime_ns": mtime_ns,
+                "size": size,
+                "meta": meta,
+            }
+            win_dirty = True
+
         if meta:
             facet, _gen = _merge_facet(
                 {}, extra_facets_dir, "codex", meta["session_id"]
@@ -932,15 +1050,28 @@ def collect_codex(start, end, extra_facets_dir=None):
                     "provider": "codex",
                 }
             )
+
+    if cov_dirty:
+        try:
+            _atomic_write_json(cov_path, coverage)
+        except OSError:
+            pass
+    if win_dirty:
+        try:
+            _atomic_write_json(win_path, win_cache)
+        except OSError:
+            pass
     return sessions
 
 
-def _parse_codex_jsonl(path, start, end):
+def _parse_codex_jsonl(path, start, end, coverage_out=None):
     cwd = None
     sid = None
-    user_ts = []
+    in_window_ts = []
     tool_counts = defaultdict(int)
     durations_ms = []
+    min_ts = None
+    max_ts = None
     try:
         with open(path) as fh:
             for line in fh:
@@ -956,18 +1087,28 @@ def _parse_codex_jsonl(path, start, end):
                 if not isinstance(payload, dict):
                     continue
                 ts = obj.get("timestamp")
+                mt = None
+                if ts is not None:
+                    try:
+                        mt = parse_date(ts)
+                        epoch = mt.timestamp()
+                        if min_ts is None or epoch < min_ts:
+                            min_ts = epoch
+                        if max_ts is None or epoch > max_ts:
+                            max_ts = epoch
+                    except (ValueError, TypeError, OverflowError, OSError):
+                        mt = None
 
                 if outer == "session_meta":
                     cwd = payload.get("cwd")
                     sid = payload.get("id")
                     continue
 
-                if not timestamp_in_window(ts, start, end):
+                if mt is None or not in_window(mt, start, end):
                     continue
                 ptype = payload.get("type")
                 if outer == "event_msg" and ptype == "user_message":
-                    if ts:
-                        user_ts.append(ts)
+                    in_window_ts.append(mt)
                 elif outer == "response_item" and ptype in (
                     "function_call",
                     "custom_tool_call",
@@ -981,14 +1122,10 @@ def _parse_codex_jsonl(path, start, end):
     except (IOError, OSError):
         return None
 
-    in_window_ts = []
-    for ts in user_ts:
-        try:
-            mt = parse_date(ts)
-            if in_window(mt, start, end):
-                in_window_ts.append(mt)
-        except (ValueError, TypeError):
-            continue
+    if coverage_out is not None:
+        coverage_out["min_ts"] = min_ts
+        coverage_out["max_ts"] = max_ts
+
     if not in_window_ts:
         return None
 
@@ -1180,8 +1317,7 @@ def write_history(kind, start, end, period, providers_present, combined, per_pro
         "written_at": datetime.now().isoformat(),
     }
     try:
-        with open(metrics_path, "w") as fh:
-            json.dump(snapshot, fh, indent=2)
+        _atomic_write_json(metrics_path, snapshot)
     except OSError:
         return metrics_path, None
     return metrics_path, kind_dir
@@ -1241,16 +1377,7 @@ def update_index(kind, start, end, label, combined):
     """
     os.makedirs(HISTORY_ROOT, exist_ok=True)
     index_path = os.path.join(HISTORY_ROOT, "index.json")
-    index: Dict[str, Any] = {"series": [], "action_ledger": []}
-    if os.path.exists(index_path):
-        try:
-            with open(index_path) as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                index["series"] = loaded.get("series", []) or []
-                index["action_ledger"] = loaded.get("action_ledger", []) or []
-        except (json.JSONDecodeError, OSError):
-            pass
+    lock_path = os.path.join(HISTORY_ROOT, ".index.lock")
 
     st = combined["stats"]
     period_key = f"{kind}:{start.strftime('%Y%m%d')}_{end.strftime('%Y%m%d')}"
@@ -1275,16 +1402,36 @@ def update_index(kind, start, end, label, combined):
         },
         "provider_mix": combined.get("provider_mix", {}),
     }
-    # replace any existing row for this exact period_key (idempotent re-runs)
-    index["series"] = [r for r in index["series"]
-                       if r.get("period_key") != period_key]
-    index["series"].append(row)
-    index["series"].sort(key=lambda r: (r.get("start", ""), r.get("kind", "")))
-    index["updated_at"] = datetime.now().isoformat()
 
     try:
-        with open(index_path, "w") as fh:
-            json.dump(index, fh, indent=2)
+        with open(lock_path, "a+") as lock_fh:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                index: Dict[str, Any] = {"series": [], "action_ledger": []}
+                if os.path.exists(index_path):
+                    try:
+                        with open(index_path) as fh:
+                            loaded = json.load(fh)
+                        if isinstance(loaded, dict):
+                            index["series"] = loaded.get("series", []) or []
+                            index["action_ledger"] = loaded.get("action_ledger", []) or []
+                    except (json.JSONDecodeError, OSError):
+                        pass
+
+                # replace any existing row for this exact period_key (idempotent re-runs)
+                index["series"] = [
+                    r for r in index["series"] if r.get("period_key") != period_key
+                ]
+                index["series"].append(row)
+                index["series"].sort(
+                    key=lambda r: (r.get("start", ""), r.get("kind", ""))
+                )
+                index["updated_at"] = datetime.now().isoformat()
+                _atomic_write_json(index_path, index)
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
     except OSError:
         return None
     return index_path
@@ -1296,6 +1443,57 @@ def _clip(text, limit=EXTRACT_MSG_CHARS):
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+class _UserMsgSampler:
+    """Bounded, streaming sampler for user messages during facet extraction.
+
+    Clips every message on read and keeps only first, last, and a fixed-size
+    middle buffer so memory stays O(1) on long transcripts.
+    """
+
+    def __init__(self, cap=EXTRACT_MAX_REP_MESSAGES * 4):
+        self.count = 0
+        self.first = ""
+        self.last = ""
+        self._cap = max(1, cap)
+        self._middle = []
+        self._prev_clipped = None
+
+    def add(self, text):
+        if not isinstance(text, str):
+            return
+        stripped = text.strip()
+        if not stripped:
+            return
+        clipped = _clip(stripped)
+        self.count += 1
+        if self.count == 1:
+            self.first = clipped
+            self.last = clipped
+            return
+        if self.count > 2 and self._prev_clipped is not None:
+            mid_idx = self.count - 3
+            if len(self._middle) < self._cap:
+                self._middle.append((mid_idx, self._prev_clipped))
+            else:
+                # Deterministic stride compaction: keep evenly spaced samples.
+                keep = self._middle[::2]
+                keep.append((mid_idx, self._prev_clipped))
+                self._middle = keep[-self._cap:]
+        self._prev_clipped = clipped
+        self.last = clipped
+
+    def sample(self):
+        if not self._middle:
+            return []
+        if len(self._middle) <= EXTRACT_MAX_REP_MESSAGES:
+            return [m for _, m in self._middle]
+        step = max(1, len(self._middle) // EXTRACT_MAX_REP_MESSAGES)
+        return [
+            self._middle[i][1]
+            for i in range(0, len(self._middle), step)
+        ][:EXTRACT_MAX_REP_MESSAGES]
+
+
 def _extract_claude_transcript(path):
     """Compact, capped extraction from a Claude transcript for classification.
 
@@ -1304,7 +1502,7 @@ def _extract_claude_transcript(path):
     Caps everything (see EXTRACT_* constants) so it stays tiny — never the whole
     transcript.
     """
-    user_msgs = []
+    user_msgs = _UserMsgSampler()
     tool_counts = defaultdict(int)
     tool_calls = 0
     tool_errors = 0
@@ -1326,8 +1524,7 @@ def _extract_claude_transcript(path):
                 if t == "user" and isinstance(msg, dict):
                     content = msg.get("content")
                     if isinstance(content, str):
-                        if content.strip():
-                            user_msgs.append(content.strip())
+                        user_msgs.add(content)
                     elif isinstance(content, list):
                         parts = [
                             b.get("text", "")
@@ -1352,9 +1549,7 @@ def _extract_claude_transcript(path):
                                         )
                                     error_samples.append(_clip(snippet, 160))
                         if parts and not results:
-                            joined = " ".join(parts).strip()
-                            if joined:
-                                user_msgs.append(joined)
+                            user_msgs.add(" ".join(parts))
                 elif t == "assistant" and isinstance(msg, dict):
                     for b in msg.get("content", []) or []:
                         if isinstance(b, dict) and b.get("type") == "tool_use":
@@ -1378,7 +1573,7 @@ def _extract_claude_transcript(path):
 
 def _extract_codex_transcript(path):
     """Compact, capped extraction from a Codex rollout transcript."""
-    user_msgs = []
+    user_msgs = _UserMsgSampler()
     tool_counts = defaultdict(int)
     tool_calls = 0
     git_commits = 0
@@ -1399,9 +1594,7 @@ def _extract_codex_transcript(path):
                     continue
                 ptype = payload.get("type")
                 if outer == "event_msg" and ptype == "user_message":
-                    m = payload.get("message", "")
-                    if isinstance(m, str) and m.strip():
-                        user_msgs.append(m.strip())
+                    user_msgs.add(payload.get("message", ""))
                 elif outer == "response_item" and ptype in (
                     "function_call", "custom_tool_call",
                 ):
@@ -1420,7 +1613,7 @@ def _extract_codex_transcript(path):
 
 def _extract_generic_transcript(path):
     """Compact extraction from an unknown (agy) transcript — best effort."""
-    user_msgs = []
+    user_msgs = _UserMsgSampler()
     tool_counts = defaultdict(int)
     tool_calls = 0
     try:
@@ -1450,8 +1643,7 @@ def _extract_generic_transcript(path):
                         or obj.get("display")
                         or ""
                     )
-                    if isinstance(m, str) and m.strip():
-                        user_msgs.append(m.strip())
+                    user_msgs.add(m)
                 if "tool" in str(ptype or "").lower():
                     name = payload.get("name")
                     if name:
@@ -1465,17 +1657,23 @@ def _extract_generic_transcript(path):
 def _build_extract(user_msgs, tool_counts, tool_calls, tool_errors,
                    error_samples, git_commits, git_pushes):
     """Assemble the small, capped extraction dict shared by all providers."""
-    first_user = _clip(user_msgs[0]) if user_msgs else ""
-    last_user = _clip(user_msgs[-1]) if user_msgs else ""
-    # representative middle messages (skip first/last), evenly sampled, capped
-    middle = user_msgs[1:-1] if len(user_msgs) > 2 else []
-    sample = []
-    if middle:
-        step = max(1, len(middle) // EXTRACT_MAX_REP_MESSAGES)
-        for i in range(0, len(middle), step):
-            sample.append(_clip(middle[i]))
-            if len(sample) >= EXTRACT_MAX_REP_MESSAGES:
-                break
+    if isinstance(user_msgs, _UserMsgSampler):
+        first_user = user_msgs.first
+        last_user = user_msgs.last
+        sample = user_msgs.sample()
+        user_msg_count = user_msgs.count
+    else:
+        first_user = _clip(user_msgs[0]) if user_msgs else ""
+        last_user = _clip(user_msgs[-1]) if user_msgs else ""
+        middle = user_msgs[1:-1] if len(user_msgs) > 2 else []
+        sample = []
+        if middle:
+            step = max(1, len(middle) // EXTRACT_MAX_REP_MESSAGES)
+            for i in range(0, len(middle), step):
+                sample.append(_clip(middle[i]))
+                if len(sample) >= EXTRACT_MAX_REP_MESSAGES:
+                    break
+        user_msg_count = len(user_msgs)
     tool_mix = dict(
         sorted(tool_counts.items(), key=lambda x: -x[1])[:EXTRACT_MAX_TOOLS]
     )
@@ -1483,7 +1681,7 @@ def _build_extract(user_msgs, tool_counts, tool_calls, tool_errors,
         "first_user": first_user,
         "last_user": last_user,
         "sample_user": sample,
-        "user_msg_count": len(user_msgs),
+        "user_msg_count": user_msg_count,
         "tool_mix": tool_mix,
         "tool_call_count": tool_calls,
         "tool_error_count": tool_errors,
@@ -1642,6 +1840,7 @@ def main():
             "error": f"No sessions found for {label} "
                      f"({start.date()}..{end.date()}) in any provider "
                      f"(claude/codex/agy).",
+            "no_activity": True,
             "period": period_block,
             "providers_present": [],
         }))

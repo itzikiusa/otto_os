@@ -12,9 +12,10 @@ use crate::multirun::cluster::{self, ClusterRow};
 use crate::multirun::params::{self, PlaceholderMode};
 use crate::multirun::{
     expand_values, plan_hash, preview, values_label, ClusterMode, ClusterSource, JobStatus,
-    MultiRunItemDetail, MultiRunItemView, MultiRunJobBrief, MultiRunJobView, MultiRunPlan,
-    MultiRunSpec, MultiRunSummary, PlannedRun, PlannedTarget, RunStatus, StartMultiRunReq,
-    TargetCluster, DEFAULT_RUN_ROWS, MAX_CONCURRENCY, MAX_RUNS, MAX_RUN_ROWS, MAX_TARGETS,
+    MultiRunItemDetail, MultiRunItemView, MultiRunJobBrief, MultiRunJobView, MultiRunParam,
+    MultiRunPlan, MultiRunSpec, MultiRunSummary, PlannedRun, PlannedTarget, RunStatus,
+    StartMultiRunReq, TargetCluster, DEFAULT_RUN_ROWS, MAX_CONCURRENCY, MAX_RUNS, MAX_RUN_ROWS,
+    MAX_TARGETS,
 };
 use crate::types::Scope;
 use tokio::sync::watch;
@@ -26,8 +27,61 @@ const MAX_JOBS: usize = 10;
 /// Estimated size of the results ONE multi-run may retain; past it a run's
 /// rows are dropped (status and counts stay accurate).
 const JOB_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Byte budget for expanded SQL across a multi-run's runs (prevents 1 MiB × 200
+/// scripts from allocating hundreds of MiB before preview/execution).
+const MAX_EXPANDED_SQL_BYTES: usize = 32 * 1024 * 1024;
 /// Topology probes in flight at once while planning.
 const PROBE_PARALLELISM: usize = 4;
+
+/// Shared compiled multi-run template so `Job` retains ONE copy of the script
+/// and renders each item's SQL at execution (or single-item inspection) time.
+struct CompiledTemplate {
+    statement: Arc<str>,
+    mode: PlaceholderMode,
+    params: Vec<MultiRunParam>,
+    engine: Engine,
+}
+
+impl CompiledTemplate {
+    fn render_combo(&self, combo: &[crate::multirun::ParamValue]) -> Result<String> {
+        let mut values = HashMap::with_capacity(combo.len());
+        for v in combo {
+            let p = self
+                .params
+                .iter()
+                .find(|p| p.name == v.name)
+                .expect("combo names come from params");
+            values.insert(
+                v.name.clone(),
+                params::render_value(&v.name, &v.value, p.var_type, p.escape, self.engine)?,
+            );
+        }
+        Ok(params::substitute(&self.statement, self.mode, &values))
+    }
+
+    fn render_for_target(
+        &self,
+        combo: &[crate::multirun::ParamValue],
+        applied_cluster: Option<&str>,
+    ) -> Result<(String, Vec<String>, Vec<String>)> {
+        let mut statement = self.render_combo(combo)?;
+        let (mut on_cluster, mut cluster_skipped) = (Vec::new(), Vec::new());
+        if let Some(c) = applied_cluster {
+            let r = cluster::rewrite_script(&statement, c);
+            statement = r.statement;
+            on_cluster = r.injected;
+            cluster_skipped = r.skipped;
+        }
+        Ok((statement, on_cluster, cluster_skipped))
+    }
+}
+
+/// Audit metadata returned by [`DbViewerService::multi_run_start`] so HTTP
+/// can log confirmed guarded writes without retaining a 200-entry `MultiRunPlan`.
+#[derive(Debug)]
+pub struct MultiRunStartMeta {
+    pub confirmed_writes: Vec<(Id, String)>,
+}
 
 /// Retained multi-run jobs, by id.
 #[derive(Default)]
@@ -41,7 +95,7 @@ struct JobItem {
     view: MultiRunItemView,
     connection_id: Id,
     node: Option<String>,
-    statement: String,
+    values: Vec<crate::multirun::ParamValue>,
     query_id: String,
     result: Option<Arc<QueryResult>>,
     /// The job's `seq` at this run's last change (`?since=` deltas).
@@ -59,7 +113,9 @@ struct Job {
     stop_on_error: bool,
     read_only: bool,
     statement_preview: String,
+    template: Arc<CompiledTemplate>,
     targets: Vec<PlannedTarget>,
+    result_bytes_cap_reached: bool,
     items: Vec<JobItem>,
     /// Estimated bytes of the retained results.
     bytes: usize,
@@ -281,27 +337,30 @@ impl DbViewerService {
                 combos.len()
             )));
         }
+        let compiled = Arc::new(CompiledTemplate {
+            statement: Arc::from(template),
+            mode,
+            params: spec.params.clone(),
+            engine,
+        });
+        let mut rendered_bytes = 0usize;
+        let mut has_ddl = false;
         let mut rendered: Vec<String> = Vec::with_capacity(combos.len());
         for combo in &combos {
-            let mut values = HashMap::new();
-            for v in combo {
-                let p = spec
-                    .params
-                    .iter()
-                    .find(|p| p.name == v.name)
-                    .expect("combo names come from params");
-                values.insert(
-                    v.name.clone(),
-                    params::render_value(&v.name, &v.value, p.var_type, p.escape, engine)?,
-                );
+            let s = compiled.render_combo(combo)?;
+            rendered_bytes = rendered_bytes.saturating_add(s.len());
+            if rendered_bytes > MAX_EXPANDED_SQL_BYTES {
+                return Err(Error::Invalid(format!(
+                    "expanded multi-run SQL exceeds the {} MiB plan budget; shorten the script or reduce variants",
+                    MAX_EXPANDED_SQL_BYTES / (1024 * 1024)
+                )));
             }
-            rendered.push(params::substitute(template, mode, &values));
+            if engine == Engine::Clickhouse && !has_ddl && cluster::has_injectable_ddl(&s) {
+                has_ddl = true;
+            }
+            rendered.push(s);
         }
 
-        // ClickHouse: probe the topology only where an `auto` target's script
-        // actually has DDL that would get ON CLUSTER.
-        let has_ddl =
-            engine == Engine::Clickhouse && rendered.iter().any(|s| cluster::has_injectable_ddl(s));
         // Bounded fan-out without a borrowing closure (keeps the handler
         // future `Send` for every lifetime).
         let mut probes: Vec<Option<TargetCluster>> = Vec::new();
@@ -336,17 +395,29 @@ impl DbViewerService {
             .collect();
 
         let mut runs = Vec::with_capacity(total);
+        let mut plan_sql_bytes = 0usize;
         for (ti, target) in targets.iter().enumerate() {
             let conn = &conns[ti];
             let applied = target.cluster.as_ref().and_then(|c| c.applied.clone());
             for (ci, combo) in combos.iter().enumerate() {
-                let mut statement = rendered[ci].clone();
+                let mut statement = if ti + 1 == targets.len() {
+                    std::mem::take(&mut rendered[ci])
+                } else {
+                    rendered[ci].clone()
+                };
                 let (mut on_cluster, mut cluster_skipped) = (Vec::new(), Vec::new());
                 if let Some(c) = applied.as_deref() {
                     let r = cluster::rewrite_script(&statement, c);
                     statement = r.statement;
                     on_cluster = r.injected;
                     cluster_skipped = r.skipped;
+                }
+                plan_sql_bytes = plan_sql_bytes.saturating_add(statement.len());
+                if plan_sql_bytes > MAX_EXPANDED_SQL_BYTES {
+                    return Err(Error::Invalid(format!(
+                        "expanded multi-run SQL exceeds the {} MiB plan budget; shorten the script or reduce targets/variants",
+                        MAX_EXPANDED_SQL_BYTES / (1024 * 1024)
+                    )));
                 }
                 let is_write = statement_is_write(engine, &statement);
                 let values_text = values_label(combo);
@@ -367,6 +438,7 @@ impl DbViewerService {
                 });
             }
         }
+        drop(rendered);
         let write_count = runs.iter().filter(|r| r.is_write).count();
         if spec.read_only && write_count > 0 {
             warnings.push(format!(
@@ -564,19 +636,246 @@ impl DbViewerService {
         Ok((macro_cluster, rows, db_engine))
     }
 
-    /// Start a multi-run: re-plan (so what runs is exactly what a fresh
-    /// preview shows — and, with `plan_hash`, exactly what the user approved),
-    /// refuse up front when a guarded write lacks `confirm_write` (nothing
-    /// runs partially), then execute in the background. Returns the job and
-    /// the plan it runs.
+    /// Start a multi-run: validate the spec, share the compiled template on the
+    /// job, check `plan_hash` / write guards incrementally (without holding 200
+    /// expanded SQL strings in `Job`), and execute in the background.
     pub async fn multi_run_start(
         &self,
         user_id: &Id,
         req: &StartMultiRunReq,
-    ) -> Result<(MultiRunJobView, MultiRunPlan)> {
-        let plan = self.multi_run_plan(user_id, &req.spec).await?;
+    ) -> Result<(MultiRunJobView, MultiRunStartMeta)> {
+        use sha2::{Digest, Sha256};
+
+        let spec = &req.spec;
+        let template_sql = spec.statement.as_str();
+        if template_sql.trim().is_empty() {
+            return Err(Error::Invalid("empty statement".into()));
+        }
+        if spec.targets.is_empty() {
+            return Err(Error::Invalid("pick at least one target".into()));
+        }
+        if spec.targets.len() > MAX_TARGETS {
+            return Err(Error::Invalid(format!(
+                "{} targets — a multi-run may address at most {MAX_TARGETS}",
+                spec.targets.len()
+            )));
+        }
+        let mut conns: Vec<Connection> = Vec::with_capacity(spec.targets.len());
+        let mut engine: Option<Engine> = None;
+        let mut seen: Vec<(Id, Option<String>)> = Vec::with_capacity(spec.targets.len());
+        for t in &spec.targets {
+            let conn = self.connections.get(&t.connection_id).await?;
+            let e = Engine::from_kind(conn.kind).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "connection '{}' is not a queryable database",
+                    conn.name
+                ))
+            })?;
+            match engine {
+                None => engine = Some(e),
+                Some(first) if first != e => {
+                    return Err(Error::Invalid(format!(
+                        "all targets must use the same engine — '{}' is {} but the first target is {}",
+                        conn.name,
+                        e.as_str(),
+                        first.as_str()
+                    )));
+                }
+                _ => {}
+            }
+            let key = (
+                t.connection_id.clone(),
+                crate::access::canonical_node(t.node.as_deref()),
+            );
+            if seen.contains(&key) {
+                return Err(Error::Invalid(format!(
+                    "target '{}' is listed twice",
+                    target_label(&conn, key.1.as_deref())
+                )));
+            }
+            seen.push(key);
+            if t.cluster_mode == ClusterMode::Custom {
+                let name = t.cluster_name.as_deref().map(str::trim).unwrap_or("");
+                if !cluster::valid_cluster_name(name) {
+                    return Err(Error::Invalid(format!(
+                        "target '{}': cluster name must be letters, digits, _ - . {{ }} (got `{}`)",
+                        conn.name,
+                        params::clip(name, 40)
+                    )));
+                }
+            }
+            conns.push(conn);
+        }
+        let engine = engine.expect("at least one target");
+        let mode = PlaceholderMode::for_engine(engine);
+        let placeholders = params::placeholder_names(template_sql, mode);
+        let missing: Vec<String> = placeholders
+            .iter()
+            .filter(|n| !spec.params.iter().any(|p| &p.name == *n))
+            .map(|n| format!(":{n}"))
+            .collect();
+        if !missing.is_empty() {
+            return Err(Error::Invalid(format!(
+                "no value for placeholder(s) {}",
+                missing.join(", ")
+            )));
+        }
+        for p in &spec.params {
+            if !placeholders.contains(&p.name) && p.values.len() > 1 {
+                return Err(Error::Invalid(format!(
+                    "parameter `{}` is not used by the script — sweeping it would run the \
+                     same statement {} times",
+                    p.name,
+                    p.values.len()
+                )));
+            }
+        }
+        let combos = expand_values(&spec.params)?;
+        let total = combos.len() * spec.targets.len();
+        if total > MAX_RUNS {
+            return Err(Error::Invalid(format!(
+                "{} target(s) × {} value combination(s) = {total} runs (max {MAX_RUNS})",
+                spec.targets.len(),
+                combos.len()
+            )));
+        }
+        let compiled = Arc::new(CompiledTemplate {
+            statement: Arc::from(template_sql),
+            mode,
+            params: spec.params.clone(),
+            engine,
+        });
+        let mut has_ddl = false;
+        let mut rendered_bytes = 0usize;
+        for combo in &combos {
+            let s = compiled.render_combo(combo)?;
+            rendered_bytes = rendered_bytes.saturating_add(s.len());
+            if rendered_bytes > MAX_EXPANDED_SQL_BYTES {
+                return Err(Error::Invalid(format!(
+                    "expanded multi-run SQL exceeds the {} MiB execution budget; shorten the script or reduce variants",
+                    MAX_EXPANDED_SQL_BYTES / (1024 * 1024)
+                )));
+            }
+            if engine == Engine::Clickhouse && !has_ddl && cluster::has_injectable_ddl(&s) {
+                has_ddl = true;
+            }
+        }
+        let mut probes: Vec<Option<TargetCluster>> = Vec::new();
+        for chunk in spec.targets.chunks(PROBE_PARALLELISM) {
+            let mut futs = Vec::with_capacity(chunk.len());
+            for t in chunk {
+                futs.push(self.plan_target_cluster(t, user_id, engine, has_ddl));
+            }
+            probes.extend(futures_util::future::join_all(futs).await);
+        }
+        let targets: Vec<PlannedTarget> = spec
+            .targets
+            .iter()
+            .zip(conns.iter())
+            .zip(probes)
+            .enumerate()
+            .map(|(index, ((t, conn), cluster))| {
+                let node = crate::access::canonical_node(t.node.as_deref());
+                PlannedTarget {
+                    index,
+                    connection_id: conn.id.clone(),
+                    connection_name: conn.name.clone(),
+                    environment: conn.environment,
+                    read_only: conn.read_only,
+                    guarded: conn.is_write_guarded(),
+                    label: target_label(conn, node.as_deref()),
+                    node,
+                    cluster,
+                }
+            })
+            .collect();
+
+        let id = otto_core::new_id();
+        let mut hasher = Sha256::new();
+        let mut items = Vec::with_capacity(total);
+        let mut write_count = 0usize;
+        let mut confirm_count = 0usize;
+        let mut confirm_target_names: Vec<&str> = Vec::new();
+        let mut ro_flags: Vec<(usize, bool)> = Vec::with_capacity(total);
+        let mut confirmed_writes: Vec<(Id, String)> = Vec::new();
+        let mut total_sql_bytes = 0usize;
+
+        for (ti, target) in targets.iter().enumerate() {
+            let conn = &conns[ti];
+            let applied = target.cluster.as_ref().and_then(|c| c.applied.as_deref());
+            for combo in &combos {
+                let (statement, on_cluster, _) = compiled.render_for_target(combo, applied)?;
+                total_sql_bytes = total_sql_bytes.saturating_add(statement.len());
+                if total_sql_bytes > MAX_EXPANDED_SQL_BYTES {
+                    return Err(Error::Invalid(format!(
+                        "expanded multi-run SQL exceeds the {} MiB execution budget; shorten the script or reduce targets/variants",
+                        MAX_EXPANDED_SQL_BYTES / (1024 * 1024)
+                    )));
+                }
+                hasher.update(target.connection_id.as_bytes());
+                hasher.update([0]);
+                hasher.update(target.node.as_deref().unwrap_or("").as_bytes());
+                hasher.update([0]);
+                hasher.update(statement.as_bytes());
+                hasher.update([0xff]);
+
+                let is_write = statement_is_write(engine, &statement);
+                if is_write {
+                    write_count += 1;
+                }
+                ro_flags.push((ti, is_write));
+                let item_needs_confirm = !spec.read_only && needs_confirm(conn, engine, &statement);
+                if item_needs_confirm {
+                    confirm_count += 1;
+                    if !confirm_target_names.contains(&target.label.as_str()) {
+                        confirm_target_names.push(target.label.as_str());
+                    }
+                    if req.confirm_write {
+                        confirmed_writes.push((conn.id.clone(), statement.clone()));
+                    }
+                }
+                let values_text = values_label(combo);
+                let index = items.len();
+                items.push(JobItem {
+                    view: MultiRunItemView {
+                        index,
+                        target: ti,
+                        label: if values_text.is_empty() {
+                            target.label.clone()
+                        } else {
+                            format!("{} · {values_text}", target.label)
+                        },
+                        values: combo.clone(),
+                        statement_preview: preview(&statement),
+                        on_cluster,
+                        is_write,
+                        status: RunStatus::Pending,
+                        duration_ms: None,
+                        row_count: None,
+                        rows_affected: None,
+                        message: None,
+                        error: None,
+                        has_result: false,
+                        result_dropped: false,
+                    },
+                    connection_id: target.connection_id.clone(),
+                    node: target.node.clone(),
+                    values: combo.clone(),
+                    query_id: format!("multirun-{id}-{index}"),
+                    result: None,
+                    seq: 0,
+                });
+            }
+        }
+        let computed_hash: String = hasher
+            .finalize()
+            .iter()
+            .take(16)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
         if let Some(expected) = req.plan_hash.as_deref().filter(|h| !h.is_empty()) {
-            if expected != plan.plan_hash {
+            if expected != computed_hash {
                 return Err(Error::Conflict(
                     "plan_changed: the final statements changed since the preview — review \
                      them again before running"
@@ -584,33 +883,25 @@ impl DbViewerService {
                 ));
             }
         }
-        if req.spec.read_only && plan.write_count > 0 {
+        if req.spec.read_only && write_count > 0 {
             return Err(Error::Forbidden(format!(
-                "{READ_ONLY_PREFIX}this multi-run was requested read-only; {} run(s) are \
+                "{READ_ONLY_PREFIX}this multi-run was requested read-only; {write_count} run(s) are \
                  classified as writes/DDL",
-                plan.write_count
             )));
         }
         // Before any confirmation: a Read-only target has none to give.
-        if let Some(refused) = super::read_only_guard::multirun_refusal(&plan) {
+        if let Some(refused) = super::read_only_guard::multirun_refusal_flags(&targets, ro_flags) {
             return Err(refused);
         }
-        if plan.needs_confirm && req.confirm_write && !super::person_confirmed(true) {
+        let any_needs_confirm = confirm_count > 0;
+        if any_needs_confirm && req.confirm_write && !super::person_confirmed(true) {
             return Err(Error::Forbidden(super::AGENT_CONFIRM_REFUSED.into()));
         }
-        if plan.needs_confirm && !req.confirm_write {
-            let mut names: Vec<&str> = plan
-                .runs
-                .iter()
-                .filter(|r| r.needs_confirm)
-                .map(|r| plan.targets[r.target].label.as_str())
-                .collect();
-            names.dedup();
+        if any_needs_confirm && !req.confirm_write {
             return Err(Error::Conflict(format!(
-                "{WRITE_BLOCKED_PREFIX}{} run(s) write to production / read-only targets ({}); \
+                "{WRITE_BLOCKED_PREFIX}{confirm_count} run(s) write to production / read-only targets ({}); \
                  confirm the writes to run them",
-                plan.runs.iter().filter(|r| r.needs_confirm).count(),
-                names.join(", ")
+                confirm_target_names.join(", ")
             )));
         }
         let opts = RunOpts {
@@ -625,44 +916,11 @@ impl DbViewerService {
             confirm_write: req.confirm_write,
         };
         let concurrency = req.concurrency.unwrap_or(1).clamp(1, MAX_CONCURRENCY);
-        let id = otto_core::new_id();
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let items = plan
-            .runs
-            .iter()
-            .map(|r| {
-                let t = &plan.targets[r.target];
-                JobItem {
-                    view: MultiRunItemView {
-                        index: r.index,
-                        target: r.target,
-                        label: r.label.clone(),
-                        values: r.values.clone(),
-                        statement_preview: preview(&r.statement),
-                        on_cluster: r.on_cluster.clone(),
-                        is_write: r.is_write,
-                        status: RunStatus::Pending,
-                        duration_ms: None,
-                        row_count: None,
-                        rows_affected: None,
-                        message: None,
-                        error: None,
-                        has_result: false,
-                        result_dropped: false,
-                    },
-                    connection_id: t.connection_id.clone(),
-                    node: t.node.clone(),
-                    statement: r.statement.clone(),
-                    query_id: format!("multirun-{id}-{}", r.index),
-                    result: None,
-                    seq: 0,
-                }
-            })
-            .collect();
         let job = Arc::new(std::sync::Mutex::new(Job {
             id: id.clone(),
             user_id: user_id.clone(),
-            engine: plan.engine,
+            engine,
             created_at: chrono::Utc::now(),
             finished_at: None,
             status: JobStatus::Running,
@@ -670,7 +928,9 @@ impl DbViewerService {
             stop_on_error: req.stop_on_error,
             read_only: req.spec.read_only,
             statement_preview: preview(&req.spec.statement),
-            targets: plan.targets.clone(),
+            template: compiled,
+            targets,
+            result_bytes_cap_reached: false,
             items,
             bytes: 0,
             stopping: false,
@@ -712,7 +972,7 @@ impl DbViewerService {
             svc.run_job(job, runner_user, opts, concurrency, cancel_rx)
                 .await;
         }));
-        Ok((view, plan))
+        Ok((view, MultiRunStartMeta { confirmed_writes }))
     }
 
     /// Drive every run of `job` (at most `concurrency` at once, in order),
@@ -796,7 +1056,7 @@ impl DbViewerService {
         opts: &RunOpts,
         mut cancel: watch::Receiver<bool>,
     ) {
-        let (conn_id, query_id, req) = {
+        let (conn_id, query_id, template, values, applied, node) = {
             let mut j = lock(job);
             let cancelled = *cancel.borrow();
             let stopping = j.stopping;
@@ -804,6 +1064,12 @@ impl DbViewerService {
                 return;
             }
             j.bump(idx);
+            let target_idx = j.items[idx].view.target;
+            let applied = j.targets[target_idx]
+                .cluster
+                .as_ref()
+                .and_then(|c| c.applied.clone());
+            let template = Arc::clone(&j.template);
             let it = &mut j.items[idx];
             if cancelled {
                 it.view.status = RunStatus::Cancelled;
@@ -817,18 +1083,35 @@ impl DbViewerService {
             (
                 it.connection_id.clone(),
                 it.query_id.clone(),
-                QueryRequest {
-                    statement: it.statement.clone(),
-                    node: it.node.clone(),
-                    max_rows: Some(opts.max_rows),
-                    timeout_ms: opts.timeout_ms,
-                    mask: opts.mask,
-                    read_only: opts.read_only,
-                    confirm_write: opts.confirm_write,
-                    query_id: Some(it.query_id.clone()),
-                    ..QueryRequest::default()
-                },
+                template,
+                it.values.clone(),
+                applied,
+                it.node.clone(),
             )
+        };
+        let statement = match template.render_for_target(&values, applied.as_deref()) {
+            Ok((s, _, _)) => s,
+            Err(e) => {
+                let mut j = lock(job);
+                j.bump(idx);
+                j.items[idx].view.status = RunStatus::Failed;
+                j.items[idx].view.error = Some(e.to_string());
+                if j.stop_on_error {
+                    j.stopping = true;
+                }
+                return;
+            }
+        };
+        let req = QueryRequest {
+            statement,
+            node,
+            max_rows: Some(opts.max_rows),
+            timeout_ms: opts.timeout_ms,
+            mask: opts.mask,
+            read_only: opts.read_only,
+            confirm_write: opts.confirm_write,
+            query_id: Some(query_id.clone()),
+            ..QueryRequest::default()
         };
         let started = Instant::now();
         let outcome = tokio::select! {
@@ -894,17 +1177,15 @@ impl DbViewerService {
         if let Some(res) = keep {
             // Retain the rows within the job's memory budget; past it only the
             // status and counts are kept.
-            let wrapped: std::result::Result<QueryResult, String> = Ok(res);
-            let bytes = outcome_bytes(&wrapped);
-            if let Ok(res) = wrapped {
-                if j.bytes + bytes <= JOB_MAX_BYTES {
-                    j.bytes += bytes;
-                    let it = &mut j.items[idx];
-                    it.result = Some(Arc::new(res));
-                    it.view.has_result = true;
-                } else {
-                    j.items[idx].view.result_dropped = true;
-                }
+            let bytes = crate::service::finished::result_bytes(&res);
+            if !j.result_bytes_cap_reached && j.bytes + bytes <= JOB_MAX_BYTES {
+                j.bytes += bytes;
+                let it = &mut j.items[idx];
+                it.result = Some(Arc::new(res));
+                it.view.has_result = true;
+            } else {
+                j.result_bytes_cap_reached = true;
+                j.items[idx].view.result_dropped = true;
             }
         }
         if failed && j.stop_on_error {
@@ -987,11 +1268,17 @@ impl DbViewerService {
             .items
             .get(index)
             .ok_or_else(|| Error::NotFound("multi-run item".into()))?;
+        let applied = j
+            .targets
+            .get(it.view.target)
+            .and_then(|t| t.cluster.as_ref())
+            .and_then(|c| c.applied.as_deref());
+        let (statement, _, _) = j.template.render_for_target(&it.values, applied)?;
         Ok(MultiRunItemDetail {
             item: it.view.clone(),
             connection_id: it.connection_id.clone(),
             node: it.node.clone(),
-            statement: it.statement.clone(),
+            statement,
             result: it.result.clone(),
         })
     }

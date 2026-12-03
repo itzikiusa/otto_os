@@ -11,7 +11,9 @@
   import { radioKey } from '../../../lib/radioKey';
   import { router } from '../../../lib/router.svelte';
   import { k8s } from '../../../lib/stores/k8s.svelte';
+  import { now } from '../../../lib/stores/now.svelte';
   import { k8sApi } from '../../../lib/api/k8s';
+  import { fetchFleetTableExt, type K8sFleetSummary } from '../../../lib/k8s/extApi';
   import type {
     K8sFleetEvent,
     K8sFleetEventSort,
@@ -32,11 +34,11 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Skeleton from '../../../lib/components/Skeleton.svelte';
   import MetricChart from '../../../lib/components/MetricChart.svelte';
-  import { formatBytes } from '../k8s-util';
+  import { formatAge, formatBytes } from '../k8s-util';
   import EnvBadge from '../../../lib/components/EnvBadge.svelte';
   import VirtualList from '../../../lib/components/VirtualList.svelte';
   import { ApiError } from '../../../lib/api/client';
-  import { WINDOWS, classColor, classLabel, fmtMs, fmtPct, fmtRate, isWindow, liveRefreshLimit, FLEET_TABLE_MAX, FLEET_EVENTS_MAX, fleetEventKey, fleetRowKey, reuseByKey, uniqueKeys } from './monitor-util';
+  import { WINDOWS, classColor, classLabel, computeFleetKpis, fmtMs, fmtPct, fmtRate, isWindow, liveRefreshLimit, FLEET_TABLE_MAX, FLEET_EVENTS_MAX, fleetEventKey, fleetRowKey, reuseByKey, sameFleetSeries, uniqueKeys } from './monitor-util';
 
   interface Props {
     tab: string;
@@ -182,9 +184,22 @@
   // Raw: replaced wholesale, never mutated in place (up to 2k rows).
   let rows = $state.raw<K8sFleetRow[]>([]);
   let total = $state(0);
+  let unfilteredTotal = $state<number | null>(null);
+  let summary = $state<K8sFleetSummary | null>(null);
+  let tableLoadedAt = $state<number | null>(null);
   let tableLoading = $state(true);
   let tableError = $state('');
   let quick = $state('');
+  let quickQuery = $state('');
+  $effect(() => {
+    const q = quick.trim();
+    if (!q) {
+      quickQuery = '';
+      return;
+    }
+    const timer = setTimeout(() => (quickQuery = q), 150);
+    return () => clearTimeout(timer);
+  });
   const PAGE = 200;
   /** Fleet table / events row height (px): fixed, the lists are windowed. */
   const ROW_H = 32;
@@ -205,11 +220,15 @@
     if (!quiet && !append) tableLoading = true;
     if (append) tAppendCtrl = ctrl;
     try {
-      const r = await k8sApi.fleetTable({ ...sel, group, sort, dir, limit: refreshLimit, offset: append ? rows.length : 0 }, ctrl.signal);
+      const qParam = activeTab === 'table' && quickQuery ? quickQuery : undefined;
+      const r = await fetchFleetTableExt({ ...sel, group, sort, dir, q: qParam, limit: refreshLimit, offset: append ? rows.length : 0 }, ctrl.signal);
       const before = rows.length;
       // perf K8s: unchanged rows keep their object (keyed each skips them).
       rows = append ? [...rows, ...r.rows] : reuseByKey(rows, r.rows, fleetRowKey);
       total = r.total;
+      unfilteredTotal = typeof r.unfiltered_total === 'number' ? r.unfiltered_total : null;
+      if (r.summary) summary = r.summary;
+      tableLoadedAt = Date.now();
       tableError = '';
       // "Load more": bring the first new row into view (the list is windowed).
       if (append && rows.length > before) void scrollTableTo(before);
@@ -230,30 +249,13 @@
   }
   const visibleRows = $derived.by(() => {
     const q = quick.trim().toLowerCase();
-    if (!q) return rows;
+    // Server filters before pagination when `unfilteredTotal !== null`; filter
+    // locally during debounce or against an older daemon without `?q=`.
+    if (!q || (unfilteredTotal !== null && q === quickQuery.toLowerCase())) return rows;
     return rows.filter((r) => `${r.cluster.name} ${r.namespace} ${r.workload} ${r.pod}`.toLowerCase().includes(q));
   });
-  const kpi = $derived.by(() => {
-    let restarts = 0;
-    let oom = 0;
-    let crash = 0;
-    let churn = 0;
-    let mem = 0;
-    let rps = 0;
-    let err = 0;
-    let pods = 0;
-    for (const r of rows) {
-      restarts += r.restarts.oom + r.restarts.crash + r.restarts.probe + r.restarts.unknown;
-      oom += r.restarts.oom;
-      crash += r.restarts.crash;
-      churn += r.churn;
-      mem += r.mem_last;
-      rps += r.rps;
-      err += (r.rps * r.err_pct) / 100;
-      pods += r.pods;
-    }
-    return { restarts, oom, crash, churn, mem, rps, errPct: rps > 0 ? (100 * err) / rps : 0, pods, workloads: rows.length };
-  });
+  const kpi = $derived(computeFleetKpis(summary, rows));
+  const ageOf = (ts: number | null): string => (ts ? `${formatAge(Math.max(0, Math.floor((now() - ts) / 1000)))} ago` : '');
 
   // ── Series (overview charts) ─────────────────────────────────────────────
   const METRICS: { id: K8sFleetMetric; label: string; unit: MetricChartUnit }[] = [
@@ -266,24 +268,10 @@
   // Raw: replaced per load; an unchanged metric keeps its object so the
   // memoised chart data below (and the chart) stays put.
   let charts = $state.raw<Partial<Record<K8sFleetMetric, K8sFleetSeries>>>({});
+  let chartsLoadedAt = $state<number | null>(null);
   let chartsLoading = $state(true);
   let chartsError = $state('');
   let sAbort: AbortController | null = null;
-  /** Direct structural equality for K8sFleetSeries (avoids JSON.stringify allocations on every live tick). */
-  function sameFleetSeries(a: K8sFleetSeries, b: K8sFleetSeries): boolean {
-    if (a === b) return true;
-    if (a.window !== b.window || a.metric !== b.metric || a.by !== b.by || a.step_secs !== b.step_secs) return false;
-    if (a.series.length !== b.series.length) return false;
-    for (let i = 0; i < a.series.length; i++) {
-      const sa = a.series[i];
-      const sb = b.series[i];
-      if (sa.key !== sb.key || sa.label !== sb.label || sa.points.length !== sb.points.length) return false;
-      for (let j = 0; j < sa.points.length; j++) {
-        if (sa.points[j].t !== sb.points[j].t || sa.points[j].v !== sb.points[j].v) return false;
-      }
-    }
-    return true;
-  }
   async function loadSeries(quiet = false): Promise<void> {
     sAbort?.abort();
     sAbort = new AbortController();
@@ -297,6 +285,7 @@
         next[m.id] = p && f && sameFleetSeries(p, f) ? p : f;
       }
       charts = next;
+      chartsLoadedAt = Date.now();
       chartsError = '';
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') return;
@@ -356,6 +345,7 @@
   const CLASS_OPTIONS = ['', 'oom', 'crash', 'probe', 'unknown', 'churn', 'version', 'k8s_event'];
   let events = $state.raw<K8sFleetEvent[]>([]);
   let evTotal = $state(0);
+  let evLoadedAt = $state<number | null>(null);
   let evLoading = $state(true);
   let evError = $state('');
   let eAbort: AbortController | null = null;
@@ -372,6 +362,7 @@
       const r = await k8sApi.fleetEvents({ ...sel, class: evClass || undefined, sort: evSort, dir: evDir, limit: refreshLimit, offset: append ? events.length : 0 }, ctrl.signal);
       events = append ? [...events, ...r.rows] : reuseByKey(events, r.rows, fleetEventKey);
       evTotal = r.total;
+      evLoadedAt = Date.now();
       evError = '';
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') return;
@@ -406,6 +397,7 @@
 
   // ── Requests (per route; needs request_labels) ───────────────────────────
   let reqs = $state<K8sFleetRequests | null>(null);
+  let reqLoadedAt = $state<number | null>(null);
   let reqLoading = $state(true);
   let reqError = $state('');
   let reqSort = $state<'rps' | 'err_pct' | 'avg_ms' | 'path'>('rps');
@@ -417,6 +409,7 @@
     if (!quiet) reqLoading = true;
     try {
       reqs = await k8sApi.fleetRequests(sel, rAbort.signal);
+      reqLoadedAt = Date.now();
       reqError = '';
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') return;
@@ -450,6 +443,7 @@
     void sort;
     void dir;
     const t = activeTab;
+    if (t === 'table') void quickQuery;
     if (t === 'overview' || t === 'table') untrack(() => void loadTable());
   });
   $effect(() => {
@@ -631,15 +625,18 @@
   </nav>
 
   {#if activeTab === 'overview'}
-    {#if tableLoading && !rows.length}
+    {#if tableLoading && !summary && !rows.length}
       <Skeleton rows={2} height={60} />
-    {:else if tableError}
+    {:else if tableError && !summary && !rows.length}
       <LoadState what="the fleet" error={tableError} empty onretry={refresh} />
     {:else}
+      {#if tableError}
+        <LoadState variant="compact" what="fleet refresh" error={`Showing snapshot from ${ageOf(tableLoadedAt) || 'earlier'} — ${tableError}`} empty={false} onretry={refresh} />
+      {/if}
       <div class="kpis" data-testid="k8s-fleet-kpis">
         <div class="kpi"><span class="k">Unplanned restarts</span><span class="v mono" class:bad={kpi.restarts > 0}>{kpi.restarts}</span><span class="d">OOM {kpi.oom} · crash {kpi.crash}</span></div>
         <div class="kpi"><span class="k">Planned churn</span><span class="v mono">{kpi.churn}</span><span class="d">rollouts, scales, drains</span></div>
-        <div class="kpi"><span class="k">Memory (latest)</span><span class="v mono">{formatBytes(kpi.mem)}</span><span class="d">{kpi.pods} pods · {kpi.workloads} workloads</span></div>
+        <div class="kpi"><span class="k">Memory (latest)</span><span class="v mono">{formatBytes(kpi.mem)}</span><span class="d">{kpi.pods} pods · {kpi.workloads} {group === 'pod' ? 'rows' : 'workloads'}</span></div>
         <div class="kpi"><span class="k">Requests</span><span class="v mono">{fmtRate(kpi.rps)}</span><span class="d" class:bad={kpi.errPct >= 1}>5xx {fmtPct(kpi.errPct)}</span></div>
       </div>
     {/if}
@@ -654,9 +651,12 @@
     </div>
     {#if chartsLoading && !Object.keys(charts).length}
       <Skeleton rows={3} height={160} />
-    {:else if chartsError}
+    {:else if chartsError && !Object.keys(charts).length}
       <LoadState what="the charts" error={chartsError} empty onretry={() => void loadSeries()} />
     {:else}
+      {#if chartsError}
+        <LoadState variant="compact" what="charts refresh" error={`Showing snapshot from ${ageOf(chartsLoadedAt) || 'earlier'} — ${chartsError}`} empty={false} onretry={() => void loadSeries()} />
+      {/if}
       <div class="charts" data-testid="k8s-fleet-charts">
         {#each METRICS as m (m.id)}
           <div class="card chart">
@@ -674,15 +674,24 @@
         <button role="radio" onkeydown={radioKey} aria-checked={group === 'pod'} tabindex={group === 'pod' ? 0 : -1} onclick={() => (group = 'pod')}>Pods</button>
       </div>
       <span class="spacer"></span>
-      <span class="dim small" data-testid="k8s-fleet-table-count">{total.toLocaleString()} {group === 'pod' ? 'pods' : 'workloads'}</span>
+      <span class="dim small" data-testid="k8s-fleet-table-count">
+        {#if quickQuery && unfilteredTotal !== null}
+          {total.toLocaleString()} of {unfilteredTotal.toLocaleString()} matching {group === 'pod' ? 'pods' : 'workloads'}
+        {:else}
+          {total.toLocaleString()} {group === 'pod' ? 'pods' : 'workloads'}
+        {/if}
+      </span>
     </div>
     {#if tableLoading && !rows.length}
       <Skeleton rows={8} height={30} />
-    {:else if tableError}
+    {:else if tableError && !rows.length}
       <LoadState what="the table" error={tableError} empty onretry={() => void loadTable()} />
     {:else if !rows.length}
-      <EmptyState icon="clock" title="No data in this window" body="Nothing was collected for this selection. Widen the window, clear a filter, or enable monitoring on a cluster. Data comes straight from ClickHouse; filters, grouping and ordering are remembered." />
+      <EmptyState icon="clock" title={quickQuery ? `No ${group === 'pod' ? 'pods' : 'workloads'} match “${quickQuery}”` : 'No data in this window'} body={quickQuery ? 'Clear the quick filter to see every row in this selection.' : 'Nothing was collected for this selection. Widen the window, clear a filter, or enable monitoring on a cluster. Data comes straight from ClickHouse; filters, grouping and ordering are remembered.'} actionLabel={quickQuery ? 'Clear quick filter' : undefined} actionKind="secondary" onaction={quickQuery ? () => (quick = '') : undefined} />
     {:else}
+      {#if tableError}
+        <LoadState variant="compact" what="table refresh" error={`Showing snapshot from ${ageOf(tableLoadedAt) || 'earlier'} — ${tableError}`} empty={false} onretry={() => void loadTable()} />
+      {/if}
       <div class="tablewrap card">
         <div class="vt" role="table" aria-label={group === 'pod' ? 'Fleet pods' : 'Fleet workloads'} aria-rowcount={visibleRows.length + 1} data-testid="k8s-fleet-table" bind:this={tableEl}>
           <div role="rowgroup">
@@ -758,11 +767,14 @@
     </div>
     {#if evLoading && !events.length}
       <Skeleton rows={8} height={28} />
-    {:else if evError}
+    {:else if evError && !events.length}
       <LoadState what="events" error={evError} empty onretry={() => void loadEvents()} />
     {:else if !events.length}
       <EmptyState icon="check" title="Nothing in this window" body="No restarts or pod replacements were recorded for this selection." />
     {:else}
+      {#if evError}
+        <LoadState variant="compact" what="events refresh" error={`Showing snapshot from ${ageOf(evLoadedAt) || 'earlier'} — ${evError}`} empty={false} onretry={() => void loadEvents()} />
+      {/if}
       <div class="tablewrap card">
         <div class="vt ev" role="table" aria-label="Fleet events" aria-rowcount={events.length + 1} data-testid="k8s-fleet-events">
           <div role="rowgroup">
@@ -801,9 +813,12 @@
   {:else}
     {#if reqLoading && !reqs}
       <Skeleton rows={6} height={28} />
-    {:else if reqError}
+    {:else if reqError && !reqs}
       <LoadState what="requests" error={reqError} empty onretry={() => void loadRequests()} />
     {:else if reqs}
+      {#if reqError}
+        <LoadState variant="compact" what="requests refresh" error={`Showing snapshot from ${ageOf(reqLoadedAt) || 'earlier'} — ${reqError}`} empty={false} onretry={() => void loadRequests()} />
+      {/if}
       {#if reqs.enabled_on.length === 0}
         <div class="note card" data-testid="k8s-fleet-requests-off">
           <b>No cluster keeps request path labels yet.</b>

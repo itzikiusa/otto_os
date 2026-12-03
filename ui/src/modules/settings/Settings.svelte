@@ -10,6 +10,7 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { onDestroy } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -226,6 +227,27 @@
     ctxMenu.show(e, [{ label: `Open ${s.label}`, icon: 'gear', action: () => open(s) }]);
   }
 
+  let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+  const prefetched = new Set<string>();
+  const PREFETCH_BUDGET = 6;
+  function schedulePrefetch(id: SettingsSectionId): void {
+    if (prefetched.has(id) || prefetched.size >= PREFETCH_BUDGET) return;
+    if (prefetchTimer) clearTimeout(prefetchTimer);
+    prefetchTimer = setTimeout(() => {
+      prefetchTimer = null;
+      if (prefetched.size >= PREFETCH_BUDGET) return;
+      prefetched.add(id);
+      VIEWS[id].prefetch();
+    }, 180);
+  }
+  function cancelPrefetch(): void {
+    if (prefetchTimer) {
+      clearTimeout(prefetchTimer);
+      prefetchTimer = null;
+    }
+  }
+  onDestroy(cancelPrefetch);
+
   /** Plain-words names for the feature grants (never the raw snake_case id). */
   const FEATURE_LABEL: Record<string, string> = {
     agents: 'Agents',
@@ -282,8 +304,10 @@
       title={warnSecrets(s) ? `${scopeDescription(s)} Secrets are not encrypted.` : scopeDescription(s)}
       onclick={() => open(s)}
       onkeydown={onListKey}
-      onpointerenter={() => VIEWS[s.id].prefetch()}
-      onfocus={() => VIEWS[s.id].prefetch()}
+      onpointerenter={() => schedulePrefetch(s.id)}
+      onpointerleave={cancelPrefetch}
+      onfocus={() => schedulePrefetch(s.id)}
+      onblur={cancelPrefetch}
       oncontextmenu={(e) => rowMenu(e, s)}
     >
       <span class="side-row-text">
@@ -368,9 +392,9 @@
         <!-- A sheet has no page header of its own: the one Back sits on top. -->
         <div class="settings-back"><PhoneBack label="Settings" onclick={() => (phoneOpen = false)} /></div>
       {/if}
-      {#if View}
+      {#if View && (!viewport.navDrawer || phoneOpen)}
         <LazyMount lazy={View} what={`${section?.label ?? 'these'} settings`} />
-      {:else if section}
+      {:else if !View && section}
         <PageHeader title={section.label} />
         <PageBody>
           <EmptyState

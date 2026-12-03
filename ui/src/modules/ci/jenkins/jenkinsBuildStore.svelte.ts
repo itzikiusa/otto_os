@@ -1,0 +1,258 @@
+// Reactive store for the open Jenkins build view (items 1, 2, 15, 19):
+// - Initial load fetches header + stages + JUnit counts only (no 200-suite stall).
+// - Running-build polling fetches ONLY lightweight status + stages.
+// - Tests failures, artefacts, and change sets load lazily on tab open with
+//   independent targeted retry that preserves the build, tab, and log position.
+import { loadErrorText } from '../../../lib/loadError';
+import type { JenkinsStage } from '../../../lib/api/types';
+import { jenkinsExtApi, type JenkinsBuildViewExt } from './jenkinsExtApi';
+import { landingStage } from './jenkinsModel';
+import { setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
+
+function findStage(list: JenkinsStage[], id: string): JenkinsStage | null {
+  for (const s of list) {
+    if (s.id === id) return s;
+    const c = findStage(s.children, id);
+    if (c) return c;
+  }
+  return null;
+}
+
+export class JenkinsBuildStore {
+  number = $state<number | null>(null);
+  view = $state<JenkinsBuildViewExt | null>(null);
+  viewError = $state('');
+  stage = $state<JenkinsStage | null>(null);
+  stagesRetrying = $state(false);
+  testsLoading = $state(false);
+  testsLoadingMore = $state(false);
+  extrasLoading = $state(false);
+  extrasError = $state('');
+  refresh = $state(0);
+  missed = $state(0);
+  missedError = $state('');
+  pendingStageId: string | null | undefined = undefined;
+
+  resetAll(tabStageId?: string | null | undefined): void {
+    this.number = null;
+    this.view = null;
+    this.viewError = '';
+    this.stage = null;
+    this.stagesRetrying = false;
+    this.testsLoading = false;
+    this.testsLoadingMore = false;
+    this.extrasLoading = false;
+    this.extrasError = '';
+    this.missed = 0;
+    this.missedError = '';
+    this.pendingStageId = tabStageId;
+  }
+
+  prepareOpen(ctrlId: string, job: string | null, n: number | null, restoring: boolean): void {
+    this.number = n;
+    this.view = null;
+    this.viewError = '';
+    this.extrasError = '';
+    this.extrasLoading = false;
+    this.testsLoading = false;
+    this.testsLoadingMore = false;
+    this.stagesRetrying = false;
+    this.missed = 0;
+    this.stage = null;
+    if (!restoring) {
+      this.pendingStageId = undefined;
+      setJenkinsViewState(ctrlId, { job, number: n, stageId: undefined });
+    }
+  }
+
+  private applyStagesUpdate(v: JenkinsBuildViewExt, land: boolean, finished: boolean): void {
+    if (this.pendingStageId !== undefined) {
+      const targetStageId = this.pendingStageId;
+      this.pendingStageId = undefined;
+      if (targetStageId === null) {
+        this.stage = null;
+      } else {
+        this.stage =
+          findStage(v.stages.stages, targetStageId) ??
+          (land && !v.detail.building && v.stages.source === 'graph_view' ? landingStage(v.stages.stages) : null);
+      }
+    } else if ((land || (finished && !this.stage)) && !v.detail.building && v.stages.source === 'graph_view') {
+      this.stage = landingStage(v.stages.stages);
+    } else if (this.stage) {
+      this.stage = findStage(v.stages.stages, this.stage.id) ?? this.stage;
+    }
+  }
+
+  ensureTabData(
+    tab: JenkinsBuildTab,
+    ctrlId: string,
+    job: string,
+    isCurrent: () => boolean,
+  ): void {
+    if (!this.view || this.number === null) return;
+    if (
+      tab === 'tests' &&
+      this.view.tests &&
+      this.view.tests.failed > 0 &&
+      this.view.tests.failures_loaded === false &&
+      !this.testsLoading
+    ) {
+      void this.loadTestsPage(ctrlId, job, this.number, 0, false, isCurrent);
+    } else if (
+      (tab === 'artefacts' || tab === 'changes') &&
+      this.view.detail.extras_loaded === false &&
+      !this.extrasLoading &&
+      !this.extrasError
+    ) {
+      void this.loadExtras(ctrlId, job, this.number, isCurrent);
+    }
+  }
+
+  async loadBuild(
+    ctrlId: string,
+    job: string,
+    n: number,
+    tab: JenkinsBuildTab,
+    land: boolean,
+    isCurrent: () => boolean,
+    onFinished: () => void,
+  ): Promise<void> {
+    try {
+      const v = await jenkinsExtApi.buildHeader(ctrlId, job, n);
+      if (!isCurrent()) return;
+      const finished = !!this.view?.detail.building && !v.detail.building;
+      this.view = v;
+      this.viewError = '';
+      this.missed = 0;
+      setJenkinsViewState(ctrlId, { job, number: v.detail.number });
+      this.applyStagesUpdate(v, land, finished);
+      this.refresh++;
+      this.ensureTabData(tab, ctrlId, job, isCurrent);
+      if (finished) onFinished();
+    } catch (e) {
+      if (!isCurrent()) return;
+      if (this.view) {
+        this.missedError = loadErrorText(e);
+        this.missed++;
+      } else {
+        this.viewError = loadErrorText(e);
+      }
+    }
+  }
+
+  async loadLive(
+    ctrlId: string,
+    job: string,
+    n: number,
+    tab: JenkinsBuildTab,
+    isCurrent: () => boolean,
+    onFinished: () => void,
+  ): Promise<void> {
+    if (!this.view) return;
+    try {
+      const live = await jenkinsExtApi.buildLive(ctrlId, job, n);
+      if (!isCurrent() || !this.view) return;
+      const finished = !!this.view.detail.building && !live.detail.building;
+      const merged: JenkinsBuildViewExt = {
+        ...this.view,
+        detail: {
+          ...this.view.detail,
+          result: live.detail.result,
+          building: live.detail.building,
+          timestamp: live.detail.timestamp,
+          duration_ms: live.detail.duration_ms,
+          estimated_duration_ms: live.detail.estimated_duration_ms,
+          display_name: live.detail.display_name || this.view.detail.display_name,
+        },
+        stages: live.stages,
+        stages_error: live.stages_error,
+      };
+      this.view = merged;
+      this.missed = 0;
+      this.applyStagesUpdate(merged, false, finished);
+      this.refresh++;
+      if (finished) {
+        void this.loadBuild(ctrlId, job, n, tab, false, isCurrent, () => {});
+        onFinished();
+      }
+    } catch (e) {
+      if (!isCurrent()) return;
+      this.missedError = loadErrorText(e);
+      this.missed++;
+    }
+  }
+
+  async retryStages(ctrlId: string, job: string, n: number, isCurrent: () => boolean): Promise<void> {
+    if (!this.view || this.stagesRetrying) return;
+    this.stagesRetrying = true;
+    try {
+      const r = await jenkinsExtApi.buildStages(ctrlId, job, n);
+      if (!isCurrent() || !this.view) return;
+      this.view = { ...this.view, stages: r.stages, stages_error: r.stages_error };
+      if (!r.stages_error && !this.view.detail.building && r.stages.source === 'graph_view' && !this.stage) {
+        this.stage = landingStage(r.stages.stages);
+      }
+    } catch (e) {
+      if (isCurrent() && this.view) {
+        this.view = { ...this.view, stages_error: loadErrorText(e) };
+      }
+    } finally {
+      if (isCurrent()) this.stagesRetrying = false;
+    }
+  }
+
+  async loadTestsPage(
+    ctrlId: string,
+    job: string,
+    n: number,
+    suiteOffset: number,
+    append: boolean,
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    if (!this.view) return;
+    if (append) this.testsLoadingMore = true;
+    else this.testsLoading = true;
+    try {
+      const r = await jenkinsExtApi.buildTests(ctrlId, job, n, suiteOffset);
+      if (!isCurrent() || !this.view) return;
+      if (r.tests_error) {
+        this.view = { ...this.view, tests_error: r.tests_error };
+      } else if (append && this.view.tests && r.tests) {
+        this.view = {
+          ...this.view,
+          tests_error: undefined,
+          tests: { ...r.tests, failures: [...this.view.tests.failures, ...r.tests.failures], failures_loaded: true },
+        };
+      } else {
+        this.view = { ...this.view, tests: r.tests ?? null, tests_error: undefined };
+      }
+    } catch (e) {
+      if (isCurrent() && this.view) {
+        this.view = { ...this.view, tests_error: loadErrorText(e) };
+      }
+    } finally {
+      if (isCurrent()) {
+        this.testsLoading = false;
+        this.testsLoadingMore = false;
+      }
+    }
+  }
+
+  async loadExtras(ctrlId: string, job: string, n: number, isCurrent: () => boolean): Promise<void> {
+    if (!this.view || this.extrasLoading) return;
+    this.extrasLoading = true;
+    this.extrasError = '';
+    try {
+      const r = await jenkinsExtApi.buildExtras(ctrlId, job, n);
+      if (!isCurrent() || !this.view) return;
+      this.view = {
+        ...this.view,
+        detail: { ...this.view.detail, changes: r.changes, artifacts: r.artifacts, extras_loaded: true },
+      };
+    } catch (e) {
+      if (isCurrent()) this.extrasError = loadErrorText(e);
+    } finally {
+      if (isCurrent()) this.extrasLoading = false;
+    }
+  }
+}

@@ -24,6 +24,15 @@ pub const MAX_INPUT_TEXT_CHARS: usize = 16_384;
 /// Upper pixel coordinate bound for non-normalized Tap/Swipe input.
 pub const MAX_INPUT_COORD_PX: f64 = 16_384.0;
 
+/// Maximum encoded screenshot payload accepted from `simctl` / `adb`.
+pub const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum raster pixel count (`width * height`) accepted for a screenshot.
+pub const MAX_CAPTURE_PIXELS: u64 = 20_000_000;
+
+/// Maximum byte length of a single streamed or recent log line before truncation.
+pub const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
@@ -263,6 +272,10 @@ pub struct SimDevice {
 pub struct SimDevicesResp {
     pub devices: Vec<SimDevice>,
     pub status: SimulatorsStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ios_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

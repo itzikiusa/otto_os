@@ -16,7 +16,7 @@
   import Modal from './Modal.svelte';
   import Icon from './Icon.svelte';
   import VirtualList from './VirtualList.svelte';
-  import { moveGrid, gridAction } from './folderGrid';
+  import { formatBrowseError, moveGrid, gridAction, type BrowseErrorMessage } from './folderGrid';
 
   interface Props {
     title?: string;
@@ -33,7 +33,7 @@
 
   let view: FsBrowse | null = $state(null);
   let loading = $state(true);
-  let error = $state('');
+  let error: BrowseErrorMessage | null = $state(null);
   // Type-to-filter the current listing; "Show hidden" reveals dotfiles
   // (default off — dotfiles are hidden so the listing isn't cluttered).
   let filter = $state('');
@@ -86,7 +86,7 @@
     const seq = ++requestSeq;
     lastAttempt = { path, index };
     loading = true;
-    error = '';
+    error = null;
     try {
       let q = path ? `?path=${encodeURIComponent(path)}` : '';
       if (files) q = q ? `${q}&files=true` : '?files=true';
@@ -99,9 +99,7 @@
       await tick();
       if (seq === requestSeq && crumbsElement) crumbsElement.scrollLeft = crumbsElement.scrollWidth;
     } catch (e) {
-      if (seq === requestSeq) error = timedOut
-        ? 'Folder listing timed out. Retry or choose another folder.'
-        : (e instanceof Error ? e.message : String(e)) || 'Couldn’t open folder.';
+      if (seq === requestSeq) error = formatBrowseError(e, timedOut);
     } finally {
       clearTimeout(timeout);
       if (restoreFocus) {
@@ -134,7 +132,8 @@
   function gridKey(event: KeyboardEvent) {
     if (event.altKey || event.ctrlKey || event.metaKey || shown.length === 0) return;
     if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); activate(position.index, position.action); return; }
-    const next = moveGrid(position, event.key, shown.length, Math.max(1, Math.floor((gridElement?.clientHeight ?? 288) / 32)));
+    const rtl = typeof document !== 'undefined' && document.documentElement.dir === 'rtl';
+    const next = moveGrid(position, event.key, shown.length, Math.max(1, Math.floor((gridElement?.clientHeight ?? 288) / 32)), rtl);
     if (!next) return;
     event.preventDefault(); event.stopPropagation();
     if (!gridAction(shown[next.index], next.action, gitOnly)) next.action = 0;
@@ -253,12 +252,22 @@
     {#if loading}
       <div class="pad"><Skeleton rows={4} height={28} label="folders" /></div>
     {:else if error}
-      <div class="err pad" role="alert">
-        <div>Couldn’t open <code data-testid="attempted-folder">{lastAttempt.path || '~'}</code></div>
-        <div>{error}</div>
+      <div class="err-pane">
+        <div class="err-scroll pad" role="alert">
+          <div class="err">Couldn’t open <code data-testid="attempted-folder">{lastAttempt.path || '~'}</code></div>
+          <div class="err-summary">{error.summary}</div>
+          {#if error.detail}
+            <details class="err-raw">
+              <summary>Technical details</summary>
+              <code class="err-code">{error.detail}</code>
+            </details>
+          {/if}
+        </div>
+        <div class="err-actions">
+          {#if view}<button class="btn" onclick={() => view && load(view.path)}>Return to last opened folder</button>{/if}
+          <button class="btn" bind:this={retryElement} onclick={() => load(lastAttempt.path, lastAttempt.index)}>Retry</button>
+        </div>
       </div>
-      {#if view}<button class="btn retry" onclick={() => view && load(view.path)}>Return to last opened folder</button>{/if}
-      <button class="btn retry" bind:this={retryElement} onclick={() => load(lastAttempt.path, lastAttempt.index)}>Retry</button>
     {:else if view}
       {#if view.parent !== null}
         <button class="row" onclick={() => load(view!.parent!)}>
@@ -277,7 +286,9 @@
             {#snippet row(e: FsEntry, index: number)}
               <div class="row-wrap" role="row" aria-rowindex={index + 1}>
                 <div class="entry-cell" role="gridcell" id={cellId(index, 0)} aria-colindex={1} aria-selected={position.index === index && position.action === 0}>
-                  <button class="row" class:file-row={!e.is_dir} tabindex="-1" onclick={() => activate(index, 0)}>
+                  <button class="row" class:file-row={!e.is_dir} tabindex="-1" title={e.path}
+                    onpointerenter={() => (position = { index, action: 0 })}
+                    onclick={() => activate(index, 0)}>
                     <Icon name={e.is_dir ? (e.is_git_repo ? 'branch' : 'folder') : 'file'} size={14} />
                     <span class="grow ellipsis">{e.name}</span>
                     {#if e.is_git_repo}<Badge tone="accent" label="Git" />{/if}
@@ -286,13 +297,18 @@
                 </div>
                 {#if gridAction(e, 1, gitOnly)}
                   <div role="gridcell" id={cellId(index, 1)} aria-colindex={2} aria-selected={position.index === index && position.action === 1}>
-                    <button class="use" tabindex="-1" title="Use this folder" onclick={() => activate(index, 1)}>Use</button>
+                    <button class="use" tabindex="-1" title={`Use ${e.name}`} onclick={() => activate(index, 1)}>Use</button>
                   </div>
                 {/if}
               </div>
             {/snippet}
           </VirtualList>
         </div>
+        {#if shown[position.index]}
+          <div class="selected-name mono" title={shown[position.index].path}>
+            {shown[position.index].name}
+          </div>
+        {/if}
       {/if}
       {#if shown.length === 0}
         <div class="dim pad">
@@ -376,7 +392,6 @@
   }
   .crumb button:hover { background: var(--hover); color: var(--text); }
   .crumb button[aria-current] { color: var(--text); }
-  .retry { margin: 0 14px 14px; }
   .pick-tools {
     display: flex;
     align-items: center;
@@ -471,8 +486,13 @@
     font-size: var(--fs-s);
   }
   .last-opened { font-size: var(--fs-xs); margin-bottom: 4px; }
-  .err {
-    overflow-wrap: anywhere;
-    color: var(--danger);
-  }
+  .err-pane { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .err-scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .err { overflow-wrap: anywhere; color: var(--danger); }
+  .err-summary { overflow-wrap: anywhere; color: var(--text); }
+  .err-raw { font-size: var(--fs-xs); color: var(--text-dim); }
+  .err-raw summary { cursor: pointer; }
+  .err-code { display: block; margin-top: 4px; overflow-wrap: anywhere; color: var(--text-dim); }
+  .err-actions { flex: none; display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-block-start: 1px solid var(--border); background: var(--surface); }
+  .selected-name { flex: none; padding: 4px 10px; border-block-start: 1px solid var(--border); background: var(--surface); font-size: var(--fs-xs); color: var(--text-dim); overflow-wrap: anywhere; }
 </style>

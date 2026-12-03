@@ -212,6 +212,7 @@
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
+      window.removeEventListener('blur', cancel);
       if (stopActiveDrag === cancel) stopActiveDrag = null;
       resizing = false;
       if (persist) saveTracks();
@@ -222,6 +223,7 @@
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', up);
+    window.addEventListener('blur', cancel);
   }
   /** Double-click any divider or grip: every tile back to equal shares. */
   function resetTracks(): void {

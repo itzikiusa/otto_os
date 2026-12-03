@@ -19,7 +19,7 @@
   //
   // `variant` matches EmptyState: `page` for a whole pane, `panel` inside a
   // card/list, `compact` for a narrow rail (one line + Retry).
-  import type { Snippet } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
   import Icon from './Icon.svelte';
   import Skeleton from './Skeleton.svelte';
   import { announceEdge } from '../announce.svelte';
@@ -74,13 +74,57 @@
   function staleAnnouncement(noun: string, err: string | null, nothing: boolean): string | null {
     return err && !nothing ? `Couldn’t refresh ${noun}. ${err}` : null;
   }
+
+  let staleExpanded = $state(false);
+  let focusAnchor = $state<HTMLSpanElement | null>(null);
+  let retryPendingFocus = false;
+
+  $effect(() => {
+    void error;
+    staleExpanded = false;
+  });
+
+  function handleRetry(): void {
+    retryPendingFocus = true;
+    onretry?.();
+  }
+
+  // When Retry unmounts the error view while switching to loading or loaded data,
+  // prevent focus from falling back to <body> by steering it to a stable target
+  // in this region once the transition settles.
+  $effect(() => {
+    const isErrEmpty = Boolean(error && empty);
+    const isLoadingEmpty = Boolean(!isErrEmpty && loading && empty);
+    if (!retryPendingFocus || isLoadingEmpty) return;
+    void tick().then(() => {
+      if (!retryPendingFocus) return;
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== document.documentElement) {
+        retryPendingFocus = false;
+        return;
+      }
+      retryPendingFocus = false;
+      const parent = focusAnchor?.parentElement;
+      const target =
+        parent?.querySelector<HTMLElement>(
+          '[data-testid="load-error"] button:not([disabled]), button:not([disabled]), [href], [tabindex]:not([tabindex="-1"]), h1, h2, h3',
+        ) ?? focusAnchor;
+      if (target) {
+        if (!target.hasAttribute('tabindex') && !['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName)) {
+          target.setAttribute('tabindex', '-1');
+        }
+        target.focus({ preventScroll: true });
+      }
+    });
+  });
 </script>
 
+<span class="sr-only" tabindex="-1" bind:this={focusAnchor} aria-label={`${what} region`}></span>
 {#if error && empty}
   {#if variant === 'compact'}
     <div class="ls-compact" role="alert" data-testid="load-error">
       <span class="ls-compact-text"><Icon name="warning" size={12} /> {errorTitle ?? `Couldn’t load ${what}`}. <span class="ls-detail">{error}</span></span>
-      {#if onretry}<button class="btn small" onclick={onretry} disabled={loading}>{loading ? 'Retrying…' : 'Retry'}</button>{/if}
+      {#if onretry}<button class="btn small" onclick={handleRetry} disabled={loading}>{loading ? 'Retrying…' : 'Retry'}</button>{/if}
       {#if errorActions}{@render errorActions()}{/if}
     </div>
   {:else}
@@ -91,7 +135,7 @@
       {#if onretry || errorActions}
         <div class="ls-actions">
           {#if onretry}
-            <button class="btn ls-retry" onclick={onretry} disabled={loading}>
+            <button class="btn ls-retry" onclick={handleRetry} disabled={loading}>
               <Icon name="refresh" size={13} />
               {loading ? 'Retrying…' : 'Retry'}
             </button>
@@ -112,10 +156,20 @@
   {#if emptyView}{@render emptyView()}{/if}
 {:else}
   {#if error}
+    {@const longStale = error.length > 90}
     <div class="ls-stale" data-testid="load-stale">
-      <Icon name="warning" size={12} />
-      <span class="ls-stale-text" title={error}>Couldn’t refresh {what} — showing the last good load. {error}</span>
-      {#if onretry}<button class="btn small ghost" onclick={onretry} disabled={loading}>Retry</button>{/if}
+      <div class="ls-stale-row">
+        <Icon name="warning" size={12} />
+        <span class="ls-stale-text" class:expanded={staleExpanded} title={error}>
+          Couldn’t refresh {what} — showing the last good load.{#if !longStale || staleExpanded}{` ${error}`}{/if}
+        </span>
+        {#if longStale}
+          <button type="button" class="btn small ghost" aria-expanded={staleExpanded} onclick={() => (staleExpanded = !staleExpanded)}>
+            {staleExpanded ? 'Hide' : 'Details'}
+          </button>
+        {/if}
+        {#if onretry}<button class="btn small ghost" onclick={handleRetry} disabled={loading}>Retry</button>{/if}
+      </div>
     </div>
   {/if}
   {#if children}{@render children()}{/if}
@@ -203,21 +257,23 @@
     position: sticky;
     inset-block-start: 0;
     z-index: var(--z-sticky);
-    display: flex;
-    gap: 6px;
-    align-items: center;
-    padding: 4px 12px;
+    padding: 6px 12px;
     font-size: var(--fs-xs);
     color: var(--warning);
     border-block-end: 1px solid var(--border);
     /* Opaque base so list rows don't show through while it is stuck. */
     background: linear-gradient(var(--warning-soft), var(--warning-soft)), var(--surface);
   }
+  .ls-stale-row {
+    display: flex;
+    gap: 6px;
+    align-items: flex-start;
+  }
   .ls-stale-text {
     flex: 1;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 </style>

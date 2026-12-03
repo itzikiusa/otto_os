@@ -273,6 +273,25 @@ pub(crate) fn graph_sig(note: &crate::prepare::PreparedNote) -> u64 {
     h.finish()
 }
 
+/// Hash of tags + every outgoing link attribute stored in SQLite so prose
+/// autosaves can skip deleting and reinserting identical tag/link rows.
+pub(crate) fn tags_links_sig(note: &crate::prepare::PreparedNote) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    note.row.tags_json.hash(&mut h);
+    for link in &note.links {
+        (
+            &link.raw_target,
+            &link.dst_path,
+            &link.kind,
+            &link.anchor,
+            &link.alias,
+        )
+            .hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Keep the entries whose original index survived into `remap`.
 fn take_kept<T>(v: Vec<T>, remap: &HashMap<u32, u32>) -> Vec<T> {
     v.into_iter()

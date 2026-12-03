@@ -41,6 +41,7 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
     Router::new()
         .route("/jenkins/controllers/{id}/replay-targets", get(targets))
         .route("/jenkins/controllers/{id}/replay/preview", post(preview))
+        .route("/jenkins/controllers/{id}/replay/follow", get(follow_once))
         .route("/jenkins/controllers/{id}/replay", post(run))
 }
 
@@ -544,6 +545,10 @@ pub struct ReplayReq {
     pub script: String,
     #[serde(default)]
     pub confirm_name: Option<String>,
+    /// When `Some(false)`, return acceptance immediately with `next_build_number`
+    /// so the caller follows the replayed build separately without holding the POST open.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 /// The replayed build: its queue item while it waits, its number once it
@@ -554,16 +559,22 @@ pub struct ReplayStarted {
     pub queue_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number: Option<u64>,
+    /// Earliest build number the accepted replay can receive (from `nextBuildNumber` before POST).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_build_number: Option<u64>,
 }
 
-fn has_cause(v: &Value, want: &str) -> bool {
+fn has_cause(v: &Value, want: &str, base: u64) -> bool {
     v.get("actions")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|a| a.get("causes").and_then(Value::as_array))
         .flatten()
-        .any(|c| c.get("shortDescription").and_then(Value::as_str) == Some(want))
+        .any(|c| {
+            c.get("originalNumber").and_then(Value::as_u64) == Some(base)
+                || c.get("shortDescription").and_then(Value::as_str) == Some(want)
+        })
 }
 
 /// Find the build "Replayed #base" (number ≥ `next`) or its queue item.
@@ -579,12 +590,13 @@ fn replayed_in(builds: &Value, queue: &Value, job: &str, base: u64, next: u64) -
                 .and_then(Value::as_u64)
                 .is_some_and(|n| n >= next)
         })
-        .find(|b| has_cause(b, &want))
+        .find(|b| has_cause(b, &want, base))
         .and_then(|b| b.get("number").and_then(Value::as_u64));
     if number.is_some() {
         return ReplayStarted {
             queue_id: None,
             number,
+            next_build_number: None,
         };
     }
     let path = job_path(job);
@@ -598,11 +610,12 @@ fn replayed_in(builds: &Value, queue: &Value, job: &str, base: u64, next: u64) -
                 .and_then(Value::as_str)
                 .is_some_and(|u| u.ends_with(&path))
         })
-        .find(|i| has_cause(i, &want))
+        .find(|i| has_cause(i, &want, base))
         .and_then(|i| i.get("id").and_then(Value::as_u64));
     ReplayStarted {
         queue_id,
         number: None,
+        next_build_number: None,
     }
 }
 
@@ -620,37 +633,84 @@ pub async fn post_replay(c: &JenkinsClient, job: &str, number: u64, script: &str
     Ok(next)
 }
 
-/// Look for the replayed build (or its queue item) for up to ~10 s. Best
-/// effort AFTER the replay ran: a failed read ends the search with nothing
-/// found, never an error (one would invite a second, real replay).
+/// Overall wall-clock budget for [`follow_replayed`] so slow upstream reads
+/// cannot stretch the wait past ~10 s.
+const FOLLOW_DEADLINE: Duration = Duration::from_secs(10);
+
+async fn probe_replayed(
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+    next: u64,
+) -> std::result::Result<ReplayStarted, ()> {
+    let builds_path = format!(
+        "{}api/json?tree=builds[number,actions[causes[shortDescription,originalNumber]]]{{0,5}}",
+        job_path(job)
+    );
+    let queue_path =
+        "queue/api/json?tree=items[id,task[url],actions[causes[shortDescription,originalNumber]]]";
+    let (builds, queue) = tokio::join!(
+        c.get_json::<Value>(&builds_path),
+        c.get_json::<Value>(queue_path),
+    );
+    let (Ok(builds), Ok(queue)) = (builds, queue) else {
+        return Err(());
+    };
+    Ok(replayed_in(&builds, &queue, job, number, next))
+}
+
+/// Look for the replayed build (or its queue item) under a strict 10 s
+/// wall-clock deadline. Best effort AFTER the replay ran: a failed read ends
+/// the search with nothing found, never an error (one would invite a second,
+/// real replay).
 pub async fn follow_replayed(
     c: &JenkinsClient,
     job: &str,
     number: u64,
     next: u64,
 ) -> ReplayStarted {
+    let deadline = tokio::time::Instant::now() + FOLLOW_DEADLINE;
     for _ in 0..20 {
-        let builds = c
-            .get_json::<Value>(&format!(
-                "{}api/json?tree=builds[number,actions[causes[shortDescription]]]{{0,5}}",
-                job_path(job)
-            ))
-            .await;
-        let queue = c
-            .get_json::<Value>(
-                "queue/api/json?tree=items[id,task[url],actions[causes[shortDescription]]]",
-            )
-            .await;
-        let (Ok(builds), Ok(queue)) = (builds, queue) else {
-            return ReplayStarted::default();
-        };
-        let found = replayed_in(&builds, &queue, job, number, next);
-        if found != ReplayStarted::default() {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let found =
+            match tokio::time::timeout_at(deadline, probe_replayed(c, job, number, next)).await {
+                Ok(Ok(f)) => f,
+                Ok(Err(())) | Err(_) => return ReplayStarted::default(),
+            };
+        if found.queue_id.is_some() || found.number.is_some() {
             return found;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remain.min(Duration::from_millis(500))).await;
     }
     ReplayStarted::default()
+}
+
+#[derive(Deserialize)]
+struct FollowQ {
+    job: String,
+    number: u64,
+    next: u64,
+}
+
+/// GET …/replay/follow?job=&number=&next= — single non-blocking probe to
+/// locate an already-accepted replay's queue item or build number.
+async fn follow_once(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<FollowQ>,
+) -> ApiResult<Json<ReplayStarted>> {
+    let ctl = controllers::get(&ctx.pool(), &id).await?;
+    let c = controllers::client_for(ctx.as_ref(), &ctl).await?;
+    let found = probe_replayed(&c, &q.job, q.number, q.next)
+        .await
+        .unwrap_or_default();
+    Ok(Json(found))
 }
 
 async fn run(
@@ -687,7 +747,16 @@ async fn run(
         }),
     )
     .await;
-    Ok(Json(follow_replayed(&c, &req.job, req.number, next).await))
+    if req.wait == Some(false) {
+        return Ok(Json(ReplayStarted {
+            queue_id: None,
+            number: None,
+            next_build_number: Some(next),
+        }));
+    }
+    let mut started = follow_replayed(&c, &req.job, req.number, next).await;
+    started.next_build_number = Some(next);
+    Ok(Json(started))
 }
 
 #[cfg(test)]

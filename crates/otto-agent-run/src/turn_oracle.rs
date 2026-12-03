@@ -19,8 +19,8 @@ use std::time::{Duration, Instant, SystemTime};
 // — shared with the session manager's idle sweep; the clocks and verdicts stay
 // here. Re-exported so `turn_oracle::{ClaudeTail, scan_claude, …}` keep working.
 pub use otto_transcript::turn::{
-    codex_last_ordinal, scan_claude, scan_codex, ClaudeScan, ClaudeScanState, ClaudeTail,
-    CodexScan, CodexTail, PendingTask, TaskKind,
+    codex_baseline, codex_last_ordinal, scan_claude, scan_codex, ClaudeScan, ClaudeScanState,
+    ClaudeTail, CodexBaseline, CodexScan, CodexTail, PendingTask, TaskKind,
 };
 use otto_transcript::turn::{truncate_chars, valid_id};
 

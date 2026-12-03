@@ -16,6 +16,7 @@ mod storage;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use otto_core::{new_id, Error, Result};
@@ -26,7 +27,7 @@ use crate::target::enforce_non_root_path;
 use crate::types::{IdeHistoryListResp, IdeLocalHistoryEntry};
 
 use self::storage::{
-    entry_path_allowed, gc_unreferenced_blobs, is_binary_or_invalid_utf8,
+    entry_path_allowed, gc_unreferenced_blobs_for_shas, is_binary_or_invalid_utf8,
     is_denied_secret_snapshot_path, normalize_snapshot_target, normalize_target_filter, now_ms,
     prune_entries, read_index, scan_root_overlaps_filter, write_atomic_sync, write_index,
     StoredEntry,
@@ -42,6 +43,31 @@ pub const MAX_HISTORY_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_DELETED_DIR_FILES: usize = 200;
 /// Default entry count returned by `GET /ide/history/list`.
 const DEFAULT_LIST_LIMIT: usize = 100;
+/// Total blob bytes scanned by a single Local History text search query (`32 MiB`).
+const MAX_HISTORY_SEARCH_SCAN_BYTES: usize = 32 * 1024 * 1024;
+
+fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if !needle_lower.is_ascii() {
+        return haystack.to_lowercase().contains(needle_lower);
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+struct StagingDirGuard(PathBuf);
+impl Drop for StagingDirGuard {
+    #[allow(clippy::disallowed_methods)] // best-effort cleanup of private staging tempdir on Drop
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// Atomic temp-file write without per-blob `fsync` for batched directory delete
 /// snapshots (the batch commits with a single fsynced `write_index`).
@@ -190,14 +216,108 @@ impl LocalHistoryStore {
             entry: entry.clone(),
         });
 
-        let before_len = idx.entries.len();
-        prune_entries(&mut idx, ts, retention_days);
-        let pruned = idx.entries.len() < before_len;
+        let removed_shas = prune_entries(&mut idx, ts, retention_days);
         write_index(&root_dir, &idx)?;
-        if loaded.allow_gc && pruned {
-            gc_unreferenced_blobs(&blobs_dir, &idx);
+        if loaded.allow_gc && !removed_shas.is_empty() {
+            gc_unreferenced_blobs_for_shas(&blobs_dir, &idx, &removed_shas);
         }
         Ok(Some(entry))
+    }
+
+    /// Record up to two snapshots (`external` pre-edit and `saved` post-edit) in a
+    /// single bucket lock, single `index.json` read/write, and reusing caller-supplied
+    /// bytes/SHA-256 hashes without re-reading or re-hashing disk files.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_save_pair_with_retention_sync(
+        &self,
+        canon_root: &Path,
+        canon_file: &Path,
+        pre_edit: Option<(&[u8], &str)>,
+        saved: (&[u8], &str),
+        retention_days: Option<u32>,
+    ) -> Result<()> {
+        let verified_file = match normalize_snapshot_target(canon_root, canon_file) {
+            Ok(p) => p,
+            Err(_) => return Ok(()),
+        };
+        if is_denied_secret_snapshot_path(canon_file)
+            || is_denied_secret_snapshot_path(&verified_file)
+        {
+            return Ok(());
+        }
+        let pre_ok = pre_edit
+            .filter(|(b, _)| b.len() <= MAX_HISTORY_FILE_BYTES && !is_binary_or_invalid_utf8(b));
+        let saved_ok = (saved.0.len() <= MAX_HISTORY_FILE_BYTES
+            && !is_binary_or_invalid_utf8(saved.0))
+        .then_some(saved);
+        if pre_ok.is_none() && saved_ok.is_none() {
+            return Ok(());
+        }
+
+        let root_str = canon_root.to_string_lossy().into_owned();
+        let file_str = verified_file.to_string_lossy().into_owned();
+        let rel_path = verified_file
+            .strip_prefix(canon_root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| file_str.clone());
+
+        let (bucket, root_dir) = self.bucket_dir(canon_root);
+        let _guard = self.lock_bucket(&bucket);
+        let blobs_dir = root_dir.join("blobs");
+        std::fs::create_dir_all(&blobs_dir)
+            .map_err(|e| Error::Internal(format!("create local history dir: {e}")))?;
+
+        let loaded = read_index(&root_dir);
+        let mut idx = loaded.index;
+        let ts = now_ms();
+        let mut added = false;
+
+        let mut push_one = |bytes: &[u8], sha: &str, event_kind: &str, label: &str| -> Result<()> {
+            if let Some(latest) = idx.entries.iter().rev().find(|s| s.entry.path == file_str) {
+                if latest.entry.sha256 == sha && latest.entry.event_kind != "deleted" {
+                    return Ok(());
+                }
+            }
+            let blob_path = blobs_dir.join(format!("{sha}.blob"));
+            if !blob_path.is_file() {
+                write_atomic_no_fsync(&blob_path, bytes)?;
+            }
+            idx.next_seq = idx.next_seq.saturating_add(1);
+            let entry = IdeLocalHistoryEntry {
+                id: format!("lh_{}", new_id()),
+                root: root_str.clone(),
+                path: file_str.clone(),
+                rel_path: rel_path.clone(),
+                event_kind: event_kind.to_string(),
+                label: label.to_string(),
+                timestamp_ms: ts,
+                size_bytes: bytes.len() as u64,
+                sha256: sha.to_string(),
+            };
+            idx.entries.push(StoredEntry {
+                seq: idx.next_seq,
+                entry,
+            });
+            added = true;
+            Ok(())
+        };
+
+        if let Some((old_bytes, old_sha)) = pre_ok {
+            push_one(old_bytes, old_sha, "external", "Before edit")?;
+        }
+        if let Some((new_bytes, new_sha)) = saved_ok {
+            push_one(new_bytes, new_sha, "saved", "Saved")?;
+        }
+        if !added {
+            return Ok(());
+        }
+
+        let removed_shas = prune_entries(&mut idx, ts, retention_days);
+        write_index(&root_dir, &idx)?;
+        if loaded.allow_gc && !removed_shas.is_empty() {
+            gc_unreferenced_blobs_for_shas(&blobs_dir, &idx, &removed_shas);
+        }
+        Ok(())
     }
 
     /// Snapshot an existing regular file on disk before edit/delete/restore if eligible.
@@ -271,6 +391,7 @@ impl LocalHistoryStore {
         is_root_user: bool,
         retention_days: Option<u32>,
     ) -> usize {
+        use std::io::Read;
         let walker = ignore::WalkBuilder::new(canon_dir)
             .hidden(false)
             .git_ignore(false)
@@ -285,15 +406,25 @@ impl LocalHistoryStore {
             })
             .build();
 
-        struct PendingDeletedFile {
+        struct PendingDeletedMeta {
             root_str: String,
             file_str: String,
             rel_path: String,
             sha: String,
-            bytes: Vec<u8>,
+            size_bytes: u64,
         }
 
-        let mut batches: HashMap<String, (PathBuf, Vec<PendingDeletedFile>)> = HashMap::new();
+        struct BucketStage {
+            root_dir: PathBuf,
+            blobs_dir: PathBuf,
+            _staging_guard: StagingDirGuard,
+            staging_dir: PathBuf,
+            staged_shas: HashSet<String>,
+            entries: Vec<PendingDeletedMeta>,
+        }
+
+        let mut stages: HashMap<String, BucketStage> = HashMap::new();
+        let mut scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
         let mut recorded = 0usize;
         for item in walker.flatten() {
             if recorded >= MAX_DELETED_DIR_FILES {
@@ -329,10 +460,17 @@ impl LocalHistoryStore {
             {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&canon_p) else {
+            let Ok(f) = std::fs::File::open(&canon_p) else {
                 continue;
             };
-            if bytes.len() > MAX_HISTORY_FILE_BYTES || is_binary_or_invalid_utf8(&bytes) {
+            scratch.clear();
+            if f.take((MAX_HISTORY_FILE_BYTES as u64) + 1)
+                .read_to_end(&mut scratch)
+                .is_err()
+            {
+                continue;
+            }
+            if scratch.len() > MAX_HISTORY_FILE_BYTES || is_binary_or_invalid_utf8(&scratch) {
                 continue;
             }
             let Ok(verified_file) = normalize_snapshot_target(matched_root, &canon_p) else {
@@ -341,48 +479,75 @@ impl LocalHistoryStore {
             if is_denied_secret_snapshot_path(&verified_file) {
                 continue;
             }
-            let sha = sha256_hex(&bytes);
+            let sha = sha256_hex(&scratch);
+            let (bucket, root_dir) = self.bucket_dir(matched_root);
+            let stage = match stages.entry(bucket) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let blobs_dir = root_dir.join("blobs");
+                    let staging_dir = root_dir.join(format!("staging-{}", new_id()));
+                    if std::fs::create_dir_all(&blobs_dir).is_err()
+                        || std::fs::create_dir_all(&staging_dir).is_err()
+                    {
+                        continue;
+                    }
+                    e.insert(BucketStage {
+                        root_dir,
+                        blobs_dir,
+                        _staging_guard: StagingDirGuard(staging_dir.clone()),
+                        staging_dir,
+                        staged_shas: HashSet::new(),
+                        entries: Vec::new(),
+                    })
+                }
+            };
+            if !stage.staged_shas.contains(&sha)
+                && !stage.blobs_dir.join(format!("{sha}.blob")).is_file()
+            {
+                let staged_path = stage.staging_dir.join(format!("{sha}.blob"));
+                if write_atomic_no_fsync(&staged_path, &scratch).is_err() {
+                    continue;
+                }
+                stage.staged_shas.insert(sha.clone());
+            }
             let root_str = matched_root.to_string_lossy().into_owned();
             let file_str = verified_file.to_string_lossy().into_owned();
             let rel_path = verified_file
                 .strip_prefix(matched_root)
                 .map(|rel| rel.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| file_str.clone());
-            let (bucket, root_dir) = self.bucket_dir(matched_root);
-            batches
-                .entry(bucket)
-                .or_insert_with(|| (root_dir, Vec::new()))
-                .1
-                .push(PendingDeletedFile {
-                    root_str,
-                    file_str,
-                    rel_path,
-                    sha,
-                    bytes,
-                });
+            stage.entries.push(PendingDeletedMeta {
+                root_str,
+                file_str,
+                rel_path,
+                sha,
+                size_bytes: scratch.len() as u64,
+            });
             recorded += 1;
         }
+        drop(scratch);
 
         let mut committed = 0usize;
-        for (bucket, (root_dir, files)) in batches {
+        for (bucket, stage) in stages {
             let _guard = self.lock_bucket(&bucket);
-            let blobs_dir = root_dir.join("blobs");
-            if std::fs::create_dir_all(&blobs_dir).is_err() {
+            if std::fs::create_dir_all(&stage.blobs_dir).is_err() {
                 continue;
             }
-            let loaded = read_index(&root_dir);
+            for sha in &stage.staged_shas {
+                let src = stage.staging_dir.join(format!("{sha}.blob"));
+                let dst = stage.blobs_dir.join(format!("{sha}.blob"));
+                if !dst.is_file() && src.is_file() {
+                    let _ = std::fs::rename(&src, &dst);
+                }
+            }
+            let loaded = read_index(&stage.root_dir);
             let mut idx = loaded.index;
-            let mut written_shas: HashSet<String> = HashSet::new();
             let ts = now_ms();
             let mut added_in_bucket = 0usize;
 
-            for f in files {
-                let blob_path = blobs_dir.join(format!("{}.blob", f.sha));
-                if !written_shas.contains(&f.sha) && !blob_path.is_file() {
-                    if write_atomic_no_fsync(&blob_path, &f.bytes).is_err() {
-                        continue;
-                    }
-                    written_shas.insert(f.sha.clone());
+            for f in stage.entries {
+                if !stage.blobs_dir.join(format!("{}.blob", f.sha)).is_file() {
+                    continue;
                 }
                 idx.next_seq = idx.next_seq.saturating_add(1);
                 let entry = IdeLocalHistoryEntry {
@@ -393,7 +558,7 @@ impl LocalHistoryStore {
                     event_kind: "deleted".to_string(),
                     label: "Deleted".to_string(),
                     timestamp_ms: ts,
-                    size_bytes: f.bytes.len() as u64,
+                    size_bytes: f.size_bytes,
                     sha256: f.sha,
                 };
                 idx.entries.push(StoredEntry {
@@ -405,13 +570,11 @@ impl LocalHistoryStore {
             if added_in_bucket == 0 {
                 continue;
             }
-            let before_len = idx.entries.len();
-            prune_entries(&mut idx, ts, retention_days);
-            let pruned = idx.entries.len() < before_len;
-            if write_index(&root_dir, &idx).is_ok() {
+            let removed_shas = prune_entries(&mut idx, ts, retention_days);
+            if write_index(&stage.root_dir, &idx).is_ok() {
                 committed += added_in_bucket;
-                if loaded.allow_gc && pruned {
-                    gc_unreferenced_blobs(&blobs_dir, &idx);
+                if loaded.allow_gc && !removed_shas.is_empty() {
+                    gc_unreferenced_blobs_for_shas(&stage.blobs_dir, &idx, &removed_shas);
                 }
             }
         }
@@ -419,7 +582,8 @@ impl LocalHistoryStore {
     }
 
     /// List Local History entries for a specific file or folder/root (skipping disjoint
-    /// multi-root buckets and memoizing path validation per unique path).
+    /// multi-root buckets, memoizing path validation per unique path, and running text
+    /// search newest-first under a shared scan-byte budget and cancellation flag).
     #[allow(clippy::too_many_arguments)]
     pub fn list_entries(
         &self,
@@ -431,6 +595,31 @@ impl LocalHistoryStore {
         limit: Option<usize>,
         search_query: Option<&str>,
     ) -> Result<IdeHistoryListResp> {
+        self.list_entries_cancellable(
+            canon_root,
+            additional_roots,
+            is_root_user,
+            target_path,
+            include_deleted,
+            limit,
+            search_query,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_entries_cancellable(
+        &self,
+        canon_root: &Path,
+        additional_roots: &[PathBuf],
+        is_root_user: bool,
+        target_path: Option<&str>,
+        include_deleted: bool,
+        limit: Option<usize>,
+        search_query: Option<&str>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<IdeHistoryListResp> {
+        use std::io::Read;
         let filter_path = normalize_target_filter(canon_root, target_path)?;
         if !is_root_user {
             if let Some(fp) = &filter_path {
@@ -441,18 +630,23 @@ impl LocalHistoryStore {
         let q_lower = search_query
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase());
+            .map(|s| s.to_lowercase());
         let folder_prefix = filter_path
             .as_ref()
             .map(|p| format!("{}/", p.trim_end_matches('/')));
 
         let mut seen_buckets = HashSet::new();
         let mut allowed_memo: HashMap<String, bool> = HashMap::new();
-        let mut matched: Vec<StoredEntry> = Vec::new();
+        let mut candidates: Vec<(StoredEntry, PathBuf)> = Vec::new();
 
         for scan_root in
             std::iter::once(canon_root).chain(additional_roots.iter().map(PathBuf::as_path))
         {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Ok(IdeHistoryListResp {
+                    entries: Vec::new(),
+                });
+            }
             if !scan_root_overlaps_filter(scan_root, filter_path.as_deref()) {
                 continue;
             }
@@ -467,9 +661,9 @@ impl LocalHistoryStore {
             let scan_root_str = scan_root.to_string_lossy();
             let blobs_dir = root_dir.join("blobs");
 
-            matched.extend(idx.entries.into_iter().filter(|stored| {
+            for stored in idx.entries {
                 if !include_deleted && stored.entry.event_kind == "deleted" {
-                    return false;
+                    continue;
                 }
                 let path_ok = match (&filter_path, &folder_prefix) {
                     (None, _) => true,
@@ -480,7 +674,7 @@ impl LocalHistoryStore {
                     _ => true,
                 };
                 if !path_ok {
-                    return false;
+                    continue;
                 }
                 let allowed = *allowed_memo
                     .entry(stored.entry.path.clone())
@@ -493,38 +687,59 @@ impl LocalHistoryStore {
                         )
                         .is_ok()
                     });
-                if !allowed {
-                    return false;
+                if allowed {
+                    candidates.push((stored, blobs_dir.clone()));
                 }
-                if let Some(q) = &q_lower {
-                    if stored.entry.label.to_ascii_lowercase().contains(q)
-                        || stored.entry.rel_path.to_ascii_lowercase().contains(q)
-                    {
-                        return true;
-                    }
-                    let blob_path = blobs_dir.join(format!("{}.blob", stored.entry.sha256));
-                    let Ok(bytes) = std::fs::read(blob_path) else {
-                        return false;
-                    };
-                    let Ok(text) = std::str::from_utf8(&bytes) else {
-                        return false;
-                    };
-                    return text.to_ascii_lowercase().contains(q);
-                }
-                true
-            }));
+            }
         }
 
-        matched.sort_by(|a, b| {
+        candidates.sort_by(|(a, _), (b, _)| {
             b.entry
                 .timestamp_ms
                 .cmp(&a.entry.timestamp_ms)
                 .then_with(|| b.seq.cmp(&a.seq))
         });
-        matched.truncate(cap);
 
-        Ok(IdeHistoryListResp {
-            entries: matched.into_iter().map(|s| s.entry).collect(),
-        })
+        let mut entries = Vec::with_capacity(cap.min(candidates.len()));
+        if let Some(q) = &q_lower {
+            let mut scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
+            let mut scanned_bytes = 0usize;
+            for (stored, blobs_dir) in candidates {
+                if entries.len() >= cap || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
+                if contains_ignore_ascii_case(&stored.entry.label, q)
+                    || contains_ignore_ascii_case(&stored.entry.rel_path, q)
+                {
+                    entries.push(stored.entry);
+                    continue;
+                }
+                if scanned_bytes >= MAX_HISTORY_SEARCH_SCAN_BYTES {
+                    break;
+                }
+                let blob_path = blobs_dir.join(format!("{}.blob", stored.entry.sha256));
+                let Ok(f) = std::fs::File::open(&blob_path) else {
+                    continue;
+                };
+                scratch.clear();
+                if f.take((MAX_HISTORY_FILE_BYTES as u64) + 1)
+                    .read_to_end(&mut scratch)
+                    .is_err()
+                {
+                    continue;
+                }
+                scanned_bytes = scanned_bytes.saturating_add(scratch.len());
+                let Ok(text) = std::str::from_utf8(&scratch) else {
+                    continue;
+                };
+                if contains_ignore_ascii_case(text, q) {
+                    entries.push(stored.entry);
+                }
+            }
+        } else {
+            entries.extend(candidates.into_iter().take(cap).map(|(s, _)| s.entry));
+        }
+
+        Ok(IdeHistoryListResp { entries })
     }
 }

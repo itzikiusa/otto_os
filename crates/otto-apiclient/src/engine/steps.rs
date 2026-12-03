@@ -284,19 +284,30 @@ pub async fn run_step(
         };
     }
 
+    let post_code = extras
+        .pointer("/scripts/post")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    // Select body capture based on what assertions, extractions, and scripts
+    // actually read: status/header/duration-only steps drain bounded bytes
+    // without buffering; body-inspecting steps keep only the text preview
+    // (never buffering up to 25 MiB of unused raw bytes).
+    let capture = step_body_capture(step, post_code);
+
     // Send via the shared single-request path (same reqwest logic as /execute).
     let allow_local = workspace_allows_local(ctx, wid).await;
-    match build_and_send_with(
+    match build_and_send_captured(
         &jar_scope(wid, actor),
         &exec,
         vars,
         proxy.as_ref().map(LeasedSocksProxy::url),
         allow_local,
         credentialed,
+        capture,
     )
     .await
     {
-        // Steps only read status/body/timing — the raw bytes are dropped here.
+        // Steps only read status/body/timing — raw bytes are never retained.
         Ok((resp, _raw)) => {
             // Lazily parse the body as JSON only when assertions or extractions
             // actually read JSON paths (skips parsing 512 KB on status/header steps).
@@ -334,10 +345,6 @@ pub async fn run_step(
 
             // Post-response script: chaining (set vars) + pm.test results,
             // reported alongside the step's declarative assertions.
-            let post_code = extras
-                .pointer("/scripts/post")
-                .and_then(Value::as_str)
-                .unwrap_or("");
             if !post_code.trim().is_empty() {
                 let mut headers_map = BTreeMap::new();
                 if let Some(arr) = resp.headers.as_array() {
@@ -497,6 +504,25 @@ pub fn request_to_execute(request: &ApiRequest) -> ExecuteApiReq {
         confirm_new_host: false,
         debug_session_id: None,
     }
+}
+
+/// Select the minimal [`BodyCapture`] needed for an automation step.
+fn step_body_capture(step: &Value, post_code: &str) -> BodyCapture {
+    if !post_code.trim().is_empty() || step_needs_json_body(step) || step_needs_text_body(step) {
+        BodyCapture::PreviewOnly
+    } else {
+        BodyCapture::DrainOnly
+    }
+}
+
+/// Whether any assertion on `step` inspects raw response body text.
+fn step_needs_text_body(step: &Value) -> bool {
+    step.get("assertions")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|a| a.get("kind").and_then(Value::as_str) == Some("body_text"))
+        })
 }
 
 /// Whether any assertion or extraction on `step` inspects the parsed JSON body.

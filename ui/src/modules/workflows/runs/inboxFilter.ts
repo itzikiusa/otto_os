@@ -23,7 +23,8 @@ export function matchesRunFilter(run: InboxRun, filter: InboxFilterState): boole
   }
   const q = filter.q.trim().toLowerCase();
   if (!q) return true;
-  const fields = [
+  const terms = q.split(/\s+/).filter(Boolean);
+  const fields: (string | null | undefined)[] = [
     run.id,
     run.workflowName,
     runTitle(run),
@@ -35,8 +36,21 @@ export function matchesRunFilter(run: InboxRun, filter: InboxFilterState): boole
     run.message,
     run.currentStep,
     run.error,
+    run.origin?.user_name,
+    run.origin?.channel_name,
+    run.origin?.name,
+    run.overview?.headline,
+    run.overview?.failed_step?.name,
+    run.overview?.failed_step?.error,
+    run.overview?.subject?.repo,
+    run.overview?.subject?.branch,
+    run.overview?.subject?.ticket?.key,
+    run.overview?.subject?.ticket?.title,
+    run.overview?.subject?.pr?.title,
+    ...(run.overview?.now?.node_names ?? []),
   ];
-  return fields.some((f) => typeof f === 'string' && f.toLowerCase().includes(q));
+  const haystack = fields.filter((f): f is string => typeof f === 'string' && f.length > 0).map((f) => f.toLowerCase());
+  return terms.every((term) => haystack.some((h) => h.includes(term)));
 }
 
 /** Merge a newly fetched first page into existing paginated `recent` runs:

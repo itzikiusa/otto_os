@@ -15,15 +15,22 @@ const post = self.postMessage as (msg: EncodeOut) => void;
 
 self.onmessage = async (e: MessageEvent<EncodeIn>) => {
   const { id, bitmap } = e.data;
+  let canvas: OffscreenCanvas | null = null;
   try {
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('OffscreenCanvas 2d context unavailable');
     ctx.drawImage(bitmap, 0, 0);
+    // Release the transferred ImageBitmap immediately before PNG compression.
+    bitmap.close();
     post({ id, blob: await canvas.convertToBlob({ type: 'image/png' }) });
   } catch (err) {
+    try { bitmap.close(); } catch { /* already closed */ }
     post({ id, error: loadErrorText(err) });
   } finally {
-    bitmap.close();
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 };

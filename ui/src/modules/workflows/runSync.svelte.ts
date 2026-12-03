@@ -20,7 +20,7 @@ import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
 import type { ProductPublicationPreview } from '../product/types';
 import { runContextPath } from './runContext';
-import { checkpointStamp, mergeCheckpointDetails, needsCheckpointDetail, needsCheckpointRefresh, type CheckpointStamp } from './runCheckpoints';
+import { checkpointStamp, mergeCheckpointDetails, mergeIncrementalCheckpointList, needsCheckpointDetail, needsCheckpointRefresh, pageSinceCursor, type EnrichedCheckpointPage, type CheckpointStamp } from './runCheckpoints';
 import { applyLiveNode, mergeRunProgress } from './runProgress';
 
 // ── final-output panel ──────────────────────────────────────────────────
@@ -87,6 +87,8 @@ export class RunSync {
   private cpHydrating = false;
   private cpLoadSeq = 0;
   private cpLoadingKey = '';
+  private cpAc: AbortController | null = null;
+  private cpSinceCursor: string | null = null;
 
   // ── live run sync ──────────────────────────────────────────────────────────
   // ONE path keeps the viewed run live, whatever started it. Updates are
@@ -127,6 +129,8 @@ export class RunSync {
   finalOutputHtml = $state('');
   finalOutputRaw = $state('');
   finalOutputAvailable = $state(false);
+  finalOutputLoading = $state(false);
+  finalOutputCheckedRunId = $state<string | null>(null);
   /** A failed read that isn't a plain "no deliverable" (404): shown inline with Retry. */
   finalOutputError = $state<{ runId: string; text: string } | null>(null);
   finalOutputSrcdoc = $derived.by(() => {
@@ -154,6 +158,8 @@ export class RunSync {
   track(): void {
     $effect(() => () => {
       this.destroyed = true;
+      this.cpAc?.abort();
+      this.cpAc = null;
     });
 
     $effect(() => {
@@ -248,6 +254,9 @@ export class RunSync {
 
   private resetCheckpoints(): void {
     this.cpLoadSeq++;
+    this.cpAc?.abort();
+    this.cpAc = null;
+    this.cpSinceCursor = null;
     this.cpStamp = null;
     this.cpObservedGen = null;
     this.cpCache.clear();
@@ -267,6 +276,9 @@ export class RunSync {
     if (this.cpObservedGen !== genKey) {
       const prevRunId = this.cpObservedGen?.split(':')[0] ?? null;
       this.cpObservedGen = genKey;
+      this.cpAc?.abort();
+      this.cpAc = null;
+      this.cpSinceCursor = null;
       this.cpCache.clear();
       this.cpPendingDetails.clear();
       this.cpHydrating = false;
@@ -297,26 +309,42 @@ export class RunSync {
     const key = `${stamp.runId}:${stamp.generation}:${stamp.rev}`;
     if (this.cpLoadingKey === key) return;
     this.cpLoadingKey = key;
+    this.cpAc?.abort();
+    const ac = new AbortController();
+    this.cpAc = ac;
     const seq = ++this.cpLoadSeq;
+    const startCursor = sameRun && !genChanged ? (this.cpSinceCursor ?? undefined) : undefined;
+    const readPage = workflowCheckpointPage as (id: string, c?: string, signal?: AbortSignal) => Promise<EnrichedCheckpointPage>;
     void (async () => {
       try {
         const all: WorkflowCheckpoint[] = [];
-        let cursor: string | undefined;
+        let cursor: string | undefined = startCursor;
         let pageRev = stamp.rev;
         let pageGen = stamp.generation;
+        let sawIncremental = false;
+        let nextSince: string | null = null;
         do {
-          const page = await workflowCheckpointPage(cur.id, cursor);
-          if (this.destroyed || seq !== this.cpLoadSeq || this.run?.id !== cur.id) return;
+          if (this.destroyed || ac.signal.aborted || seq !== this.cpLoadSeq || this.run?.id !== cur.id) return;
+          const page = await readPage(cur.id, cursor, ac.signal);
+          if (this.destroyed || ac.signal.aborted || seq !== this.cpLoadSeq || this.run?.id !== cur.id) return;
           if (typeof page.checkpoint_rev === 'number') pageRev = page.checkpoint_rev;
           if (typeof page.generation === 'number') pageGen = page.generation;
+          if (page.incremental || startCursor !== undefined) sawIncremental = true;
+          const sc = pageSinceCursor(page);
+          if (sc) nextSince = sc;
           all.push(...page.items);
           cursor = page.next_cursor ?? undefined;
         } while (cursor);
         if (pageGen !== stamp.generation) {
           this.cpCache.clear();
           this.cpPendingDetails.clear();
+          this.cpSinceCursor = null;
+          sawIncremental = false;
         }
-        const { merged, toFetch } = mergeCheckpointDetails(all, this.cpCache);
+        const { merged, toFetch } =
+          sawIncremental && !genChanged && this.checkpoints.length > 0
+            ? mergeIncrementalCheckpointList(this.checkpoints, all, this.cpCache)
+            : mergeCheckpointDetails(all, this.cpCache);
         for (const cp of merged) {
           if (cp.output != null) {
             this.cpCache.set(cp.node_id, cp);
@@ -326,12 +354,14 @@ export class RunSync {
         const finalStamp: CheckpointStamp = { runId: cur.id, rev: pageRev, generation: pageGen };
         this.cpStamp = finalStamp;
         this.cpObservedGen = `${cur.id}:${pageGen}`;
+        if (nextSince) this.cpSinceCursor = nextSince;
         this.checkpoints = merged;
-        if (toFetch.length > 0) await this.hydrateCheckpointDetails(cur.id, finalStamp, merged, toFetch, seq);
+        if (toFetch.length > 0) await this.hydrateCheckpointDetails(cur.id, finalStamp, merged, toFetch, seq, ac.signal);
       } catch {
-        /* transient read error — next progress tick retries */
+        /* transient read or aborted traversal — next progress tick retries if still needed */
       } finally {
         if (this.cpLoadingKey === key) this.cpLoadingKey = '';
+        if (this.cpAc === ac) this.cpAc = null;
       }
     })();
   }
@@ -353,6 +383,7 @@ export class RunSync {
     base: WorkflowCheckpoint[],
     toFetch: WorkflowCheckpoint[],
     seq = ++this.cpLoadSeq,
+    signal?: AbortSignal,
   ): Promise<void> {
     this.cpHydrating = true;
     const updated = base.slice();
@@ -361,14 +392,15 @@ export class RunSync {
     let changed = false;
     let cursor = 0;
     const CONCURRENCY = 4;
-    const isStale = () => this.destroyed || seq !== this.cpLoadSeq || this.run?.id !== runId;
+    const readDetail = workflowCheckpointDetail as (rId: string, nId: string, sig?: AbortSignal) => ReturnType<typeof workflowCheckpointDetail>;
+    const isStale = () => this.destroyed || !!signal?.aborted || seq !== this.cpLoadSeq || this.run?.id !== runId;
     const worker = async (): Promise<void> => {
       while (!isStale()) {
         const i = cursor++;
         if (i >= toFetch.length) return;
         const target = toFetch[i];
         try {
-          const detail = (await workflowCheckpointDetail(runId, target.node_id)).body;
+          const detail = (await readDetail(runId, target.node_id, signal)).body;
           if (isStale()) return;
           this.cpCache.set(detail.node_id, detail);
           this.cpPendingDetails.delete(detail.node_id);
@@ -405,12 +437,15 @@ export class RunSync {
     // node shape, with its `detail_version`) — apply a contiguous one in
     // place. A gap, a status change, a new node or a checkpointed run still
     // polls the small projection.
+    const bus = workflowRunBus as typeof workflowRunBus & { checkpointRev?: number; checkpointGeneration?: number };
     if (applyLiveNode(cur, {
       rev: evRev,
       status: workflowRunBus.status,
       node: workflowRunBus.node,
       waitingApproval: workflowRunBus.waitingApproval,
       overview: workflowRunBus.overview,
+      ...(bus.checkpointRev !== undefined ? { checkpointRev: bus.checkpointRev } : {}),
+      ...(bus.checkpointGeneration !== undefined ? { checkpointGeneration: bus.checkpointGeneration } : {}),
     })) return;
     void this.refetchRun(cur.id);
   }
@@ -543,6 +578,8 @@ export class RunSync {
   async loadFinalOutput(runId: string): Promise<void> {
     this.finalOutputRunId = runId; // mark attempted up front — no duplicate fetches
     this.finalOutputAvailable = false;
+    this.finalOutputLoading = true;
+    this.finalOutputCheckedRunId = null;
     this.finalOutputHtml = '';
     this.finalOutputRaw = '';
     this.finalOutputError = null;
@@ -555,14 +592,22 @@ export class RunSync {
       this.finalOutputRaw = data.content;
       this.finalOutputHtml = html;
       this.finalOutputAvailable = true;
+      this.finalOutputCheckedRunId = runId;
     } catch (e) {
       if (this.run?.id !== runId) return;
       // No final-output.md (404) is normal: the panel just stays hidden.
       // Anything else (403, a timeout, a restarting daemon) says so with Retry,
       // and forgets the attempt so the next run update tries again.
-      if (e instanceof ApiError && e.status === 404) return;
+      if (e instanceof ApiError && e.status === 404) {
+        this.finalOutputCheckedRunId = runId;
+        return;
+      }
       this.finalOutputError = { runId, text: loadErrorText(e) };
       this.finalOutputRunId = null;
+    } finally {
+      if (this.run?.id === runId || this.finalOutputRunId === null) {
+        this.finalOutputLoading = false;
+      }
     }
   }
 
@@ -572,11 +617,34 @@ export class RunSync {
     this.finalOutputHtml = '';
     this.finalOutputRaw = '';
     this.finalOutputAvailable = false;
+    this.finalOutputLoading = false;
+    this.finalOutputCheckedRunId = null;
     this.finalOutputError = null;
   }
 
   /** The run's deliverable is loaded and belongs to `run`. */
   hasFinalOutput(run: WorkflowRun): boolean {
     return run.status === 'success' && this.finalOutputAvailable && this.finalOutputRunId === run.id;
+  }
+
+  /** True while `final-output.md` is still loading for `run`. */
+  isFinalOutputLoading(run: WorkflowRun): boolean {
+    return (
+      run.status === 'success' &&
+      !!run.context_dir &&
+      (this.finalOutputLoading ||
+        (this.finalOutputCheckedRunId !== run.id && this.finalOutputError?.runId !== run.id))
+    );
+  }
+
+  /** True only once `run` is confirmed to have no final output (404 or no context_dir). */
+  isFinalOutputMissing(run: WorkflowRun): boolean {
+    return (
+      run.status === 'success' &&
+      !this.hasFinalOutput(run) &&
+      !this.isFinalOutputLoading(run) &&
+      this.finalOutputError?.runId !== run.id &&
+      (!run.context_dir || this.finalOutputCheckedRunId === run.id)
+    );
   }
 }

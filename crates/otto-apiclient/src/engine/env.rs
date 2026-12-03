@@ -2,11 +2,16 @@
 
 use super::*;
 
-/// Resolve the variable map — explicit `environment_id`, else the workspace's
-/// active environment, else empty — together with the selected environment
-/// row and its Keychain blob. Keychain-backed secret variables are resolved
-/// in-memory here (execute/automation time only — no read path returns them);
-/// the row and blob never leave the engine and its route callers.
+/// Explicit sentinel meaning "run with no environment" rather than falling back
+/// to the workspace's currently active environment.
+pub const NO_ENVIRONMENT_ID: &str = "__none__";
+
+/// Resolve the variable map — explicit `environment_id` (or none when set to
+/// [`NO_ENVIRONMENT_ID`]), else the workspace's active environment, else empty
+/// — together with the selected environment row and its Keychain blob.
+/// Keychain-backed secret variables are resolved in-memory here
+/// (execute/automation time only — no read path returns them); the row and blob
+/// never leave the engine and its route callers.
 pub async fn resolve_environment(
     ctx: &dyn ApiClientCtx,
     repo: &ApiClientRepo,
@@ -18,6 +23,7 @@ pub async fn resolve_environment(
     BTreeMap<String, String>,
 )> {
     let env = match environment_id {
+        Some(eid) if eid == NO_ENVIRONMENT_ID => None,
         Some(eid) => {
             let env = repo.get_environment(eid).await?;
             ensure_in_workspace(&env.workspace_id, wid)?;

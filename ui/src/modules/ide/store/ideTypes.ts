@@ -108,6 +108,13 @@ export interface IdeFileReadResp {
   symbols?: IdeSymbolNode[];
 }
 
+export interface IdeCrashRecoveryNotice {
+  draftContent: string;
+  savedContent: string;
+  diskContent: string;
+  diskSha: string;
+}
+
 export interface IdeOpenTab {
   path: string; name: string; content: string; savedContent: string; dirty?: boolean;
   eol?: '\r\n' | '\n';
@@ -124,6 +131,8 @@ export interface IdeOpenTab {
   lastAccessedAt?: number;
   /** Restored into the tab strip but not read yet: activating (or opening) it reads it. */
   deferred?: boolean;
+  /** Persisted unsaved draft that diverged from a newer disk version on open. */
+  crashRecovery?: IdeCrashRecoveryNotice | null;
 }
 
 /** Dominant line ending (mirrors Rust `text_pos::detect_eol`): one stray CRLF must not turn an LF file CRLF on save. */
@@ -676,6 +685,7 @@ export function pickInitialEntryFile(entries: IdeFsEntry[]): IdeFsEntry | null {
 export async function autoOpenInitialEntry(store: {
   collabIsGuest: boolean; tabs: IdeOpenTab[]; hasClosedAllTabs: boolean;
   treeRootEntries: IdeFsEntry[]; childrenByDir: Record<string, IdeFsEntry[]>;
+  loadTree?(dirPath?: string): Promise<void>;
   toggleDir(dirPath: string): Promise<void>; openFile(rawPath: string, opts?: { preview?: boolean }): Promise<void>;
 }): Promise<void> {
   if (store.collabIsGuest || store.tabs.length > 0 || store.hasClosedAllTabs || store.treeRootEntries.length === 0) return;
@@ -684,7 +694,9 @@ export async function autoOpenInitialEntry(store: {
   if (rootFile) { await store.openFile(rootFile.path, { preview: false }); return; }
   const firstDir = store.treeRootEntries.find((e) => e.kind === 'dir' && !e.name.startsWith('.'));
   if (!firstDir) return;
-  await store.toggleDir(firstDir.path);
+  // Read the first subfolder without auto-expanding it in the project tree.
+  if (store.loadTree) await store.loadTree(firstDir.path);
+  else await store.toggleDir(firstDir.path);
   if (store.tabs.length > 0 || store.hasClosedAllTabs) return;
   const childFile = pickInitialEntryFile(store.childrenByDir[firstDir.path] ?? []);
   if (childFile) await store.openFile(childFile.path, { preview: false });

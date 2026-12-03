@@ -32,8 +32,10 @@
   let hlReady = $state(false);
   onMount(() => void ensureHljs().then(() => (hlReady = true)));
 
+  const hasCodeFence = $derived(/(^|\n)[ \t]{0,3}(`{3,}|~{3,})/.test(content));
   const html = $derived.by(() => {
-    void hlReady; // re-render once the highlighter landed
+    // Only re-render when highlight.js finishes loading if the document actually has fenced code.
+    if (hasCodeFence) void hlReady;
     return renderNote(stripFrontmatter(content), {
       resolve: (raw) => resolvePreviewHref(path, raw, root)?.path ?? null,
       assetUrl: () => null,
@@ -42,22 +44,78 @@
     });
   });
 
-  let blobUrls: string[] = [];
-  function revokeAll(): void {
-    for (const u of blobUrls) URL.revokeObjectURL(u);
-    blobUrls = [];
-  }
-  onDestroy(revokeAll);
+  // Cache resolved asset URLs across edits and theme switches so unchanged images
+  // aren't revoked and re-fetched on every keystroke or light/dark toggle.
+  const assetCache = new Map<string, string>();
+  const assetPending = new Map<string, Promise<string>>();
+  let cachedLoadFn: Props['mediaUrl'] = null;
+  let disposed = false;
 
+  function revokeCache(): void {
+    for (const u of assetCache.values()) {
+      if (u.startsWith('blob:')) URL.revokeObjectURL(u);
+    }
+    assetCache.clear();
+    assetPending.clear();
+  }
+  onDestroy(() => {
+    disposed = true;
+    revokeCache();
+  });
+
+  function hydrateImage(img: HTMLImageElement, ref: string, load: NonNullable<Props['mediaUrl']>, isCurrent: () => boolean): void {
+    const cached = assetCache.get(ref);
+    if (cached) {
+      img.src = cached;
+      return;
+    }
+    let req = assetPending.get(ref);
+    if (!req) {
+      req = Promise.resolve()
+        .then(() => load(ref))
+        .then((url) => {
+          assetPending.delete(ref);
+          if (disposed || cachedLoadFn !== load) {
+            if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+            throw new Error('stale');
+          }
+          assetCache.set(ref, url);
+          return url;
+        })
+        .catch((err) => {
+          assetPending.delete(ref);
+          throw err;
+        });
+      assetPending.set(ref, req);
+    }
+    void req.then(
+      (url) => {
+        if (isCurrent() && img.isConnected) img.src = url;
+      },
+      () => {
+        if (isCurrent() && img.isConnected) img.alt = `${img.alt || 'image'} (couldn’t load)`;
+      },
+    );
+  }
+
+  // Image hydration effect: decoupled from theme changes; loads near viewport via
+  // IntersectionObserver and prunes only blob URLs whose asset ref left the document.
   $effect(() => {
     void html;
     const el = host;
-    if (!el) return;
-    const dark = ui.resolvedScheme === 'dark';
     const load = mediaUrl;
+    if (!el) return;
+    let active = true;
+    let io: IntersectionObserver | null = null;
     untrack(() => {
-      revokeAll();
-      for (const img of Array.from(el.querySelectorAll<HTMLImageElement>('img[data-asset]'))) {
+      if (cachedLoadFn !== load) {
+        revokeCache();
+        cachedLoadFn = load;
+      }
+      const imgs = Array.from(el.querySelectorAll<HTMLImageElement>('img[data-asset]'));
+      const liveRefs = new Set<string>();
+      const pendingEls: Array<{ img: HTMLImageElement; ref: string }> = [];
+      for (const img of imgs) {
         const ref = img.getAttribute('data-asset') ?? '';
         if (/^data:image\//i.test(ref)) {
           img.src = ref;
@@ -67,20 +125,56 @@
           img.alt = `${img.alt || 'image'} (not available here)`;
           continue;
         }
-        void Promise.resolve()
-          .then(() => load(ref))
-          .then(
-            (url) => {
-              const owned = url.startsWith('blob:');
-              if (!img.isConnected) return owned ? URL.revokeObjectURL(url) : undefined;
-              if (owned) blobUrls.push(url);
-              img.src = url;
-            },
-            () => (img.alt = `${img.alt || 'image'} (couldn’t load)`),
-          );
+        liveRefs.add(ref);
+        const cached = assetCache.get(ref);
+        if (cached) img.src = cached;
+        else pendingEls.push({ img, ref });
       }
-      hydrateDiagramBlocks(el, { dark, idPrefix: 'fp-md-diag' });
+      // Revoke cached blob URLs that are no longer referenced anywhere in this render.
+      for (const [ref, url] of assetCache) {
+        if (!liveRefs.has(ref)) {
+          if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+          assetCache.delete(ref);
+        }
+      }
+      if (pendingEls.length > 0 && load) {
+        if (typeof IntersectionObserver !== 'undefined') {
+          const refByImg = new Map<Element, string>();
+          io = new IntersectionObserver(
+            (entries) => {
+              for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                const target = entry.target as HTMLImageElement;
+                const ref = refByImg.get(target);
+                io?.unobserve(target);
+                refByImg.delete(target);
+                if (ref) hydrateImage(target, ref, load, () => active);
+              }
+            },
+            { root: scroller(), rootMargin: '200px 0px' },
+          );
+          for (const { img, ref } of pendingEls) {
+            refByImg.set(img, ref);
+            io.observe(img);
+          }
+        } else {
+          for (const { img, ref } of pendingEls) hydrateImage(img, ref, load, () => active);
+        }
+      }
     });
+    return () => {
+      active = false;
+      io?.disconnect();
+    };
+  });
+
+  // Diagram hydration effect: theme changes re-render diagrams ONLY, never images.
+  $effect(() => {
+    void html;
+    const el = host;
+    const dark = ui.resolvedScheme === 'dark';
+    if (!el) return;
+    untrack(() => hydrateDiagramBlocks(el, { dark, idPrefix: 'fp-md-diag' }));
   });
 
   /** The scroll container this preview sits in (FilePreview's body). */

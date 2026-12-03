@@ -52,6 +52,7 @@ mod tests {
             value: None,
             headers: Vec::new(),
             size: 0,
+            decoded_value: None,
         }
     }
 

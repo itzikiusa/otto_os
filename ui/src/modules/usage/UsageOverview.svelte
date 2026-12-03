@@ -15,10 +15,13 @@
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
   import DailyChart from './DailyChart.svelte';
   import RemainingLimits from './RemainingLimits.svelte';
-  import UsageDetails from './UsageDetails.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import WhereItWent from './WhereItWent.svelte';
   import { breakdownTitle, summaryParts } from './tokenParts';
   import { budgetHeadsUp, monthOutlook } from './usageOutlook';
+
+  const UsageDetailsLazy = lazyComponent(() => import('./UsageDetails.svelte'));
 
   /** `gate`: what shows instead of the numbers while the usage engine is
    *  loading, failed or not set up (the page's states) — Remaining stays. */
@@ -86,7 +89,7 @@
   </div>
   {#if !gate}
     <aside class="ov-side" aria-label="Usage details">
-      <UsageDetails {admin} floating />
+      <LazyMount lazy={UsageDetailsLazy} what="usage details" variant="compact" props={{ admin, floating: true }} />
     </aside>
   {/if}
 </div>

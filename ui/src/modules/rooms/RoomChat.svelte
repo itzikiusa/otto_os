@@ -18,16 +18,26 @@
     send,
     connected,
     recapState = null,
+    draft: initialDraft = '',
+    ondraft,
+    pending: initialPending = null,
+    onpending,
   }: {
     messages: RoomMessage[];
     send: (action: RoomAction) => boolean;
     connected: boolean;
     recapState?: string | null;
+    draft?: string;
+    ondraft?: (next: string) => void;
+    pending?: { text: string; nonce: string } | null;
+    onpending?: (next: { text: string; nonce: string } | null) => void;
   } = $props();
-  let draft = $state('');
+  let draft = $state(untrack(() => initialDraft));
   // Codex UX #128: pending unconfirmed message stays independent from the active
   // composer draft so Retry / Discard never clobber newly typed text.
-  let pending = $state<{ text: string; nonce: string } | null>(null);
+  let pending = $state<{ text: string; nonce: string } | null>(untrack(() => initialPending));
+  $effect(() => { ondraft?.(draft); });
+  $effect(() => { onpending?.(pending); });
   const delivered = $derived(pending && messages.some(m => m.nonce === pending?.nonce));
   const bytes = $derived(utf8Encoder.encode(draft).length);
   let formEl = $state<HTMLFormElement | null>(null);

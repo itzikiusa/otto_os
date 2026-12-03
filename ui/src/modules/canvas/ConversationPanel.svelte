@@ -173,15 +173,46 @@
     void loadHistory();
   }
 
+  let replacedDraftBackup = $state<{ sceneId: string; source: string; title: string } | null>(null);
+  const currentHasLocalDraft = $derived(
+    !!canvas.currentId && (canvas.dirty || !!canvas.docSaveErrors[canvas.currentId]),
+  );
+
+  function saveDraftBackupFile(): void {
+    const src = replacedDraftBackup?.source ?? canvas.source;
+    if (!src) return;
+    const title = (replacedDraftBackup?.title ?? canvas.scene?.title ?? 'canvas').replace(/[^\w.-]+/g, '-');
+    const blob = new Blob([src], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${title}-draft-backup.txt`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   async function applyRestore(vid: string): Promise<void> {
     const id = canvas.currentId;
     if (!id || restoringId) return;
+    const unsavedSource = (canvas.dirty || canvas.docSaveErrors[id]) ? canvas.source : null;
+    const sceneTitle = canvas.scene?.title ?? 'canvas';
+    if (unsavedSource) {
+      try {
+        sessionStorage.setItem(`otto.canvas.draftBackup:${id}`, unsavedSource);
+      } catch {
+        /* ignore quota */
+      }
+      replacedDraftBackup = { sceneId: id, source: unsavedSource, title: sceneTitle };
+    }
     restoringId = vid;
     try {
       await canvas.restoreVersion(id, vid);
       if (canvas.currentId === id) {
         historyOpen = false;
-        toasts.success('Canvas restored');
+        toasts.success(
+          'Canvas restored',
+          unsavedSource ? 'Your unsaved local draft was kept as a recoverable backup.' : undefined,
+        );
       }
     } catch (e) {
       toastError('Couldn’t restore the canvas', e);
@@ -248,6 +279,13 @@
   </div>
 
   <div class="composer">
+    {#if replacedDraftBackup && replacedDraftBackup.sceneId === canvas.currentId}
+      <div class="draft-backup" use:announceShown={'Replaced draft kept locally.'} data-testid="canvas-draft-backup">
+        <span>Replaced draft kept locally.</span>
+        <button type="button" class="btn small" onclick={saveDraftBackupFile}>Download draft</button>
+        <button type="button" class="btn small ghost" onclick={() => (replacedDraftBackup = null)}>Dismiss</button>
+      </div>
+    {/if}
     <textarea dir="auto"
       bind:value={draft}
       onkeydown={onKey}
@@ -272,6 +310,12 @@
     <p class="hist-note">
       Pick an earlier snapshot to restore. The current board is kept as a version too, so you can undo the restore.
     </p>
+    {#if currentHasLocalDraft}
+      <div class="hist-draft-warn" use:announceShown={{ text: 'Unsaved local changes will be backed up before restoring.', assertive: true }} data-testid="canvas-restore-draft-warn">
+        <span>You have unsaved or failed local changes. Restoring will back up your draft locally and replace the active board.</span>
+        <button type="button" class="btn small" onclick={saveDraftBackupFile}>Download draft copy</button>
+      </div>
+    {/if}
     {#if historyError}
       <LoadState what="versions" variant="compact" error={historyError} empty={!historyVersions.length} onretry={() => void loadHistory()} />
     {:else if historyLoading && !historyVersions.length}
@@ -454,6 +498,20 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
     line-height: 1.45;
+  }
+  .hist-draft-warn,
+  .draft-backup {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-s);
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-size: var(--fs-xs);
   }
   .hist-empty {
     margin: 0;

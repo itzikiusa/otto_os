@@ -11,13 +11,13 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use otto_core::{Error, Result};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 /// Default per-call budget (§1). Streams (S3 download) are exempt.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,6 +42,18 @@ pub const BACKGROUND_PERMITS: usize = 6;
 /// Permits only interactive calls can take. Interactive calls also borrow a
 /// free background permit, so a quiet daemon still runs 10 clicks at once.
 pub const INTERACTIVE_PERMITS: usize = MAX_CONCURRENT_CHILDREN - BACKGROUND_PERMITS;
+/// Dedicated daemon-wide cap on concurrent S3 transfer children (downloads and
+/// uploads). Separate from list/interactive permits so a long transfer never
+/// blocks browsing, while runaway/stalled transfers cannot spawn unbounded
+/// Python processes.
+pub const MAX_CONCURRENT_TRANSFERS: usize = 4;
+/// How long an S3 transfer waits for a free transfer slot before failing.
+pub const TRANSFER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Idle read/write deadline for S3 transfers: a stalled pipe is aborted and
+/// its child reaped instead of holding a slot and process indefinitely.
+pub const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Overall wall-clock deadline for an S3 download transfer.
+pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Which share of the child cap a call draws from. Set for a whole subtree of
 /// calls with [`background`] / [`uncapped`]; the default is `Interactive`.
@@ -86,12 +98,38 @@ fn background_sem() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(BACKGROUND_PERMITS))
 }
 
-/// Take a child slot for `lane` (`None` for [`Lane::Stream`]).
+fn transfer_sem() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFERS)))
+}
+
+/// Acquire an owned permit from the dedicated S3 transfer semaphore, failing
+/// with `Error::Upstream` if no transfer slot opens within `timeout`.
+pub async fn acquire_transfer_permit(timeout: Duration) -> Result<OwnedSemaphorePermit> {
+    let sem = Arc::clone(transfer_sem());
+    match tokio::time::timeout(timeout, sem.acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(Error::Internal("aws transfer runner closed".into())),
+        Err(_) => Err(Error::Upstream(format!(
+            "timed out after {}s waiting for a free S3 transfer slot (max {} concurrent transfers)",
+            timeout.as_secs(),
+            MAX_CONCURRENT_TRANSFERS
+        ))),
+    }
+}
+
+/// Take a child slot for `lane` (`Lane::Stream` uses the dedicated transfer
+/// semaphore so transfers never compete with list calls or grow unbounded).
 async fn acquire(lane: Lane) -> Result<Option<SemaphorePermit<'static>>> {
     let closed = |_| Error::Internal("aws runner closed".into());
     let (fg, bg) = (interactive_sem(), background_sem());
     match lane {
-        Lane::Stream => Ok(None),
+        Lane::Stream => transfer_sem()
+            .as_ref()
+            .acquire()
+            .await
+            .map(Some)
+            .map_err(closed),
         Lane::Background => bg.acquire().await.map(Some).map_err(closed),
         Lane::Interactive => {
             if let Ok(p) = fg.try_acquire() {

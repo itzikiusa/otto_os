@@ -67,7 +67,7 @@
     </div>
   {/each}
   {#if shown.length < items.length}
-    <button type="button" class="ssp-more" data-testid="slash-more" onmousedown={(ev) => { ev.preventDefault(); showAll = true; }}>
+    <button type="button" class="ssp-more" data-testid="slash-more" onmousedown={(ev) => ev.preventDefault()} onclick={() => (showAll = true)}>
       {items.length - shown.length} more — keep typing, or show all
     </button>
   {/if}

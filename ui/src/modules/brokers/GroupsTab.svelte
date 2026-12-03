@@ -16,10 +16,18 @@
   import { pollWhileVisible } from '../../lib/poll';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import type { BrokerCluster, GroupDetail, GroupOffset, GroupSummary } from '../../lib/api/types';
-  import type { DryRunResp, TopicJumpTarget } from './types';
+  import type { DryRunResp, GroupCatalogResp, GroupLagDeltasResp, TopicJumpTarget } from './types';
   import ResetWarning, { resetWarning } from './ResetWarning.svelte';
   import GroupLagBadge from './GroupLagBadge.svelte'; import { nextLagPoll } from './brokerFigures';
-  import { buildResetBody as makeResetBody, groupStateClass as stateClass, resetTargetText as formatResetTarget } from './groupsUtil';
+  import {
+    applyGroupLagDeltas,
+    buildResetBody as makeResetBody,
+    computeTopicSubtotals,
+    filterGroupList,
+    groupStateClass as stateClass,
+    resetTargetText as formatResetTarget,
+    validateResetInput,
+  } from './groupsUtil';
 
   interface Props {
     cluster: BrokerCluster;
@@ -46,8 +54,11 @@
   let selected = $state<string | null>(null);
   let detail = $state.raw<GroupDetail | null>(null);
   let detailLoading = $state(false);
-  let detailRequest = 0;
+  let detailSession = 0;
+  let detailFetchSeq = 0;
   let listRequest = 0;
+  let catalogGen = 0;
+  let lagSeq = 0;
   let lagTimer: ReturnType<typeof setTimeout> | null = null;
   function clearLagTimer(): void {
     if (lagTimer !== null) {
@@ -74,7 +85,8 @@
   $effect(() => {
     void cluster.id;
     clearLagTimer();
-    detailRequest++;
+    detailSession++;
+    detailFetchSeq++;
     selected = null;
     detail = null;
     detailLoading = false;
@@ -83,6 +95,8 @@
     groupQuery = '';
     onlyWithLag = false;
     autoRefresh = false;
+    catalogGen = 0;
+    lagSeq = 0;
     // Another cluster's groups are not "stale data" for this one.
     groups = [];
     untrack(() => groupsTw.reset(groupsEl));
@@ -91,26 +105,33 @@
     return () => {
       clearLagTimer();
       listRequest++;
-      detailRequest++;
+      detailSession++;
+      detailFetchSeq++;
     };
   });
 
-  // 5s auto-refresh for the open group's lag when toggled on.
+  // 5s auto-refresh for the open group's lag when toggled on (never interrupts reset draft/confirm).
   $effect(() => {
     if (!autoRefresh || !selected) return;
     const gid = selected;
     const poller = pollWhileVisible(
       async () => {
-        if (!detailLoading && selected === gid) open(gid);
+        if (!detailLoading && !resetting && selected === gid) refreshDetail(gid);
       },
       { ms: 5000, immediate: false },
     );
     return () => poller.stop();
   });
 
-  function groupsChanged(prev: GroupSummary[], next: GroupSummary[]): boolean {
-    if (prev.length !== next.length) return true;
-    return next.some((g, i) => g.group_id !== prev[i].group_id || g.total_lag !== prev[i].total_lag || g.lag_pending !== prev[i].lag_pending || g.state !== prev[i].state || g.members !== prev[i].members);
+  function scheduleLagPoll(poll: number, current: () => boolean): void {
+    const wait = nextLagPoll(groups, poll);
+    if (wait == null) return;
+    lagTimer = setTimeout(() => {
+      lagTimer = null;
+      if (!current()) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadGroups(poll + 1);
+    }, wait);
   }
   function loadGroups(poll = 0): void {
     clearLagTimer();
@@ -119,87 +140,75 @@
     const current = () => request === listRequest && cluster.id === clusterId;
     if (poll === 0) loading = true;
     accessDenied = false;
-    const client = poll > 0 ? api.bg : api;
-    client
-      .get<GroupSummary[]>(`/brokers/clusters/${clusterId}/groups`)
-      .then((g) => {
+    if (poll > 0 && catalogGen > 0) {
+      api.bg
+        .get<GroupLagDeltasResp>(`/brokers/clusters/${clusterId}/groups?since=${lagSeq}&generation=${catalogGen}`)
+        .then((resp) => {
+          if (!current()) return;
+          if (resp.resync) { loadGroups(0); return; }
+          lagSeq = resp.seq;
+          const updated = applyGroupLagDeltas(groups, resp);
+          if (updated !== groups) groups = updated;
+          if (resp.lag_pending) scheduleLagPoll(poll, current);
+        })
+        .catch(() => {})
+        .finally(() => { if (current()) loading = false; });
+      return;
+    }
+    api
+      .get<GroupCatalogResp>(`/brokers/clusters/${clusterId}/groups?view=catalog`)
+      .then((resp) => {
         if (!current()) return;
-        if (poll === 0 || groupsChanged(groups, g)) groups = g;
+        catalogGen = resp.generation;
+        lagSeq = resp.seq;
+        groups = resp.groups;
         accessDenied = false;
         loadError = null;
-        // List/detail opens on an item, never on an empty "pick one" pane.
-        if (!selected && g.length > 0) open(g[0].group_id);
-        const wait = nextLagPoll(g, poll); // list lag still computing server-side
-        if (wait != null) {
-          lagTimer = setTimeout(() => {
-            lagTimer = null;
-            if (!current()) return;
-            if (typeof document !== 'undefined' && document.hidden) return;
-            loadGroups(poll + 1);
-          }, wait);
-        }
+        if (!selected && resp.groups.length > 0) open(resp.groups[0].group_id);
+        scheduleLagPoll(poll, current);
       })
       .catch((e) => {
         if (!current()) return;
         if (e instanceof ApiError && e.status === 403 && /consumer-group access/i.test(e.message)) {
           accessDenied = true; accessMsg = e.message; groups = [];
-        } else if (poll === 0) {
-          loadError = loadErrorText(e);
-        }
+        } else if (poll === 0) loadError = loadErrorText(e);
       })
       .finally(() => { if (current()) loading = false; });
   }
 
-  function open(id: string) {
-    const request = ++detailRequest;
+  function refreshDetail(id: string) {
+    const fetchSeq = ++detailFetchSeq;
+    const session = detailSession;
     const clusterId = cluster.id;
-    const current = () => request === detailRequest && cluster.id === clusterId && selected === id;
-    dryRunResult = null;
-    dryRunLoading = false;
-    // Refreshing the open group keeps its rows on screen; switching blanks them.
-    if (selected !== id) detail = null;
-    selected = id;
+    const current = () => fetchSeq === detailFetchSeq && session === detailSession && cluster.id === clusterId && selected === id;
     detailError = null;
     detailLoading = true;
-    resetTopic = '';
     api
-      .get<GroupDetail>(`/brokers/clusters/${cluster.id}/groups/${encodeURIComponent(id)}`)
+      .get<GroupDetail>(`/brokers/clusters/${clusterId}/groups/${encodeURIComponent(id)}`)
       .then((d) => { if (current()) detail = d; })
       .catch((e) => { if (current()) detailError = loadErrorText(e); })
-      .finally(() => { if (current()) detailLoading = false; });
+      .finally(() => { if (fetchSeq === detailFetchSeq && cluster.id === clusterId) detailLoading = false; });
   }
 
-  // Filtered groups list (search + "With lag" toggle).
-  const filteredGroups = $derived.by(() => {
-    const q = groupQuery.trim().toLowerCase();
-    return groups.filter((g) => {
-      if (onlyWithLag && !((g.total_lag ?? 0) > 0)) return false;
-      if (q && !g.group_id.toLowerCase().includes(q) && !g.state.toLowerCase().includes(q)) return false;
-      return true;
-    });
-  });
-
-  // Per-topic subtotals: sum lag across partitions, hoisted & sorted once per detail change.
-  const topicSubtotals = $derived.by(() => {
-    if (!detail) return new Map<string, number>();
-    const m = new Map<string, number>();
-    for (const o of detail.offsets) {
-      m.set(o.topic, (m.get(o.topic) ?? 0) + o.lag);
+  function open(id: string) {
+    if (selected !== id) {
+      detailSession++;
+      dryRunResult = null;
+      dryRunLoading = false;
+      detail = null;
+      selected = id;
+      resetTopic = '';
     }
-    return m;
-  });
-  const sortedTopicSubtotals = $derived(
-    [...topicSubtotals.entries()].sort((a, b) => b[1] - a[1]),
-  );
+    refreshDetail(id);
+  }
 
-  // Sorted offsets view.
+  const filteredGroups = $derived(filterGroupList(groups, groupQuery, onlyWithLag));
+  const sortedTopicSubtotals = $derived(computeTopicSubtotals(detail?.offsets));
+
   const sortedOffsets = $derived.by(() => {
     if (!detail) return [] as GroupOffset[];
     const offsets = [...detail.offsets];
-    if (sortByLag) {
-      offsets.sort((a, b) => b.lag - a.lag);
-    }
-    // else keep the default (topic+partition order from the server)
+    if (sortByLag) offsets.sort((a, b) => b.lag - a.lag);
     return offsets;
   });
 
@@ -280,12 +289,7 @@
     [...new Set(detail?.offsets.map((o) => o.topic) ?? [])].sort(),
   );
 
-  const resetError = $derived(
-    resetMode === 'timestamp' && (!resetTs || !Number.isFinite(new Date(resetTs).getTime()))
-      ? 'Choose a valid target time'
-      : resetMode === 'offset' && (!Number.isSafeInteger(resetOffset) || resetOffset < 0)
-        ? 'Offset must be a non-negative whole number' : null,
-  );
+  const resetError = $derived(validateResetInput(resetMode, resetOffset, resetTs));
 
   const buildResetBody = (confirm: boolean): Record<string, unknown> =>
     makeResetBody({ mode: resetMode, offset: resetOffset, ts: resetTs, topic: resetTopic, confirm });
@@ -294,9 +298,9 @@
     if (!selected || resetError) return;
     const groupId = selected;
     const clusterId = cluster.id;
-    const request = detailRequest;
+    const session = detailSession;
     const body = buildResetBody(false);
-    const current = () => request === detailRequest && groupId === selected && clusterId === cluster.id && JSON.stringify(body) === JSON.stringify(buildResetBody(false));
+    const current = () => session === detailSession && groupId === selected && clusterId === cluster.id && JSON.stringify(body) === JSON.stringify(buildResetBody(false));
     dryRunLoading = true;
     dryRunResult = null;
     try {
@@ -308,7 +312,7 @@
     } catch (e) {
       if (current()) toastError("Couldn’t preview the reset", e);
     } finally {
-      if (request === detailRequest) dryRunLoading = false;
+      if (session === detailSession) dryRunLoading = false;
     }
   }
 
@@ -325,9 +329,9 @@
     if (!selected || resetError) return;
     const groupId = selected;
     const clusterId = cluster.id;
-    const request = detailRequest;
+    const session = detailSession;
     const body = buildResetBody(guarded);
-    const current = () => cluster.id === clusterId && selected === groupId && detailRequest === request;
+    const current = () => cluster.id === clusterId && selected === groupId && detailSession === session;
     // Where (cluster · env · group · topic scope) and what (mode/target + the
     // dry-run's partition count and lag change, when previewed), then the
     // typed group name — consumers resume from the new offsets.
@@ -349,6 +353,7 @@
     if (!ok || !current()) return;
 
     resetting = true;
+    detailFetchSeq++;
     try {
       const updated = await api.post<GroupDetail>(
         `/brokers/clusters/${clusterId}/groups/${encodeURIComponent(groupId)}/reset`,
@@ -492,7 +497,7 @@
           <button
             type="button"
             class="icon-btn"
-            onclick={() => open(gid)}
+            onclick={() => refreshDetail(gid)}
             disabled={detailLoading}
             aria-label="Refresh lag"
             title="Refresh lag"

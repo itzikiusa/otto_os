@@ -135,7 +135,7 @@
       class:warn={interactionMode === 'plan'}
       aria-haspopup="menu"
       aria-label="Access mode: {modeLabel(interactionMode)}"
-      title="Access mode (/mode · ⇧⇥ toggles Plan)"
+      title="Access mode (/mode · ⌃⇧P toggles Plan)"
       data-testid="picker-mode"
       onclick={(e) => onOpenModeMenu(e.currentTarget)}
     >
@@ -144,13 +144,13 @@
     </button>
   {:else if planSupported}
     <!-- A runtime thread's access is the daemon default; Plan is the one
-         mode its agent adds (⇧⇥ toggles it). -->
+         mode its agent adds (⌃⇧P toggles it). -->
     <button
       type="button"
       class="nt-meta-btn"
       class:warn={interactionMode === 'plan'}
       aria-pressed={interactionMode === 'plan'}
-      title="Plan first: the agent researches and proposes, and changes nothing (⇧⇥)"
+      title="Plan first: the agent researches and proposes, and changes nothing (⌃⇧P)"
       data-testid="picker-plan"
       onclick={() => onTogglePlan?.()}
     >
@@ -202,7 +202,6 @@
   }
   .nt-meta-hint {
     color: var(--text-dim);
-    opacity: 0.8;
   }
   .nt-meta-btn.on {
     color: var(--accent-text);

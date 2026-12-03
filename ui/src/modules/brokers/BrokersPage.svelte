@@ -20,7 +20,7 @@
   import type { BrokerCluster, ConnectionSection, TestClusterResp } from '../../lib/api/types';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import OverviewTab from './OverviewTab.svelte';
+  const OverviewTabLazy = lazyComponent(() => import('./OverviewTab.svelte'));
   const ClusterFormLazy = lazyComponent(() => import('./ClusterForm.svelte'));
   const TopicsTabLazy = lazyComponent(() => import('./TopicsTab.svelte'));
   const GroupsTabLazy = lazyComponent(() => import('./GroupsTab.svelte'));
@@ -463,7 +463,7 @@
         <div class="tab-body" role="tabpanel" id="brokers-view-panel-{tab}" aria-labelledby="brokers-view-tab-{tab}">
           {#key selected.id}
             {#if tab === 'overview'}
-              <OverviewTab clusterId={selected.id} onselecttab={setTab} />
+              <LazyMount lazy={OverviewTabLazy} what="cluster overview" variant="panel" props={{ clusterId: selected.id, onselecttab: setTab }} />
             {:else if tab === 'topics'}
               <LazyMount lazy={TopicsTabLazy} what="topics" variant="panel" props={{ cluster: selected, onreplayfrom: openReplayFrom, ontopic: (open: boolean) => (topicOpen = open), jumpTarget: topicJump }} />
             {:else if tab === 'groups'}

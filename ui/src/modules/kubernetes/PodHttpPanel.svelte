@@ -28,7 +28,7 @@
   import type { K8sPodAction, K8sPodHttpMethod, K8sPodHttpReq, K8sPodHttpResp, K8sPodHttpResult } from '../../lib/api/types';
   import { confirmProd, isProdEnv } from '../../lib/confirmProd';
   import { clusterLabel } from './k8s-util';
-  import { ACTUATOR_PRESETS, LOG_LEVELS, defaultPort, fillTemplate, pathProblem, podHttpToApiDraft, prettyBody, templateVars } from './podHttp';
+  import { ACTUATOR_PRESETS, LOG_LEVELS, defaultPort, fillTemplate, parseHeaderLines, pathProblem, podHttpToApiDraft, prettyBody, templateVars } from './podHttp';
 
   interface Props {
     clusterId: string;
@@ -138,21 +138,17 @@
 
   const varNames = $derived(templateVars(path, method === 'GET' ? '' : body));
   const filledPath = $derived(fillTemplate(path, vars));
-  const problem = $derived(pathProblem(filledPath) ?? (varNames.some((v) => !(vars[v] ?? '').trim()) ? 'Fill in every {{variable}}' : null));
+  const parsedHeaders = $derived(parseHeaderLines(headersText));
+  const headerError = $derived(parsedHeaders.error);
+  const problem = $derived(
+    pathProblem(filledPath) ??
+      headerError ??
+      (varNames.some((v) => !(vars[v] ?? '').trim()) ? 'Fill in every {{variable}}' : null),
+  );
   const mutating = $derived(method !== 'GET');
   const blockedByRole = $derived(mutating && !canMutate);
   const targetName = $derived(target === 'pod' && pod ? pod : (workload?.name ?? pod ?? ''));
 
-  function parseHeaders(text: string): Record<string, string> {
-    const out: Record<string, string> = {};
-    for (const line of text.split('\n')) {
-      const i = line.indexOf(':');
-      if (i <= 0) continue;
-      const k = line.slice(0, i).trim();
-      if (k) out[k] = line.slice(i + 1).trim();
-    }
-    return out;
-  }
   function headersToText(h: Record<string, string> | undefined): string {
     return Object.entries(h ?? {}).map(([k, v]) => `${k}: ${v}`).join('\n');
   }
@@ -177,7 +173,7 @@
       port: Number(port),
       method,
       path: filledPath,
-      headers: parseHeaders(headersText),
+      headers: parsedHeaders.headers,
       body: mutating && body.trim() ? fillTemplate(body, vars) : null,
     };
     if (target === 'pod' && pod) req.pod = pod;
@@ -242,7 +238,7 @@
         method,
         port: Number(port),
         path,
-        headers: parseHeaders(headersText),
+        headers: parsedHeaders.headers,
         body_template: mutating && body.trim() ? body : null,
       });
       saved = [...saved.filter((s) => s.id !== a.id), a].sort((x, y) => x.name.localeCompare(y.name));
@@ -357,9 +353,10 @@
       </div>
     {/if}
 
-    <details class="ph-more" open={!!headersText || mutating}>
+    <details class="ph-more" open={!!headersText || mutating || !!headerError}>
       <summary>Headers{mutating ? ' & body' : ''}</summary>
-      <textarea dir="ltr" class="input mono" rows="2" bind:value={headersText} placeholder="Accept: application/json" aria-label="Headers, one per line"></textarea>
+      <textarea dir="ltr" class="input mono" rows="2" bind:value={headersText} placeholder="Accept: application/json" aria-label="Headers, one per line" aria-invalid={!!headerError} data-testid="k8s-pod-http-headers"></textarea>
+      {#if headerError}<div class="err small" data-testid="k8s-pod-http-header-err">{headerError}</div>{/if}
       {#if mutating}
         <textarea dir="ltr" class="input mono" rows="4" bind:value={body} placeholder={'{"configuredLevel":"DEBUG"}'} aria-label="Request body"></textarea>
       {/if}
@@ -376,7 +373,7 @@
       {/if}
       <span class="spacer"></span>
       <button class="btn small" onclick={() => void openInApiClient()} disabled={!!problem} title={problem ?? 'Promote this request to a new API Client tab (uses localhost port-forward)'}><Icon name="external" size={12} /> Open in API Client</button>
-      {#if workload && canMutate}<button class="btn small" onclick={() => void saveAction()}>Save…</button>{/if}
+      {#if workload && canMutate}<button class="btn small" onclick={() => void saveAction()} disabled={!!headerError} title={headerError ?? undefined}>Save…</button>{/if}
       {#if running}
         <button type="button" class="btn small" onclick={cancelRun}>Cancel</button>
       {/if}

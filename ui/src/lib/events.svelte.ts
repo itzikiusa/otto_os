@@ -340,14 +340,14 @@ function reportHandlerError(type: unknown, e: unknown): void {
     .catch(() => {});
 }
 
-const INITIAL_BACKOFF_MS = 250;
+const RECONNECT_STEPS_MS = [250, 250, 350, 500, 750, 1000, 1500, 2000, 4000, 8000, 15000, 30000] as const;
 const DEFERRED_RESYNC_MS = 350;
 
 class EventsClient {
   state: EventsState = $state('offline');
 
   private sock: WebSocket | null = null;
-  private backoff = INITIAL_BACKOFF_MS;
+  private reconnectAttempt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private deferredResyncTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
@@ -545,7 +545,7 @@ class EventsClient {
     if (this.stopped) this.stopped = false;
     if (this.state === 'connecting' && this.sock && this.sock.readyState < 2) return;
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
-    this.backoff = INITIAL_BACKOFF_MS;
+    this.reconnectAttempt = 0;
     if (this.sock) { this.detach(this.sock); this.sock.close(); }
     this.sock = null;
     uiSocketClosed();
@@ -656,7 +656,7 @@ class EventsClient {
       const reconnected = this.everConnected;
       this.everConnected = true;
       this.state = 'connected';
-      this.backoff = INITIAL_BACKOFF_MS;
+      this.reconnectAttempt = 0;
       liveEvents.setConnected(true);
       this.sendHello();
       // The daemon answers again: probe the alias host now (it was suspended
@@ -751,10 +751,11 @@ class EventsClient {
   private scheduleReconnect(): void {
     if (this.stopped) return;
     if (this.timer) clearTimeout(this.timer);
+    const step = RECONNECT_STEPS_MS[Math.min(this.reconnectAttempt, RECONNECT_STEPS_MS.length - 1)];
+    this.reconnectAttempt += 1;
     // ±25% reconnect jitter to avoid simultaneous reconnect storms across tabs/windows.
-    const delay = Math.round(this.backoff * (0.75 + Math.random() * 0.5));
+    const delay = Math.round(step * (0.75 + Math.random() * 0.5));
     this.timer = setTimeout(() => this.connect(), delay);
-    this.backoff = Math.min(this.backoff * 2, 30_000);
   }
 }
 

@@ -148,6 +148,35 @@ pub async fn metrics_scope_with(
         .and_then(|policy| metrics_scope_in(ev, &policy, id)))
 }
 
+/// Batched [`metrics_scope_with`] across many existing clusters: loads every
+/// enforced cluster policy in ONE query instead of serially per cluster.
+pub async fn metrics_scopes_for_clusters(
+    ev: &crate::access::Evaluator,
+    pool: &DbPool,
+    ids: &[Id],
+) -> otto_core::Result<std::collections::HashMap<Id, NsScope>> {
+    let mut out = std::collections::HashMap::new();
+    let Some(enforced) = ev.enforced_policies(pool).await? else {
+        return Ok(out);
+    };
+    for id in ids {
+        let scope = match enforced.get(id) {
+            Some(policy) => metrics_scope_in(ev, policy, id),
+            None => {
+                let legacy = otto_core::access::AccessPolicy::legacy(
+                    otto_core::access::ResourceKind::K8sCluster,
+                    id.clone(),
+                );
+                metrics_scope_in(ev, &legacy, id)
+            }
+        };
+        if let Some(scope) = scope {
+            out.insert(id.clone(), scope);
+        }
+    }
+    Ok(out)
+}
+
 /// Pure half of [`metrics_scope_with`].
 fn metrics_scope_in(
     ev: &crate::access::Evaluator,
@@ -572,11 +601,13 @@ async fn overview(
     // error figures) — the cached full row is cluster-wide data.
     let pool = ctx.pool();
     let ev = crate::access::Evaluator::load(&pool, &user).await?;
+    let clusters = Clusters::new(&ctx).list().await?;
+    let ids: Vec<Id> = clusters.iter().map(|c| c.id.clone()).collect();
+    let scopes = metrics_scopes_for_clusters(&ev, &pool, &ids).await?;
     let mut visible = Vec::new();
-    for cluster in Clusters::new(&ctx).list().await? {
-        match metrics_scope_with(&ev, &pool, &cluster.id).await? {
-            None => {}
-            Some(scope) => visible.push((cluster, scope == NsScope::All)),
+    for cluster in clusters {
+        if let Some(scope) = scopes.get(&cluster.id) {
+            visible.push((cluster, *scope == NsScope::All));
         }
     }
     let rows: Vec<ApiResult<Value>> = stream::iter(visible)

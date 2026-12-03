@@ -30,37 +30,122 @@ export function isXmlOrHtmlResponse(ct: string | null, body: string): boolean {
   return first === '<' && last === '>';
 }
 
-/** Lightweight, zero-dependency XML/HTML indenter for response preview (U33). */
-export function prettyXmlOrHtml(raw: string): string {
-  if (raw.length > PRETTY_SIZE_LIMIT) return raw;
+/** Hard ceilings on pretty-printed output size and nesting depth so deeply
+ *  nested responses (e.g. `[[[...]]]`) cannot trigger quadratic indentation
+ *  allocations in the webview. */
+export const MAX_PRETTY_DEPTH = 64;
+export const MAX_PRETTY_OUTPUT_CHARS = 2 * 1024 * 1024;
+
+/** Re-indent valid JSON text while preserving numeric tokens verbatim, enforcing
+ *  nesting-depth and output-byte budgets so pathological nesting falls back to
+ *  raw text instead of quadratic space growth. */
+export function safeReindentJson(
+  raw: string,
+  maxDepth = MAX_PRETTY_DEPTH,
+  maxOutputChars = MAX_PRETTY_OUTPUT_CHARS,
+): { text: string; fellBack: boolean } {
+  if (raw.length > maxOutputChars) return { text: raw, fellBack: true };
+  const parts: string[] = [];
+  let outLen = 0;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  const push = (s: string): boolean => {
+    outLen += s.length;
+    if (outLen > maxOutputChars) return false;
+    parts.push(s);
+    return true;
+  };
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (inStr) {
+      if (!push(c)) return { text: raw, fellBack: true };
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') continue;
+    if (c === '"') {
+      inStr = true;
+      if (!push(c)) return { text: raw, fellBack: true };
+      continue;
+    }
+    if (c === '{' || c === '[') {
+      let j = i + 1;
+      while (j < raw.length && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\r' || raw[j] === '\n')) j++;
+      if ((c === '{' && raw[j] === '}') || (c === '[' && raw[j] === ']')) {
+        if (!push(c + raw[j])) return { text: raw, fellBack: true };
+        i = j;
+        continue;
+      }
+      depth++;
+      if (depth > maxDepth) return { text: raw, fellBack: true };
+      if (!push(`${c}\n${'  '.repeat(depth)}`)) return { text: raw, fellBack: true };
+      continue;
+    }
+    if (c === '}' || c === ']') {
+      depth = Math.max(0, depth - 1);
+      if (!push(`\n${'  '.repeat(depth)}${c}`)) return { text: raw, fellBack: true };
+      continue;
+    }
+    if (c === ',') {
+      if (!push(`,\n${'  '.repeat(depth)}`)) return { text: raw, fellBack: true };
+      continue;
+    }
+    if (c === ':') {
+      if (!push(': ')) return { text: raw, fellBack: true };
+      continue;
+    }
+    if (!push(c)) return { text: raw, fellBack: true };
+  }
+  return { text: parts.join(''), fellBack: false };
+}
+
+/** Lightweight, zero-dependency XML/HTML indenter for response preview (U33),
+ *  bounded by nesting depth and total output bytes to prevent quadratic blowup. */
+export function prettyXmlOrHtml(
+  raw: string,
+  maxDepth = MAX_PRETTY_DEPTH,
+  maxOutputChars = MAX_PRETTY_OUTPUT_CHARS,
+): string {
+  if (raw.length > PRETTY_SIZE_LIMIT || raw.length > maxOutputChars) return raw;
   const tokens = raw
     .replace(/>\s+</g, '><')
     .split(/(<[^>]+>)/g)
     .filter((t) => t.length > 0);
   const out: string[] = [];
+  let outLen = 0;
   let depth = 0;
   const VOID_HTML = /^<(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)\b/i;
+  const pushLine = (line: string): boolean => {
+    outLen += line.length + 1;
+    if (outLen > maxOutputChars) return false;
+    out.push(line);
+    return true;
+  };
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok.startsWith('</')) {
       depth = Math.max(0, depth - 1);
-      out.push(`${'  '.repeat(depth)}${tok}`);
+      if (!pushLine(`${'  '.repeat(Math.min(depth, maxDepth))}${tok}`)) return raw;
     } else if (tok.startsWith('<?') || tok.startsWith('<!') || tok.endsWith('/>') || VOID_HTML.test(tok)) {
-      out.push(`${'  '.repeat(depth)}${tok}`);
+      if (!pushLine(`${'  '.repeat(Math.min(depth, maxDepth))}${tok}`)) return raw;
     } else if (tok.startsWith('<')) {
       // Keep inline `<tag>short text</tag>` on one line when possible.
       const next = tokens[i + 1];
       const close = tokens[i + 2];
       if (next && !next.startsWith('<') && close?.startsWith('</') && next.length < 120 && !next.includes('\n')) {
-        out.push(`${'  '.repeat(depth)}${tok}${next}${close}`);
+        if (!pushLine(`${'  '.repeat(Math.min(depth, maxDepth))}${tok}${next}${close}`)) return raw;
         i += 2;
       } else {
-        out.push(`${'  '.repeat(depth)}${tok}`);
+        if (!pushLine(`${'  '.repeat(Math.min(depth, maxDepth))}${tok}`)) return raw;
         depth++;
+        if (depth > maxDepth) return raw;
       }
     } else {
       const text = tok.trim();
-      if (text) out.push(`${'  '.repeat(depth)}${text}`);
+      if (text && !pushLine(`${'  '.repeat(Math.min(depth, maxDepth))}${text}`)) return raw;
     }
   }
   return out.join('\n');

@@ -41,13 +41,16 @@ pub use self::control_paths::{
     control_path_denial, control_path_denial_at, guest_control_path_denial,
     guest_control_path_denial_at,
 };
+pub(crate) use self::fs_ops::invalidate_dir_listing_cache as invalidate_dir_listing_cache_for;
 pub use self::fs_ops::{enforce_non_root_path, HistoryWriteOpts};
 pub(crate) use self::path_resolve::normalize_posix_clean_root;
 use self::sdk_paths::{
     collect_base_readonly_sdk_roots, collect_readonly_sdk_roots_with_env,
     discover_local_go_replace_roots,
 };
-pub(crate) use self::search::{invalidate_file_index_cache, is_generated_build_dir};
+pub(crate) use self::search::{
+    invalidate_file_index_cache, invalidate_file_index_cache_batch, is_generated_build_dir,
+};
 pub(crate) use self::ssh_exec::canonicalize_local_root_dir;
 use self::ssh_exec::{
     join_remote, map_io_err, remote_parent, resolve_local_prospective_in_roots,

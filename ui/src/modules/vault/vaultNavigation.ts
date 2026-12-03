@@ -1,7 +1,7 @@
 // Pure navigation history, recent notes, tab-batch, view-mode, scroll-ratio,
 // search-match extraction, and tree-ancestor helpers for Vault.
 // Kept rune-free so `node --test` tests every rule directly.
-import type { VaultSwitchHit } from '../../lib/api/types';
+import type { VaultDirEntry, VaultStatus, VaultSwitchHit } from '../../lib/api/types';
 
 export type VaultNoteViewMode = 'read' | 'edit' | 'split';
 
@@ -262,6 +262,134 @@ export function buildGroupAgentPrefill(
     skills: ['vault-repo-docs'],
     autorun: true,
     agents: agent ? [agent] : undefined,
+  };
+}
+
+export interface PropertyDraft {
+  base: string;
+  initialValues: Record<string, string>;
+  values: Record<string, string>;
+}
+const parkedPropertyDrafts = new Map<string, PropertyDraft>();
+const propKey = (vaultId: number, path: string): string => `${vaultId}:${path}`;
+
+export function getPropertyDraft(vaultId: number, path: string): PropertyDraft | null {
+  return parkedPropertyDrafts.get(propKey(vaultId, path)) ?? null;
+}
+
+export function setPropertyDraft(vaultId: number, path: string, draft: PropertyDraft): void {
+  parkedPropertyDrafts.set(propKey(vaultId, path), {
+    base: draft.base,
+    initialValues: { ...draft.initialValues },
+    values: { ...draft.values },
+  });
+}
+
+export function clearPropertyDraft(vaultId: number, path: string): void {
+  parkedPropertyDrafts.delete(propKey(vaultId, path));
+}
+
+export function hasDirtyPropertyDraft(vaultId: number, path: string): boolean {
+  const d = parkedPropertyDrafts.get(propKey(vaultId, path));
+  if (!d) return false;
+  for (const k of Object.keys(d.values)) {
+    if ((d.values[k] ?? '') !== (d.initialValues[k] ?? '')) return true;
+  }
+  return false;
+}
+
+export function quoteSearchPathToken(dir: string): string {
+  const p = dir.replace(/\/+$/, '');
+  if (!p) return '';
+  return /\s/.test(p) ? `path:"${p}/"` : `path:${p}/`;
+}
+
+/** Wrap free-text terms in quotes while keeping structured predicates outside. */
+export function wrapExactPhraseQuery(query: string): { next: string; cursorOffset?: number } {
+  const trimmed = query.trim();
+  if (!trimmed) return { next: '""', cursorOffset: 1 };
+  // Tokenize keeping quoted tokens together.
+  const tokens = trimmed.match(/(?:[^\s"]+|"[^"]*")+/g) ?? [];
+  const predicates: string[] = [];
+  const free: string[] = [];
+  for (const tok of tokens) {
+    if (/^(?:tag|path|type|status|stale|orphan|links-to|links_to):/i.test(tok)) predicates.push(tok);
+    else free.push(tok);
+  }
+  if (free.length === 0) {
+    const next = [...predicates, '""'].join(' ');
+    return { next, cursorOffset: next.length - 1 };
+  }
+  const joined = free.join(' ');
+  if (joined.startsWith('"') && joined.endsWith('"') && free.length === 1) {
+    const next = `${trimmed} ""`;
+    return { next, cursorOffset: next.length - 1 };
+  }
+  const stripped = free.map((t) => t.replace(/^"+|"+$/g, '')).filter(Boolean).join(' ');
+  if (!stripped) {
+    const next = [...predicates, '""'].join(' ');
+    return { next, cursorOffset: next.length - 1 };
+  }
+  return { next: [...predicates, `"${stripped}"`].join(' ') };
+}
+
+export function linkSignature(raw: string): string {
+  const out: string[] = [];
+  for (const m of raw.matchAll(/\[\[([^\]\n]+)\]\]|\]\(([^)\s]+)/g)) out.push(m[1] ?? m[2] ?? '');
+  return out.join('\n');
+}
+
+export function sameVaultStatus(a: VaultStatus | null, b: VaultStatus): boolean {
+  return !!a && a.id === b.id && (a.generation ?? null) === (b.generation ?? null) &&
+    (a.graph_generation ?? null) === (b.graph_generation ?? null) &&
+    a.scan_state === b.scan_state && a.last_scan_at === b.last_scan_at && a.notes === b.notes &&
+    a.links === b.links && a.unresolved === b.unresolved && a.tags === b.tags &&
+    a.attachments === b.attachments && JSON.stringify(a.search_index ?? null) === JSON.stringify(b.search_index ?? null);
+}
+
+export interface TreeNodeLike {
+  entry: VaultDirEntry;
+  depth: number;
+  open: boolean;
+  loaded: boolean;
+  loading: boolean;
+  children: TreeNodeLike[];
+}
+
+export function mergeTreeLevel<T extends TreeNodeLike>(prev: T[], entries: VaultDirEntry[], depth: number): T[] {
+  const old = new Map(prev.map((n) => [n.entry.path, n]));
+  return entries.map((e) => {
+    const ex = old.get(e.path);
+    if (ex) { ex.entry = e; ex.depth = depth; return ex; }
+    return { entry: e, depth, open: false, loaded: false, loading: false, children: [] } as unknown as T;
+  });
+}
+
+export function remapVaultRename(
+  from: string,
+  to: string,
+  state: {
+    tabs: VaultTabLike[];
+    notePath: string | null;
+    filePath: string | null;
+    backStack: readonly string[];
+    forwardStack: readonly string[];
+    recentPaths: readonly string[];
+  },
+) {
+  const remap = (p: string | null): string | null =>
+    p === from ? to : p?.startsWith(`${from}/`) ? to + p.slice(from.length) : null;
+  const remapList = (list: readonly string[]): string[] => list.map((p) => remap(p) ?? p);
+  const nextNote = remap(state.notePath);
+  let backStack = remapList(state.backStack).filter((p, i, a) => p !== a[i - 1]);
+  if (nextNote && backStack.at(-1) === nextNote) backStack = backStack.slice(0, -1);
+  return {
+    tabs: state.tabs.map((t) => { const next = remap(t.path); return next ? { ...t, path: next } : t; }),
+    nextNote,
+    nextFile: remap(state.filePath),
+    backStack,
+    forwardStack: remapList(state.forwardStack).filter((p, i, a) => p !== a[i - 1]),
+    recentPaths: [...new Set(remapList(state.recentPaths))],
   };
 }
 

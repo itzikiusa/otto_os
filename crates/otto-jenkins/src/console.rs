@@ -13,6 +13,7 @@
 //! parameters are recorded as "set".
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -33,7 +34,7 @@ use crate::builds::{self, BuildDetail, BuildSummary, LogChunk, Stages, TestSumma
 use crate::client::{JenkinsClient, JenkinsError};
 use crate::controllers::{self, JenkinsController};
 use crate::http::{audit, ApiErr, ApiResult};
-use crate::jobs::{self, JobNode, ParamDef};
+use crate::jobs::{self, ParamDef};
 use crate::nodes::{self, Agents, QueueItem, QueueState};
 use crate::JenkinsCtx;
 
@@ -41,6 +42,11 @@ use crate::JenkinsCtx;
 /// visible window plus 2,000 lines); older ones are counted in
 /// `dropped_lines`.
 pub const MAX_LOG_LINES: usize = 2_000;
+/// Maximum UTF-8 bytes retained for a single console/stage log line before
+/// truncating with an omission marker.
+pub const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 bytes retained across a single log response.
+pub const MAX_LOG_TOTAL_BYTES: usize = 512 * 1024;
 /// Builds a job view lists.
 const BUILDS_LISTED: usize = 30;
 /// Bytes of a long console the first read starts from its end (well over
@@ -49,6 +55,14 @@ const LOG_TAIL_BYTES: u64 = 1024 * 1024;
 /// Job-tree levels read when the caller names none: the UI loads deeper
 /// folders as they are opened.
 pub const DEFAULT_TREE_DEPTH: u8 = 2;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 /// The refusal for a write an agent session's credential asked for.
 pub const AGENT_REFUSED: &str = "an agent session's credential cannot start, abort or rebuild a \
@@ -92,6 +106,75 @@ pub fn keep_tail(text: &str, max: usize) -> (&str, usize) {
     }
 }
 
+/// Bound `text` by line count, per-line byte cap, and total byte cap so one
+/// huge line without newlines cannot defeat log retention. Returns
+/// `(bounded_text, dropped_lines, omitted_bytes, truncated)`.
+pub fn bound_log_text(
+    text: &str,
+    max_lines: usize,
+    max_line_bytes: usize,
+    max_total_bytes: usize,
+) -> (String, usize, usize, bool) {
+    let (mut tail, mut dropped_lines) = keep_tail(text, max_lines);
+    let mut truncated = false;
+    let mut omitted_bytes = 0usize;
+
+    // Fast path: already within both total-byte and per-line budgets.
+    if tail.len() <= max_total_bytes && tail.split('\n').all(|line| line.len() <= max_line_bytes) {
+        return (tail.to_string(), dropped_lines, 0, false);
+    }
+
+    // Trim complete leading lines until total bytes fit (leaving at least the last line).
+    while tail.len() > max_total_bytes {
+        let Some(nl) = tail.find('\n') else {
+            break;
+        };
+        if nl + 1 >= tail.len() {
+            break;
+        }
+        tail = &tail[nl + 1..];
+        dropped_lines += 1;
+        truncated = true;
+    }
+
+    let mut out = String::with_capacity(tail.len().min(max_total_bytes + 64));
+    for seg in tail.split_inclusive('\n') {
+        let has_nl = seg.ends_with('\n');
+        let line = if has_nl { &seg[..seg.len() - 1] } else { seg };
+        if line.len() > max_line_bytes {
+            let mut cut = max_line_bytes;
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let omitted = line.len() - cut;
+            omitted_bytes += omitted;
+            truncated = true;
+            out.push_str(&line[..cut]);
+            let _ = write!(out, " … [truncated {omitted} bytes]");
+            if has_nl {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(seg);
+        }
+    }
+
+    // Enforce total cap if omission markers nudged the buffer slightly over.
+    while out.len() > max_total_bytes {
+        let Some(nl) = out.find('\n') else {
+            break;
+        };
+        if nl + 1 >= out.len() {
+            break;
+        }
+        out.drain(..=nl);
+        dropped_lines += 1;
+        truncated = true;
+    }
+
+    (out, dropped_lines, omitted_bytes, truncated)
+}
+
 /// Decision 8: a person confirmed this write on this job.
 pub fn check_confirm(
     c: &JenkinsController,
@@ -119,17 +202,35 @@ pub fn check_confirm(
 struct TreeQ {
     folder: Option<String>,
     depth: Option<u8>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    paged: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct StatusQ {
+    summary: Option<bool>,
+    queue_offset: Option<usize>,
+    queue_limit: Option<usize>,
+    agent_offset: Option<usize>,
+    agent_limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
 struct JobQ {
     job: String,
+    probe_only: Option<bool>,
+    include_causes: Option<bool>,
+    causes_limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
 struct BuildQ {
     job: String,
     number: u64,
+    mode: Option<String>,
+    tests: Option<String>,
+    suite_offset: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +246,8 @@ struct StageLogQ {
     job: String,
     number: u64,
     node: String,
+    #[serde(default)]
+    start: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -154,18 +257,40 @@ struct ArtifactQ {
     path: String,
 }
 
-/// GET …/jobs?folder=&depth= — the tree under `folder` (root when absent),
-/// `depth` levels (1–4, default 2) in one request.
+/// GET …/jobs?folder=&depth=&offset=&limit=&paged= — the tree under `folder`
+/// (root when absent), `depth` levels (1–4, default 2) in one request.
+/// When `paged=true`, returns `{ jobs, has_more, next_offset }`; otherwise
+/// returns the legacy `Vec<JobNode>` array (with `X-Jenkins-Next-Offset` when
+/// more children exist).
 async fn job_tree(
     State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<TreeQ>,
-) -> ApiResult<Json<Vec<JobNode>>> {
+) -> ApiResult<Response> {
     let (_, c) = open(ctx.as_ref(), &id).await?;
     let folder = q.folder.as_deref().filter(|f| !f.is_empty());
-    Ok(Json(
-        jobs::job_tree(&c, folder, q.depth.unwrap_or(DEFAULT_TREE_DEPTH)).await?,
-    ))
+    let page = jobs::job_tree_page(
+        &c,
+        folder,
+        q.depth.unwrap_or(DEFAULT_TREE_DEPTH),
+        q.offset.unwrap_or(0),
+        q.limit.unwrap_or(jobs::MAX_JOBS),
+    )
+    .await?;
+    if q.paged == Some(true) {
+        return Ok(Json(page).into_response());
+    }
+    let next_offset = page.next_offset;
+    let mut resp = Json(page.jobs).into_response();
+    if let Some(next) = next_offset {
+        if let Ok(val) = header::HeaderValue::from_str(&next.to_string()) {
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("x-jenkins-next-offset"),
+                val,
+            );
+        }
+    }
+    Ok(resp)
 }
 
 /// The "Queue n · Agents x/y online" strip and its popover.
@@ -173,17 +298,82 @@ async fn job_tree(
 pub struct JenkinsStatus {
     pub queue: Vec<QueueItem>,
     pub agents: Agents,
+    /// `true` when `summary=true` returned count-only projections without full inventories.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_online: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_has_more: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_has_more: Option<bool>,
 }
 
 async fn status(
     State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
+    Query(q): Query<StatusQ>,
 ) -> ApiResult<Json<JenkinsStatus>> {
     let (_, c) = open(ctx.as_ref(), &id).await?;
+    if q.summary == Some(true) {
+        let (qc, ac) = tokio::join!(nodes::queue_count(&c), nodes::agents_counts(&c));
+        let qc = qc?;
+        let ac = ac?;
+        return Ok(Json(JenkinsStatus {
+            queue: Vec::new(),
+            agents: Agents {
+                busy_executors: ac.busy_executors,
+                total_executors: ac.total_executors,
+                agents: Vec::new(),
+            },
+            summary_only: Some(true),
+            queue_count: Some(qc),
+            agents_online: Some(ac.online),
+            agents_total: Some(ac.total),
+            queue_has_more: None,
+            agents_has_more: None,
+        }));
+    }
     let (queue, agents) = tokio::join!(nodes::queue(&c), nodes::agents(&c));
+    let mut queue = queue?;
+    let mut agents = agents?;
+    let queue_count = queue.len();
+    let agents_total = agents.agents.len();
+    let agents_online = agents.agents.iter().filter(|a| !a.offline).count();
+
+    let queue_has_more = if let Some(limit) = q.queue_limit.map(|l| l.clamp(1, 500)) {
+        let offset = q.queue_offset.unwrap_or(0).min(queue.len());
+        let end = offset.saturating_add(limit).min(queue.len());
+        let more = end < queue.len();
+        queue = queue[offset..end].to_vec();
+        Some(more)
+    } else {
+        None
+    };
+
+    let agents_has_more = if let Some(limit) = q.agent_limit.map(|l| l.clamp(1, 500)) {
+        let offset = q.agent_offset.unwrap_or(0).min(agents.agents.len());
+        let end = offset.saturating_add(limit).min(agents.agents.len());
+        let more = end < agents.agents.len();
+        agents.agents = agents.agents[offset..end].to_vec();
+        Some(more)
+    } else {
+        None
+    };
+
     Ok(Json(JenkinsStatus {
-        queue: queue?,
-        agents: agents?,
+        queue,
+        agents,
+        summary_only: None,
+        queue_count: Some(queue_count),
+        agents_online: Some(agents_online),
+        agents_total: Some(agents_total),
+        queue_has_more,
+        agents_has_more,
     }))
 }
 
@@ -203,6 +393,13 @@ pub struct JobView {
     pub builds: Vec<BuildSummary>,
     pub parameters: Vec<ParamDef>,
     pub can_build: bool,
+    /// Present when the optional HTML Build-permission probe failed (readable
+    /// `builds` and `parameters` are still returned).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_build_error: Option<String>,
+    /// Populated when `include_causes=true` (single bounded call for rebuild/replay correlation).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_causes: Option<Vec<builds::BuildCauses>>,
 }
 
 async fn job_view(
@@ -211,15 +408,44 @@ async fn job_view(
     Query(q): Query<JobQ>,
 ) -> ApiResult<Json<JobView>> {
     let (_, c) = open(ctx.as_ref(), &id).await?;
+    if q.probe_only == Some(true) {
+        let (can_build, can_build_error) = match jobs::can_build(&c, &q.job).await {
+            Ok(v) => (v, None),
+            Err(e) => (false, Some(e.message().to_string())),
+        };
+        return Ok(Json(JobView {
+            builds: Vec::new(),
+            parameters: Vec::new(),
+            can_build,
+            can_build_error,
+            build_causes: None,
+        }));
+    }
+    if q.include_causes == Some(true) {
+        let causes = builds::list_build_causes(&c, &q.job, q.causes_limit.unwrap_or(15)).await?;
+        return Ok(Json(JobView {
+            builds: Vec::new(),
+            parameters: Vec::new(),
+            can_build: false,
+            can_build_error: None,
+            build_causes: Some(causes),
+        }));
+    }
     let (builds, parameters, can_build) = tokio::join!(
         builds::list_builds(&c, &q.job, BUILDS_LISTED),
         jobs::parameters(&c, &q.job),
         jobs::can_build(&c, &q.job),
     );
+    let (can_build, can_build_error) = match can_build {
+        Ok(v) => (v, None),
+        Err(e) => (false, Some(e.message().to_string())),
+    };
     Ok(Json(JobView {
         builds: builds?,
         parameters: parameters?,
-        can_build: can_build?,
+        can_build,
+        can_build_error,
+        build_causes: None,
     }))
 }
 
@@ -237,6 +463,14 @@ pub struct BuildView {
     pub tests_error: Option<String>,
 }
 
+fn redact_tests(tests: &mut Option<TestSummary>) {
+    for f in tests.iter_mut().flat_map(|t| &mut t.failures) {
+        if let Some(e) = &mut f.error {
+            *e = redact_data_text(e).value;
+        }
+    }
+}
+
 /// Parameter values, failed-test text and commit messages are written by
 /// whoever ran or committed: redacted like the log (`diagnose` does the
 /// same), for the page and `otto.jenkins_get_build` alike.
@@ -249,26 +483,11 @@ fn redact_view(detail: &mut BuildDetail, tests: &mut Option<TestSummary>) {
     for ch in &mut detail.changes {
         ch.message = redact_data_text(&ch.message).value;
     }
-    for f in tests.iter_mut().flat_map(|t| &mut t.failures) {
-        if let Some(e) = &mut f.error {
-            *e = redact_data_text(e).value;
-        }
-    }
+    redact_tests(tests);
 }
 
-async fn build_view(
-    State(ctx): State<Arc<dyn JenkinsCtx>>,
-    Path(id): Path<Id>,
-    Query(q): Query<BuildQ>,
-) -> ApiResult<Json<BuildView>> {
-    let (_, c) = open(ctx.as_ref(), &id).await?;
-    let (detail, stages, tests) = tokio::join!(
-        builds::build_detail(&c, &q.job, q.number),
-        builds::stages(&c, &q.job, q.number),
-        builds::test_summary(&c, &q.job, q.number),
-    );
-    let mut detail = detail?;
-    let (stages, stages_error) = match stages {
+fn split_stages_result(res: crate::client::JResult<Stages>) -> (Stages, Option<String>) {
+    match res {
         Ok(s) => (s, None),
         Err(e) => (
             Stages {
@@ -277,11 +496,125 @@ async fn build_view(
             },
             Some(e.message().to_string()),
         ),
-    };
-    let (mut tests, tests_error) = match tests {
+    }
+}
+
+fn split_tests_result(
+    res: crate::client::JResult<Option<TestSummary>>,
+) -> (Option<TestSummary>, Option<String>) {
+    match res {
         Ok(t) => (t, None),
         Err(e) => (None, Some(e.message().to_string())),
-    };
+    }
+}
+
+async fn build_view(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<BuildQ>,
+) -> ApiResult<Response> {
+    let (_, c) = open(ctx.as_ref(), &id).await?;
+    match q.mode.as_deref() {
+        Some("stages") => {
+            let (stages, stages_error) =
+                split_stages_result(builds::stages(&c, &q.job, q.number).await);
+            return Ok(Json(json!({
+                "stages": stages,
+                "stages_error": stages_error,
+            }))
+            .into_response());
+        }
+        Some("tests") => {
+            let (mut tests, tests_error) = split_tests_result(
+                builds::test_failures_page(
+                    &c,
+                    &q.job,
+                    q.number,
+                    q.suite_offset.unwrap_or(0),
+                    builds::MAX_TEST_CASES,
+                    builds::TEST_DISCOVERY_DEADLINE,
+                )
+                .await,
+            );
+            redact_tests(&mut tests);
+            return Ok(Json(json!({
+                "tests": tests,
+                "tests_error": tests_error,
+            }))
+            .into_response());
+        }
+        Some("extras") => {
+            let (mut changes, artifacts) = builds::build_extras(&c, &q.job, q.number).await?;
+            for ch in &mut changes {
+                ch.message = redact_data_text(&ch.message).value;
+            }
+            return Ok(Json(json!({
+                "changes": changes,
+                "artifacts": artifacts,
+                "extras_loaded": true,
+            }))
+            .into_response());
+        }
+        Some("live") => {
+            let (detail, stages) = tokio::join!(
+                builds::build_live_detail(&c, &q.job, q.number),
+                builds::stages(&c, &q.job, q.number),
+            );
+            let detail = detail?;
+            let (stages, stages_error) = split_stages_result(stages);
+            return Ok(Json(BuildView {
+                detail,
+                stages,
+                tests: None,
+                stages_error,
+                tests_error: None,
+            })
+            .into_response());
+        }
+        Some("header") => {
+            let tests_mode = q.tests.as_deref().unwrap_or("counts");
+            let (detail, stages, tests) = tokio::join!(
+                builds::build_header_detail(&c, &q.job, q.number),
+                builds::stages(&c, &q.job, q.number),
+                async {
+                    match tests_mode {
+                        "none" => Ok(None),
+                        "full" => builds::test_summary(&c, &q.job, q.number).await,
+                        _ => builds::test_counts(&c, &q.job, q.number).await,
+                    }
+                }
+            );
+            let mut detail = detail?;
+            let (stages, stages_error) = split_stages_result(stages);
+            let (mut tests, tests_error) = split_tests_result(tests);
+            redact_view(&mut detail, &mut tests);
+            return Ok(Json(BuildView {
+                detail,
+                stages,
+                tests,
+                stages_error,
+                tests_error,
+            })
+            .into_response());
+        }
+        _ => {}
+    }
+
+    let tests_mode = q.tests.as_deref().unwrap_or("full");
+    let (detail, stages, tests) = tokio::join!(
+        builds::build_detail(&c, &q.job, q.number),
+        builds::stages(&c, &q.job, q.number),
+        async {
+            match tests_mode {
+                "none" => Ok(None),
+                "counts" => builds::test_counts(&c, &q.job, q.number).await,
+                _ => builds::test_summary(&c, &q.job, q.number).await,
+            }
+        }
+    );
+    let mut detail = detail?;
+    let (stages, stages_error) = split_stages_result(stages);
+    let (mut tests, tests_error) = split_tests_result(tests);
     redact_view(&mut detail, &mut tests);
     Ok(Json(BuildView {
         detail,
@@ -289,7 +622,8 @@ async fn build_view(
         tests,
         stages_error,
         tests_error,
-    }))
+    })
+    .into_response())
 }
 
 /// A log answer: the chunk after `start` (its last [`MAX_LOG_LINES`]).
@@ -299,9 +633,12 @@ pub struct LogView {
     pub chunk: LogChunk,
     /// Lines of this chunk left out before `text`.
     pub dropped_lines: usize,
-    /// The first read of a long log began at its last [`LOG_TAIL_BYTES`]:
-    /// the lines before were not read (nor counted in `dropped_lines`).
+    /// The first read of a long log began at its last [`LOG_TAIL_BYTES`], or
+    /// oversized lines/chunks were capped to protect memory.
     pub truncated: bool,
+    /// Bytes omitted from overly long lines within `text`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub omitted_bytes: usize,
 }
 
 async fn log(
@@ -319,20 +656,24 @@ async fn log(
             .saturating_sub(LOG_TAIL_BYTES);
     }
     let mut chunk = builds::progressive_log(&c, &q.job, q.number, start).await?;
-    let truncated = start > q.start;
-    let slice_start = if truncated {
+    let tail_started = start > q.start;
+    let slice_start = if tail_started {
         chunk.text.find('\n').map_or(0, |i| i + 1)
     } else {
         0
     };
-    let (kept, dropped_lines) = keep_tail(&chunk.text[slice_start..], MAX_LOG_LINES);
-    if slice_start > 0 || dropped_lines > 0 {
-        chunk.text = kept.to_string();
-    }
+    let (bounded, dropped_lines, omitted_bytes, byte_truncated) = bound_log_text(
+        &chunk.text[slice_start..],
+        MAX_LOG_LINES,
+        MAX_LOG_LINE_BYTES,
+        MAX_LOG_TOTAL_BYTES,
+    );
+    chunk.text = bounded;
     Ok(Json(LogView {
         chunk,
         dropped_lines,
-        truncated,
+        truncated: tail_started || byte_truncated,
+        omitted_bytes,
     }))
 }
 
@@ -340,6 +681,14 @@ async fn log(
 pub struct StageLog {
     pub text: String,
     pub dropped_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub incremental: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub omitted_bytes: usize,
 }
 
 async fn stage_log(
@@ -348,11 +697,20 @@ async fn stage_log(
     Query(q): Query<StageLogQ>,
 ) -> ApiResult<Json<StageLog>> {
     let (_, c) = open(ctx.as_ref(), &id).await?;
-    let text = builds::stage_log(&c, &q.job, q.number, &q.node).await?;
-    let (kept, dropped_lines) = keep_tail(&text, MAX_LOG_LINES);
+    let chunk = builds::stage_log_tail(&c, &q.job, q.number, &q.node, q.start).await?;
+    let (bounded, extra_dropped, omitted_bytes, byte_truncated) = bound_log_text(
+        &chunk.text,
+        MAX_LOG_LINES,
+        MAX_LOG_LINE_BYTES,
+        MAX_LOG_TOTAL_BYTES,
+    );
     Ok(Json(StageLog {
-        text: kept.to_string(),
-        dropped_lines,
+        text: bounded,
+        dropped_lines: chunk.dropped_lines.saturating_add(extra_dropped),
+        next_offset: Some(chunk.next_offset),
+        truncated: chunk.truncated || byte_truncated,
+        incremental: chunk.incremental && !byte_truncated && extra_dropped == 0,
+        omitted_bytes,
     }))
 }
 
@@ -388,6 +746,8 @@ async fn artifact(
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{}\"", download_name(&q.path)),
             ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
         ],
         Body::from_stream(resp.bytes_stream()),
     )
@@ -489,19 +849,19 @@ async fn rebuild(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<RunReq>,
-) -> ApiResult<axum::http::StatusCode> {
+) -> ApiResult<Json<Triggered>> {
     let (ctl, c) = open(ctx.as_ref(), &id).await?;
     check_confirm(&ctl, &req.job, "rebuild", req.confirm_name.as_deref())?;
-    actions::rebuild(&c, &req.job, req.number).await?;
+    let t = actions::rebuild(&c, &req.job, req.number).await?;
     audit(
         ctx.as_ref(),
         &user,
         "rebuild",
         &id,
-        json!({ "job": req.job, "number": req.number }),
+        json!({ "job": req.job, "number": req.number, "queue_id": t.queue_id }),
     )
     .await;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    Ok(Json(t))
 }
 
 #[cfg(test)]
@@ -557,6 +917,9 @@ mod tests {
                 status: "FAILED".into(),
                 error: Some(format!("token {GH} rejected")),
             }],
+            failures_loaded: true,
+            next_suite_offset: None,
+            truncated: false,
         });
         redact_view(&mut detail, &mut tests);
         let all = serde_json::to_string(&(&detail, &tests)).unwrap();

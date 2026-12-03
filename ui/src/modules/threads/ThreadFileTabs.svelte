@@ -3,6 +3,7 @@
   import { isTouchFirst } from '../../lib/enterSends';
   import { api, authedBlobUrl, isAbortError } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import CodeEditor from '../../lib/components/CodeEditor.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -127,6 +128,7 @@
       return;
     }
     const ctl = new AbortController();
+    fileRead = null;
     fileLoading = true;
     fileError = null;
     void api
@@ -145,6 +147,9 @@
     return () => ctl.abort();
   });
 
+  const matchedRead = $derived(
+    activeTab && fileRead && resolveFilePath(fileRead.path) === resolveFilePath(activeTab.path) ? fileRead : null,
+  );
   const visibleEntries = $derived.by(() => {
     const q = fileFilter.trim().toLowerCase();
     return entries.filter((e) => (showHidden || !e.name.startsWith('.')) && (!q || e.name.toLowerCase().includes(q)));
@@ -382,6 +387,13 @@
             onkeydown={onFileTabKey}
             onclick={() => threads.setActiveFile(wsKey, tab.path)}
             ondblclick={() => threads.pinFileTab(wsKey, tab.path)}
+            oncontextmenu={(e) => {
+              e.preventDefault();
+              ctxMenu.show(e, [
+                ...(!tab.pinned ? [{ label: 'Pin tab', icon: 'star' as const, action: () => threads.pinFileTab(wsKey, tab.path) }] : []),
+                { label: 'Close tab', icon: 'x' as const, action: () => closeTab(tab.path) },
+              ]);
+            }}
           >
             <Icon name="file" size={12} />
             <span class="ellipsis" dir="ltr">{baseName(tab.path)}</span>
@@ -446,6 +458,18 @@
         {/if}
 
         <div class="tf-file-actions">
+          {#if !activeTab.pinned}
+            <button
+              type="button"
+              class="btn small ghost"
+              title="Pin this preview tab so opening another file keeps it open"
+              aria-label="Pin {baseName(activeTab.path)} tab"
+              onclick={() => threads.pinFileTab(wsKey, activeTab.path)}
+            >
+              <Icon name="star" size={12} />
+              Pin
+            </button>
+          {/if}
           <button
             type="button"
             class="btn small ghost"
@@ -485,20 +509,20 @@
         <LoadState
           what="file contents"
           variant="panel"
-          loading={fileLoading}
+          loading={fileLoading || (!!activeTab && !matchedRead && !fileError)}
           error={fileError}
-          empty={!fileRead}
+          empty={!matchedRead}
           onretry={() => fileRetry++}
         >
-          {#if fileRead}
+          {#if matchedRead}
             {#if viewMode === 'preview' && hasRichPreview}
               <LazyMount
                 lazy={FilePreviewLazy}
                 what="the preview"
                 variant="panel"
                 props={{
-                  path: fileRead.path,
-                  text: fileRead.content,
+                  path: matchedRead.path,
+                  text: matchedRead.content,
                   root: rootPath,
                   mediaUrl: rawMediaSrc,
                   onOpenLink: (p: string) => threads.openFileTab(wsKey, p, { pin: false }),
@@ -507,10 +531,10 @@
             {:else}
               <div class="tf-editor-host">
                 <CodeEditor
-                  path={fileRead.path}
-                  content={fileRead.content}
+                  path={matchedRead.path}
+                  content={matchedRead.content}
                   root={rootPath}
-                  language={fileRead.language}
+                  language={matchedRead.language}
                   gotoLine={activeTab.line ?? null}
                   readOnly
                 />

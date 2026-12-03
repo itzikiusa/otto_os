@@ -104,6 +104,7 @@
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
+      window.removeEventListener('blur', up);
       if (stopSplitDrag === stopDrag) stopSplitDrag = null;
     };
     stopDrag = up;
@@ -112,6 +113,7 @@
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', up);
+    window.addEventListener('blur', up);
   }
   let stopSplitDrag: (() => void) | null = null;
   onDestroy(() => {

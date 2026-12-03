@@ -9,9 +9,8 @@
   // skill. Polls while running.
   import { untrack } from 'svelte';
   import { skillsEvalApi } from '../../lib/api/skillsEval';
-  import { skillEvalBus } from '../../lib/events.svelte';
-  import type { EvalFinding, EvalIteration, EvalValidationState,
-    ImplDiffResp, PromoteGate, PromoteSkillReq, SkillEval } from '../../lib/api/types';
+  import { events, skillEvalBus } from '../../lib/events.svelte';
+  import type { EvalIteration, ImplDiffResp, PromoteGate, PromoteSkillReq, SkillEval } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -23,24 +22,28 @@
   import { toastError } from '../../lib/toastError';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import Badge from '../../lib/components/Badge.svelte';
-  import type { BadgeTone } from '../../lib/status';
   import { severityLabel } from '../../lib/labels';
-  import { runStatus, sentenceCase, type StatusInfo } from '../../lib/status';
+  import { sentenceCase } from '../../lib/status';
   import Modal from '../../lib/components/Modal.svelte';
   import DiffView from '../../lib/components/DiffView.svelte';
   import PromoteDiffPreview from './PromoteDiffPreview.svelte';
   import Scorecard from './Scorecard.svelte';
-  import { copyTextOrThrow } from '../../lib/clipboard';
+  import { copyTextOrThrow, copyWithToast } from '../../lib/clipboard';
   import { latestOnly } from '../../lib/latest';
   import { pollWhileVisible } from '../../lib/poll';
+  import {
+    computeRegression,
+    evalStatus,
+    findingCount,
+    runSignature,
+    scoreTone,
+    skillContent,
+    triggerSkillDownload,
+    unifiedDiffLineClass,
+    valKey,
+  } from './runDetailHelpers';
 
-  // Run / iteration / validator status → the shared run vocabulary
-  // (lib/status.ts). The eval's in-flight phases read as "running" (info,
-  // pulsing dot) but keep their own word.
-  const EVAL_PHASES = new Set(['implementing', 'validating', 'improving']);
-  function evalStatus(raw: string): StatusInfo {
-    return EVAL_PHASES.has(raw) ? { ...runStatus('running'), key: raw, label: sentenceCase(raw) } : runStatus(raw);
-  }
+  const DIFF_LINE_PAGE = 400;
 
   interface Props {
     evalId: string;
@@ -60,15 +63,12 @@
   let lastSig = '';
   // A read started before a rating write must not replace its newer result.
   let scoreRevision = 0;
-
-  function runSignature(r: SkillEval): string {
-    const parts = [r.status, `${r.best_score ?? ''}`, `${r.best_iteration ?? ''}`, r.error ?? '', r.summary ?? '', r.promoted_at ?? '', `${r.iterations.length}`];
-    for (const it of r.iterations) {
-      parts.push(`${it.id}|${it.status}|${it.score}|${it.human_rating ?? ''}|${it.human_note ?? ''}|${it.scoring?.proof_status ?? ''}|${it.scoring?.composite ?? ''}|${it.impl_summary?.length ?? 0}|${it.improvement_summary?.length ?? 0}|${it.skill_after?.length ?? 0}|${it.skill_diff?.length ?? 0}|${it.worktree_path ?? ''}|${it.impl_session_id ?? ''}`);
-      for (const a of it.agents) parts.push(`${a.status}|${a.passed}|${a.score}|${a.findings.length}|${a.note ?? ''}|${a.session_id ?? ''}`);
-    }
-    return parts.join('\u0001');
-  }
+  let lastAppliedSeq = 0;
+  let nextSnapshotSeq = 0;
+  let pollStaleError: string | null = $state(null);
+  let lastPollOkAt: number | null = $state(null);
+  let pollInFlight: Promise<boolean> | null = null;
+  let pollQueued = false;
 
   // Expansion / busy state (keyed by stable ids).
   let openTerminals = $state<Set<string>>(new Set());
@@ -77,6 +77,8 @@
   let openImplDiffs = $state<Set<string>>(new Set());
   let implDiffs = $state<Record<string, ImplDiffResp>>({});
   let implDiffLoading = $state<Set<string>>(new Set());
+  let implDiffErrors = $state<Record<string, string>>({});
+  let implDiffLineLimits = $state<Record<string, number>>({});
   let retrying = $state<Set<string>>(new Set());
   let cancelling = $state(false);
   let deleting = $state(false);
@@ -109,16 +111,17 @@
   });
 
   const pollKey = $derived.by(() => (run && isActive(run) ? run.id : null));
+  const pollIntervalMs = $derived(events.state === 'connected' ? 10_000 : 2500);
   $effect(() => {
     const id = pollKey;
+    const ms = pollIntervalMs;
     if (!id) return;
-    const p = pollWhileVisible(() => poll(id), { ms: 2000, immediate: false });
+    const p = pollWhileVisible(() => poll(id), { ms, immediate: false });
     return () => p.stop();
   });
 
-  // Live refresh: a `skill_eval_updated` WS event for this run triggers an
-  // immediate poll instead of waiting for the 2s timer. The last-tick guard +
-  // untrack keep this from self-triggering (the timed poll remains as fallback).
+  // Live refresh: a `skill_eval_updated` WS event for this run routes through
+  // the same coalescing poller as the timer so snapshots never race out of order.
   let lastEvalTick = 0;
   $effect(() => {
     const t = skillEvalBus.tick;
@@ -129,21 +132,32 @@
     });
   });
 
+  function applySnapshot(r: SkillEval, snapshotSeq: number): void {
+    if (snapshotSeq < lastAppliedSeq) return;
+    lastAppliedSeq = snapshotSeq;
+    const sig = runSignature(r);
+    if (sig !== lastSig || !run) {
+      lastSig = sig;
+      run = r;
+      onupdate?.(r);
+    }
+  }
+
   async function load(id: string): Promise<void> {
     loading = true;
     loadError = null;
+    pollStaleError = null;
+    implDiffErrors = {};
     const t = seq.begin();
+    const snapSeq = ++nextSnapshotSeq;
     try {
       const r = await skillsEvalApi.get(id);
       if (!t.current || disposed) return;
-      run = r;
-      lastSig = runSignature(r);
-      onupdate?.(r);
+      applySnapshot(r, snapSeq);
+      lastPollOkAt = Date.now();
     } catch (e) {
       if (!t.current || disposed) return;
       const msg = loadErrorText(e);
-      // Keep a loaded report on screen and just toast; with nothing to show,
-      // put the error (and Retry) in the pane itself.
       if (run) toasts.error('Couldn’t refresh the evaluation', msg);
       else loadError = msg;
     } finally {
@@ -158,27 +172,38 @@
     );
   }
 
-  // The poll result is compared via a compact signature before it lands: an
-  // unchanged run (most ticks while an agent works) must not replace — and
-  // re-render — the whole report.
   async function poll(id = evalId): Promise<boolean> {
-    // A poll never supersedes a load; a load (or unmount) supersedes the poll.
-    const gen = seq.gen;
-    const revision = scoreRevision;
-    const stale = () => seq.gen !== gen || disposed || id !== evalId || revision !== scoreRevision;
-    try {
-      const r = await skillsEvalApi.get(id);
-      if (stale()) return true;
-      const sig = runSignature(r);
-      if (sig !== lastSig) {
-        lastSig = sig;
-        run = r;
-        onupdate?.(r);
-      }
-      return true;
-    } catch {
-      return false;
+    if (pollInFlight) {
+      pollQueued = true;
+      return pollInFlight;
     }
+    const task = (async (): Promise<boolean> => {
+      const gen = seq.gen;
+      const revision = scoreRevision;
+      const snapSeq = ++nextSnapshotSeq;
+      const stale = () => seq.gen !== gen || disposed || id !== evalId || revision !== scoreRevision;
+      try {
+        const r = await skillsEvalApi.get(id);
+        if (stale()) return true;
+        pollStaleError = null;
+        lastPollOkAt = Date.now();
+        applySnapshot(r, snapSeq);
+        return true;
+      } catch (e) {
+        if (!stale()) pollStaleError = loadErrorText(e);
+        return false;
+      } finally {
+        pollInFlight = null;
+        if (pollQueued && !disposed && id === evalId) {
+          pollQueued = false;
+          void poll(id);
+        } else {
+          pollQueued = false;
+        }
+      }
+    })();
+    pollInFlight = task;
+    return task;
   }
 
   function toggle(set: Set<string>, key: string): Set<string> {
@@ -188,50 +213,8 @@
     return next;
   }
 
-  /** Composite score → the shared Badge tone (≥85 good, ≥60 fair, else poor). */
-  function scoreTone(n: number): BadgeTone {
-    if (n >= 85) return 'ok';
-    if (n >= 60) return 'warn';
-    return 'bad';
-  }
-
-  function findingCount(it: EvalIteration): number {
-    return it.agents.reduce((sum, a) => sum + a.findings.length, 0);
-  }
-
-  function unifiedDiffLineClass(line: string): string {
-    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ')) return 'hdr';
-    if (line.startsWith('@@')) return 'hunk';
-    if (line.startsWith('+')) return 'add';
-    if (line.startsWith('-')) return 'del';
-    return 'ctx';
-  }
-
-  function valKey(itId: string, a: EvalValidationState, i: number): string {
-    return `${itId}:${a.name}:${i}`;
-  }
-
-  // --- before/after regression vs the previous iteration --------------------
-  function fkey(validation: string, f: EvalFinding): string {
-    return `${validation}|${f.issue.toLowerCase().split(/\s+/).join(' ').slice(0, 80)}`;
-  }
-  function iterKeys(it: EvalIteration): Set<string> {
-    const s = new Set<string>();
-    for (const a of it.agents) for (const f of a.findings) s.add(fkey(a.validation, f));
-    return s;
-  }
-  function regression(idx: number): { fixed: number; introduced: number } | null {
-    if (!run || idx === 0) return null;
-    const prev = run.iterations[idx - 1];
-    const cur = run.iterations[idx];
-    if (!prev || prev.status !== 'done' || cur.status !== 'done') return null;
-    const pk = iterKeys(prev);
-    const ck = iterKeys(cur);
-    let fixed = 0;
-    let introduced = 0;
-    for (const k of pk) if (!ck.has(k)) fixed++;
-    for (const k of ck) if (!pk.has(k)) introduced++;
-    return { fixed, introduced };
+  function regression(idx: number) {
+    return computeRegression(run, idx);
   }
 
   // --- header actions -------------------------------------------------------
@@ -302,30 +285,38 @@
   }
 
   // --- implementation diff --------------------------------------------------
-  async function toggleImplDiff(it: EvalIteration): Promise<void> {
-    const open = openImplDiffs.has(it.id);
-    openImplDiffs = toggle(openImplDiffs, it.id);
-    if (!open && !implDiffs[it.id] && run) {
-      const runId = run.id;
-      implDiffLoading = new Set(implDiffLoading).add(it.id);
-      try {
-        const resp = await skillsEvalApi.implDiff(runId, it.id);
-        if (disposed || run?.id !== runId) return;
-        implDiffs[it.id] = resp;
-      } catch (e) {
-        if (disposed || run?.id !== runId) return;
-        toastError('Couldn’t load the code diff', e);
-        openImplDiffs = toggle(openImplDiffs, it.id);
-      } finally {
-        if (!disposed && run?.id === runId) implDiffLoading = new Set([...implDiffLoading].filter((k) => k !== it.id));
-      }
+  async function loadImplDiff(itId: string): Promise<void> {
+    if (!run || implDiffLoading.has(itId)) return;
+    const runId = run.id;
+    const { [itId]: _prevErr, ...restErr } = implDiffErrors;
+    implDiffErrors = restErr;
+    implDiffLoading = new Set(implDiffLoading).add(itId);
+    try {
+      const resp = await skillsEvalApi.implDiff(runId, itId);
+      if (disposed || run?.id !== runId) return;
+      implDiffs = { ...implDiffs, [itId]: resp };
+      implDiffLineLimits = { ...implDiffLineLimits, [itId]: DIFF_LINE_PAGE };
+    } catch (e) {
+      if (disposed || run?.id !== runId) return;
+      implDiffErrors = { ...implDiffErrors, [itId]: loadErrorText(e) };
+    } finally {
+      if (!disposed && run?.id === runId) implDiffLoading = new Set([...implDiffLoading].filter((k) => k !== itId));
     }
+  }
+  function toggleImplDiff(it: EvalIteration): void {
+    const wasOpen = openImplDiffs.has(it.id);
+    openImplDiffs = toggle(openImplDiffs, it.id);
+    if (!wasOpen && !implDiffs[it.id] && !implDiffLoading.has(it.id)) {
+      void loadImplDiff(it.id);
+    }
+  }
+  async function copyImplDiff(itId: string): Promise<void> {
+    const d = implDiffs[itId]?.diff;
+    if (!d) return;
+    await copyWithToast(d, 'code diff');
   }
 
   // --- export / promote -----------------------------------------------------
-  function skillContent(it: EvalIteration, source: 'tested' | 'improved'): string {
-    return source === 'improved' ? (it.skill_after ?? '') : it.skill_before;
-  }
   async function copySkill(it: EvalIteration, source: 'tested' | 'improved'): Promise<void> {
     try {
       await copyTextOrThrow(skillContent(it, source));
@@ -334,15 +325,7 @@
       toasts.error("Couldn’t copy the skill", 'The clipboard is unavailable. Use Download instead.');
     }
   }
-  function downloadSkill(it: EvalIteration, source: 'tested' | 'improved'): void {
-    const blob = new Blob([skillContent(it, source)], { type: 'text/markdown' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${it.skill_name}${source === 'improved' ? '-improved' : ''}.SKILL.md`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }
+  const downloadSkill = triggerSkillDownload;
   // Promote gate + force-override (root); gateSeq stops stale gate results crossing iterations.
   let promoteForce = $state(false);
   let promoteGate = $state<PromoteGate | null>(null);
@@ -512,6 +495,15 @@
       </div>
       {#if run.summary && !run.iterations.some(it => it.scoring?.proof_status === 'pending')}<p class="rd-summary">{run.summary}</p>{/if}
       {#if run.error}<p class="rd-error"><Icon name="warning" size={12} /> {run.error}</p>{/if}
+      {#if pollStaleError}
+        <LoadState
+          what={lastPollOkAt ? `live updates (last updated ${new Date(lastPollOkAt).toLocaleTimeString()})` : 'live updates'}
+          variant="compact"
+          error={pollStaleError}
+          empty
+          onretry={() => void poll(run?.id ?? evalId)}
+        />
+      {/if}
     </header>
 
     {#each run.iterations as it, idx (it.id)}
@@ -560,9 +552,21 @@
           {#if openImplDiffs.has(it.id)}
             {#if implDiffLoading.has(it.id)}
               <Skeleton rows={4} height={14} label="the diff" />
+            {:else if implDiffErrors[it.id]}
+              <LoadState what="the code diff" variant="compact" error={implDiffErrors[it.id]} empty onretry={() => void loadImplDiff(it.id)} />
             {:else if implDiffs[it.id]}
               {#if implDiffs[it.id].diff.trim()}
-                <pre class="diff">{#each implDiffs[it.id].diff.split('\n') as line, li (li)}<span class="dl {unifiedDiffLineClass(line)}">{line || ' '}</span>{'\n'}{/each}</pre>
+                {@const allLines = implDiffs[it.id].diff.split('\n')}
+                {@const limit = implDiffLineLimits[it.id] ?? DIFF_LINE_PAGE}
+                {@const shownLines = allLines.slice(0, limit)}
+                <div class="diff-actions">
+                  <span class="dim">{shownLines.length < allLines.length ? `Showing ${shownLines.length} of ${allLines.length} lines` : plural(allLines.length, 'line')}</span>
+                  {#if shownLines.length < allLines.length}
+                    <button class="btn small ghost" onclick={() => (implDiffLineLimits = { ...implDiffLineLimits, [it.id]: limit + DIFF_LINE_PAGE })}>Show next {Math.min(DIFF_LINE_PAGE, allLines.length - shownLines.length)}</button>
+                  {/if}
+                  <button class="btn small ghost" onclick={() => void copyImplDiff(it.id)}>Copy diff</button>
+                </div>
+                <pre class="diff">{#each shownLines as line, li (li)}<span class="dl {unifiedDiffLineClass(line)}">{line || ' '}</span>{'\n'}{/each}</pre>
               {:else}
                 <p class="muted">No code changes captured.</p>
               {/if}
@@ -1110,6 +1114,9 @@
     background: var(--term-bg);
   }
 
+  .diff-actions {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-block-start: 6px; font-size: var(--fs-xs);
+  }
   .diff {
     margin: 6px 0 0; max-height: 360px; overflow: auto;
     font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.45;
@@ -1130,58 +1137,14 @@
     padding: 2px 6px;
     border-radius: var(--radius-s);
   }
-  .pf.pass {
-    background: var(--success-soft);
-    color: var(--success);
-  }
-  .pf.fail {
-    background: var(--danger-soft);
-    color: var(--danger);
-  }
-
-
-
-
-  .modal-lede {
-    margin: 0 0 10px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    line-height: 1.5;
-  }
+  .pf.pass { background: var(--success-soft); color: var(--success); }
+  .pf.fail { background: var(--danger-soft); color: var(--danger); }
+  .modal-lede { margin: 0 0 10px; font-size: var(--fs-s); color: var(--text-dim); line-height: 1.5; }
   /* Same field-label style as every other Otto form (app.css .field > label). */
-  .field-label {
-    font-size: var(--fs-s);
-    font-weight: 500;
-    color: var(--text-dim);
-    display: block;
-    margin-bottom: 4px;
-  }
-  .src-toggle {
-    display: flex;
-    gap: 8px;
-    margin-top: 10px;
-  }
-  .chip-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .chip-toggle.on {
-    background: var(--accent-soft);
-    border-color: var(--accent-line);
-    color: var(--accent-text);
-  }
-
-  
-  .grow {
-    flex: 1;
-  }
-  .mono {
-    font-family: var(--font-mono);
-  }
+  .field-label { font-size: var(--fs-s); font-weight: 500; color: var(--text-dim); display: block; margin-block-end: 4px; }
+  .src-toggle { display: flex; gap: 8px; margin-block-start: 10px; }
+  .chip-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 999px; font-size: var(--fs-xs); cursor: pointer; }
+  .chip-toggle.on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
+  .grow { flex: 1; }
+  .mono { font-family: var(--font-mono); }
 </style>

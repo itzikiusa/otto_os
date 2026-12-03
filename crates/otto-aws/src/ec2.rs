@@ -33,10 +33,15 @@ pub struct InstancesResp {
     /// The in-process lister stopped at its page cap: `instances` is partial.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Continuation cursor for fetching the next bounded page of instances.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
 }
 
-/// Pages the in-process `DescribeInstances` lister reads (×1000 rows).
-pub const TRUNCATED_WHAT: &str = "20,000 instances";
+/// Bounded rows returned per unpaged regional inventory sweep (5 pages × 500).
+pub const UNPAGED_MAX_PAGES: usize = 5;
+pub const UNPAGED_PAGE_SIZE: u32 = 500;
+pub const TRUNCATED_WHAT: &str = "2,500 instances";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct InstanceDetail {
@@ -50,6 +55,10 @@ pub struct InstancesQuery {
     pub region: Option<String>,
     pub state: Option<String>,
     pub q: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub max: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -207,39 +216,85 @@ pub async fn list_instances(
     a: &AwsAccountRow,
     q: &InstancesQuery,
 ) -> Result<InstancesResp> {
-    let mut args = vec!["ec2", "describe-instances"];
-    let filter;
     let state = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if let Some(st) = state {
         if !STATES.contains(&st) {
             return Err(Error::Invalid(format!("unknown instance state '{st}'")));
         }
+    }
+    let raw_token = q.token.as_deref().filter(|t| !t.is_empty());
+    if let Some(t) = raw_token {
+        crate::cli::reject_url_param_expansion("token", t)?;
+    }
+    let paged = raw_token.is_some() || q.max.is_some();
+    let page_size = if paged {
+        q.max.unwrap_or(200).clamp(5, 1000)
+    } else {
+        UNPAGED_PAGE_SIZE
+    };
+    let native_tok = raw_token.and_then(crate::native::native_token);
+    let is_cli_token = raw_token.is_some() && native_tok.is_none();
+
+    // F2d: EC2 lists auto-refresh (and fan out per region) — parse XML directly
+    // into typed `Ec2Instance` summaries instead of accumulating generic JSON.
+    if !is_cli_token {
+        if let Some(t) = svc.native_target(a, q.region.as_deref()).await? {
+            let max_pages = if paged { 1 } else { UNPAGED_MAX_PAGES };
+            if let Some(mut page) = crate::native::fallback(
+                crate::native::describe_instances_typed(
+                    &t,
+                    state,
+                    &[],
+                    native_tok,
+                    Some(page_size),
+                    max_pages,
+                )
+                .await,
+            )? {
+                svc.touch(a).await;
+                if let Some(text) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    page.instances.retain(|i| matches_query(i, text));
+                }
+                return Ok(InstancesResp {
+                    instances: page.instances,
+                    truncated: !paged && page.truncated,
+                    next_token: page.next_token,
+                });
+            }
+        }
+        if native_tok.is_some() {
+            return Err(crate::native::foreign_token_error());
+        }
+    }
+
+    let filter;
+    let max_arg;
+    let token_arg;
+    let mut args = vec!["ec2", "describe-instances"];
+    if let Some(st) = state {
         filter = format!("Name=instance-state-name,Values={st}");
         args.extend(["--filters", filter.as_str()]);
     }
-    // F2d: EC2 lists auto-refresh (and fan out per region) — one signed
-    // request per page instead of a Python child when static creds exist.
-    let native = match svc.native_target(a, q.region.as_deref()).await? {
-        Some(t) => {
-            crate::native::fallback(crate::native::describe_instances(&t, state, &[]).await)?
-        }
-        None => None,
-    };
-    let v = match native {
-        Some(v) => {
-            svc.touch(a).await;
-            v
-        }
-        None => svc.run_json(a, q.region.as_deref(), &args).await?,
-    };
+    if paged {
+        max_arg = page_size.to_string();
+        args.extend(["--max-items", max_arg.as_str()]);
+    }
+    if let Some(t) = raw_token {
+        token_arg = format!("--starting-token={t}");
+        args.push(token_arg.as_str());
+    }
+    let v = svc.run_json(a, q.region.as_deref(), &args).await?;
     let mut instances = normalize_instances(&v);
     if let Some(text) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         instances.retain(|i| matches_query(i, text));
     }
-    let truncated = v.get("Truncated").and_then(Value::as_bool) == Some(true);
+    let next_token = s(&v, "NextToken").filter(|t| !t.is_empty());
+    let truncated = (!paged && v.get("Truncated").and_then(Value::as_bool) == Some(true))
+        || (!paged && next_token.is_some());
     Ok(InstancesResp {
         instances,
         truncated,
+        next_token,
     })
 }
 

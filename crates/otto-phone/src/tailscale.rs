@@ -16,7 +16,8 @@
 //!   falls back to `--http=80`, which Tailscale's WireGuard still encrypts.
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -67,14 +68,23 @@ pub trait TailscaleCli: Send + Sync {
     }
     fn store_status(&self, _status: &PhoneAccessStatus) {}
     fn invalidate_status(&self) {}
+    fn status_flight(&self) -> Option<&tokio::sync::Mutex<()>> {
+        None
+    }
+    fn status_gen(&self) -> u64 {
+        0
+    }
 }
 
 type ProbeClientCache = Option<((String, IpAddr, u16), reqwest::Client)>;
 
 /// The real CLI.
 pub struct SystemCli {
-    path: Option<PathBuf>,
+    override_path: Option<PathBuf>,
+    path: StdMutex<Option<PathBuf>>,
     status_cache: StdMutex<Option<(Instant, u16, PhoneAccessStatus)>>,
+    status_flight: tokio::sync::Mutex<()>,
+    status_gen: AtomicU64,
     probe_client: StdMutex<ProbeClientCache>,
 }
 
@@ -83,24 +93,44 @@ pub struct SystemCli {
 /// or changes the real tailnet. Set but not a file → "not installed".
 pub const CLI_ENV: &str = "OTTO_TAILSCALE_CLI";
 
+fn detect_candidate(over: Option<&Path>) -> Option<PathBuf> {
+    match over {
+        Some(p) => Some(p.to_path_buf()).filter(|p| p.is_file()),
+        None => CLI_CANDIDATES
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file()),
+    }
+}
+
 impl SystemCli {
     pub fn detect() -> Self {
         Self::detect_with(std::env::var_os(CLI_ENV).map(PathBuf::from))
     }
 
     fn detect_with(over: Option<PathBuf>) -> Self {
-        let path = match over {
-            Some(p) => Some(p).filter(|p| p.is_file()),
-            None => CLI_CANDIDATES
-                .iter()
-                .map(PathBuf::from)
-                .find(|p| p.is_file()),
-        };
+        let initial = detect_candidate(over.as_deref());
         Self {
-            path,
+            override_path: over,
+            path: StdMutex::new(initial),
             status_cache: StdMutex::new(None),
+            status_flight: tokio::sync::Mutex::new(()),
+            status_gen: AtomicU64::new(0),
             probe_client: StdMutex::new(None),
         }
+    }
+
+    fn resolve_path(&self) -> Option<PathBuf> {
+        if let Ok(g) = self.path.lock() {
+            if let Some(p) = g.as_ref().filter(|p| p.is_file()) {
+                return Some(p.clone());
+            }
+        }
+        let fresh = detect_candidate(self.override_path.as_deref());
+        if let Ok(mut g) = self.path.lock() {
+            *g = fresh.clone();
+        }
+        fresh
     }
 
     fn client_for_probe(
@@ -132,7 +162,7 @@ impl SystemCli {
 
 impl TailscaleCli for SystemCli {
     fn path(&self) -> Option<String> {
-        self.path.as_ref().map(|p| p.display().to_string())
+        self.resolve_path().map(|p| p.display().to_string())
     }
 
     fn cached_status(&self) -> Option<PhoneAccessStatus> {
@@ -151,14 +181,23 @@ impl TailscaleCli for SystemCli {
     }
 
     fn invalidate_status(&self) {
+        self.status_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut g) = self.status_cache.lock() {
             *g = None;
         }
     }
 
+    fn status_flight(&self) -> Option<&tokio::sync::Mutex<()>> {
+        Some(&self.status_flight)
+    }
+
+    fn status_gen(&self) -> u64 {
+        self.status_gen.load(Ordering::Acquire)
+    }
+
     fn run<'a>(&'a self, args: Vec<String>) -> BoxFuture<'a, Result<CliOutput, String>> {
         Box::pin(async move {
-            let path = self.path.clone().ok_or("tailscale is not installed")?;
+            let path = self.resolve_path().ok_or("tailscale is not installed")?;
             let mut cmd = tokio::process::Command::new(path);
             cmd.args(&args)
                 .stdin(std::process::Stdio::null())
@@ -271,6 +310,25 @@ impl ServeView {
         };
         Some(PhoneServing { url, https, port })
     }
+}
+
+/// Parse `tailscale serve status --json`, rejecting non-zero exits and
+/// malformed non-empty JSON so unavailable state is never mistaken for Off.
+pub fn parse_serve_status_checked(
+    output: &CliOutput,
+    daemon_port: u16,
+) -> Result<ServeView, String> {
+    if !output.success {
+        return Err(first_line(
+            &output.stderr,
+            "could not read `tailscale serve status`",
+        ));
+    }
+    let trimmed = output.stdout.trim();
+    if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_err() {
+        return Err("could not parse `tailscale serve status` output".into());
+    }
+    Ok(parse_serve_status(&output.stdout, daemon_port))
 }
 
 /// Parse `tailscale serve status --json` (an empty config prints `{}` or
@@ -388,14 +446,42 @@ fn args(a: &[&str]) -> Vec<String> {
 
 /// Detect Tailscale + Otto's serve state. Never fails: problems land in
 /// `error` (the page renders them). Runs `status` and `serve status`
-/// concurrently and uses a 5-second cache on [`SystemCli`].
+/// concurrently, coalesces concurrent cache misses via `status_flight`, and
+/// fences cache publication against `enable`/`disable` mutations.
 pub async fn status(cli: &dyn TailscaleCli) -> PhoneAccessStatus {
     if let Some(cached) = cli.cached_status() {
         return cached;
     }
+    let _flight = match cli.status_flight() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
+    if let Some(cached) = cli.cached_status() {
+        return cached;
+    }
+    let gen_before = cli.status_gen();
     let out = status_fresh(cli).await;
-    cli.store_status(&out);
+    if cli.status_gen() == gen_before && out.error.is_none() {
+        cli.store_status(&out);
+    }
     out
+}
+
+/// Lightweight check returning only whether Otto is currently served (without
+/// spawning `tailscale status --json` or sorting all tailnet peers).
+pub async fn serving_only(cli: &dyn TailscaleCli) -> Result<Option<PhoneServing>, String> {
+    if let Some(cached) = cli.cached_status() {
+        return Ok(cached.serving);
+    }
+    if cli.path().is_none() {
+        return Ok(None);
+    }
+    let o = cli.run(args(&["serve", "status", "--json"])).await?;
+    let view = parse_serve_status_checked(&o, daemon_port())?;
+    if view.otto_funnel {
+        return Err("Tailscale Funnel is ON for Otto".into());
+    }
+    Ok(view.serving())
 }
 
 async fn status_fresh(cli: &dyn TailscaleCli) -> PhoneAccessStatus {
@@ -412,7 +498,7 @@ async fn status_fresh(cli: &dyn TailscaleCli) -> PhoneAccessStatus {
         cli.run(args(&["serve", "status", "--json"])),
     );
     match st_res {
-        Ok(o) if !o.stdout.trim().is_empty() => apply_status_json(&o.stdout, &mut out),
+        Ok(o) if o.success && !o.stdout.trim().is_empty() => apply_status_json(&o.stdout, &mut out),
         Ok(o) => out.error = Some(first_line(&o.stderr, "tailscale is not running")),
         Err(e) => out.error = Some(e),
     }
@@ -420,21 +506,23 @@ async fn status_fresh(cli: &dyn TailscaleCli) -> PhoneAccessStatus {
         return out;
     }
     match serve_res {
-        Ok(o) => {
-            let view = parse_serve_status(&o.stdout, daemon_port());
-            out.serving = view.serving();
-            out.other_serves = !view.foreign_ports.is_empty();
-            if view.otto_funnel {
-                out.error = Some(
-                    "Tailscale Funnel is ON for Otto — it is reachable from the public internet. \
-                     Turn Phone access off (removes it) and on again."
-                        .into(),
-                );
+        Ok(o) => match parse_serve_status_checked(&o, daemon_port()) {
+            Ok(view) => {
+                out.serving = view.serving();
+                out.other_serves = !view.foreign_ports.is_empty();
+                if view.otto_funnel {
+                    out.error = Some(
+                        "Tailscale Funnel is ON for Otto — it is reachable from the public internet. \
+                         Turn Phone access off (removes it) and on again."
+                            .into(),
+                    );
+                }
+                if out.serving.as_ref().is_some_and(|s| !s.https) {
+                    out.note = Some(HTTP_NOTE.into());
+                }
             }
-            if out.serving.as_ref().is_some_and(|s| !s.https) {
-                out.note = Some(HTTP_NOTE.into());
-            }
-        }
+            Err(e) => out.error = Some(e),
+        },
         Err(e) => out.error = Some(e),
     }
     out
@@ -517,7 +605,7 @@ pub async fn enable(cli: &dyn TailscaleCli) -> Result<PhoneAccessStatus, String>
         .cloned()
         .ok_or("this Mac has no tailnet address")?;
     let o = cli.run(args(&["serve", "status", "--json"])).await?;
-    let view = parse_serve_status(&o.stdout, daemon_port());
+    let view = parse_serve_status_checked(&o, daemon_port())?;
     if view.otto_funnel {
         // Remove the public exposure before anything else.
         disable(cli).await?;
@@ -553,12 +641,19 @@ pub async fn enable(cli: &dyn TailscaleCli) -> Result<PhoneAccessStatus, String>
             "HTTPS failed ({https_err}) and port 80 is already served by another config"
         ));
     }
-    if !view.otto.iter().any(|m| m.1 == 80) {
+    let created_http = !view.otto.iter().any(|m| m.1 == 80);
+    if created_http {
         serve_on(cli, 80, false).await?;
     }
-    cli.probe(false, &name, &ip, 80)
-        .await
-        .map_err(|e| format!("Otto is served but did not answer through the tailnet: {e}"))?;
+    if let Err(e) = cli.probe(false, &name, &ip, 80).await {
+        if created_http {
+            let _ = serve_off(cli, 80, false).await;
+        }
+        cli.invalidate_status();
+        return Err(format!(
+            "Otto did not answer through the tailnet on HTTP: {e}"
+        ));
+    }
     let mut st = status_fresh(cli).await;
     st.note = Some(format!(
         "{HTTP_NOTE} (HTTPS error: {})",
@@ -572,7 +667,7 @@ pub async fn enable(cli: &dyn TailscaleCli) -> Result<PhoneAccessStatus, String>
 pub async fn disable(cli: &dyn TailscaleCli) -> Result<PhoneAccessStatus, String> {
     cli.invalidate_status();
     let o = cli.run(args(&["serve", "status", "--json"])).await?;
-    let view = parse_serve_status(&o.stdout, daemon_port());
+    let view = parse_serve_status_checked(&o, daemon_port())?;
     for (_, port, https) in &view.otto {
         serve_off(cli, *port, *https).await?;
     }
@@ -812,5 +907,40 @@ mod tests {
             .calls()
             .iter()
             .any(|c| c.get(1).map(String::as_str) == Some("--bg")));
+    }
+
+    #[test]
+    fn failed_or_malformed_serve_status_is_reported_as_error() {
+        let bad_exit = CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: "tailscaled not running".into(),
+        };
+        assert!(parse_serve_status_checked(&bad_exit, 7700).is_err());
+
+        let bad_json = CliOutput {
+            success: true,
+            stdout: "{not-json".into(),
+            stderr: String::new(),
+        };
+        assert!(parse_serve_status_checked(&bad_json, 7700).is_err());
+
+        let empty_ok = CliOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            parse_serve_status_checked(&empty_ok, 7700).unwrap(),
+            ServeView::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn serving_only_skips_tailscale_status_command() {
+        let cli = FakeCli::new(LIVE_HTTP);
+        let serving = serving_only(&cli).await.unwrap().unwrap();
+        assert_eq!(serving.url, "http://mac.tail1.ts.net");
+        assert_eq!(cli.calls(), vec![vec!["serve", "status", "--json"]]);
     }
 }

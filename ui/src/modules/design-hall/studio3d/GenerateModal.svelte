@@ -18,6 +18,7 @@
   import { auth } from '../../../lib/stores/auth.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
+  import { createStore } from '../create/createStore.svelte';
   import Gen3dProviderList from './Gen3dProviderList.svelte';
   import Provider3DManagerModal from './Provider3DManagerModal.svelte';
   import {
@@ -195,6 +196,16 @@
     untrack(() => void loadProvidersAndPresets());
   });
 
+  $effect(() => {
+    const existing = createStore.activeJobForArtifact(artifact.id);
+    if (existing && !activeJob) {
+      untrack(() => {
+        activeJob = existing;
+        startJobPoll(existing.id);
+      });
+    }
+  });
+
   onDestroy(() => {
     poller?.stop();
     if (imageUrl) URL.revokeObjectURL(imageUrl);
@@ -263,7 +274,7 @@
   async function cancelActive(): Promise<void> {
     if (!activeJob) return;
     try {
-      await mapi.cancel3dJob(activeJob.id);
+      await createStore.stop(activeJob.id);
       poller?.stop();
       poller = null;
       activeJob = null;
@@ -294,6 +305,7 @@
         useEma, flashvdm, trellisRes, trellisTex, trellisPbr, trellisRemesh,
       });
       const job = await mapi.start3dJob(req);
+      createStore.track(job);
       activeJob = job;
       if (job.status === 'succeeded') {
         toasts.success('3D model generated', job.title);
@@ -541,6 +553,7 @@
 
   {#snippet footer()}
     {#if activeJob}
+      <button type="button" class="btn ghost" onclick={onclose}>Hide</button>
       <button type="button" class="btn" onclick={() => void cancelActive()}>Cancel job</button>
     {:else if forgeMissing}
       <button type="button" class="btn" onclick={onclose}>Close</button>

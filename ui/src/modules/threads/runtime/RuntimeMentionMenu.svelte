@@ -24,6 +24,7 @@
     path: string; display: string; insertToken: string; isDir: boolean; nextText: string; nextCaret: number;
   }
   export interface PickedAgentMention { option: AskOption; nextText: string; nextCaret: number }
+  export interface MentionAriaState { listId: string | null; activeId: string | null }
 
   interface Props {
     text: string; cwd?: string | null; textareaEl?: HTMLTextAreaElement | null; anchorEl?: HTMLElement | null;
@@ -31,18 +32,21 @@
     onpickfile: (picked: PickedFileMention) => void;
     onpickagent?: (picked: PickedAgentMention) => void;
     ondrilldir: (nextText: string, nextCaret: number) => void;
+    onaria?: (state: MentionAriaState) => void;
   }
 
   let {
     text, cwd = null, textareaEl = null, anchorEl = null, allowAgents = true,
-    agentSectionLabel = 'Delegate to…', onpickfile, onpickagent, ondrilldir,
+    agentSectionLabel = 'Delegate to…', onpickfile, onpickagent, ondrilldir, onaria,
   }: Props = $props();
 
+  const menuId = $props.id();
   let filter = $state<MentionFilterMode>('all');
   let dismissedKey = $state<string | null>(null);
   let activeIdx = $state(0);
   let loadingFiles = $state(false);
   let fileResults = $state<RankedFileMention[]>([]);
+  let fileResultsFor = $state('');
   let caretPos = $state<number | null>(null);
   let composerFocused = $state(false);
   let placeBelow = $state(false);
@@ -163,13 +167,19 @@
 
     if (!tok || hidden || curFilter === 'agents') {
       loadingFiles = false;
-      if (!tok || curFilter === 'agents') fileResults = [];
+      if (!tok || curFilter === 'agents') {
+        fileResults = [];
+        fileResultsFor = '';
+      }
       return;
     }
 
     const q = tok.query;
+    const reqKey = `${targetCwd ?? ''}\0${q}`;
     const instant = untrack(() => instantOpenTabMentions(q, targetCwd));
-    if (instant.length > 0) fileResults = instant;
+    // Always replace prior query results immediately so stale entries cannot be selected while searching.
+    fileResults = instant;
+    fileResultsFor = reqKey;
 
     const delayMs = q === '' || q.endsWith('/') ? 0 : 40;
     loadingFiles = true;
@@ -181,6 +191,7 @@
         .then((ranked) => {
           if (ctl.signal.aborted) return;
           fileResults = ranked;
+          fileResultsFor = reqKey;
           loadingFiles = false;
         })
         .catch(() => {
@@ -194,6 +205,9 @@
     };
   });
 
+  const currentReqKey = $derived(token ? `${cwd ?? ''}\0${token.query}` : '');
+  const freshFileResults = $derived(fileResultsFor === currentReqKey ? fileResults : []);
+
   const unified = $derived.by(() => {
     if (!token || isDismissed) {
       return { files: [], agents: [], agentsFirst: false, flat: [] as UnifiedMentionItem[] };
@@ -201,7 +215,7 @@
     return buildUnifiedMentionResults({
       query: token.query,
       filter,
-      files: fileResults,
+      files: freshFileResults,
       agents: agentOptions,
       allowAgents: allowAgents && Boolean(onpickagent),
     });
@@ -210,6 +224,15 @@
   const menuOpen = $derived(
     Boolean(token && !isDismissed && (unified.flat.length > 0 || loadingFiles || filter !== 'all')),
   );
+
+  $effect(() => {
+    const listId = menuOpen ? `${menuId}-list` : null;
+    const activeId = menuOpen && unified.flat[activeIdx] ? `${menuId}-opt-${activeIdx}` : null;
+    onaria?.({ listId, activeId });
+    return () => {
+      onaria?.({ listId: null, activeId: null });
+    };
+  });
 
   $effect(() => {
     void unified.flat.length;
@@ -329,6 +352,14 @@
       e.preventDefault();
       return true;
     }
+    if (e.key === 'Enter' && (e.shiftKey || e.altKey) && !e.metaKey && !e.ctrlKey) {
+      const entry = unified.flat[activeIdx];
+      if (entry?.kind === 'file' && entry.file.isDir) {
+        selectFileItem(entry.file, true);
+        e.preventDefault();
+        return true;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
       activateEntry(unified.flat[activeIdx]);
       e.preventDefault();
@@ -359,6 +390,7 @@
         >
           <button
             type="button"
+            id="{menuId}-opt-{flatIndex}"
             class="rmm-row"
             role="option"
             aria-selected={flatIndex === activeIdx}
@@ -379,7 +411,7 @@
               type="button"
               class="rmm-attach-dir"
               aria-label="Attach folder {f.display}"
-              title="Attach folder {f.display}"
+              title="Attach folder {f.display} (⇧↵)"
               data-testid="at-mention-attach-folder"
               onmousedown={(ev) => ev.preventDefault()}
               onclick={() => selectFileItem(f, true)}
@@ -408,6 +440,7 @@
         >
           <button
             type="button"
+            id="{menuId}-opt-{flatIndex}"
             class="rmm-row"
             role="option"
             aria-selected={flatIndex === activeIdx}
@@ -438,10 +471,10 @@
           <button type="button" class="rmm-pill" class:on={filter === 'agents'} aria-pressed={filter === 'agents'} onmousedown={(e) => e.preventDefault()} onclick={() => (filter = 'agents')}>Agents</button>
         {/if}
       </div>
-      <span class="rmm-hint">↑↓ navigate · ⇥ open folder · ↵ select</span>
+      <span class="rmm-hint">↑↓ navigate · ⇥/↵ open · ⇧↵ attach folder</span>
     </div>
 
-    <div bind:this={listEl} class="rmm-scroll scroll-thin" role="listbox" aria-label="Mentions" data-testid="runtime-ask-mentions">
+    <div bind:this={listEl} id="{menuId}-list" class="rmm-scroll scroll-thin" role="listbox" aria-label="Mentions" data-testid="runtime-ask-mentions">
       {#if unified.agentsFirst}
         {@render agentsSection()}
         {@render filesSection()}

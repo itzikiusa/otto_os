@@ -133,6 +133,11 @@
   const inCenter = $derived(!!rootEl?.closest('[data-shell-center]'));
   const compactRow = $derived(pageTop && inCenter && !viewport.isDesktop && !isTauri);
   const phoneRow = $derived(compactRow && viewport.navDrawer);
+  // On-demand Side panel toggle in the page's top header across desktop, pop-out,
+  // tablet and phone (narrow Tauri windows host it in the shell's .mtopbar above).
+  const showSideToggle = $derived(
+    hostsBar && inCenter && !isEmbedded && (viewport.isDesktop || isPopout || !isTauri),
+  );
   // (A nested list that pushes for want of room — paneKeys nestedPush — has its
   // Back here on a tablet or desktop too.)
   const back = $derived(phoneRow || pageTop ? pageNav.back : null);
@@ -515,7 +520,7 @@
       {/if}
     </div>
     {#if hostsPane}<PaneControls />{:else if hostsPrimaryPane}<PaneControls pane="primary" />{/if}
-    {#if compactRow}<HeaderChrome part="trail" />{/if}
+    {#if showSideToggle}<HeaderChrome part="trail" />{/if}
   </div>
   {#if tabs && tabsBelow}
     <div class="ph-tabs-below">{@render tabs()}</div>

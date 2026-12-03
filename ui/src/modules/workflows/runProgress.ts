@@ -46,6 +46,9 @@ export interface LiveRunEvent {
   waitingApproval: boolean;
   /** The run's overview after this change; an event without one refetches. */
   overview: RunOverview | null;
+  /** Optional checkpoint generation/revision carried by deltas on checkpointed runs. */
+  checkpointRev?: number;
+  checkpointGeneration?: number;
 }
 
 /** Apply a live event's node SUMMARY in place (perf W5) — the event carries
@@ -53,17 +56,19 @@ export interface LiveRunEvent {
  *  refetch. Returns false (→ refetch) unless it is safe: a summary view of a
  *  running run, the very next `rev`, a node the view already lists, the
  *  run's overview (headline, state, attention — else it would freeze at the
- *  first snapshot), and no checkpointed (loop) pages, whose freshness an
- *  event cannot describe. */
+ *  first snapshot), and either a non-checkpointed run or a delta that carries
+ *  authoritative checkpoint generation/revision metadata. */
 export function applyLiveNode(run: WorkflowRun, ev: LiveRunEvent): boolean {
   const node = ev.node;
   if (!run.summary || !node || !ev.overview || ev.rev <= 0 || ev.rev !== (run.rev ?? 0) + 1) return false;
   if (run.status !== 'running' || ev.status !== 'running') return false;
-  if (run.checkpoint_rev) return false;
-  // Before the first checkpoint lands (`checkpoint_rev === 0`), a goal update
-  // signals a loop iteration or check completed: refetch `/progress` so the new
-  // `checkpoint_rev` triggers the shared checkpoint refresh immediately.
+  const hasCheckpointMeta = ev.checkpointRev !== undefined || ev.checkpointGeneration !== undefined;
+  if (run.checkpoint_rev && !hasCheckpointMeta) return false;
+  // Before the first checkpoint lands (`checkpoint_rev === 0`) or when deltas omit
+  // checkpoint metadata, a goal update signals a loop iteration or check completed:
+  // refetch `/progress` so the new `checkpoint_rev` triggers checkpoint refresh immediately.
   if (
+    !hasCheckpointMeta &&
     ev.overview.goal &&
     (ev.overview.goal.iteration !== run.overview?.goal?.iteration ||
       ev.overview.goal.criteria_met !== run.overview?.goal?.criteria_met ||
@@ -80,6 +85,8 @@ export function applyLiveNode(run: WorkflowRun, ev: LiveRunEvent): boolean {
   run.rev = ev.rev;
   run.waiting_approval = ev.waitingApproval;
   run.overview = ev.overview;
+  if (ev.checkpointRev !== undefined) run.checkpoint_rev = ev.checkpointRev;
+  if (ev.checkpointGeneration !== undefined) run.checkpoint_generation = ev.checkpointGeneration;
   return true;
 }
 

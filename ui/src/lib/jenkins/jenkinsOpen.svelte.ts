@@ -11,6 +11,10 @@ export interface JenkinsOpenRequest {
   job: string;
   queue_id?: number;
   number?: number;
+  /** Base build number when following an accepted Replay without an immediate build/queue id. */
+  replay_base?: number;
+  /** Earliest build number the accepted Replay can receive (`nextBuildNumber` before POST). */
+  next_build_number?: number;
 }
 
 class JenkinsOpen {

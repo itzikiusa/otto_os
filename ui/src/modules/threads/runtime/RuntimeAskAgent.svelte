@@ -17,7 +17,7 @@
   import { ASK_MAX_TARGETS, askableProviders, clampEffort } from './askAgents';
   import { askTargets } from './askTargets.svelte';
   import { fileMentionContext, type ComposerContext } from './composerContext';
-  import type { PickedAgentMention, PickedFileMention } from './RuntimeMentionMenu.svelte';
+  import type { MentionAriaState, PickedAgentMention, PickedFileMention } from './RuntimeMentionMenu.svelte';
   import { MentionMenuView } from '../threadLazy.svelte';
 
   interface Props {
@@ -36,6 +36,7 @@
     text?: string;
     onreplace?: (text: string) => void;
     onaddcontext?: (ctx: ComposerContext) => void;
+    onaria?: (state: MentionAriaState) => void;
   }
   let {
     part,
@@ -51,6 +52,7 @@
     text = '',
     onreplace,
     onaddcontext,
+    onaria,
   }: Props = $props();
 
   const ModelPicker = lazyComponent(() => import('../../../lib/components/ModelPickerPopover.svelte'));
@@ -136,6 +138,7 @@
     onpickfile={handlePickFile}
     onpickagent={handlePickAgent}
     ondrilldir={(nextText) => onreplace?.(nextText)}
+    {onaria}
   />{/if}
   {#if targets.length > 0 && allowAgents}
     <div class="aa-chips" role="group" aria-label="Agents this message goes to" data-testid="runtime-ask-targets">

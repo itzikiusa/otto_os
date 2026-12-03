@@ -8,7 +8,7 @@
   // than its pane fades at the edge it scrolls to (as the shared Tabs strip).
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import type { JenkinsStage } from '../../../lib/api/types';
-  import { durationText, stageStatus } from './jenkinsModel';
+  import { durationText, stageAccessibleLabel, stageStatus, stageTooltip } from './jenkinsModel';
 
   interface Props {
     stages: JenkinsStage[];
@@ -48,32 +48,35 @@
   <span class="st-dur">{durationText(s.duration_ms)}</span>
 {/snippet}
 
-{#snippet box(s: JenkinsStage)}
+{#snippet box(s: JenkinsStage, ancestors: readonly string[])}
   {@const st = stageStatus(s.status)}
+  {@const dur = durationText(s.duration_ms)}
+  {@const label = stageAccessibleLabel(ancestors, s.name, st.label, dur)}
+  {@const tip = stageTooltip(ancestors, s.name, st.label, dur)}
   {#if onselect}
     <button
       type="button"
       class="stage tone-{st.tone}"
       class:sel={s.id === selected}
       aria-pressed={s.id === selected}
-      aria-label="{s.name}: {st.label}, {durationText(s.duration_ms)}"
-      title="{s.name} · {st.label} · {durationText(s.duration_ms)}"
+      aria-label={label}
+      title={tip}
       data-testid="jk-stage"
       data-stage={s.name}
       data-status={st.key}
       onclick={() => onselect(s)}
     >{@render face(s, st)}</button>
   {:else}
-    <span class="stage plain tone-{st.tone}" role="img" aria-label="{s.name}: {st.label}, {durationText(s.duration_ms)}" title="{s.name} · {st.label} · {durationText(s.duration_ms)}" data-testid="jk-stage" data-stage={s.name} data-status={st.key}>{@render face(s, st)}</span>
+    <span class="stage plain tone-{st.tone}" role="img" aria-label={label} title={tip} data-testid="jk-stage" data-stage={s.name} data-status={st.key}>{@render face(s, st)}</span>
   {/if}
 {/snippet}
 
 <!-- A stage and, nested below it, its branches' own stages (any depth). -->
-{#snippet nested(list: JenkinsStage[])}
+{#snippet nested(list: JenkinsStage[], ancestors: readonly string[])}
   <div class="branches">
     {#each list as b (b.id)}
-      {@render box(b)}
-      {#if b.children.length > 0}{@render nested(b.children)}{/if}
+      {@render box(b, ancestors)}
+      {#if b.children.length > 0}{@render nested(b.children, [...ancestors, b.name])}{/if}
     {/each}
   </div>
 {/snippet}
@@ -82,8 +85,8 @@
   {#each stages as s, i (s.id)}
     {#if i > 0}<span class="link" aria-hidden="true"></span>{/if}
     <div class="col">
-      {@render box(s)}
-      {#if s.children.length > 0}{@render nested(s.children)}{/if}
+      {@render box(s, [])}
+      {#if s.children.length > 0}{@render nested(s.children, [s.name])}{/if}
     </div>
   {/each}
 </div>

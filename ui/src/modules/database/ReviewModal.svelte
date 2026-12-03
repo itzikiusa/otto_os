@@ -1,5 +1,6 @@
 <script lang="ts">
   import Badge from '../../lib/components/Badge.svelte';
+  import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import { plural } from '../../lib/plural';
   // Review-SQL modal (shared by cell edits, row duplication, deletes and the
   // doc editor). The textarea is the source of truth for what runs — it is
@@ -13,6 +14,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import type { DiffLine } from './EditFlow.svelte';
+  import type { ReviewTargetInfo } from './review-reconcile';
 
   /** Rows shown before the table folds the rest into a count. */
   const DIFF_MAX = 200;
@@ -21,6 +23,7 @@
     title: string;
     sql: string;
     diff?: DiffLine[];
+    target?: ReviewTargetInfo | null;
     /** Why the last run stopped partway (statement, engine message, what was
      *  written) — the modal stays open so the SQL can be fixed and re-run. */
     error?: string | null;
@@ -29,7 +32,7 @@
     onrun: () => void;
     onclose: () => void;
   }
-  let { title, sql, diff, error = null, running, onsql, onrun, onclose }: Props = $props();
+  let { title, sql, diff, target = null, error = null, running, onsql, onrun, onclose }: Props = $props();
 
   const lines = $derived(diff ?? []);
   const shownLines = $derived(lines.slice(0, DIFF_MAX));
@@ -98,8 +101,16 @@
           <span class="review-error-text">{error}</span>
         {/if}
       </div>
+      {#if target}
+        <div class="review-target">
+          <span class="rt-label">Target:</span>
+          <span class="mono rt-conn">{target.connName}</span>
+          <EnvBadge env={target.environment} readOnly={target.readOnly} />
+          {#if target.scope}<span class="mono rt-scope">· {target.scope}</span>{/if}
+        </div>
+      {/if}
       <div class="review-hint-row">
-        <p class="review-hint">Review and edit the statement before running. This will run against the connection.</p>
+        <p class="review-hint">Review and edit the statement before running. This will run against {target ? `${target.connName}${target.scope ? ` (${target.scope})` : ''}` : 'the connection'}.</p>
         <button type="button" class="btn small ghost" onclick={() => void copyWithToast(sql, 'SQL statement')} disabled={!sql.trim()} title="Copy statement">
           <Icon name="copy" size={12} /> Copy SQL
         </button>
@@ -274,5 +285,24 @@
   .review-kbd {
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  .review-target {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    border-radius: var(--radius-s);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: var(--fs-s);
+  }
+  .rt-label,
+  .rt-scope {
+    color: var(--text-dim);
+  }
+  .rt-conn {
+    font-weight: 600;
+    color: var(--text);
   }
 </style>

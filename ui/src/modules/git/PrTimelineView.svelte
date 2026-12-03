@@ -14,8 +14,8 @@
     pr: PrDetail;
     commits: PrCommit[] | null;
     commitsError: string | null;
-    /** An inline comment's file link: go to the Code tab (and jump to path). */
-    onopencode: (path?: string | null) => void;
+    /** An inline comment's file link: go to the Code tab (and jump to path/line). */
+    onopencode: (path?: string | null, line?: number | null, side?: 'old' | 'new' | null) => void;
     /** A commit sha: show that commit's changes. */
     onpickcommit: (sha: string) => void;
   }
@@ -48,7 +48,7 @@
               {#if ev.who}<strong>{ev.who}</strong>{/if}
               {#if ev.kind === 'opened'} opened this pull request
               {:else if ev.kind === 'commits'} pushed {plural(ev.commits.length, 'commit')}
-              {:else if ev.kind === 'comment'} commented{#if ev.comment.path}{' '}on <button class="link mono" onclick={() => onopencode(ev.comment.path)}>{ev.comment.path.split('/').pop()}{ev.comment.line != null ? `:${ev.comment.line}` : ''}</button>{/if}{#if ev.replies > 0}<span class="dim">{' · '}{plural(ev.replies, 'reply', 'replies')}</span>{/if}{#if ev.comment.resolved}<span class="chip ok chip-gap">Resolved</span>{/if}
+              {:else if ev.kind === 'comment'} commented{#if ev.comment.path}{' '}on <button class="link mono" onclick={() => onopencode(ev.comment.path, ev.comment.line, ev.comment.side)}>{ev.comment.path.split('/').pop()}{ev.comment.line != null ? `:${ev.comment.line}` : ''}</button>{/if}{#if ev.replies > 0}<span class="dim">{' · '}{plural(ev.replies, 'reply', 'replies')}</span>{/if}{#if ev.comment.resolved}<span class="chip ok chip-gap">Resolved</span>{/if}
               {:else if ev.kind === 'approved'} approved these changes
               {:else if ev.kind === 'changes'} requested changes
               {:else if ev.kind === 'closed'}{ev.state === 'merged' ? 'Merged' : 'Closed without merging'}

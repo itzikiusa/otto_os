@@ -120,6 +120,20 @@ pub struct Reply {
     pub body: Vec<u8>,
 }
 
+/// Result of streaming a bounded tail (or post-offset suffix) of a text endpoint.
+#[derive(Debug)]
+pub struct TailReply {
+    pub body: Vec<u8>,
+    /// Total raw bytes consumed from the upstream body stream.
+    pub total_bytes: u64,
+    /// Complete lines discarded before `body` while maintaining the rolling tail window.
+    pub dropped_lines: usize,
+    /// `true` when earlier bytes were trimmed or the stream hit its byte/time budget.
+    pub truncated: bool,
+    /// `true` when `skip_bytes > 0` was skipped cleanly and `body` holds only bytes after it.
+    pub incremental: bool,
+}
+
 impl Reply {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
@@ -302,6 +316,110 @@ impl JenkinsClient {
     /// bounded slice of a console log that may be hundreds of MiB.
     pub async fn get_prefix(&self, path: &str, cap: usize) -> JResult<(Reply, bool)> {
         self.read(Method::GET, path, None, cap, true).await
+    }
+
+    /// Stream `path` while keeping at most `keep_bytes` of tail bytes in memory,
+    /// discarding the first `skip_bytes` without buffering, and stopping at
+    /// `max_read_bytes` or `timeout`.
+    pub async fn get_tail(
+        &self,
+        path: &str,
+        skip_bytes: u64,
+        keep_bytes: usize,
+        max_read_bytes: usize,
+        timeout: Duration,
+    ) -> JResult<TailReply> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut resp = self.begin(Method::GET, path, None, timeout).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.chunk().await.ok().flatten().unwrap_or_default();
+            return Err(self.status_error(status, path, &body));
+        }
+
+        let keep = keep_bytes.max(1024);
+        let cap_hint = resp
+            .content_length()
+            .map(|n| (n.saturating_sub(skip_bytes) as usize).min(keep))
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(cap_hint);
+        let mut total_bytes: u64 = 0;
+        let mut skip_remaining = skip_bytes;
+        let mut dropped_lines: usize = 0;
+        let mut truncated = false;
+
+        loop {
+            let chunk_res = match tokio::time::timeout_at(deadline, resp.chunk()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    if total_bytes == 0 {
+                        return Err(JenkinsError::Unreachable(format!(
+                            "Timed out reading {path} from Jenkins."
+                        )));
+                    }
+                    truncated = true;
+                    break;
+                }
+            };
+            let Some(chunk) = chunk_res.map_err(|e| self.transport_error(&e))? else {
+                break;
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let remaining_read = (max_read_bytes as u64).saturating_sub(total_bytes);
+            if remaining_read == 0 {
+                truncated = true;
+                break;
+            }
+            let hit_read_cap = (chunk.len() as u64) > remaining_read;
+            let slice = if hit_read_cap {
+                &chunk[..remaining_read as usize]
+            } else {
+                &chunk[..]
+            };
+
+            if skip_remaining > 0 {
+                if (slice.len() as u64) <= skip_remaining {
+                    skip_remaining -= slice.len() as u64;
+                    total_bytes += slice.len() as u64;
+                } else {
+                    let after = &slice[skip_remaining as usize..];
+                    total_bytes += slice.len() as u64;
+                    skip_remaining = 0;
+                    buf.extend_from_slice(after);
+                }
+            } else {
+                total_bytes += slice.len() as u64;
+                buf.extend_from_slice(slice);
+            }
+
+            if buf.len() > keep {
+                let excess = buf.len() - keep;
+                if let Some(rel) = buf[excess..].iter().position(|&b| b == b'\n') {
+                    let cut = excess + rel + 1;
+                    dropped_lines += buf[..cut].iter().filter(|&&b| b == b'\n').count();
+                    buf.drain(..cut);
+                } else {
+                    buf.drain(..excess);
+                }
+                truncated = true;
+            }
+
+            if hit_read_cap {
+                truncated = true;
+                break;
+            }
+        }
+
+        let incremental = skip_bytes > 0 && skip_remaining == 0;
+        Ok(TailReply {
+            body: buf,
+            total_bytes,
+            dropped_lines,
+            truncated,
+            incremental,
+        })
     }
 
     /// GET `path` with its body left to the caller to stream (an artefact of

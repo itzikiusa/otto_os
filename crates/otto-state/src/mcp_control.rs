@@ -687,36 +687,76 @@ impl McpToolsRepo {
     /// on the content Otto had stored for it.
     pub async fn upsert_discovered(&self, server_id: &Id, tools: &[DiscoveredTool]) -> Result<()> {
         let now = fmt(Utc::now());
-        let first_discovery: bool =
-            sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM mcp_tools WHERE server_id = ?)")
-                .bind(server_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(dberr("lookup mcp tools"))?;
-        for t in tools {
-            let existing = sqlx::query(
-                "SELECT id, description, input_schema_json, annotations_json, reviewed_hash \
-                 FROM mcp_tools WHERE server_id = ? AND name = ?",
-            )
-            .bind(server_id)
-            .bind(&t.name)
-            .fetch_optional(&self.pool)
+        let mut tx = self
+            .pool
+            .begin()
             .await
-            .map_err(dberr("lookup mcp tool"))?;
+            .map_err(dberr("upsert mcp tools tx"))?;
+        let existing_rows = sqlx::query(
+            "SELECT id, name, title, description, input_schema_json, annotations_json, \
+             risk_label, injection_risk, mutating, supports_dry_run, risk_overridden, reviewed_hash \
+             FROM mcp_tools WHERE server_id = ?",
+        )
+        .bind(server_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(dberr("lookup mcp tools"))?;
+        let first_discovery = existing_rows.is_empty();
+        struct ExistingTool {
+            id: String,
+            title: Option<String>,
+            description: Option<String>,
+            schema: String,
+            annot: String,
+            risk_label: String,
+            injection_risk: String,
+            mutating: bool,
+            supports_dry_run: bool,
+            risk_overridden: bool,
+            reviewed_hash: Option<String>,
+        }
+        let mut existing_map: std::collections::HashMap<String, ExistingTool> =
+            std::collections::HashMap::with_capacity(existing_rows.len());
+        for row in existing_rows {
+            let name: String = row.get("name");
+            existing_map.insert(
+                name,
+                ExistingTool {
+                    id: row.get("id"),
+                    title: row.get("title"),
+                    description: row.get("description"),
+                    schema: row.get("input_schema_json"),
+                    annot: row.get("annotations_json"),
+                    risk_label: row.get("risk_label"),
+                    injection_risk: row.get("injection_risk"),
+                    mutating: row.get::<i64, _>("mutating") != 0,
+                    supports_dry_run: row.get::<i64, _>("supports_dry_run") != 0,
+                    risk_overridden: row.get::<i64, _>("risk_overridden") != 0,
+                    reviewed_hash: row.get("reviewed_hash"),
+                },
+            );
+        }
+        for t in tools {
             let schema = serde_json::to_string(&t.input_schema).unwrap_or_else(|_| "{}".into());
             let annot = serde_json::to_string(&t.annotations).unwrap_or_else(|_| "{}".into());
-            match existing {
-                Some(row) => {
-                    let id: String = row.get("id");
-                    let reviewed: String = row
-                        .get::<Option<String>, _>("reviewed_hash")
-                        .unwrap_or_else(|| {
-                            tool_content_hash(
-                                row.get::<Option<String>, _>("description").as_deref(),
-                                &row.get::<String, _>("input_schema_json"),
-                                &row.get::<String, _>("annotations_json"),
-                            )
-                        });
+            match existing_map.get(&t.name) {
+                Some(ex) => {
+                    let labels_match = ex.risk_overridden
+                        || (ex.risk_label == t.risk_label && ex.injection_risk == t.injection_risk);
+                    let unchanged = ex.reviewed_hash.is_some()
+                        && ex.title == t.title
+                        && ex.description == t.description
+                        && ex.schema == schema
+                        && ex.annot == annot
+                        && ex.mutating == t.mutating
+                        && ex.supports_dry_run == t.supports_dry_run
+                        && labels_match;
+                    if unchanged {
+                        continue;
+                    }
+                    let reviewed: String = ex.reviewed_hash.clone().unwrap_or_else(|| {
+                        tool_content_hash(ex.description.as_deref(), &ex.schema, &ex.annot)
+                    });
                     // The pin guard lives IN the UPDATE: an admin `patch` landing
                     // between a separate read and this write would otherwise have
                     // its label overwritten while the row stays `risk_overridden`.
@@ -729,8 +769,8 @@ impl McpToolsRepo {
                     )
                     .bind(&t.title).bind(&t.description).bind(&schema).bind(&annot)
                     .bind(&t.risk_label).bind(&t.injection_risk).bind(t.mutating as i64)
-                    .bind(t.supports_dry_run as i64).bind(&reviewed).bind(&now).bind(&id)
-                    .execute(&self.pool).await.map_err(dberr("update mcp tool"))?;
+                    .bind(t.supports_dry_run as i64).bind(&reviewed).bind(&now).bind(&ex.id)
+                    .execute(&mut *tx).await.map_err(dberr("update mcp tool"))?;
                 }
                 None => {
                     let (enabled, reviewed) = if first_discovery {
@@ -753,10 +793,11 @@ impl McpToolsRepo {
                     .bind((t.risk_label == "dangerous") as i64)
                     .bind(&reviewed)
                     .bind(&now).bind(&now)
-                    .execute(&self.pool).await.map_err(dberr("insert mcp tool"))?;
+                    .execute(&mut *tx).await.map_err(dberr("insert mcp tool"))?;
                 }
             }
         }
+        tx.commit().await.map_err(dberr("commit mcp tools"))?;
         Ok(())
     }
 
@@ -1291,13 +1332,13 @@ impl McpCallLogRepo {
             "SELECT server_id, server_name, tool,
                     COUNT(*) AS calls,
                     SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS errors,
-                    AVG(COALESCE(latency_ms,0)) AS avg_latency,
-                    MAX(COALESCE(latency_ms,0)) AS max_latency,
+                    COALESCE(AVG(latency_ms), 0.0) AS avg_latency,
+                    COALESCE(MAX(latency_ms), 0) AS max_latency,
                     SUM(COALESCE(bytes,0)) AS total_bytes,
-                    AVG(COALESCE(bytes,0)) AS avg_bytes,
+                    COALESCE(AVG(bytes), 0.0) AS avg_bytes,
                     MAX(created_at) AS last_called
              FROM mcp_call_log
-             WHERE decision != 'denied' AND decision != 'pending_approval'",
+             WHERE decision != 'denied' AND decision != 'pending_approval' AND decision != 'dry_run' AND dry_run = 0",
         );
         if let Some(ids) = workspace_ids {
             if ids.is_empty() {
@@ -1451,6 +1492,64 @@ impl McpApprovalRepo {
         Ok(row)
     }
 
+    /// Atomically reuse an existing unexpired pending approval for the exact
+    /// `(workspace_id, server_id, tool, args_hash, requested_by, requested_by_session_id)`
+    /// tuple, or insert a new pending approval if none exists.
+    /// Returns `(approval, created_new)`.
+    pub async fn create_or_reuse_pending(&self, n: NewApproval) -> Result<(McpApproval, bool)> {
+        let now = fmt(Utc::now());
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("create or reuse approval tx"))?;
+        if let Some(existing) = sqlx::query(
+            "SELECT * FROM mcp_approvals
+             WHERE status = 'pending'
+               AND tool IS ? AND args_hash IS ? AND requested_by IS ?
+               AND requested_by_session_id IS ?
+               AND server_id IS ?
+               AND workspace_id IS ?
+               AND (expires_at IS NULL OR expires_at > ?)
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&n.tool)
+        .bind(&n.args_hash)
+        .bind(&n.requested_by)
+        .bind(&n.requested_by_session_id)
+        .bind(&n.server_id)
+        .bind(&n.workspace_id)
+        .bind(&now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(dberr("find pending approval"))?
+        {
+            let row = row_to_approval(&existing);
+            tx.commit().await.map_err(dberr("commit reuse approval"))?;
+            return Ok((row, false));
+        }
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO mcp_approvals (id, workspace_id, kind, server_id, server_name, tool, title, detail, args_redacted_json, args_hash, risk_label, status, requested_by, requested_by_kind, requested_by_session_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+        )
+        .bind(&id).bind(&n.workspace_id).bind(&n.kind).bind(&n.server_id).bind(&n.server_name)
+        .bind(&n.tool).bind(&n.title).bind(&n.detail).bind(&n.args_redacted_json).bind(&n.args_hash)
+        .bind(&n.risk_label).bind(&n.requested_by).bind(&n.requested_by_kind)
+        .bind(&n.requested_by_session_id).bind(&now)
+        .bind(&n.expires_at)
+        .execute(&mut *tx).await.map_err(dberr("create approval"))?;
+        let r = sqlx::query("SELECT * FROM mcp_approvals WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(dberr("approval"))?;
+        let row = row_to_approval(&r);
+        tx.commit().await.map_err(dberr("commit create approval"))?;
+        approval_changed(Some(&row.id), row.workspace_id.as_deref(), &row.status);
+        Ok((row, true))
+    }
+
     pub async fn get(&self, id: &Id) -> Result<McpApproval> {
         let r = sqlx::query("SELECT * FROM mcp_approvals WHERE id = ?")
             .bind(id)
@@ -1463,11 +1562,14 @@ impl McpApprovalRepo {
     /// The pending approvals a session's calls are waiting on (a workflow
     /// step's thread shows "Needs you" for them), oldest first.
     pub async fn pending_for_session(&self, session_id: &str) -> Result<Vec<McpApproval>> {
+        let now = fmt(Utc::now());
         let rows = sqlx::query(
             "SELECT * FROM mcp_approvals WHERE requested_by_session_id = ? \
-             AND status = 'pending' ORDER BY created_at",
+             AND status = 'pending' AND (expires_at IS NULL OR expires_at > ?) \
+             ORDER BY created_at",
         )
         .bind(session_id)
+        .bind(&now)
         .fetch_all(&self.pool)
         .await
         .map_err(dberr("pending approvals"))?;
@@ -1502,6 +1604,20 @@ impl McpApprovalRepo {
         status: Option<&str>,
         limit: i64,
     ) -> Result<Vec<McpApproval>> {
+        self.list_page(workspace_ids, status, limit, 0).await
+    }
+
+    pub async fn list_page(
+        &self,
+        workspace_ids: Option<&[String]>,
+        status: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<McpApproval>> {
+        if status == Some("expired") {
+            let _ = self.expire_stale().await;
+        }
+        let now = fmt(Utc::now());
         let mut sql = String::from("SELECT * FROM mcp_approvals WHERE 1=1");
         if let Some(ids) = workspace_ids {
             if ids.is_empty() {
@@ -1515,7 +1631,10 @@ impl McpApprovalRepo {
         if status.is_some() {
             sql.push_str(" AND status = ?");
         }
-        sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+        if status == Some("pending") {
+            sql.push_str(" AND (expires_at IS NULL OR expires_at > ?)");
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?");
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(ids) = workspace_ids {
             for id in ids {
@@ -1525,7 +1644,12 @@ impl McpApprovalRepo {
         if let Some(s) = status {
             query = query.bind(s);
         }
-        query = query.bind(if limit <= 0 { 200 } else { limit.min(1000) });
+        if status == Some("pending") {
+            query = query.bind(&now);
+        }
+        query = query
+            .bind(if limit <= 0 { 200 } else { limit.min(1000) })
+            .bind(offset.max(0));
         let rows = query
             .fetch_all(&self.pool)
             .await
@@ -1543,6 +1667,10 @@ impl McpApprovalRepo {
         workspace_ids: Option<&[String]>,
         status: Option<&str>,
     ) -> Result<Vec<(Option<String>, Option<String>, i64)>> {
+        if status == Some("expired") {
+            let _ = self.expire_stale().await;
+        }
+        let now = fmt(Utc::now());
         let mut sql =
             String::from("SELECT server_id, tool, COUNT(*) AS n FROM mcp_approvals WHERE 1=1");
         if let Some(ids) = workspace_ids {
@@ -1557,6 +1685,9 @@ impl McpApprovalRepo {
         if status.is_some() {
             sql.push_str(" AND status = ?");
         }
+        if status == Some("pending") {
+            sql.push_str(" AND (expires_at IS NULL OR expires_at > ?)");
+        }
         sql.push_str(" GROUP BY server_id, tool");
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(ids) = workspace_ids {
@@ -1566,6 +1697,9 @@ impl McpApprovalRepo {
         }
         if let Some(s) = status {
             query = query.bind(s);
+        }
+        if status == Some("pending") {
+            query = query.bind(&now);
         }
         let rows = query
             .fetch_all(&self.pool)
@@ -1577,7 +1711,7 @@ impl McpApprovalRepo {
             .collect())
     }
 
-    /// Decide an approval. Enforces: still pending, and approver != requester
+    /// Decide an approval. Enforces: still pending, unexpired, and approver != requester
     /// (separation of duties) unless the request was raised by an agent acting
     /// on that user's behalf — see [`McpApproval::requester_may_decide`].
     /// Returns the updated row.
@@ -1589,11 +1723,31 @@ impl McpApprovalRepo {
         note: Option<&str>,
     ) -> Result<McpApproval> {
         let cur = self.get(id).await?;
+        let now = fmt(Utc::now());
         if cur.status != "pending" {
             return Err(otto_core::Error::Conflict(format!(
                 "approval is already {}",
                 cur.status
             )));
+        }
+        if cur
+            .expires_at
+            .as_deref()
+            .is_some_and(|exp| exp <= now.as_str())
+        {
+            let expired = sqlx::query(
+                "UPDATE mcp_approvals SET status = 'expired' \
+                 WHERE id = ? AND status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?",
+            )
+            .bind(id)
+            .bind(&now)
+            .execute(&self.pool)
+            .await
+            .map_err(dberr("expire approval"))?;
+            if expired.rows_affected() == 1 {
+                approval_changed(Some(&cur.id), cur.workspace_id.as_deref(), "expired");
+            }
+            return Err(otto_core::Error::Conflict("approval has expired".into()));
         }
         if cur.requested_by.as_deref() == Some(decided_by) && !cur.requester_may_decide() {
             return Err(otto_core::Error::Invalid(
@@ -1602,14 +1756,45 @@ impl McpApprovalRepo {
         }
         let status = if approved { "approved" } else { "denied" };
         let changed = sqlx::query(
-            "UPDATE mcp_approvals SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+            "UPDATE mcp_approvals SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? \
+             WHERE id = ? AND status = 'pending' AND (expires_at IS NULL OR expires_at > ?)",
         )
-        .bind(status).bind(decided_by).bind(note).bind(fmt(Utc::now())).bind(id)
-        .execute(&self.pool).await.map_err(dberr("decide approval"))?;
+        .bind(status)
+        .bind(decided_by)
+        .bind(note)
+        .bind(&now)
+        .bind(id)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("decide approval"))?;
         if changed.rows_affected() != 1 {
-            return Err(otto_core::Error::Conflict(
-                "approval was already decided".into(),
-            ));
+            let latest = self.get(id).await?;
+            if latest.status == "pending"
+                && latest
+                    .expires_at
+                    .as_deref()
+                    .is_some_and(|exp| exp <= now.as_str())
+            {
+                let expired = sqlx::query(
+                    "UPDATE mcp_approvals SET status = 'expired' \
+                     WHERE id = ? AND status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?",
+                )
+                .bind(id)
+                .bind(&now)
+                .execute(&self.pool)
+                .await
+                .map_err(dberr("expire approval"))?;
+                if expired.rows_affected() == 1 {
+                    approval_changed(Some(&latest.id), latest.workspace_id.as_deref(), "expired");
+                }
+                return Err(otto_core::Error::Conflict("approval has expired".into()));
+            }
+            return Err(otto_core::Error::Conflict(if latest.status == "expired" {
+                "approval has expired".into()
+            } else {
+                "approval was already decided".into()
+            }));
         }
         let row = self.get(id).await?;
         approval_changed(Some(&row.id), row.workspace_id.as_deref(), &row.status);
@@ -2720,5 +2905,113 @@ mod tests {
             (after.name.as_str(), after.command.as_str()),
             ("test", "echo")
         );
+    }
+
+    #[tokio::test]
+    async fn expired_approvals_cannot_be_decided_or_listed_as_pending() {
+        let pool = mem_pool().await;
+        let (ws, _user) = seed(&pool).await;
+        let repo = McpApprovalRepo::new(pool.clone());
+        let past = fmt(Utc::now() - chrono::Duration::minutes(5));
+        let a = repo
+            .create(NewApproval {
+                workspace_id: Some(ws.clone()),
+                kind: "tool_call".into(),
+                server_id: Some("srv1".into()),
+                server_name: Some("s".into()),
+                tool: Some("danger".into()),
+                title: "s -> danger".into(),
+                detail: None,
+                args_redacted_json: "{}".into(),
+                args_hash: Some("H".into()),
+                risk_label: Some("dangerous".into()),
+                requested_by: Some("agent".into()),
+                requested_by_kind: Some("agent".into()),
+                requested_by_session_id: Some("sess-1".into()),
+                expires_at: Some(past),
+            })
+            .await
+            .unwrap();
+        assert!(repo
+            .list(Some(std::slice::from_ref(&ws)), Some("pending"), 50)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(repo
+            .count_by_server_tool(Some(std::slice::from_ref(&ws)), Some("pending"))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(repo.pending_for_session("sess-1").await.unwrap().is_empty());
+        let err = repo
+            .decide(&a.id, true, "reviewer", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, otto_core::Error::Conflict(_)));
+        assert_eq!(repo.get(&a.id).await.unwrap().status, "expired");
+    }
+
+    #[tokio::test]
+    async fn create_or_reuse_pending_deduplicates_and_stats_skip_dry_run() {
+        let pool = mem_pool().await;
+        let (ws, _user) = seed(&pool).await;
+        let repo = McpApprovalRepo::new(pool.clone());
+        let future = fmt(Utc::now() + chrono::Duration::minutes(10));
+        let mk = |sess: &str| NewApproval {
+            workspace_id: Some(ws.clone()),
+            kind: "tool_call".into(),
+            server_id: Some("srv1".into()),
+            server_name: Some("s".into()),
+            tool: Some("danger".into()),
+            title: "s -> danger".into(),
+            detail: None,
+            args_redacted_json: "{}".into(),
+            args_hash: Some("H".into()),
+            risk_label: Some("dangerous".into()),
+            requested_by: Some("u".into()),
+            requested_by_kind: Some("agent".into()),
+            requested_by_session_id: Some(sess.into()),
+            expires_at: Some(future.clone()),
+        };
+        let (a1, c1) = repo.create_or_reuse_pending(mk("s1")).await.unwrap();
+        let (a2, c2) = repo.create_or_reuse_pending(mk("s1")).await.unwrap();
+        let (a3, c3) = repo.create_or_reuse_pending(mk("s2")).await.unwrap();
+        assert!(c1 && !c2 && c3);
+        assert_eq!(a1.id, a2.id);
+        assert_ne!(a1.id, a3.id);
+
+        let log = McpCallLogRepo::new(pool.clone());
+        log.insert(NewCallLog {
+            workspace_id: Some(ws.clone()),
+            server_id: Some("srv1".into()),
+            tool: "t".into(),
+            direction: "inbound".into(),
+            args_redacted_json: "{}".into(),
+            decision: "dry_run".into(),
+            dry_run: true,
+            ok: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        log.insert(NewCallLog {
+            workspace_id: Some(ws.clone()),
+            server_id: Some("srv1".into()),
+            tool: "t".into(),
+            direction: "inbound".into(),
+            args_redacted_json: "{}".into(),
+            decision: "allowed".into(),
+            ok: true,
+            latency_ms: Some(40),
+            bytes: Some(200),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = log.stats(Some(&[ws]), None).await.unwrap();
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].calls, 1);
+        assert_eq!(st[0].avg_latency_ms, 40.0);
+        assert_eq!(st[0].avg_bytes, 200.0);
     }
 }

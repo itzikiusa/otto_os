@@ -13,7 +13,7 @@ export function buildModeMenu(mode: InteractionMode, onMode: (m: InteractionMode
   return INTERACTION_MODES.map(
     (m): MenuItem => ({
       label: modeLabel(m.id),
-      hint: m.id === 'plan' ? '⇧⇥' : undefined,
+      hint: m.id === 'plan' ? '⌃⇧P' : undefined,
       title: m.hint,
       checked: mode === m.id,
       action: () => onMode(m.id),

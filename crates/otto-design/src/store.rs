@@ -2009,6 +2009,21 @@ impl Store {
         since: Option<&str>,
         limit: i64,
     ) -> Result<Vec<DesignSignal>> {
+        self.list_signals_paged(workspaces, artifact_id, kind, since, None, limit, 0)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_signals_paged(
+        &self,
+        workspaces: Option<&[Id]>,
+        artifact_id: Option<&str>,
+        kind: Option<&str>,
+        since: Option<&str>,
+        ids: Option<&[Id]>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<DesignSignal>> {
         let mut sql = String::from("SELECT * FROM design_signals WHERE 1 = 1");
         let mut args = Vec::new();
         if let Some(ws) = workspaces {
@@ -2020,6 +2035,14 @@ impl Store {
                 placeholders(ws.len())
             ));
             args.extend(ws.iter().map(|w| Arg::S(w.clone())));
+        }
+        if let Some(id_list) = ids {
+            if id_list.is_empty() {
+                return Ok(vec![]);
+            }
+            let capped: Vec<&str> = id_list.iter().take(200).map(|s| s.as_str()).collect();
+            sql.push_str(&format!(" AND id IN ({})", placeholders(capped.len())));
+            args.extend(capped.into_iter().map(|id| Arg::S(id.to_string())));
         }
         if let Some(a) = artifact_id {
             sql.push_str(" AND artifact_id = ?");
@@ -2033,8 +2056,9 @@ impl Store {
             sql.push_str(" AND created_at >= ?");
             args.push(Arg::S(t.to_string()));
         }
-        sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+        sql.push_str(" ORDER BY created_at DESC LIMIT ? OFFSET ?");
         args.push(Arg::I(if limit > 0 { limit.min(1_000) } else { 200 }));
+        args.push(Arg::I(offset.max(0)));
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for a in &args {
             q = match a {

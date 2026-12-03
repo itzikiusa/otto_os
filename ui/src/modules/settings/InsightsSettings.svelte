@@ -1,5 +1,6 @@
 <script lang="ts">
   import { announce, announceShown } from '../../lib/announce.svelte';
+  import { plural } from '../../lib/plural';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { toastError } from '../../lib/toastError';
   import { sectionLabel } from './sections';
@@ -190,9 +191,28 @@
     {/if}
     <h2 class="section-title">Schedule {#if savedIn === 'schedule'}<span class="saved">Saved</span>{/if}</h2>
     <div class="card toggles">
-      <SettingToggle label="Daily" hint="Covers the previous day (UTC), generated once it has ended." checked={cfg.daily} disabled={saving} onchange={() => toggle('daily')} />
-      <SettingToggle label="Weekly" hint="Runs on Monday (UTC), covering the previous Monday–Sunday." checked={cfg.weekly} disabled={saving} onchange={() => toggle('weekly')} />
-      <SettingToggle label="Monthly" hint="Runs on the 1st (UTC), covering the previous month." checked={cfg.monthly} disabled={saving} onchange={() => toggle('monthly')} />
+      {#each [
+        { key: 'daily' as const, label: 'Daily', hint: 'Covers the previous day (UTC), generated once it has ended.', choice: 'day:1' },
+        { key: 'weekly' as const, label: 'Weekly', hint: 'Runs on Monday (UTC), covering the previous Monday–Sunday.', choice: 'week:1' },
+        { key: 'monthly' as const, label: 'Monthly', hint: 'Runs on the 1st (UTC), covering the previous month.', choice: 'month:1' },
+      ] as row (row.key)}
+        {@const st = cfg.schedule_status?.[row.key] as (typeof cfg.schedule_status extends Record<string, infer V> | undefined ? (V & { no_activity?: boolean }) | undefined : undefined)}
+        <SettingToggle label={row.label} hint={row.hint} checked={cfg[row.key]} disabled={saving} onchange={() => toggle(row.key)} />
+        {#if cfg[row.key] && st}
+          <div class="sched-status" class:warn={!st.no_activity}>
+            <span class="sched-meta">
+              {#if st.no_activity}
+                {st.period}: no agent sessions recorded.
+              {:else}
+                {st.period}: {st.last_error || 'last scheduled run did not produce a report'} ({plural(st.attempts, 'attempt')}{st.gave_up ? ', paused' : ''}).
+              {/if}
+            </span>
+            {#if !st.no_activity}
+              <button class="link" onclick={() => router.go('insights')}>Open Insights</button>
+            {/if}
+          </div>
+        {/if}
+      {/each}
     </div>
 
     <h2 class="section-title">Report agent {#if savedIn === 'agent'}<span class="saved">Saved</span>{/if}</h2>
@@ -273,6 +293,22 @@
   /* Rows stacked in one card read as a list. */
   .toggles > :global(.st + .st) {
     border-top: 1px solid var(--border);
+  }
+  .sched-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 0 0 10px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .sched-status.warn {
+    color: var(--warning);
+  }
+  .sched-meta {
+    flex: 1;
+    min-width: 0;
   }
   .agent-row {
     display: flex;

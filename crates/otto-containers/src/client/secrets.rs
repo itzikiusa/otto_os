@@ -98,6 +98,16 @@ fn value_has_inline_url_credentials(value: &str) -> bool {
 
 /// Parse Docker `KEY=VALUE` entries and mask secret values when `!reveal_secrets`.
 pub fn parse_env_entries(raw: &[String], reveal_secrets: bool) -> Vec<EnvEntry> {
+    parse_env_entries_scoped(raw, reveal_secrets, None)
+}
+
+/// Parse Docker `KEY=VALUE` entries, unmasking either all secrets (`reveal_all`)
+/// or only a single requested secret key (`reveal_key`).
+pub(crate) fn parse_env_entries_scoped(
+    raw: &[String],
+    reveal_all: bool,
+    reveal_key: Option<&str>,
+) -> Vec<EnvEntry> {
     let mut entries = Vec::with_capacity(raw.len());
     for line in raw {
         let (key, val) = match line.split_once('=') {
@@ -105,7 +115,8 @@ pub fn parse_env_entries(raw: &[String], reveal_secrets: bool) -> Vec<EnvEntry> 
             None => (line.clone(), String::new()),
         };
         let secret = is_secret_env(&key, &val);
-        let masked = secret && !reveal_secrets;
+        let should_reveal = reveal_all || reveal_key.is_some_and(|target| target == key);
+        let masked = secret && !should_reveal;
         let display = if masked {
             MASKED_PLACEHOLDER.to_string()
         } else {

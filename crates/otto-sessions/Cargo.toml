@@ -16,6 +16,7 @@ otto-pty = { workspace = true }
 otto-ssh = { workspace = true }
 otto-sandbox = { workspace = true }
 tokio = { workspace = true }
+futures-util = { workspace = true }
 axum = { workspace = true }
 dashmap = { workspace = true }
 serde = { workspace = true }

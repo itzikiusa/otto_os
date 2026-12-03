@@ -35,6 +35,8 @@ export interface Anno {
   points?: Pt[];
   /** Text content (text tool). */
   text?: string;
+  /** Optional wrap width in image px matching the editor textarea. */
+  maxW?: number;
   color: string;
   /** Stroke width in image px. */
   stroke: number;
@@ -143,13 +145,52 @@ export function renderOver(
   ctx.restore();
 }
 
-/** Incrementally rasterize newly appended segments of an opaque pen stroke
- *  without re-blitting the whole canvas or re-stroking prior points (M24). */
-export function drawPenSegment(
+/** Incrementally composite a highlight stroke via `mask` onto `ctx` above `base`. */
+export function compositeHighlight(
+  ctx: CanvasRenderingContext2D,
+  base: CanvasImageSource,
+  mask: HTMLCanvasElement,
+  cw: number,
+  ch: number,
+): void {
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cw, ch);
+  ctx.drawImage(base, 0, 0);
+  ctx.globalAlpha = 0.4;
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.drawImage(mask, 0, 0);
+  ctx.restore();
+}
+
+/** Blit a pre-rendered `base` layer and draw one moved annotation translated by
+ *  `(dx, dy)` in image-pixel space without reallocating freehand point arrays. */
+export function renderMoved(
+  ctx: CanvasRenderingContext2D,
+  base: CanvasImageSource,
+  img: CanvasImageSource & { width: number; height: number },
+  moved: Anno,
+  dx: number,
+  dy: number,
+  scale = 1,
+): void {
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, ctx.canvas?.width || img.width, ctx.canvas?.height || img.height);
+  ctx.drawImage(base, 0, 0);
+  ctx.setTransform(scale, 0, 0, scale, dx * scale, dy * scale);
+  drawAnno(ctx, img, moved);
+  ctx.restore();
+}
+
+/** Incrementally rasterize newly appended segments of a freehand path onto
+ *  `ctx` (opaque strokes directly, or highlight strokes onto an offscreen mask). */
+export function drawPathSegment(
   ctx: CanvasRenderingContext2D,
   a: Anno,
   fromIdx: number,
   scale = 1,
+  opts: { lineWidth?: number } = {},
 ): void {
   const pts = a.points;
   if (!pts || pts.length < 2) return;
@@ -158,7 +199,7 @@ export function drawPenSegment(
   ctx.save();
   if (scale !== 1) ctx.setTransform(scale, 0, 0, scale, 0, 0);
   ctx.strokeStyle = a.color;
-  ctx.lineWidth = a.stroke;
+  ctx.lineWidth = opts.lineWidth ?? a.stroke;
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   ctx.beginPath();
@@ -166,6 +207,60 @@ export function drawPenSegment(
   for (let i = start + 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
   ctx.stroke();
   ctx.restore();
+}
+
+export function drawPenSegment(
+  ctx: CanvasRenderingContext2D,
+  a: Anno,
+  fromIdx: number,
+  scale = 1,
+): void {
+  drawPathSegment(ctx, a, fromIdx, scale);
+}
+
+/** Word-wrap text into lines fitting `maxW` image px (matching textarea wrap). */
+export function wrapTextLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxW?: number,
+): string[] {
+  const rawLines = text.split('\n');
+  if (!maxW || maxW <= 0) return rawLines;
+  const out: string[] = [];
+  for (const para of rawLines) {
+    if (!para || ctx.measureText(para).width <= maxW) {
+      out.push(para);
+      continue;
+    }
+    let cur = '';
+    const tokens = para.split(/(\s+)/);
+    for (const tok of tokens) {
+      if (!tok) continue;
+      if (ctx.measureText(cur + tok).width <= maxW) {
+        cur += tok;
+      } else if (cur) {
+        out.push(cur.trimEnd());
+        cur = tok.trimStart();
+        while (cur && ctx.measureText(cur).width > maxW) {
+          let cut = cur.length - 1;
+          while (cut > 1 && ctx.measureText(cur.slice(0, cut)).width > maxW) cut--;
+          out.push(cur.slice(0, cut));
+          cur = cur.slice(cut);
+        }
+      } else {
+        let rest = tok;
+        while (rest && ctx.measureText(rest).width > maxW) {
+          let cut = rest.length - 1;
+          while (cut > 1 && ctx.measureText(rest.slice(0, cut)).width > maxW) cut--;
+          out.push(rest.slice(0, cut));
+          rest = rest.slice(cut);
+        }
+        cur = rest;
+      }
+    }
+    if (cur || out.length === 0) out.push(cur);
+  }
+  return out;
 }
 
 function drawAnno(
@@ -215,8 +310,8 @@ function drawAnno(
       break;
     }
     case 'text': {
-      const lines = (a.text ?? '').split('\n');
       ctx.font = `600 ${a.font}px ui-sans-serif, system-ui, sans-serif`;
+      const lines = wrapTextLines(ctx, a.text ?? '', a.maxW);
       ctx.textBaseline = 'top';
       // Subtle contrast halo so text reads on any background.
       let maxW = 0;
@@ -289,7 +384,11 @@ function drawArrow(ctx: CanvasRenderingContext2D, a: Anno): void {
   ctx.fill();
 }
 
-/** Selection chrome: dashed bbox + corner handles (drawn ABOVE the objects). */
+export function isResizable(a: Anno): boolean {
+  return a.tool !== 'text' && a.tool !== 'badge' && !a.points;
+}
+
+/** Selection chrome: dashed bbox + corner handles for resizable shapes. */
 export function drawSelection(ctx: CanvasRenderingContext2D, a: Anno, scale = 1): void {
   const b = bounds(a);
   const inv = scale > 0 ? 1 / scale : 1;
@@ -300,11 +399,13 @@ export function drawSelection(ctx: CanvasRenderingContext2D, a: Anno, scale = 1)
   ctx.setLineDash([6 * inv, 4 * inv]);
   ctx.strokeRect(b.x - 4, b.y - 4, b.w + 8, b.h + 8);
   ctx.setLineDash([]);
-  ctx.fillStyle = '#0090ff';
-  const hs = 8 * inv;
-  const half = hs / 2;
-  for (const [hx, hy] of corners(b)) {
-    ctx.fillRect(hx - half, hy - half, hs, hs);
+  if (isResizable(a)) {
+    ctx.fillStyle = '#0090ff';
+    const hs = 8 * inv;
+    const half = hs / 2;
+    for (const [hx, hy] of corners(b)) {
+      ctx.fillRect(hx - half, hy - half, hs, hs);
+    }
   }
   ctx.restore();
 }
@@ -349,6 +450,7 @@ function corners(b: { x: number; y: number; w: number; h: number }): [number, nu
 
 /** Which resize corner (0..3) of the selection is under (x,y), if any. */
 export function hitHandle(a: Anno, x: number, y: number): number | null {
+  if (!isResizable(a)) return null;
   const b = bounds(a);
   const cs = corners(b);
   for (let i = 0; i < cs.length; i++) {
@@ -428,11 +530,20 @@ export function uploadNeeded(annos: Anno[], savedHash: string): string | null {
   return hash === savedHash ? null : hash;
 }
 
+const ENCODE_TIMEOUT_MS = 10_000;
 let encoder: Worker | null = null;
 let encoderBroken = false;
 let encodeSeq = 0;
 let encodeTail: Promise<void> = Promise.resolve();
 const pendingEncodes = new Map<number, { resolve: (b: Blob) => void; reject: (e: Error) => void }>();
+
+export function _resetEncoderForTests(): void {
+  encoder?.terminate();
+  encoder = null;
+  encoderBroken = false;
+  pendingEncodes.clear();
+  encodeTail = Promise.resolve();
+}
 
 function enqueueEncode<T>(fn: () => Promise<T>): Promise<T> {
   const run = encodeTail.then(fn, fn);
@@ -510,11 +621,24 @@ export function flatten(
         bitmap = await createImageBitmap(canvas);
         const id = ++encodeSeq;
         return await new Promise<Blob>((resolve, reject) => {
-          pendingEncodes.set(id, { resolve, reject });
+          const timer = setTimeout(() => {
+            if (!pendingEncodes.delete(id)) return;
+            encoder?.terminate();
+            encoder = null;
+            reject(new Error('PNG encode timed out'));
+          }, ENCODE_TIMEOUT_MS);
+          pendingEncodes.set(id, {
+            resolve: (b) => { clearTimeout(timer); resolve(b); },
+            reject: (e) => { clearTimeout(timer); reject(e); },
+          });
           try {
             w.postMessage({ id, bitmap }, [bitmap!]);
             bitmap = null;
+            // Release main-thread full-res surface immediately after transfer.
+            canvas.width = 0;
+            canvas.height = 0;
           } catch (err) {
+            clearTimeout(timer);
             pendingEncodes.delete(id);
             bitmap?.close?.();
             bitmap = null;
@@ -523,6 +647,13 @@ export function flatten(
         });
       } catch {
         bitmap?.close?.();
+        if (canvas.width === 0 || canvas.height === 0) {
+          canvas.width = img.width;
+          canvas.height = img.height;
+          const retryCtx = canvas.getContext('2d');
+          if (!retryCtx) throw new Error('canvas 2d context unavailable');
+          render(retryCtx, img, annos);
+        }
         return await encodeOnMain(canvas);
       }
     } finally {

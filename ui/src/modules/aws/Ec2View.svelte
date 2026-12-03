@@ -32,8 +32,9 @@
   import { ALL_REGIONS } from '../../lib/api/aws';
   import { fmtAgo, fmtDate, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
+  import { awsRegional } from './regionalState.svelte';
   import { TableWindow } from '../../lib/tableWindow.svelte';
-  import type { AwsAccount, Ec2Action, Ec2Instance, Ec2InstanceDetail } from '../../lib/api/types';
+  import type { AwsAccount, AwsRegionError, Ec2Action, Ec2Instance, Ec2InstanceDetail } from '../../lib/api/types';
 
   interface Props {
     account: AwsAccount;
@@ -57,9 +58,12 @@
   let auto = $state(false);
   let loading = $state(false);
   let error = $state('');
+  let moreError = $state('');
+  $effect(() => { awsRegional.syncRevision(aws.accessRevision); });
   const instances = $derived(aws.ec2[`${account.id}:${region}`] ?? null);
   const allRegions = $derived(region === ALL_REGIONS);
-  const regionErrors = $derived(aws.regionErrors[`${account.id}:${region}`] ?? []);
+  const regionErrors = $derived(awsRegional.getErrors('ec2', account.id, region));
+  const nextToken = $derived(awsRegional.getNextToken('ec2', account.id, region));
   /** The region a row lives in (rows of an "All regions" list carry it). */
   const rowRegion = (i: Ec2Instance): string => i.region ?? region;
 
@@ -79,17 +83,37 @@
   // Region-scoped, latest-wins: a slow region-A reply (or error) that lands
   // after a switch to B must not overwrite B's error or end B's spinner.
   let loadSeq = 0;
-  async function load(): Promise<void> {
+  async function load(more = false): Promise<void> {
     const seq = ++loadSeq;
     const rg = region;
+    const rev = aws.accessRevision;
     loading = true;
+    if (more) moreError = '';
     try {
-      await aws.loadEc2(account.id, rg);
-      if (seq !== loadSeq) return;
+      const qs = new URLSearchParams();
+      if (rg) qs.set('region', rg);
+      if (rg !== ALL_REGIONS) {
+        qs.set('max', '200');
+        const tok = more ? awsRegional.getNextToken('ec2', account.id, rg) : null;
+        if (tok) qs.set('token', tok);
+      }
+      const r = await api.get<{
+        instances: Ec2Instance[];
+        region_errors?: AwsRegionError[];
+        next_token?: string | null;
+      }>(`/aws/accounts/${encodeURIComponent(account.id)}/ec2/instances?${qs}`);
+      if (seq !== loadSeq || rev !== aws.accessRevision) return;
+      const key = `${account.id}:${rg}`;
+      const prev = more ? (aws.ec2[key] ?? []) : [];
+      aws.ec2 = { ...aws.ec2, [key]: more ? prev.concat(r.instances) : r.instances };
+      awsRegional.setErrors('ec2', account.id, rg, r.region_errors);
+      awsRegional.setNextToken('ec2', account.id, rg, r.next_token ?? null);
       error = '';
+      moreError = '';
     } catch (e) {
       if (seq !== loadSeq) return;
-      error = awsLoadText(e);
+      if (more) moreError = awsLoadText(e);
+      else error = awsLoadText(e);
     } finally {
       if (seq === loadSeq) loading = false;
     }
@@ -244,7 +268,7 @@
   {loading}
   bind:auto
   {region}
-  onrefresh={load}
+  onrefresh={() => load(false)}
 >
   <RegionPicker {account} service="ec2" bind:region allowAll />
   <label class="sel">
@@ -281,7 +305,7 @@
             class:sel={detail?.inst.instance_id === i.instance_id}
             tabindex="0"
             onclick={() => void openDetail(i)}
-            onkeydown={(e) => { if (e.key === 'Enter') void openDetail(i); }}
+            onkeydown={(e) => { if (e.target === e.currentTarget && e.key === 'Enter') { e.preventDefault(); void openDetail(i); } }}
             oncontextmenu={(e) => menu(e, i)}
           >
             <td><Badge tone={stateTone(i.state)} label={sentenceCase(i.state)} /></td>
@@ -301,6 +325,15 @@
         {#if win.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan={allRegions ? 10 : 9} style="height:{win.bottom}px"></td></tr>{/if}
       </tbody>
     </table>
+    {#if moreError}
+      <div class="more-row">
+        <LoadState variant="compact" what="more instances" error={awsErrorText(moreError)} empty={false} onretry={() => void load(true)} />
+      </div>
+    {:else if nextToken && !allRegions}
+      <div class="more-row">
+        <button class="btn" onclick={() => void load(true)} disabled={loading}>{loading ? 'Loading more instances…' : 'Load more instances'}</button>
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -376,6 +409,11 @@
 <style>
   .pad {
     padding: 12px;
+  }
+  .more-row {
+    display: flex;
+    justify-content: center;
+    padding: 10px;
   }
   .body {
     flex: 1;

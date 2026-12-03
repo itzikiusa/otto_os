@@ -87,6 +87,7 @@
   let detailLoading = $state(false);
   let detailError = $state<string | null>(null);
   let loadedSelectionKey = $state<string | null>(null);
+  let hasUnsavedCompareEdit = $state(false);
   let leftText = $state('');
   let rightText = $state('');
   // What the "Current" side read from disk: the precondition when it is written back.
@@ -346,15 +347,18 @@
     !detailLoading && !detailError && expectedSelectionKey !== null && loadedSelectionKey === expectedSelectionKey,
   );
 
-  async function applyToCurrent(nextText: string, reason: string, destPath?: string): Promise<void> {
-    if (!selectionLoaded) return;
+  async function applyToCurrent(nextText: string, reason: string, destPath?: string): Promise<boolean> {
+    if (!selectionLoaded) return false;
     const dest = destPath || activeComparePath || targetPath;
-    if (!dest) return;
+    if (!dest) return false;
     const isCurrentView = dest === (activeComparePath || targetPath);
     const snapshot = diskStateByPath.get(dest);
     const existsBefore = snapshot ? snapshot.exists : (isCurrentView ? rightExists : true);
     const diskBefore = snapshot ? snapshot.disk : (isCurrentView ? rightDisk : null);
-    const written = await writeCurrentAndSyncIde(dest, nextText, !existsBefore, diskBefore);
+    const written = await writeCurrentAndSyncIde(dest, nextText, !existsBefore, diskBefore, false, {
+      expectedCurrent: isCurrentView ? rightText : null,
+      onStale: () => { reloadSeq += 1; },
+    });
     if (written !== null) {
       diskStateByPath.set(dest, { exists: true, disk: written });
       if (dest === (activeComparePath || targetPath)) {
@@ -363,7 +367,23 @@
         rightExists = true;
       }
       if (reason !== 'Edited Current') toasts.success(reason, ideBasename(dest));
+      return true;
     }
+    return false;
+  }
+
+  async function confirmDiscardUnsavedCompareEdit(): Promise<boolean> {
+    if (!hasUnsavedCompareEdit) return true;
+    return confirmer.ask('Discard your staged “Edit Current” changes in this comparison?', {
+      title: 'Unsaved comparison edits', confirmLabel: 'Discard edits', danger: true,
+    });
+  }
+
+  async function requestModalClose(): Promise<void> {
+    if (restoring) return;
+    if (!(await confirmDiscardUnsavedCompareEdit())) return;
+    hasUnsavedCompareEdit = false;
+    onclose();
   }
 
   async function restoreSelectedWholeFile(): Promise<void> {
@@ -411,7 +431,7 @@
   const restoreLabel = $derived(restoring ? 'Restoring…' : !rightExists ? 'Restore deleted file' : 'Revert whole file');
 </script>
 
-<Modal title={modalTitle} width={1160} height={layout.footer ? 680 : 4000} dismissable={!restoring} {onclose} footer={layout.footer ? footer : undefined}>
+<Modal title={modalTitle} width={1160} height={layout.footer ? 680 : 4000} dismissable={!restoring} dirty={hasUnsavedCompareEdit} onbeforeclose={confirmDiscardUnsavedCompareEdit} {onclose} footer={layout.footer ? footer : undefined}>
   <div class="icm-root" class:compact={!layout.split && ideLayout.stack} data-testid="ide-comparison-modal">
     {#if layout.showList}
       <IdeComparisonSidebar
@@ -432,10 +452,10 @@
         error={listError}
         onFilterMode={(next) => (filterMode = next)}
         onSearchInput={(next) => (searchInput = next)}
-        onSelectEntry={(id) => { autoPicked = false; selectedEntryId = id; pick(); }}
+        onSelectEntry={(id) => { void confirmDiscardUnsavedCompareEdit().then((ok) => { if (ok) { hasUnsavedCompareEdit = false; autoPicked = false; selectedEntryId = id; pick(); } }); }}
         onPutLabel={() => void onPutLabel()}
         onRefFilter={(next) => (refFilter = next)}
-        onSelectRef={(ref) => { selectedRef = ref; pick(); }}
+        onSelectRef={(ref) => { void confirmDiscardUnsavedCompareEdit().then((ok) => { if (ok) { hasUnsavedCompareEdit = false; selectedRef = ref; pick(); } }); }}
         onRetry={() => (reloadSeq += 1)}
       />
       {#if layout.split}<PaneDivider bind:width={sideW} storageKey={LS_SIDE_W} min={210} max={480} defaultWidth={290} label="Resize revision list" />{/if}
@@ -481,6 +501,7 @@
             {rightExists}
             canEditRight={selectionLoaded && Boolean(activeComparePath || !isDir)}
             onApplyRight={applyToCurrent}
+            onUnsavedChange={(d) => (hasUnsavedCompareEdit = d)}
             unifiedOnly={layout.unifiedOnly}
           />
         {/key}
@@ -491,7 +512,7 @@
 </Modal>
 
 {#snippet footer()}
-    <button type="button" class="btn ghost" disabled={restoring} onclick={onclose}>Close</button>
+    <button type="button" class="btn ghost" disabled={restoring} onclick={() => void requestModalClose()}>Close</button>
     {#if mode === 'local-history'}
       <button
         type="button"

@@ -292,10 +292,20 @@ async fn invalidate_status_after_write(
         *req.method(),
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
     );
-    let id = write.then(|| repo_id_of(req.uri().path())).flatten();
+    let path = req.uri().path();
+    let worktree_only = path.ends_with("/stage")
+        || path.ends_with("/unstage")
+        || path.ends_with("/discard")
+        || path.ends_with("/stage-hunk")
+        || path.ends_with("/conflict/resolve");
+    let id = write.then(|| repo_id_of(path)).flatten();
     let resp = next.run(req).await;
     if let Some(id) = id {
-        crate::status_cache::bump(&id);
+        if worktree_only {
+            crate::status_cache::bump_worktree(&id);
+        } else {
+            crate::status_cache::bump(&id);
+        }
     }
     resp
 }
@@ -1159,12 +1169,40 @@ async fn remote_repos(
 /// Drop repos whose path no longer exists on disk (failed/aborted clones,
 /// deleted checkouts) so they don't linger in pickers. Rows are kept — a repo
 /// on an unmounted volume reappears when the path does.
+fn repo_path_probe_cache() -> &'static StdMutex<HashMap<String, (std::time::Instant, bool)>> {
+    static C: OnceLock<StdMutex<HashMap<String, (std::time::Instant, bool)>>> = OnceLock::new();
+    C.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+async fn path_exists_cached(path: &str) -> bool {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    if let Some((at, ok)) = repo_path_probe_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(path)
+        .copied()
+    {
+        if at.elapsed() < TTL {
+            return ok;
+        }
+    }
+    let ok = tokio::fs::metadata(path).await.is_ok();
+    let mut m = repo_path_probe_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if m.len() >= 512 {
+        m.retain(|_, (at, _)| at.elapsed() < TTL);
+    }
+    m.insert(path.to_string(), (std::time::Instant::now(), ok));
+    ok
+}
+
 async fn retain_on_disk(repos: &mut Vec<Repo>) {
     use futures_util::StreamExt;
     let keep: Vec<Repo> = futures_util::stream::iter(
         repos
             .drain(..)
-            .map(|r| async move { tokio::fs::metadata(&r.path).await.ok().map(|_| r) }),
+            .map(|r| async move { path_exists_cached(&r.path).await.then_some(r) }),
     )
     .buffered(16)
     .filter_map(|opt| async move { opt })
@@ -1178,24 +1216,20 @@ async fn list_all_repos(
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<Repo>>> {
     let mut all = s.store().list_all_repos().await?;
+    if !user.0.is_root {
+        // Membership in a workspace implies ≥ Viewer; filter BEFORE statting paths on disk.
+        let visible: std::collections::HashSet<Id> = s
+            .workspaces()
+            .list_for_user(&user.0.id)
+            .await?
+            .into_iter()
+            .map(|(ws, _role)| ws.id)
+            .collect();
+        all.retain(|r| visible.contains(&r.workspace_id));
+    }
     retain_on_disk(&mut all).await;
     all.iter_mut().for_each(fill_forge);
-    if user.0.is_root {
-        return Ok(Json(all));
-    }
-    // Membership in a workspace implies ≥ Viewer; filter to the caller's set.
-    let visible: std::collections::HashSet<Id> = s
-        .workspaces()
-        .list_for_user(&user.0.id)
-        .await?
-        .into_iter()
-        .map(|(ws, _role)| ws.id)
-        .collect();
-    Ok(Json(
-        all.into_iter()
-            .filter(|r| visible.contains(&r.workspace_id))
-            .collect(),
-    ))
+    Ok(Json(all))
 }
 
 async fn list_repos(
@@ -3755,26 +3789,37 @@ async fn pr_diff(
             return Ok(json_body(cached_bytes, cache));
         }
     }
-    let size = if opts.path.is_some() || opts.summary {
-        0
+    let path_indices = opts
+        .path
+        .as_deref()
+        .map(|p| crate::pr_ws::pr_diff_path_indices(&diff, p, opts.old_path.as_deref()));
+    let size = if let Some(ref idxs) = path_indices {
+        idxs.iter()
+            .filter_map(|&i| diff.files.get(i))
+            .map(|f| {
+                f.path.len()
+                    + 128
+                    + f.hunks
+                        .iter()
+                        .flat_map(|h| h.lines.iter())
+                        .map(|l| l.content.len() + 48)
+                        .sum::<usize>()
+            })
+            .sum()
+    } else if opts.summary {
+        diff.files.len() * 192
     } else {
         approx_size(&diff)
     };
     let diff_for_work = Arc::clone(&diff);
     let body = crate::local::off_runtime(size, move || {
-        let mut view = if let Some(p) = opts.path.as_deref() {
-            let idxs =
-                crate::pr_ws::pr_diff_path_indices(&diff_for_work, p, opts.old_path.as_deref());
-            let subset = DiffResp {
-                files: idxs
-                    .into_iter()
-                    .map(|i| diff_for_work.files[i].clone())
-                    .collect(),
-                truncated: diff_for_work.truncated,
-                renames_incomplete: diff_for_work.renames_incomplete,
-                ..Default::default()
-            };
-            crate::parse::capped_view(&subset, |_| true, opts.caps.as_ref(), opts.summary)
+        let mut view = if let Some(idxs) = path_indices {
+            crate::parse::capped_view_indices(
+                &diff_for_work,
+                &idxs,
+                opts.caps.as_ref(),
+                opts.summary,
+            )
         } else {
             crate::parse::capped_view(&diff_for_work, |_| true, opts.caps.as_ref(), opts.summary)
         };

@@ -11,6 +11,7 @@
 //! Parsing uses `protox` (no `protoc` needed); dynamic messages use
 //! `prost-reflect`; transport uses `tonic` with a descriptor-driven codec.
 
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -277,21 +278,44 @@ fn pool_from_proto(proto: &str) -> Result<DescriptorPool, Error> {
         .map_err(|e| invalid(format!("descriptor build error: {e}")))
 }
 
-/// Extract the service/method list (with request skeletons) from a pool.
+/// Per-message node cap when generating gRPC request skeletons so wide schemas
+/// cannot multiply allocations during service discovery.
+const MAX_SKELETON_NODES: usize = 256;
+/// Per-skeleton serialized byte cap (falls back to `"{}"` if exceeded).
+const MAX_SKELETON_BYTES: usize = 16 * 1024;
+/// Cumulative byte cap for all skeletons in one discovery response.
+const MAX_TOTAL_SKELETON_BYTES: usize = 512 * 1024;
+
+/// Extract the service/method list (with memoized, budgeted request skeletons)
+/// from a pool.
 fn services_from_pool(pool: &DescriptorPool) -> Vec<GrpcServiceInfo> {
     let mut services = Vec::new();
+    let mut skeleton_cache: HashMap<String, String> = HashMap::new();
+    let mut total_skeleton_bytes: usize = 0;
     for service in pool.services() {
         if service.full_name().starts_with("grpc.reflection") {
             continue;
         }
         let mut methods = Vec::new();
         for method in service.methods() {
+            let input_desc = method.input();
+            let input_type = input_desc.full_name().to_string();
+            let input_schema = if let Some(cached) = skeleton_cache.get(&input_type) {
+                cached.clone()
+            } else if total_skeleton_bytes >= MAX_TOTAL_SKELETON_BYTES {
+                "{}".to_string()
+            } else {
+                let generated = json_skeleton(&input_desc, 0);
+                total_skeleton_bytes = total_skeleton_bytes.saturating_add(generated.len());
+                skeleton_cache.insert(input_type.clone(), generated.clone());
+                generated
+            };
             methods.push(GrpcMethodInfo {
                 name: method.name().to_string(),
                 full: format!("/{}/{}", service.full_name(), method.name()),
-                input_type: method.input().full_name().to_string(),
+                input_type,
                 output_type: method.output().full_name().to_string(),
-                input_schema: json_skeleton(&method.input(), 0),
+                input_schema,
                 client_streaming: method.is_client_streaming(),
                 server_streaming: method.is_server_streaming(),
             });
@@ -307,27 +331,56 @@ fn services_from_pool(pool: &DescriptorPool) -> Vec<GrpcServiceInfo> {
 /// Compile the uploaded `.proto` (cached) and list its services/methods.
 pub async fn describe(req: &GrpcDescribeReq) -> Result<GrpcDescribeResp, Error> {
     let pool = pool_from_proto_cached(&req.proto).await?;
-    let services = services_from_pool(&pool);
+    let services = tokio::task::spawn_blocking(move || services_from_pool(&pool))
+        .await
+        .map_err(|e| upstream(format!("proto describe failed: {e}")))?;
     Ok(GrpcDescribeResp { services })
 }
 
-/// Build a JSON skeleton for a message (depth-limited to avoid recursion blowups).
+/// Build a JSON skeleton for a message under depth, cycle, node, and byte caps.
 fn json_skeleton(msg: &MessageDescriptor, depth: u8) -> String {
-    serde_json::to_string_pretty(&skeleton_value(msg, depth)).unwrap_or_else(|_| "{}".to_string())
+    let mut remaining_nodes = MAX_SKELETON_NODES;
+    let mut visiting = HashSet::new();
+    let value = skeleton_value(msg, depth, &mut remaining_nodes, &mut visiting);
+    let rendered = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+    if rendered.len() > MAX_SKELETON_BYTES {
+        "{}".to_string()
+    } else {
+        rendered
+    }
 }
 
-fn skeleton_value(msg: &MessageDescriptor, depth: u8) -> Value {
+fn skeleton_value(
+    msg: &MessageDescriptor,
+    depth: u8,
+    remaining_nodes: &mut usize,
+    visiting: &mut HashSet<String>,
+) -> Value {
     let mut map = serde_json::Map::new();
+    let full_name = msg.full_name().to_string();
+    if !visiting.insert(full_name.clone()) {
+        return Value::Object(map);
+    }
     for field in msg.fields() {
+        if *remaining_nodes == 0 {
+            break;
+        }
+        *remaining_nodes -= 1;
         map.insert(
             field.json_name().to_string(),
-            field_placeholder(&field, depth),
+            field_placeholder(&field, depth, remaining_nodes, visiting),
         );
     }
+    visiting.remove(&full_name);
     Value::Object(map)
 }
 
-fn field_placeholder(field: &prost_reflect::FieldDescriptor, depth: u8) -> Value {
+fn field_placeholder(
+    field: &prost_reflect::FieldDescriptor,
+    depth: u8,
+    remaining_nodes: &mut usize,
+    visiting: &mut HashSet<String>,
+) -> Value {
     if field.is_list() {
         return Value::Array(Vec::new());
     }
@@ -351,10 +404,10 @@ fn field_placeholder(field: &prost_reflect::FieldDescriptor, depth: u8) -> Value
         Kind::String | Kind::Bytes => json!(""),
         Kind::Enum(_) => json!(0),
         Kind::Message(m) => {
-            if depth >= 3 {
+            if depth >= 3 || *remaining_nodes == 0 {
                 Value::Object(serde_json::Map::new())
             } else {
-                skeleton_value(&m, depth + 1)
+                skeleton_value(&m, depth + 1, remaining_nodes, visiting)
             }
         }
     }
@@ -1397,9 +1450,10 @@ pub struct GrpcReflectReq {
 /// Always re-reflects (`fresh`), refreshing the cached pool.
 pub async fn reflect(req: &GrpcReflectReq, allow_local: bool) -> Result<GrpcDescribeResp, Error> {
     let pool = reflect_pool_cached(&req.url, &req.headers, allow_local, true).await?;
-    Ok(GrpcDescribeResp {
-        services: services_from_pool(&pool),
-    })
+    let services = tokio::task::spawn_blocking(move || services_from_pool(&pool))
+        .await
+        .map_err(|e| upstream(format!("proto reflect describe failed: {e}")))?;
+    Ok(GrpcDescribeResp { services })
 }
 
 fn dynamic_to_json(msg: &DynamicMessage) -> String {

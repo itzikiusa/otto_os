@@ -30,9 +30,9 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { designBus } from '../../lib/events.svelte';
-  import { ApiError } from '../../lib/api/client';
+  import { api, ApiError } from '../../lib/api/client';
   import { downloadText } from '../../lib/components/exporters';
-  import { listSignals } from '../../lib/api/design';
+  import { qs } from '../../lib/api/design';
   import type {
     DesignLearnedEdit,
     DesignLearnedResp,
@@ -99,32 +99,40 @@
     }
   }
 
-  // ── Signals (the log + evidence lookup) ──────────────────────────────────
+  // ── Signals (server-filtered log + ID-targeted evidence lookup) ─────────
+  const SIGNAL_PAGE = 100;
   let kind = $state<SignalKindFilter>('');
   let signals = $state<DesignSignal[]>([]);
+  let evidenceSignals = $state<Record<string, DesignSignal>>({});
+  let hasMoreSignals = $state(false);
   let signalsLoaded = $state(false);
   let sigLoading = $state(false);
   let sigError = $state<string | null>(null);
   let sigSeq = 0;
-  async function loadSignals(): Promise<void> {
+  async function loadSignals(append = false): Promise<void> {
     const w = wsId;
     if (!w) return;
     const my = ++sigSeq;
     sigLoading = true;
     try {
-      const s = await listSignals({ workspace_id: w, limit: 500 });
-      if (my !== sigSeq) return;
-      signals = s;
+      const s = await api.get<DesignSignal[]>(`/design/signals${qs({ workspace_id: w, kind: kind || undefined, limit: SIGNAL_PAGE, offset: append ? signals.length : 0 })}`);
+      if (my !== sigSeq || wsId !== w) return;
+      signals = append ? [...signals, ...s.filter((x) => !signals.some((p) => p.id === x.id))] : s;
+      hasMoreSignals = s.length >= SIGNAL_PAGE;
       signalsLoaded = true;
       sigError = null;
-    } catch (e) {
-      if (my === sigSeq) sigError = loadErrorText(e);
-    } finally {
-      if (my === sigSeq) sigLoading = false;
-    }
+    } catch (e) { if (my === sigSeq) sigError = loadErrorText(e); } finally { if (my === sigSeq) sigLoading = false; }
   }
-  const byId = $derived(Object.fromEntries(signals.map((s) => [s.id, s])) as Record<string, DesignSignal>);
-  const shownSignals = $derived(kind ? signals.filter((s) => s.kind === kind) : signals);
+  async function loadEvidenceByIds(ids: string[]): Promise<void> {
+    const w = wsId;
+    if (!w || !ids.length) return;
+    try {
+      const rows = await api.get<DesignSignal[]>(`/design/signals${qs({ workspace_id: w, ids: ids.slice(0, 200).join(','), limit: 200 })}`);
+      if (wsId === w && rows.length) evidenceSignals = { ...evidenceSignals, ...Object.fromEntries(rows.map((r) => [r.id, r])) };
+    } catch { /* evidence list handles missing ids */ }
+  }
+  const byId = $derived({ ...evidenceSignals, ...Object.fromEntries(signals.map((s) => [s.id, s])) } as Record<string, DesignSignal>);
+  const shownSignals = $derived(signals);
 
   // ── Memory ────────────────────────────────────────────────────────────────
   let memories = $state<Memory[] | null>(null);
@@ -159,6 +167,8 @@
     untrack(() => {
       void load();
       signals = [];
+      evidenceSignals = {};
+      hasMoreSignals = false;
       signalsLoaded = false;
       sigError = null;
       memories = null;
@@ -168,13 +178,16 @@
   $effect(() => {
     if (tab === 'memory' && memories === null) untrack(() => void loadMemory());
   });
-  // Lazy-load the 500-row signal log only when viewing the Signals tab or an
-  // Evidence pane — avoids fetching it on every default Proposed/Active visit.
+  // Lazy-load paged signals when viewing the Signals tab, and fetch missing evidence IDs directly.
   $effect(() => {
-    const needSignals = tab === 'signals' || !!selection;
-    if (needSignals && !signalsLoaded && !sigLoading && !sigError && wsId) {
-      untrack(() => void loadSignals());
-    }
+    void kind;
+    if (tab === 'signals' && wsId) untrack(() => void loadSignals());
+  });
+  $effect(() => {
+    const sel = selection;
+    if (!sel || !wsId) return;
+    const missing = sel.evidence.filter((id) => !byId[id]);
+    if (missing.length) untrack(() => void loadEvidenceByIds(missing));
   });
   let seen = designBus.seq;
   $effect(() => {
@@ -184,7 +197,7 @@
       seen = now;
       const mine = evs.filter((e) => e.type === 'design_learning_update' && e.workspace_id === wsId);
       if (!mine.length) return;
-      if (tab === 'signals' || !!selection) void loadSignals();
+      if (tab === 'signals') void loadSignals();
       else signalsLoaded = false;
       void load();
     });
@@ -362,6 +375,9 @@
         </table>
       </div>
       <p class="foot dim">Signals store version references and short summaries — never design content. They stay on this Mac.</p>
+      {#if hasMoreSignals}
+        <button class="btn small ghost" disabled={sigLoading} onclick={() => void loadSignals(true)}>{sigLoading ? 'Loading signals…' : 'Load older signals'}</button>
+      {/if}
     {/if}
   {:else if tab === 'memory'}
     <p class="lead dim">Stored in Otto memory (collection: <code>design</code>) · local only. Otto recalls matching memories in every design turn.</p>
@@ -426,6 +442,9 @@
   {:else}
     <div class="split" class:with-evidence={withEvidence}>
       <div class="list">
+        {#if error}
+          <LoadState what="team design rules" variant="compact" {error} onretry={() => void load()} />
+        {/if}
         {#if learned.mode === 'off'}
           <p class="callout"><Icon name="info" size={13} /> Learning is off for this workspace, so Otto doesn’t propose rules.
             <button class="linkbtn" onclick={() => go('settings')}>Turn it on</button></p>
@@ -580,6 +599,10 @@
     border-radius: var(--radius-s);
     background: var(--info-soft);
     font-size: var(--fs-s);
+  }
+  .callout.warn {
+    background: var(--danger-soft);
+    color: var(--danger);
   }
   .rule-card {
     padding: 14px 16px;

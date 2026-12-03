@@ -373,6 +373,9 @@ class ThreadsStore {
 
   focusPane(id: string, syncRoute = true): void {
     threadsChrome.stageView = null; // picking a thread leaves the PR view
+    if (threadsChrome.zoomedPaneId && threadsChrome.zoomedPaneId !== id) {
+      threadsChrome.zoomedPaneId = this.paneIds.includes(id) ? id : null;
+    }
     this.focusedSessionId = id;
     this.newDraftMode = false;
     ws.activeThreadId = id;

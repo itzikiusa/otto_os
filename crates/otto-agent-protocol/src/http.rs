@@ -864,25 +864,39 @@ async fn events(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<EventsQuery>,
-) -> ApiResult<Json<RuntimeReplay>> {
+) -> ApiResult<Response> {
     authorized(&ctx, &user, &id).await?;
     let compact = q
         .compact
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    Ok(Json(
-        ctx.agent_runtime()
-            .replay_paged_opts(
-                &id,
-                q.after_sequence,
-                q.tail_turns,
-                q.before_turn_ordinal,
-                q.limit_turns,
-                compact,
-                q.max_lines,
-            )
-            .await?,
-    ))
+    let replay = ctx
+        .agent_runtime()
+        .replay_paged_opts(
+            &id,
+            q.after_sequence,
+            q.tail_turns,
+            q.before_turn_ordinal,
+            q.limit_turns,
+            compact,
+            q.max_lines,
+        )
+        .await?;
+    let offload = matches!(&replay, RuntimeReplay::Snapshot { .. })
+        || matches!(&replay, RuntimeReplay::Events { events, .. } if events.len() > 16);
+    if !offload {
+        return Ok(Json(replay).into_response());
+    }
+    let body = tokio::task::spawn_blocking(move || serde_json::to_vec(&replay))
+        .await
+        .map_err(|e| Error::Internal(format!("serialize runtime replay join: {e}")))?
+        .map_err(|e| Error::Internal(format!("serialize runtime replay: {e}")))?;
+    Ok((
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response())
 }
 
 /// GET /runtime-sessions/{id}/items/{item_id} — one full (uncompacted) TurnItem on demand.

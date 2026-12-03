@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { loadErrorText } from '../src/lib/loadError.ts';
+import { createAthenaPages } from '../src/modules/aws/athenaResults.ts';
 import { deferred } from './sourceHarness.ts';
 
 function functions(file: string, names: string[], context: Record<string, any>) {
@@ -44,7 +45,7 @@ test('Athena history keeps its response region and rejects a late foreign histor
   const c = functions('modules/aws/AthenaView.svelte', ['loadHistory', 'openExecution', 'poll', 'cancel'], {
     historyGeneration: 0, executionGeneration: 0, history: [], historyRegion: '', historyWorkgroup: '', historyLoading: false, historyError: '',
     account: { id: 'account' }, workgroup: 'primary', rq: 'eu-west-1', qRegion: '', qid: null,
-    qstate: null, sql: '', submitting: false, running: false, result: null, resultError: null, scanned: 0, execMs: 0, ranSql: '', tab: 'history', pollN: 0,
+    qstate: null, sql: '', submitting: false, running: false, result: null, pageState: null, loadingMoreRows: false, createAthenaPages, resultError: null, scanned: 0, execMs: 0, ranSql: '', tab: 'history', pollN: 0,
     pollFails: 0, statusUnknown: '', qreason: '', MAX_POLL_FAILS: 5,
     awsLoadText: (e: unknown) => String(e),
     confirmer: { ask: async () => true },

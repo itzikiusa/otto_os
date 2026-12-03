@@ -86,7 +86,10 @@
   // Live listener health (GET …/integrations/status) — is the bot actually
   // connected, or silently reconnecting / rejected? Polled while visible.
   let statuses: ListenerStatus[] = $state([]);
+  let statusError = $state('');
+  let statusLoaded = $state(false);
   let statusPoll: Poller | null = null;
+  let workspaceGen = 0;
 
   // Agent CLIs offered in the per-channel picker: a channel reply needs a
   // reasoning agent, so exclude the `shell` pseudo-provider (from /meta).
@@ -165,11 +168,25 @@
 
   $effect(() => {
     const id = wsId;
-    if (!id) return;
+    const wg = ++workspaceGen;
     statuses = [];
+    statusError = '';
+    statusLoaded = false;
+    if (!id) return;
     const p = pollWhileVisible(async (signal) => {
-      const list = await api.get<ListenerStatus[]>(`/workspaces/${id}/integrations/status`, signal);
-      if (wsId === id) statuses = list;
+      try {
+        const list = await api.get<ListenerStatus[]>(`/workspaces/${id}/integrations/status`, signal);
+        if (wg !== workspaceGen || wsId !== id) return true;
+        statuses = list;
+        statusError = '';
+        statusLoaded = true;
+        return true;
+      } catch (e) {
+        if (!signal?.aborted && wg === workspaceGen && wsId === id) {
+          statusError = loadErrorText(e);
+        }
+        return false;
+      }
     }, { ms: 10_000 });
     statusPoll = p;
     return () => {
@@ -208,7 +225,6 @@
       if (!t.current || wsId !== id) return;
       integrations = rows;
       slackDir = null;
-      if (access.editWorkspace && rows.some((i) => i.channel === 'slack' && i.has_bot_token)) void loadSlackDir(id);
     } catch (e) {
       if (!t.current || wsId !== id) return;
       // Inline, not a toast: the cards would otherwise all read "Not
@@ -260,6 +276,9 @@
       );
       if (!ok) return;
     }
+    const ownerWs = wsId;
+    const wg = workspaceGen;
+    const ch = editChannel;
     editBusy = true;
     try {
       const body: UpsertIntegrationReq = {
@@ -271,28 +290,31 @@
         channel_id: fChannelId.trim(),
         preferred_cli: fPreferredCli,
         bot_token: fBotToken !== '' ? fBotToken : null,
-        ...(editChannel === 'slack'
+        ...(ch === 'slack'
           ? { app_token: fAppToken !== '' ? fAppToken : null }
           : {}),
       };
       const updated = await api.put<Integration>(
-        `/workspaces/${wsId}/integrations/${editChannel}`,
+        `/workspaces/${ownerWs}/integrations/${ch}`,
         body,
       );
+      if (wg !== workspaceGen || wsId !== ownerWs) return;
       // A new Slack bot token may see other people / channels: reload names.
-      if (editChannel === 'slack' && fBotToken !== '') void loadSlackDir(wsId, true);
+      if (ch === 'slack' && fBotToken !== '') void loadSlackDir(ownerWs, true);
       integrations = [
-        ...integrations.filter((i) => i.channel !== editChannel),
+        ...integrations.filter((i) => i.channel !== ch),
         updated,
       ];
       editOpen = false;
       refreshStatusSoon();
       toasts.success(
-        `${channelLabel(editChannel)} integration saved`,
+        `${channelLabel(ch)} integration saved`,
         updated.enabled ? 'Enabled' : 'Saved as disabled',
       );
     } catch (e) {
-      toasts.error(`Couldn’t save the ${channelLabel(editChannel)} integration`, loadErrorText(e));
+      if (wg === workspaceGen && wsId === ownerWs) {
+        toasts.error(`Couldn’t save the ${channelLabel(ch)} integration`, loadErrorText(e));
+      }
     } finally {
       editBusy = false;
     }
@@ -304,6 +326,8 @@
 
   async function toggleEnabled(intg: Integration): Promise<void> {
     if (!wsId) return;
+    const ownerWs = wsId;
+    const wg = workspaceGen;
     if (!intg.enabled && intg.channel !== 'webhook' && intg.allowed_users.trim() === '' && !intg.open_to_all) {
       // Fail closed: enabling needs an allow-list (or the explicit opt-in).
       toasts.error(
@@ -326,13 +350,16 @@
         ...(intg.channel === 'slack' ? { app_token: null } : {}),
       };
       const updated = await api.put<Integration>(
-        `/workspaces/${wsId}/integrations/${intg.channel}`,
+        `/workspaces/${ownerWs}/integrations/${intg.channel}`,
         body,
       );
+      if (wg !== workspaceGen || wsId !== ownerWs) return;
       integrations = integrations.map((i) => (i.channel === updated.channel ? updated : i));
       refreshStatusSoon();
     } catch (e) {
-      toasts.error(`Couldn’t ${intg.enabled ? 'disable' : 'enable'} ${channelLabel(intg.channel)}`, loadErrorText(e));
+      if (wg === workspaceGen && wsId === ownerWs) {
+        toasts.error(`Couldn’t ${intg.enabled ? 'disable' : 'enable'} ${channelLabel(intg.channel)}`, loadErrorText(e));
+      }
     }
   }
 
@@ -346,12 +373,14 @@
 
   async function allowSender(intg: Integration, r: RejectedSender): Promise<void> {
     if (!wsId || allowing) return;
+    const ownerWs = wsId;
+    const wg = workspaceGen;
     const label = channelLabel(intg.channel);
     const ok = await confirmer.ask(
       `${senderLabel(r)} will be able to message the ${label} bot and run an agent on this Mac as you — reading code and running commands — and receive its output.`,
       { title: `Allow ${senderLabel(r)}?`, confirmLabel: 'Allow', danger: true },
     );
-    if (!ok) return;
+    if (!ok || wg !== workspaceGen || wsId !== ownerWs) return;
     allowing = r.user;
     try {
       const body: UpsertIntegrationReq = {
@@ -366,12 +395,15 @@
         bot_token: null, // keep existing
         ...(intg.channel === 'slack' ? { app_token: null } : {}),
       };
-      const updated = await api.put<Integration>(`/workspaces/${wsId}/integrations/${intg.channel}`, body);
+      const updated = await api.put<Integration>(`/workspaces/${ownerWs}/integrations/${intg.channel}`, body);
+      if (wg !== workspaceGen || wsId !== ownerWs) return;
       integrations = integrations.map((i) => (i.channel === updated.channel ? updated : i));
       refreshStatusSoon();
       toasts.success(`${senderLabel(r)} can now message the ${label} bot`);
     } catch (e) {
-      toasts.error(`Couldn’t allow ${senderLabel(r)}`, loadErrorText(e));
+      if (wg === workspaceGen && wsId === ownerWs) {
+        toasts.error(`Couldn’t allow ${senderLabel(r)}`, loadErrorText(e));
+      }
     } finally {
       allowing = null;
     }
@@ -386,16 +418,22 @@
 
   async function remove(channel: Channel): Promise<void> {
     if (!wsId || removing[channel]) return;
+    const ownerWs = wsId;
+    const wg = workspaceGen;
     const label = channelLabel(channel);
     const secretWord = channel === 'webhook' ? 'The key' : 'Tokens';
     if (!(await confirmer.ask(`Remove the ${label} integration? ${secretWord} will be deleted from the Keychain.`, { title: 'Remove integration?', confirmLabel: 'Remove', danger: true }))) return;
+    if (wg !== workspaceGen || wsId !== ownerWs) return;
     removing = { ...removing, [channel]: true };
     try {
-      await api.del(`/workspaces/${wsId}/integrations/${channel}`);
+      await api.del(`/workspaces/${ownerWs}/integrations/${channel}`);
+      if (wg !== workspaceGen || wsId !== ownerWs) return;
       integrations = integrations.filter((i) => i.channel !== channel);
       toasts.success(`${label} integration removed`);
     } catch (e) {
-      toasts.error(`Couldn’t remove the ${label} integration`, loadErrorText(e));
+      if (wg === workspaceGen && wsId === ownerWs) {
+        toasts.error(`Couldn’t remove the ${label} integration`, loadErrorText(e));
+      }
     } finally {
       removing = { ...removing, [channel]: false };
     }
@@ -407,6 +445,8 @@
 
   async function sendTest(channel: Channel, intg: Integration): Promise<void> {
     if (!wsId) return;
+    const ownerWs = wsId;
+    const wg = workspaceGen;
     // Outward-facing: this posts to a real chat (or a real callback URL).
     const where =
       channel === 'webhook'
@@ -418,22 +458,27 @@
         where,
         what: '“Otto is connected ✅”',
         who: channel === 'webhook' ? 'Whatever system listens on that URL.' : 'Everyone in that chat.',
-      }))
+      })) ||
+      wg !== workspaceGen ||
+      wsId !== ownerWs
     )
       return;
     testBusy = channel;
     try {
       const resp = await api.post<{ ok: boolean; error?: string | null }>(
-        `/workspaces/${wsId}/integrations/${channel}/test`,
+        `/workspaces/${ownerWs}/integrations/${channel}/test`,
         {},
       );
+      if (wg !== workspaceGen || wsId !== ownerWs) return;
       if (resp.ok) {
         toasts.success('Test message sent', `Posted to the default ${channel === 'webhook' ? 'callback URL' : 'chat'}.`);
       } else {
         toasts.error("Couldn’t send the test message", resp.error ?? 'The provider gave no reason.');
       }
     } catch (e) {
-      toasts.error("Couldn’t send the test message", loadErrorText(e));
+      if (wg === workspaceGen && wsId === ownerWs) {
+        toasts.error("Couldn’t send the test message", loadErrorText(e));
+      }
     } finally {
       testBusy = null;
     }
@@ -457,8 +502,13 @@
   function health(intg: Integration | null, channel: Channel): Health | null {
     if (!intg?.enabled || !intg.has_bot_token || channel === 'webhook') return null;
     const st = statuses.find((x) => x.channel === channel);
-    if (!st) return { tone: 'neutral', label: 'Starting…' };
+    if (!st) {
+      return statusError && !statusLoaded
+        ? { tone: 'warning', label: 'Status unavailable', detail: statusError }
+        : { tone: 'neutral', label: 'Starting…' };
+    }
     const base = { since: st.since, lastEvent: st.last_event_at };
+    if (statusError) return { ...base, tone: 'warning', label: 'Status stale', detail: statusError };
     switch (st.state) {
       case 'connected': return { ...base, tone: 'success', label: 'Connected' };
       case 'busy': return { ...base, tone: 'warning', label: 'Busy, retrying messages', detail: st.detail };
@@ -514,6 +564,9 @@
     />
   {:else}
     <LoadState what="this workspace's channels" {loading} error={loadError} empty={!!loadError || (loading && integrations.length === 0)} onretry={() => wsId && void load(wsId)} rows={3}>
+    {#if statusError}
+      <LoadState variant="compact" what="listener status" error={statusError} empty={true} onretry={() => { statusPoll?.now(); }} />
+    {/if}
     <div class="channel-list">
       {#snippet channelCard(channel: Channel, intg: Integration | null, icon: IconName, label: string)}
         {@const configured = !!intg?.has_bot_token}
@@ -884,179 +937,44 @@
 
 <style>
   /* Slack directory affordances in the edit sheet. */
-  .users-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .users-head .field-label {
-    font-size: var(--fs-s);
-    font-weight: 500;
-    color: var(--text-dim);
-  }
-  .dir-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .dir-name {
-    font-size: var(--fs-s);
-    font-weight: 500;
-  }
+  .users-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .users-head .field-label { font-size: var(--fs-s); font-weight: 500; color: var(--text-dim); }
+  .dir-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .dir-name { font-size: var(--fs-s); font-weight: 500; }
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
-  .settings-section {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-  }
-  .channel-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    max-width: var(--settings-col);
-  }
-  .channel-card {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 12px 14px;
-  }
-  .channel-card .grow {
-    min-width: 0;
-  }
-  .ch-icon {
-    width: 32px;
-    height: 32px;
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text-dim);
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-  }
-  .ch-label {
-    font-size: var(--fs-m);
-    font-weight: 600;
-  }
-  .ch-label-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-  .ch-health-detail {
-    font-size: var(--fs-s);
-    margin-top: 4px;
-    overflow-wrap: anywhere;
-  }
-  .ch-health-detail.tone-danger {
-    color: var(--danger);
-  }
-  .ch-health-detail.tone-warning {
-    color: var(--warning);
-  }
-  .ch-health-detail .dim {
-    color: var(--text-dim);
-  }
-  .hint.warn {
-    color: var(--warning);
-  }
-  .ch-rejected ul {
-    list-style: none;
-    margin: 4px 0 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .ch-rejected li {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    font-size: var(--fs-s);
-    min-width: 0;
-  }
-  .ch-rejected .mono {
-    overflow-wrap: anywhere;
-  }
-  .ch-rejected .dim {
-    color: var(--text-dim);
-  }
-  .ch-status {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    margin-top: 2px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .channel-card.off .ch-label,
-  .channel-card.off .ch-icon {
-    opacity: 0.6;
-  }
-  .ch-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-  .ch-enabled {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    margin-inline-end: 4px;
-    cursor: pointer;
-  }
-  .checkbox-row input {
-    width: 15px;
-    height: 15px;
-    margin: 0;
-    accent-color: var(--accent);
-  }
-  .modal-check {
-    margin-bottom: 12px;
-    cursor: pointer;
-  }
-  .reply-area {
-    resize: vertical;
-    font-family: inherit;
-    line-height: 1.5;
-  }
+  .settings-section { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  .channel-list { display: flex; flex-direction: column; gap: 8px; max-width: var(--settings-col); }
+  .channel-card { display: flex; align-items: center; gap: 12px; padding: 12px 14px; }
+  .channel-card .grow { min-width: 0; }
+  .ch-icon { width: 32px; height: 32px; border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); display: grid; place-items: center; flex-shrink: 0; }
+  .ch-label { font-size: var(--fs-m); font-weight: 600; }
+  .ch-label-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .ch-health-detail { font-size: var(--fs-s); margin-block-start: 4px; overflow-wrap: anywhere; }
+  .ch-health-detail.tone-danger { color: var(--danger); }
+  .ch-health-detail.tone-warning { color: var(--warning); }
+  .ch-health-detail .dim { color: var(--text-dim); }
+  .hint.warn { color: var(--warning); }
+  .ch-rejected ul { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+  .ch-rejected li { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: var(--fs-s); min-width: 0; }
+  .ch-rejected .mono { overflow-wrap: anywhere; }
+  .ch-rejected .dim { color: var(--text-dim); }
+  .ch-status { font-size: var(--fs-s); color: var(--text-dim); margin-block-start: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .channel-card.off .ch-label, .channel-card.off .ch-icon { opacity: 0.6; }
+  .ch-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .ch-enabled { font-size: var(--fs-s); color: var(--text-dim); margin-inline-end: 4px; cursor: pointer; }
+  .checkbox-row input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
+  .modal-check { margin-block-end: 12px; cursor: pointer; }
+  .reply-area { resize: vertical; font-family: inherit; line-height: 1.5; }
   /* Input + inline action button(s) on one row (webhook URL/key fields). */
-  .row-inline {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .inline-field {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-  .inline-btn {
-    flex-shrink: 0;
-  }
-  .hint code {
-    font-size: var(--fs-xs);
-    padding: 1px 4px;
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-  }
+  .row-inline { display: flex; align-items: center; gap: 6px; }
+  .inline-field { flex: 1 1 auto; min-width: 0; }
+  .inline-btn { flex-shrink: 0; }
+  .hint code { font-size: var(--fs-xs); padding: 1px 4px; border-radius: var(--radius-s); background: var(--surface-2); }
 
   /* Phone: the actions wrap under the name instead of squeezing it. */
   @media (max-width: 640px) {
-    .channel-card {
-      flex-wrap: wrap;
-    }
-    .ch-actions {
-      width: 100%;
-      justify-content: flex-end;
-    }
-    .ch-tool {
-      min-height: 36px;
-    }
+    .channel-card { flex-wrap: wrap; }
+    .ch-actions { width: 100%; justify-content: flex-end; }
+    .ch-tool { min-height: 36px; }
   }
 </style>

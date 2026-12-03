@@ -25,6 +25,7 @@ pub mod html;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -387,7 +388,9 @@ fn parse(bytes: &[u8]) -> Option<Catalog> {
     Some(cat)
 }
 
-/// Written through a temporary file, in a folder only the daemon user can read.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Written through a unique temporary file, in a folder only the daemon user can read.
 async fn write_private(path: &Path, cat: &Catalog) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(path);
     tokio::fs::create_dir_all(dir).await?;
@@ -396,9 +399,32 @@ async fn write_private(path: &Path, cat: &Catalog) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
     }
-    let tmp = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, serde_json::to_vec(cat)?).await?;
-    tokio::fs::rename(tmp, path).await
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("catalog.json");
+    let tmp = dir.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec(cat)?;
+    if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) =
+            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await
+        {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// What the IDE shows about the catalogue a project's Jenkinsfiles complete from.
@@ -527,9 +553,83 @@ fn read_cached_sync(path: &Path) -> Option<Arc<Catalog>> {
     Some(cat)
 }
 
+static INFLIGHT_REFRESHES: LazyLock<
+    Mutex<HashMap<PathBuf, tokio::sync::watch::Receiver<Option<CatalogMeta>>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct InflightGuard {
+    path: PathBuf,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = INFLIGHT_REFRESHES.lock() {
+            guard.remove(&self.path);
+        }
+    }
+}
+
+async fn ensure_leader(
+    c: JenkinsClient,
+    controller_name: &str,
+    controller_url: &str,
+    path: &Path,
+    refresh: bool,
+    now: i64,
+) -> CatalogMeta {
+    let old = read_cached_async(path).await;
+    if let Some(old) = old.as_deref().filter(|o| {
+        !refresh
+            && now - o.checked_at < CHECK_EVERY.as_secs() as i64
+            && o.origin.name == controller_name
+            && o.origin.url == controller_url
+    }) {
+        return meta(old, false, None);
+    }
+    let mut cat = match fetch(&c, controller_name, now).await {
+        Ok(cat) => cat,
+        Err(e) => {
+            return meta(
+                old.as_deref().unwrap_or(baseline()),
+                false,
+                Some(e.to_string()),
+            )
+        }
+    };
+    let changed = old
+        .as_deref()
+        .is_none_or(|o| o.fingerprint != cat.fingerprint);
+    if let Some(o) = old.as_deref().filter(|_| !changed) {
+        cat.fetched_at = o.fetched_at;
+    }
+    if let Err(e) = write_private(path, &cat).await {
+        return meta(
+            &cat,
+            changed,
+            Some(format!("Couldn't save the catalogue ({e}).")),
+        );
+    }
+    let out = meta(&cat, changed, None);
+    if let Ok(m) = tokio::fs::metadata(path).await {
+        cache_put_with_rev(path.to_path_buf(), FileRev::from_meta(&m), Arc::new(cat));
+    }
+    out
+}
+
+enum InflightSlot {
+    Lead(
+        tokio::sync::watch::Sender<Option<CatalogMeta>>,
+        InflightGuard,
+    ),
+    Join(tokio::sync::watch::Receiver<Option<CatalogMeta>>),
+}
+
 /// Make sure the controller's catalogue is cached and at most [`CHECK_EVERY`]
-/// old (`refresh`: ask now; a renamed or moved controller is asked again). A controller that cannot be asked leaves the
-/// cache as it is; the answer then names what the editor falls back to.
+/// old (`refresh`: ask now; a renamed or moved controller is asked again).
+/// Concurrent refreshes for the same controller coalesce onto one upstream
+/// fetch and publish atomically through a unique temp file. A controller that
+/// cannot be asked leaves the cache as it is; the answer then names what the
+/// editor falls back to.
 pub async fn ensure(
     c: Result<JenkinsClient, String>,
     controller_id: &str,
@@ -551,38 +651,39 @@ pub async fn ensure(
     }) {
         return meta(old, false, None);
     }
-    let fetched = match c {
-        Ok(c) => fetch(&c, controller_name, now).await,
+    let client = match c {
+        Ok(client) => client,
         Err(e) => return meta(old.as_deref().unwrap_or(baseline()), false, Some(e)),
     };
-    let mut cat = match fetched {
-        Ok(cat) => cat,
-        Err(e) => {
-            return meta(
-                old.as_deref().unwrap_or(baseline()),
-                false,
-                Some(e.to_string()),
-            )
+
+    loop {
+        let slot = {
+            let mut map = INFLIGHT_REFRESHES.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(rx) = map.get(&path) {
+                InflightSlot::Join(rx.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                map.insert(path.clone(), rx);
+                InflightSlot::Lead(tx, InflightGuard { path: path.clone() })
+            }
+        };
+        match slot {
+            InflightSlot::Lead(tx, _guard) => {
+                let out =
+                    ensure_leader(client, controller_name, controller_url, &path, refresh, now)
+                        .await;
+                let _ = tx.send(Some(out.clone()));
+                return out;
+            }
+            InflightSlot::Join(mut rx) => {
+                if rx.wait_for(|v| v.is_some()).await.is_ok() {
+                    if let Some(out) = rx.borrow().clone() {
+                        return out;
+                    }
+                }
+            }
         }
-    };
-    let changed = old
-        .as_deref()
-        .is_none_or(|o| o.fingerprint != cat.fingerprint);
-    if let Some(o) = old.as_deref().filter(|_| !changed) {
-        cat.fetched_at = o.fetched_at;
     }
-    if let Err(e) = write_private(&path, &cat).await {
-        return meta(
-            &cat,
-            changed,
-            Some(format!("Couldn't save the catalogue ({e}).")),
-        );
-    }
-    let out = meta(&cat, changed, None);
-    if let Ok(m) = tokio::fs::metadata(&path).await {
-        cache_put_with_rev(path, FileRev::from_meta(&m), Arc::new(cat));
-    }
-    out
 }
 
 /// Remove a deleted controller's cached catalogue.

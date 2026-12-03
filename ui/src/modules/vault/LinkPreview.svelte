@@ -3,13 +3,21 @@
   // into the viewport: hangs under the anchor, flips above it only when that
   // fits, otherwise pins to the bottom edge; height capped + scrollable.
   import { LINK_PREVIEW_ID, linkPreview } from './previewStore.svelte';
+  import { vault } from './vault.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
 
   let el = $state<HTMLElement | undefined>();
   let h = $state(120);
+  let scrollable = $state(false);
   $effect(() => {
     void linkPreview.current?.state;
-    if (el) h = el.offsetHeight;
+    void linkPreview.current?.text;
+    if (el) {
+      h = el.offsetHeight;
+      scrollable = el.scrollHeight > el.clientHeight + 2;
+    } else {
+      scrollable = false;
+    }
   });
   const style = $derived.by(() => {
     const p = linkPreview.current;
@@ -30,8 +38,27 @@
 
 {#if linkPreview.current}
   {@const p = linkPreview.current}
-  <div class="lp" id={LINK_PREVIEW_ID} role="tooltip" bind:this={el} {style} data-testid="vault-link-preview">
-    <div class="lp-title">{p.title}{#if p.type}<span class="lp-type">{p.type}</span>{/if}</div>
+  <div
+    class="lp"
+    id={LINK_PREVIEW_ID}
+    role="region"
+    aria-label={`Preview of ${p.title}`}
+    tabindex="-1"
+    bind:this={el}
+    {style}
+    data-testid="vault-link-preview"
+    onmouseenter={() => linkPreview.cancelHide()}
+    onmouseleave={() => linkPreview.scheduleHide()}
+    onfocusin={() => linkPreview.cancelHide()}
+    onfocusout={(e) => {
+      if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) linkPreview.scheduleHide();
+    }}
+  >
+    <div class="lp-title">
+      <span class="lp-title-text">{p.title}</span>
+      {#if p.type}<span class="lp-type">{p.type}</span>{/if}
+      <button type="button" class="lp-open" onclick={() => { const target = p.path; linkPreview.hide(); void vault.open(target); }}>Open</button>
+    </div>
     <div class="lp-path">{p.path}</div>
     {#if p.state === 'loading'}<Skeleton rows={2} height={12} label="the preview" />
     {:else if p.state === 'error'}<p class="lp-dim">Preview unavailable</p>
@@ -51,9 +78,16 @@
     background: var(--surface);
     box-shadow: var(--glass-shadow);
     font-size: var(--fs-s);
-    pointer-events: none;
   }
+  .lp:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .lp-title { display: flex; gap: 6px; align-items: center; font-weight: 600; overflow-wrap: anywhere; }
+  .lp-title-text { flex: 1; min-width: 0; }
+  .lp-open {
+    flex: none; border: 1px solid var(--border); border-radius: var(--radius-s);
+    background: var(--surface-2); color: var(--accent-text); font: inherit; font-size: var(--fs-xs);
+    padding: 1px 6px; cursor: pointer;
+  }
+  .lp-open:hover { border-color: var(--accent-line); }
   .lp-type {
     font-size: var(--fs-xs);
     font-weight: 400;

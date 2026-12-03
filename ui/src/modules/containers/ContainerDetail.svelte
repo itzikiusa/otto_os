@@ -6,10 +6,14 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import ContainerOverviewTab from './ContainerOverviewTab.svelte';
-  import ContainerLogsTab from './ContainerLogsTab.svelte';
-  import ContainerTerminalTab from './ContainerTerminalTab.svelte';
-  import ContainerStatsTab from './ContainerStatsTab.svelte';
+  import { api } from '../../lib/api/client';
+
+  const ContainerLogsTab = lazyComponent(() => import('./ContainerLogsTab.svelte'));
+  const ContainerTerminalTab = lazyComponent(() => import('./ContainerTerminalTab.svelte'));
+  const ContainerStatsTab = lazyComponent(() => import('./ContainerStatsTab.svelte'));
   import { containersApi } from '../../lib/api/containers';
   import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
@@ -43,16 +47,20 @@
     onaction,
   }: Props = $props();
 
+  const SECRET_REVEAL_TTL_MS = 60_000;
+
   let detail = $state<ContainerDetail | null>(null);
+  let detailTick = $state(-1);
   let loading = $state(false);
   let error = $state<string | null>(null);
-  let secretsLoaded = $state(false);
   let revealingSecret = $state(false);
-  let revealedKeys = $state<Set<string>>(new Set());
+  let revealedValues = $state<Map<string, string>>(new Map());
   let loadSeq = 0;
   let activeAbort: AbortController | null = null;
   let loadedForId: string | null = null;
-  let loadedAtTick = -1;
+  const revealTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const revealedKeys = $derived<ReadonlySet<string>>(new Set(revealedValues.keys()));
 
   const DETAIL_TABS: readonly TabItem<ContainerDetailTab>[] = [
     { id: 'overview', label: 'Overview', icon: 'info' },
@@ -61,7 +69,23 @@
     { id: 'stats', label: 'Stats', icon: 'gauge' },
   ];
 
-  async function loadDetail(revealSecrets = false): Promise<void> {
+  function clearRevealTimer(key: string): void {
+    const t = revealTimers.get(key);
+    if (t !== undefined) {
+      clearTimeout(t);
+      revealTimers.delete(key);
+    }
+  }
+
+  function clearRevealedSecrets(): void {
+    for (const t of revealTimers.values()) clearTimeout(t);
+    revealTimers.clear();
+    if (revealedValues.size > 0) {
+      revealedValues = new Map();
+    }
+  }
+
+  async function loadDetail(): Promise<void> {
     activeAbort?.abort();
     const ac = new AbortController();
     activeAbort = ac;
@@ -71,14 +95,12 @@
     loading = !detail;
     error = null;
     try {
-      const d = revealSecrets
-        ? await containersApi.revealSecrets(targetId)
-        : await containersApi.inspect(targetId, ac.signal);
+      // Always inspect masked so plaintext secrets are never retained across refreshes.
+      const d = await containersApi.inspect(targetId, ac.signal);
       if (seq !== loadSeq || ac.signal.aborted || container.id !== targetId) return;
       detail = d;
       loadedForId = targetId;
-      loadedAtTick = tick;
-      if (revealSecrets) secretsLoaded = true;
+      detailTick = tick;
     } catch (e) {
       if (seq !== loadSeq || ac.signal.aborted || container.id !== targetId) return;
       error = loadErrorText(e);
@@ -95,63 +117,85 @@
       if (detail?.id !== id) {
         detail = null;
         error = null;
-        secretsLoaded = false;
-        revealedKeys = new Set();
+        clearRevealedSecrets();
         loadedForId = null;
-        loadedAtTick = -1;
+        detailTick = -1;
       }
-      if (activeTab === 'overview' && (loadedForId !== id || loadedAtTick !== tick)) {
-        void loadDetail(secretsLoaded);
+      if (activeTab !== 'overview') {
+        clearRevealedSecrets();
+      } else if (loadedForId !== id || detailTick !== tick) {
+        void loadDetail();
       }
     });
     return () => {
       activeAbort?.abort();
       activeAbort = null;
+      clearRevealedSecrets();
     };
   });
 
   async function toggleSecret(key: string): Promise<void> {
-    if (revealedKeys.has(key)) {
-      const next = new Set(revealedKeys);
+    if (revealedValues.has(key)) {
+      clearRevealTimer(key);
+      const next = new Map(revealedValues);
       next.delete(key);
-      revealedKeys = next;
+      revealedValues = next;
       return;
     }
     const targetId = container.id;
     const seq = loadSeq;
-    if (!secretsLoaded) {
-      revealingSecret = true;
-      try {
-        const d = await containersApi.revealSecrets(targetId);
-        if (d.id !== container.id || seq !== loadSeq) return;
-        detail = d;
-        secretsLoaded = true;
-      } catch (e) {
-        if (seq === loadSeq && container.id === targetId) {
-          toastError('Couldn’t reveal secret value', e);
-        }
-        return;
-      } finally {
-        if (seq === loadSeq) revealingSecret = false;
+    revealingSecret = true;
+    try {
+      // Request ONLY the selected secret key; never store all unmasked secrets on `detail`.
+      const d = await api.post<ContainerDetail>(
+        `/containers/${encodeURIComponent(targetId)}/secrets/reveal`,
+        { key },
+      );
+      if (d.id !== container.id || seq !== loadSeq) return;
+      const entry = d.env.find((e) => e.key === key && !e.masked);
+      if (!entry) return;
+      const next = new Map(revealedValues);
+      next.set(key, entry.value);
+      revealedValues = next;
+      clearRevealTimer(key);
+      revealTimers.set(
+        key,
+        setTimeout(() => {
+          revealTimers.delete(key);
+          if (revealedValues.has(key)) {
+            const trimmed = new Map(revealedValues);
+            trimmed.delete(key);
+            revealedValues = trimmed;
+          }
+        }, SECRET_REVEAL_TTL_MS),
+      );
+    } catch (e) {
+      if (seq === loadSeq && container.id === targetId) {
+        toastError('Couldn’t reveal secret value', e);
       }
+    } finally {
+      if (seq === loadSeq) revealingSecret = false;
     }
-    if (container.id !== targetId || seq !== loadSeq) return;
-    const next = new Set(revealedKeys);
-    next.add(key);
-    revealedKeys = next;
   }
 
-  const stateBadge = $derived(containerStateInfo(detail?.state ?? container.state));
-  const healthBadge = $derived(containerHealthInfo(detail?.health ?? container.health));
-  const isRunning = $derived((detail?.state ?? container.state).toLowerCase() === 'running');
-  const isPaused = $derived((detail?.state ?? container.state).toLowerCase() === 'paused');
+  // Only trust cached inspect lifecycle state when it matches the latest inventory refresh;
+  // otherwise prefer the freshly refreshed container summary so Logs/Stats/Header never drift.
+  const freshDetail = $derived(
+    detail && detail.id === container.id && detailTick === refreshTick ? detail : null,
+  );
+  const effectiveState = $derived(freshDetail?.state ?? container.state);
+  const effectiveHealth = $derived(freshDetail?.health ?? container.health);
+  const stateBadge = $derived(containerStateInfo(effectiveState));
+  const healthBadge = $derived(containerHealthInfo(effectiveHealth));
+  const isRunning = $derived(effectiveState.toLowerCase() === 'running');
+  const isPaused = $derived(effectiveState.toLowerCase() === 'paused');
   /** One action follows the state (Resume / Stop / Start); the rest — and
    *  Remove, never beside Stop — sit in ⋯. */
   function moreMenu(e: MouseEvent): void {
     const items: MenuItem[] = [];
     if (isRunning) {
       items.push(
-        { label: 'Restart', icon: 'refresh', disabled: busy, action: () => onaction(container, 'restart') },
+        { label: 'Restart…', icon: 'refresh', disabled: busy, action: () => onaction(container, 'restart') },
         { label: 'Pause', icon: 'pause', disabled: busy, action: () => onaction(container, 'pause') },
         { separator: true },
         { label: 'Kill (SIGKILL)…', icon: 'zap', danger: true, disabled: busy, action: () => onaction(container, 'kill') },
@@ -239,30 +283,46 @@
         {error}
         {revealingSecret}
         {revealedKeys}
-        onretry={() => void loadDetail(secretsLoaded)}
+        {revealedValues}
+        onretry={() => void loadDetail()}
         ontogglesecret={(key) => void toggleSecret(key)}
-        onhideallsecrets={() => (revealedKeys = new Set())}
+        onhideallsecrets={clearRevealedSecrets}
       />
     {:else if tab === 'logs'}
       {#key container.id}
-        <ContainerLogsTab
-          containerId={container.id}
-          containerName={container.name}
-          running={isRunning}
+        <LazyMount
+          lazy={ContainerLogsTab}
+          what="container logs"
+          variant="panel"
+          props={{
+            containerId: container.id,
+            containerName: container.name,
+            running: isRunning,
+          }}
         />
       {/key}
     {:else if tab === 'terminal'}
-      <ContainerTerminalTab
-        containerId={container.id}
-        containerName={container.name}
-        running={isRunning}
-        {dockerCliAvailable}
+      <LazyMount
+        lazy={ContainerTerminalTab}
+        what="container terminal"
+        variant="panel"
+        props={{
+          containerId: container.id,
+          containerName: container.name,
+          running: isRunning,
+          dockerCliAvailable,
+        }}
       />
     {:else if tab === 'stats'}
-      <ContainerStatsTab
-        containerId={container.id}
-        containerName={container.name}
-        running={isRunning}
+      <LazyMount
+        lazy={ContainerStatsTab}
+        what="container stats"
+        variant="panel"
+        props={{
+          containerId: container.id,
+          containerName: container.name,
+          running: isRunning,
+        }}
       />
     {/if}
   </div>

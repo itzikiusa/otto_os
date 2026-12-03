@@ -9,7 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{FixedOffset, TimeZone};
 use git2::{BranchType, ObjectType, Oid, Repository, Sort, TreeWalkMode, TreeWalkResult};
@@ -910,9 +911,10 @@ fn compute_merged_oids(
 /// tags sorted newest-first, cleanup base, and `merged_into` / `merged_into_base`
 /// flags) computed in ONE `git2` open with per-(repo, base) memoization.
 pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -> Result<RefsResp> {
-    type MergedSets = (HashSet<String>, HashSet<String>);
-    type Memo = HashMap<(PathBuf, String), (u64, MergedSets)>;
+    type MergedSets = Arc<(HashSet<String>, HashSet<String>)>;
+    type Memo = HashMap<(PathBuf, String), (u64, u64, MergedSets)>;
     static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+    static MEMO_TICK: AtomicU64 = AtomicU64::new(0);
 
     off_runtime(usize::MAX, move || {
         let repo =
@@ -1116,7 +1118,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
         let mut landed_sets: Vec<MergedSets> = Vec::with_capacity(integrations.len());
         for (_, rev, oid_opt) in &integrations {
             let Some(base_oid) = *oid_opt else {
-                landed_sets.push((HashSet::new(), HashSet::new()));
+                landed_sets.push(Arc::new((HashSet::new(), HashSet::new())));
                 continue;
             };
             let state = {
@@ -1124,12 +1126,20 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                 (rev.as_str(), base_oid.as_bytes(), tips_hash).hash(&mut h);
                 h.finish()
             };
-            let cached = memo
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&(root.clone(), rev.clone()))
-                .filter(|(k, _)| *k == state)
-                .map(|(_, s)| s.clone());
+            let cached = {
+                let mut m = memo.lock().unwrap_or_else(|p| p.into_inner());
+                let key = (root.clone(), rev.clone());
+                if let Some((tick, s, sets)) = m.get_mut(&key) {
+                    if *s == state {
+                        *tick = MEMO_TICK.fetch_add(1, Ordering::Relaxed);
+                        Some(Arc::clone(sets))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
             if let Some(sets) = cached {
                 landed_sets.push(sets);
                 continue;
@@ -1155,22 +1165,32 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                     mr.insert(r.name.clone());
                 }
             }
-            let sets = (ml, mr);
+            let sets: MergedSets = Arc::new((ml, mr));
             {
                 let mut m = memo.lock().unwrap_or_else(|p| p.into_inner());
                 let key = (root.clone(), rev.clone());
                 if m.len() >= 64 && !m.contains_key(&key) {
-                    m.clear();
+                    if let Some(oldest_key) = m
+                        .iter()
+                        .min_by_key(|(_, (t, _, _))| *t)
+                        .map(|(k, _)| k.clone())
+                    {
+                        m.remove(&oldest_key);
+                    }
                 }
-                m.insert(key, (state, sets.clone()));
+                let tick = MEMO_TICK.fetch_add(1, Ordering::Relaxed);
+                m.insert(key, (tick, state, Arc::clone(&sets)));
             }
             landed_sets.push(sets);
         }
 
-        let empty: MergedSets = (HashSet::new(), HashSet::new());
+        let empty: MergedSets = Arc::new((HashSet::new(), HashSet::new()));
         let (merged_local, merged_remote) = match base {
-            Some(_) => landed_sets.first().unwrap_or(&empty),
-            None => &empty,
+            Some(_) => {
+                let s = landed_sets.first().unwrap_or(&empty);
+                (&s.0, &s.1)
+            }
+            None => (&empty.0, &empty.1),
         };
         let is_integration = |name: &str| {
             integrations
@@ -1189,7 +1209,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
             integrations
                 .iter()
                 .zip(&landed_sets)
-                .filter(|(_, (l, r))| if remote { r } else { l }.contains(name))
+                .filter(|(_, sets)| if remote { &sets.1 } else { &sets.0 }.contains(name))
                 .map(|((label, _, _), _)| label.clone())
                 .collect()
         };
@@ -1622,6 +1642,46 @@ pub(crate) async fn worktree_refs_fast(
 /// `until` jump-to-commit with identical page offsets.
 /// Returns `None` if `libgit2` cannot open the repo (e.g. SHA-256) so the
 /// caller falls back cleanly to system `git log`.
+struct CachedLogWalk {
+    key: (PathBuf, bool, u64),
+    decos: Arc<HashMap<Oid, Vec<String>>>,
+    oids: Arc<Vec<Oid>>,
+    complete: bool,
+}
+
+fn log_walk_cache() -> &'static Mutex<Vec<CachedLogWalk>> {
+    static C: OnceLock<Mutex<Vec<CachedLogWalk>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn commit_info_from(
+    repo: &Repository,
+    oid: Oid,
+    decos: &HashMap<Oid, Vec<String>>,
+) -> Option<CommitInfo> {
+    let commit = repo.find_commit(oid).ok()?;
+    let sha = oid.to_string();
+    let short_sha = sha[..7.min(sha.len())].to_string();
+    let author = String::from_utf8_lossy(commit.author().name_bytes()).into_owned();
+    let date =
+        chrono::DateTime::from_timestamp(commit.author().when().seconds(), 0).unwrap_or_default();
+    let subject = commit
+        .summary_bytes()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let parents = commit.parent_ids().map(|p| p.to_string()).collect();
+    let refs = decos.get(&oid).cloned().unwrap_or_default();
+    Some(CommitInfo {
+        sha,
+        short_sha,
+        author,
+        date,
+        subject,
+        parents,
+        refs,
+    })
+}
+
 pub(crate) async fn log_fast(
     root: PathBuf,
     limit: u32,
@@ -1637,11 +1697,13 @@ pub(crate) async fn log_fast(
         let mut decos: HashMap<Oid, Vec<String>> = HashMap::new();
         let mut all_tips: Vec<Oid> = Vec::new();
         let mut head_branch: Option<String> = None;
+        let mut fp_refs: Vec<(String, Oid)> = Vec::new();
 
         if let Ok(head_ref) = repo.find_reference("HEAD") {
             let head_oid = head_ref.peel_to_commit().ok().map(|c| c.id());
             if let Some(oid) = head_oid {
                 all_tips.push(oid);
+                fp_refs.push(("HEAD".to_string(), oid));
                 match head_ref.kind() {
                     Some(git2::ReferenceType::Symbolic) => {
                         if let Some(bname) = head_ref
@@ -1681,6 +1743,7 @@ pub(crate) async fn log_fast(
                         if head_branch.as_deref() != Some(name) {
                             decos.entry(oid).or_default().push(name.to_string());
                         }
+                        fp_refs.push((full, oid));
                     }
                 } else if let Some(name) = full.strip_prefix("refs/remotes/") {
                     if let Ok(c) = r.peel_to_commit() {
@@ -1689,6 +1752,7 @@ pub(crate) async fn log_fast(
                             all_tips.push(oid);
                         }
                         decos.entry(oid).or_default().push(name.to_string());
+                        fp_refs.push((full, oid));
                     }
                 } else if let Some(name) = full.strip_prefix("refs/tags/") {
                     if let Ok(c) = r.peel_to_commit() {
@@ -1697,6 +1761,7 @@ pub(crate) async fn log_fast(
                             all_tips.push(oid);
                         }
                         decos.entry(oid).or_default().push(format!("tag: {name}"));
+                        fp_refs.push((full, oid));
                     }
                 } else if full.starts_with("refs/") {
                     if let Ok(c) = r.peel_to_commit() {
@@ -1704,9 +1769,61 @@ pub(crate) async fn log_fast(
                         if all {
                             all_tips.push(oid);
                         }
-                        decos.entry(oid).or_default().push(full);
+                        fp_refs.push((full, oid));
+                        decos
+                            .entry(oid)
+                            .or_default()
+                            .push(r.name().unwrap_or_default().to_string());
                     }
                 }
+            }
+        }
+
+        fp_refs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let refs_fp = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            head_branch.hash(&mut h);
+            for (name, oid) in &fp_refs {
+                name.hash(&mut h);
+                oid.as_bytes().hash(&mut h);
+            }
+            h.finish()
+        };
+        let cache_key = (root.clone(), all, refs_fp);
+        let skip_n = skip as usize;
+        let max_records = if until.is_some() || limit == 0 {
+            usize::MAX
+        } else {
+            limit as usize
+        };
+
+        if until.is_none() {
+            let hit = {
+                let mut cache = log_walk_cache().lock().unwrap_or_else(|p| p.into_inner());
+                cache
+                    .iter()
+                    .position(|e| {
+                        e.key == cache_key
+                            && (e.complete
+                                || (limit > 0
+                                    && e.oids.len() >= skip_n.saturating_add(max_records)))
+                    })
+                    .map(|idx| {
+                        let entry = cache.remove(idx);
+                        let decos_arc = Arc::clone(&entry.decos);
+                        let oids_arc = Arc::clone(&entry.oids);
+                        cache.push(entry);
+                        (decos_arc, oids_arc)
+                    })
+            };
+            if let Some((cached_decos, cached_oids)) = hit {
+                let start = skip_n.min(cached_oids.len());
+                let end = start.saturating_add(max_records).min(cached_oids.len());
+                let mut out = Vec::with_capacity(end - start);
+                for &oid in &cached_oids[start..end] {
+                    out.push(commit_info_from(&repo, oid, &cached_decos)?);
+                }
+                return Some(Ok(out));
             }
         }
 
@@ -1744,51 +1861,63 @@ pub(crate) async fn log_fast(
             }
         }
 
-        let cap = if limit == 0 {
-            256
-        } else {
-            (limit as usize).min(10_000)
-        };
+        if until.is_none() {
+            const CACHE_OID_CAP: usize = 20_000;
+            let want_end = if limit == 0 {
+                usize::MAX
+            } else {
+                skip_n.saturating_add(max_records)
+            };
+            let collect_cap = want_end.max(2_000);
+            let mut collected: Vec<Oid> = Vec::with_capacity(collect_cap.min(4_096));
+            let mut complete = true;
+            for oid_res in walk {
+                let Ok(oid) = oid_res else {
+                    return None;
+                };
+                collected.push(oid);
+                if collected.len() >= collect_cap {
+                    complete = false;
+                    break;
+                }
+            }
+            let start = skip_n.min(collected.len());
+            let end = start.saturating_add(max_records).min(collected.len());
+            let mut out = Vec::with_capacity(end - start);
+            for &oid in &collected[start..end] {
+                out.push(commit_info_from(&repo, oid, &decos)?);
+            }
+            if collected.len() <= CACHE_OID_CAP {
+                let mut cache = log_walk_cache().lock().unwrap_or_else(|p| p.into_inner());
+                cache.retain(|e| e.key != cache_key);
+                if cache.len() >= 8 {
+                    cache.remove(0);
+                }
+                cache.push(CachedLogWalk {
+                    key: cache_key,
+                    decos: Arc::new(decos),
+                    oids: Arc::new(collected),
+                    complete,
+                });
+            }
+            return Some(Ok(out));
+        }
+
+        let cap = (limit as usize).min(10_000);
         let mut out = Vec::with_capacity(cap);
         let mut seen_until = false;
         let min_records = limit as usize;
-        let max_records = if until.is_some() || limit == 0 {
-            usize::MAX
-        } else {
-            limit as usize
-        };
-        for oid_res in walk.skip(skip as usize).take(max_records) {
+        for oid_res in walk.skip(skip_n).take(max_records) {
             let Ok(oid) = oid_res else {
                 return None;
             };
-            let Ok(commit) = repo.find_commit(oid) else {
-                return None;
-            };
-            let sha = oid.to_string();
-            let short_sha = sha[..7.min(sha.len())].to_string();
-            let author = String::from_utf8_lossy(commit.author().name_bytes()).into_owned();
-            let date = chrono::DateTime::from_timestamp(commit.author().when().seconds(), 0)
-                .unwrap_or_default();
-            let subject = commit
-                .summary_bytes()
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default();
-            let parents = commit.parent_ids().map(|p| p.to_string()).collect();
-            let refs = decos.get(&oid).cloned().unwrap_or_default();
+            let info = commit_info_from(&repo, oid, &decos)?;
             if let Some(ref target) = until {
-                if !seen_until && sha.starts_with(target.as_str()) {
+                if !seen_until && info.sha.starts_with(target.as_str()) {
                     seen_until = true;
                 }
             }
-            out.push(CommitInfo {
-                sha,
-                short_sha,
-                author,
-                date,
-                subject,
-                parents,
-                refs,
-            });
+            out.push(info);
             if until.is_some() && seen_until && out.len() >= min_records {
                 break;
             }

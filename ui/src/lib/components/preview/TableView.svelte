@@ -13,7 +13,18 @@
   let { content, kind }: Props = $props();
 
   const JSONL_MAX = 200;
+  const COL_WINDOW = 40;
+  let colOffset = $state(0);
   const table = $derived(kind === 'jsonl' ? null : parseDelimitedTable(content, kind === 'tsv' ? '\t' : ','));
+  const colTotal = $derived(table?.headers.length ?? 0);
+  const colStart = $derived(colTotal > COL_WINDOW ? Math.min(colOffset, Math.max(0, colTotal - COL_WINDOW)) : 0);
+  const colEnd = $derived(Math.min(colTotal, colStart + COL_WINDOW));
+  const colIndices = $derived(Array.from({ length: Math.max(0, colEnd - colStart) }, (_, i) => colStart + i));
+  $effect(() => {
+    void content;
+    void kind;
+    if (colOffset >= colTotal) colOffset = 0;
+  });
   const jsonl = $derived.by(() => {
     if (kind !== 'jsonl') return null;
     const values: unknown[] = [];
@@ -42,19 +53,30 @@
 {:else if table && table.headers.length === 0}
   <p class="fp-table-empty">Empty table — nothing to show yet.</p>
 {:else if table}
+  {#if colTotal > COL_WINDOW}
+    <div class="fp-col-bar" role="region" aria-label="Table column range">
+      <span>Columns {colStart + 1}–{colEnd} of {colTotal}</span>
+      <div class="fp-col-nav">
+        <button type="button" class="btn small ghost" disabled={colStart === 0} onclick={() => (colOffset = 0)}>First</button>
+        <button type="button" class="btn small ghost" disabled={colStart === 0} onclick={() => (colOffset = Math.max(0, colStart - COL_WINDOW))}>Prev</button>
+        <button type="button" class="btn small ghost" disabled={colEnd >= colTotal} onclick={() => (colOffset = Math.min(colTotal - COL_WINDOW, colStart + COL_WINDOW))}>Next</button>
+        <button type="button" class="btn small ghost" disabled={colEnd >= colTotal} onclick={() => (colOffset = Math.max(0, colTotal - COL_WINDOW))}>Last</button>
+      </div>
+    </div>
+  {/if}
   <div class="fp-table-wrap">
     <table class="fp-table">
       <thead>
         <tr>
-          {#each table.headers as h, idx (idx)}
-            <th>{h}</th>
+          {#each colIndices as idx (idx)}
+            <th>{table.headers[idx]}</th>
           {/each}
         </tr>
       </thead>
       <tbody>
         {#each table.rows as row, rIdx (rIdx)}
           <tr>
-            {#each table.headers as _, cIdx (cIdx)}
+            {#each colIndices as cIdx (cIdx)}
               <td>{row[cIdx] ?? ''}</td>
             {/each}
           </tr>
@@ -65,9 +87,27 @@
 {/if}
 
 <style>
+  .fp-col-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 10px;
+    border-block-end: 1px solid var(--border);
+    background: var(--surface);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    flex-shrink: 0;
+  }
+  .fp-col-nav {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
   .fp-table-wrap {
     overflow: auto;
-    block-size: 100%;
+    flex: 1;
+    min-block-size: 0;
   }
   .fp-table {
     inline-size: 100%;

@@ -153,6 +153,10 @@ pub fn api_router(ctx: Arc<dyn AwsCtx>) -> Router {
             "/aws/accounts/{id}/athena/workgroups",
             get(athena_workgroups),
         )
+        .route(
+            "/aws/accounts/{id}/athena/workgroups/{name}",
+            get(athena_workgroup_detail),
+        )
         .route("/aws/accounts/{id}/athena/databases", get(athena_databases))
         .route("/aws/accounts/{id}/athena/tables", get(athena_tables))
         .route("/aws/accounts/{id}/athena/history", get(athena_history))
@@ -488,17 +492,17 @@ struct RegionQ {
     region: Option<String>,
 }
 
-/// GET /aws/accounts/{id}/s3/buckets — AwsS3:View
+/// GET /aws/accounts/{id}/s3/buckets?token=&max= — AwsS3:View
 async fn s3_buckets(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
-    Query(q): Query<RegionQ>,
+    Query(q): Query<s3::BucketsQuery>,
 ) -> ApiResult<Json<s3::BucketsResp>> {
     crate::access::check(&ctx.pool(), &user, &id, "discover", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
-    let mut response = s3::list_buckets(&svc, &a, q.region.as_deref()).await?;
+    let mut response = s3::list_buckets_paged(&svc, &a, &q).await?;
     // Load caller grants, groups, and live account policy once before filtering
     // every bucket scope locally (M05).
     let authz = crate::access::AccountAuthorizer::load(&ctx.pool(), &user, &id).await?;
@@ -586,7 +590,16 @@ async fn s3_download(
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
     let inline = q.inline.unwrap_or(false);
-    let mut dl = s3::download(&svc, &a, &bucket, &q.key, q.region.as_deref(), inline).await?;
+    let mut dl = s3::download_with_cap(
+        &svc,
+        &a,
+        &bucket,
+        &q.key,
+        q.region.as_deref(),
+        inline,
+        q.max_bytes,
+    )
+    .await?;
     dl.body = crate::access::guard_body(dl.body, ctx.pool(), user, id, Some(bucket), "s3_read");
     let ct = if inline {
         s3::inline_content_type(dl.head.content_type.as_deref(), &q.key)
@@ -1218,6 +1231,21 @@ async fn athena_workgroups(
     ))
 }
 
+/// GET /aws/accounts/{id}/athena/workgroups/{name}?region= — AwsAthena:View
+async fn athena_workgroup_detail(
+    State(ctx): State<Arc<dyn AwsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path((id, name)): Path<(Id, String)>,
+    Query(q): Query<athena::RegionQuery>,
+) -> ApiResult<Json<athena::Workgroup>> {
+    crate::access::check(&ctx.pool(), &user, &id, "athena_view", None).await?;
+    let svc = AwsService::from_ctx(&ctx);
+    let a = svc.get_row(&id).await?;
+    Ok(Json(
+        athena::workgroup_detail(&svc, &a, &name, q.region.as_deref()).await?,
+    ))
+}
+
 /// GET /aws/accounts/{id}/athena/databases?catalog= — AwsAthena:View
 async fn athena_databases(
     State(ctx): State<Arc<dyn AwsCtx>>,
@@ -1316,12 +1344,12 @@ async fn athena_cancel(
 // EKS
 // ---------------------------------------------------------------------------
 
-/// GET /aws/accounts/{id}/eks/clusters?region= — AwsEks:View
+/// GET /aws/accounts/{id}/eks/clusters?region=&token=&max= — AwsEks:View
 async fn eks_clusters(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
-    Query(q): Query<eks::RegionQuery>,
+    Query(q): Query<eks::ClustersQuery>,
 ) -> ApiResult<Json<Arc<serde_json::Value>>> {
     crate::access::check(&ctx.pool(), &user, &id, "eks_view", None).await?;
     let svc = AwsService::from_ctx(&ctx);
@@ -1332,16 +1360,18 @@ async fn eks_clusters(
             let (list, note) = regions::enabled_regions(&svc, &a).await?;
             let (ok, mut region_errors) = regions::fan_out(list, |region| {
                 let (svc, a) = (svc.clone(), a.clone());
-                async move {
-                    eks::list_clusters(&svc, &a, Some(&region))
-                        .await
-                        .map(|r| r.clusters)
-                }
+                async move { eks::list_clusters(&svc, &a, Some(&region)).await }
             })
             .await?;
             region_errors.extend(note);
+            region_errors.extend(
+                ok.iter()
+                    .filter(|(_, r)| r.truncated || r.next_token.is_some())
+                    .map(|(region, _)| RegionError::truncated(region, "100 clusters")),
+            );
+            let ok = ok.into_iter().map(|(region, r)| (region, r.clusters));
             serde_json::to_value(AllRegionsClusters {
-                clusters: tag(ok),
+                clusters: tag(ok.collect()),
                 region_errors,
             })
             .map_err(Error::from)
@@ -1350,8 +1380,7 @@ async fn eks_clusters(
         return Ok(Json(v));
     }
     Ok(Json(Arc::new(
-        serde_json::to_value(eks::list_clusters(&svc, &a, q.region.as_deref()).await?)
-            .map_err(Error::from)?,
+        serde_json::to_value(eks::list_clusters_paged(&svc, &a, &q).await?).map_err(Error::from)?,
     )))
 }
 

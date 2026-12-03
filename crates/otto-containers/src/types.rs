@@ -245,6 +245,21 @@ pub struct ComposeStackSummary {
 pub struct ContainersListResp {
     pub containers: Vec<ContainerSummary>,
     pub stacks: Vec<ComposeStackSummary>,
+    /// True when the daemon's inventory exceeded Otto's response-body cap and
+    /// only the leading complete container entries could be decoded.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Optional `POST /containers/{id}/secrets/reveal` request body.
+///
+/// When `key` is supplied, only that environment variable is unmasked; all
+/// other secrets remain masked. When omitted, all secrets are unmasked for
+/// backwards compatibility.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RevealSecretReq {
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 /// One environment variable on a container detail view.
@@ -407,6 +422,13 @@ pub struct ContainerLogsResp {
     pub container_id: String,
     pub lines: Vec<ContainerLogLine>,
     pub truncated: bool,
+    /// Known Unix-second Follow cursor derived from the end of a completed log response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_since: Option<i64>,
+    /// True when the upstream log stream hit a hard read ceiling before EOF,
+    /// so the caller should not advance its Follow cursor blindly.
+    #[serde(default)]
+    pub boundary_unknown: bool,
 }
 
 /// `GET /containers/{id}/stats` one-shot snapshot response.
@@ -450,12 +472,19 @@ pub struct ImageSummary {
     pub containers: i64,
     pub dangling: bool,
     pub in_use: bool,
+    /// True when Docker omitted container counts and the container usage index
+    /// could not be resolved, so `in_use: false` does not guarantee unused.
+    #[serde(default)]
+    pub usage_unknown: bool,
 }
 
 /// `GET /containers/images` response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImagesListResp {
     pub images: Vec<ImageSummary>,
+    /// True when container usage could not be resolved during this refresh.
+    #[serde(default)]
+    pub usage_unknown: bool,
 }
 
 /// `GET /containers/images/{id}` response: what a local image declares.
@@ -484,6 +513,27 @@ pub struct PullImageResp {
     pub events: Vec<String>,
 }
 
+/// One NDJSON event streamed from `POST /containers/images/pull/stream`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullProgressEvent {
+    /// `"progress"`, `"done"`, or `"error"`.
+    pub phase: String,
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// One row in `GET /containers/volumes`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeSummary {
@@ -499,6 +549,10 @@ pub struct VolumeSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_count: Option<i64>,
     pub in_use: bool,
+    /// True when Docker omitted `UsageData.RefCount` and container mount
+    /// references could not be resolved, so unused status is uncertain.
+    #[serde(default)]
+    pub usage_unknown: bool,
 }
 
 /// `GET /containers/volumes` response.
@@ -559,6 +613,14 @@ pub struct SystemPruneReq {
     pub all_unused_images: bool,
 }
 
+/// Per-phase failure reported by `POST /containers/system/prune` when some
+/// phases succeeded or deleted resources while another phase failed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrunePhaseError {
+    pub phase: String,
+    pub error: String,
+}
+
 /// `POST /containers/system/prune` response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemPruneResp {
@@ -567,4 +629,6 @@ pub struct SystemPruneResp {
     pub networks_deleted: Vec<String>,
     pub volumes_deleted: Vec<String>,
     pub space_reclaimed_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<PrunePhaseError>,
 }

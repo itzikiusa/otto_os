@@ -12,7 +12,7 @@
   interface Props {
     comments: PrComment[];
     inlineComments?: PrComment[];
-    onjumpfile?: (path: string, line?: number | null) => void;
+    onjumpfile?: (path: string, line?: number | null, side?: 'old' | 'new' | null) => void;
     number: number;
     repoLabel: string;
     providerName: string;
@@ -66,7 +66,7 @@
                 comment={c}
                 {onreply}
                 {onresolve}
-                onjump={c.path && onjumpfile ? () => onjumpfile(c.path!, c.line) : undefined}
+                onjump={c.path && onjumpfile ? () => onjumpfile(c.path!, c.line, c.side) : undefined}
               />
             </div>
           {/each}

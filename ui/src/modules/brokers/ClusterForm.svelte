@@ -11,6 +11,7 @@
   import { brokers } from '../../lib/stores/brokers.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
+  import { connectionSettingsKey, isTopmostModalSheet } from './clusterFormHelpers';
   import type {
     BrokerCluster,
     Environment,
@@ -63,7 +64,8 @@
   let color = $state(init?.color ?? '');
   let saving = $state(false);
   let testing = $state(false);
-  let testResult = $state<{ ok: boolean; latency_ms?: number; message: string } | null>(null);
+  let formEl = $state<HTMLDivElement | null>(null);
+  let testResult = $state<{ ok: boolean; latency_ms?: number; message: string; snapshot: string } | null>(null);
   // Inline validation: shown under the field after the first Save attempt.
   let submitted = $state(false);
   const nameErr = $derived(submitted && !name.trim() ? 'Give the cluster a name.' : null);
@@ -87,29 +89,76 @@
   const hasCustomColor = $derived(
     !!color && !COLOR_SWATCHES.some((s) => s.value === color),
   );
+  const savedConnKey = init
+    ? connectionSettingsKey({
+        bootstrap: init.bootstrap_servers ?? '',
+        security: init.security_protocol ?? 'plaintext',
+        mechanism: init.sasl_mechanism ?? 'plain',
+        saslUser: init.sasl_username ?? '',
+        saslPass: '',
+        tlsSkip: init.tls_skip_verify ?? false,
+        srUrl: init.schema_registry_url ?? '',
+        srUser: init.schema_registry_username ?? '',
+        srPass: '',
+        metricsUrl: init.metrics_url ?? '',
+        tunnelOpen: !!init.ssh,
+        tunHost: init.ssh?.host ?? '',
+        tunPort: init.ssh?.port != null ? String(init.ssh.port) : '',
+        tunUser: init.ssh?.user ?? '',
+        tunIdentity: init.ssh?.identity_file ?? '',
+      })
+    : '';
+  const currentConnKey = $derived(
+    connectionSettingsKey({
+      bootstrap,
+      security,
+      mechanism,
+      saslUser,
+      saslPass,
+      tlsSkip,
+      srUrl,
+      srUser,
+      srPass,
+      metricsUrl,
+      tunnelOpen,
+      tunHost,
+      tunPort,
+      tunUser,
+      tunIdentity,
+    }),
+  );
+  const draftDivergesFromSaved = $derived(editing && currentConnKey !== savedConnKey);
+  const activeTestResult = $derived(
+    testResult && testResult.snapshot === currentConnKey ? testResult : null,
+  );
 
   async function testSaved() {
-    if (!editing || !cluster || testing) return;
+    if (!editing || !cluster || testing || draftDivergesFromSaved) return;
+    const testedKey = currentConnKey;
     testing = true;
     testResult = null;
     try {
       const r = await api.post<TestClusterResp>(`/brokers/clusters/${cluster.id}/test`, {});
-      testResult = { ok: r.ok, latency_ms: r.latency_ms, message: r.message };
+      testResult = { ok: r.ok, latency_ms: r.latency_ms, message: r.message, snapshot: testedKey };
     } catch (e) {
-      testResult = { ok: false, message: loadErrorText(e) };
+      testResult = { ok: false, message: loadErrorText(e), snapshot: testedKey };
     } finally {
       testing = false;
     }
   }
 
   function onFormKeydown(e: KeyboardEvent) {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229) return;
+    if (showTunnelFilePicker || saving) return;
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === 'Enter') {
+      if (!isTopmostModalSheet(formEl)) return;
       e.preventDefault();
       void save();
     }
   }
 
   async function save() {
+    if (saving) return;
     submitted = true;
     // ssh: omit on create (keep) when off; send null on edit to clear. Only the
     // host is required — a blank user falls back server-side to ~/.ssh/config
@@ -165,8 +214,8 @@
      so a desktop-sized 540 would overflow the viewport (and clip the footer
      buttons). Pass a phone-safe width there; the Modal still caps it via its own
      max-width. Desktop is unchanged at 540. -->
-<Modal title={editing ? 'Edit cluster' : 'Add Kafka cluster'} width={viewport.isPhone ? 320 : 540} {onclose}>
-  <div class="form">
+<Modal title={editing ? 'Edit cluster' : 'Add Kafka cluster'} width={viewport.isPhone ? 320 : 540} dismissable={!saving} {onclose}>
+  <div class="form" bind:this={formEl}>
     <label class="field">
       <span>Name</span>
       <input dir="auto" bind:value={name} placeholder="prod-kafka" aria-invalid={nameErr ? 'true' : undefined} />
@@ -357,13 +406,16 @@
       <input type="checkbox" bind:checked={readOnly} />
       <span>Read-only (block produce / delete / config edits without confirm)</span>
     </label>
-    {#if testResult}
-      <div class="test-status" class:ok={testResult.ok} class:err={!testResult.ok}>
-        {#if testResult.ok && testResult.latency_ms != null}
-          <Badge tone="ok" label={`${testResult.latency_ms} ms`} />
+    {#if activeTestResult}
+      <div class="test-status" class:ok={activeTestResult.ok} class:err={!activeTestResult.ok}>
+        <Badge label="Saved settings" />
+        {#if activeTestResult.ok && activeTestResult.latency_ms != null}
+          <Badge tone="ok" label={`${activeTestResult.latency_ms} ms`} />
         {/if}
-        <span>{testResult.message}</span>
+        <span>{activeTestResult.message}</span>
       </div>
+    {:else if draftDivergesFromSaved}
+      <p class="test-hint">Connection settings modified — save changes before running Test (Test checks saved settings).</p>
     {/if}
   </div>
 
@@ -372,10 +424,14 @@
       type="button"
       class="btn test-btn"
       onclick={testSaved}
-      disabled={!editing || testing || saving}
-      title={editing ? 'Test saved cluster connection' : 'Save the cluster first to test the connection'}
+      disabled={!editing || testing || saving || draftDivergesFromSaved}
+      title={!editing
+        ? 'Save the cluster first to test the connection'
+        : draftDivergesFromSaved
+          ? 'Save changes first — Test probes saved settings'
+          : 'Test saved cluster connection'}
     >
-      {testing ? 'Testing…' : 'Test'}
+      {testing ? 'Testing…' : 'Test saved'}
     </button>
     <span class="foot-spacer"></span>
     <button type="button" class="btn" onclick={onclose}>Cancel</button>
@@ -488,6 +544,11 @@
   .test-status.err {
     background: var(--danger-soft);
     color: var(--danger);
+  }
+  .test-hint {
+    margin: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
   .foot-spacer {
     flex: 1;

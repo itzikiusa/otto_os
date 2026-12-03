@@ -156,6 +156,8 @@ export function parsePreviewModes(raw: string | null | undefined): Partial<Recor
 export const PREVIEW_DEBOUNCE_MS = 200;
 /** Above this many characters a Markdown/HTML/Mermaid preview renders on demand. */
 export const PREVIEW_LARGE_CHARS = 1_000_000;
+/** Above this many characters JSON parsing blocks the main thread on typing pauses. */
+export const PREVIEW_LARGE_JSON_CHARS = 200_000;
 
 /** How a live preview takes the editor's next text: `skip` while it isn't
  *  shown or the window is hidden (it catches up when visible again), `now` for
@@ -175,6 +177,7 @@ export function previewTextUpdate(
 
 /** Whether a document is too big to re-render on every pause in typing. */
 export function previewNeedsManualRender(kind: FilePreviewKind | null, length: number): boolean {
+  if (kind === 'json') return length > PREVIEW_LARGE_JSON_CHARS;
   return (kind === 'markdown' || kind === 'html' || kind === 'mermaid' || kind === 'svg') && length > PREVIEW_LARGE_CHARS;
 }
 

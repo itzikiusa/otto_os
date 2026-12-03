@@ -1677,6 +1677,7 @@ pub const RESULT_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 pub struct ByteBudget {
     used: usize,
     limit: usize,
+    has_kept_row: bool,
 }
 
 impl Default for ByteBudget {
@@ -1687,13 +1688,28 @@ impl Default for ByteBudget {
 
 impl ByteBudget {
     pub fn new(limit: usize) -> Self {
-        Self { used: 0, limit }
+        Self {
+            used: 0,
+            limit,
+            has_kept_row: false,
+        }
     }
 
     /// Charge `bytes`; `false` once the total is past the limit.
     pub fn charge(&mut self, bytes: usize) -> bool {
         self.used = self.used.saturating_add(bytes);
         self.used <= self.limit
+    }
+
+    /// Charge `bytes` for one row, granting the "keep at least one huge row"
+    /// exception ONCE per response rather than once per result set in a batch.
+    pub fn charge_row(&mut self, bytes: usize) -> bool {
+        if !self.has_kept_row {
+            self.has_kept_row = true;
+            self.used = self.used.saturating_add(bytes);
+            return true;
+        }
+        self.charge(bytes)
     }
 
     pub fn used(&self) -> usize {
@@ -1753,6 +1769,39 @@ pub fn approx_json_len(v: &serde_json::Value) -> usize {
 /// Array/Tuple/Map columns too). Non-strings pass through unchanged.
 pub fn cap_cell(v: serde_json::Value) -> serde_json::Value {
     cap_cell_tracked(v, &mut false)
+}
+
+/// Cap a borrowed string BEFORE allocating a full owned copy for oversized cells.
+pub fn cap_str_borrowed(s: &str, truncated: &mut bool) -> serde_json::Value {
+    if s.len() <= MAX_CELL_CHARS {
+        return serde_json::Value::String(s.to_owned());
+    }
+    if let Some((at, _)) = s.char_indices().nth(MAX_CELL_CHARS) {
+        *truncated = true;
+        let rest_chars = s[at..].chars().count();
+        serde_json::Value::String(format!("{}…[truncated {} chars]", &s[..at], rest_chars))
+    } else {
+        serde_json::Value::String(s.to_owned())
+    }
+}
+
+/// Base64-encode a borrowed byte slice, clipping to `MAX_CELL_CHARS` base64
+/// characters BEFORE encoding the full payload.
+pub fn cap_bytes_b64_borrowed(bytes: &[u8], truncated: &mut bool) -> serde_json::Value {
+    use base64::Engine as _;
+    let b64_len = bytes.len().div_ceil(3) * 4;
+    if b64_len <= MAX_CELL_CHARS {
+        return serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+    }
+    *truncated = true;
+    // MAX_CELL_CHARS (1_048_576) is divisible by 4, so prefix_bytes is an exact
+    // multiple of 3 and encodes without trailing `=` padding.
+    let prefix_bytes = (MAX_CELL_CHARS / 4) * 3;
+    let kept = base64::engine::general_purpose::STANDARD.encode(&bytes[..prefix_bytes]);
+    serde_json::Value::String(format!(
+        "{kept}…[truncated {} chars]",
+        b64_len - MAX_CELL_CHARS
+    ))
 }
 
 /// Cap a cell and retain explicit provenance for result mutation guards.
@@ -2173,6 +2222,36 @@ mod tests {
         assert!(!b.charge(1));
         assert_eq!(b.used(), 11);
         assert_eq!(ByteBudget::default().used(), 0);
+    }
+
+    #[test]
+    fn byte_budget_charge_row_grants_first_row_exception_once_per_response() {
+        let mut b = ByteBudget::new(10);
+        assert!(b.charge_row(20)); // first row in response always admitted
+        assert!(!b.charge_row(1)); // second row / later result set must not exceed exhausted budget
+    }
+
+    #[test]
+    fn cap_borrowed_matches_cap_cell_tracked() {
+        let long_text = "a".repeat(MAX_CELL_CHARS + 25);
+        let mut t1 = false;
+        let mut t2 = false;
+        assert_eq!(
+            cap_str_borrowed(&long_text, &mut t1),
+            cap_cell_tracked(serde_json::Value::String(long_text), &mut t2)
+        );
+        assert!(t1 && t2);
+
+        let raw_bytes = vec![0xAB; MAX_CELL_CHARS + 100];
+        let mut bt1 = false;
+        let mut bt2 = false;
+        use base64::Engine as _;
+        let expected = cap_cell_tracked(
+            serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(&raw_bytes)),
+            &mut bt2,
+        );
+        assert_eq!(cap_bytes_b64_borrowed(&raw_bytes, &mut bt1), expected);
+        assert!(bt1 && bt2);
     }
 
     #[test]

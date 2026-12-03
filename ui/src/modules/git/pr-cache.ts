@@ -18,17 +18,38 @@ export interface CacheHit<T> {
   fresh: boolean;
 }
 
+function approxBytes(v: unknown): number {
+  if (v == null) return 64;
+  try {
+    return Math.max(128, JSON.stringify(v).length * 2);
+  } catch {
+    return 1024;
+  }
+}
+
 export class SwrCache<T> {
-  #map = new Map<string, { value: T; at: number }>();
+  #map = new Map<string, { value: T; at: number; bytes: number }>();
+  #totalBytes = 0;
   readonly max: number;
   readonly fresh: number;
   readonly maxAge: number;
   readonly now: () => number;
-  constructor(max: number, fresh = PR_FRESH_MS, maxAge = PR_MAX_AGE_MS, now: () => number = () => Date.now()) {
+  readonly maxBytes: number;
+  readonly sizeOf: (v: T) => number;
+  constructor(
+    max: number,
+    fresh = PR_FRESH_MS,
+    maxAge = PR_MAX_AGE_MS,
+    now: () => number = () => Date.now(),
+    maxBytes = Infinity,
+    sizeOf: (v: T) => number = approxBytes,
+  ) {
     this.max = max;
     this.fresh = fresh;
     this.maxAge = maxAge;
     this.now = now;
+    this.maxBytes = maxBytes;
+    this.sizeOf = sizeOf;
   }
 
   get(key: string): CacheHit<T> | undefined {
@@ -37,6 +58,7 @@ export class SwrCache<T> {
     const age = this.now() - e.at;
     if (age > this.maxAge) {
       this.#map.delete(key);
+      this.#totalBytes -= e.bytes;
       return undefined;
     }
     // LRU touch.
@@ -46,32 +68,52 @@ export class SwrCache<T> {
   }
 
   set(key: string, value: T): void {
-    this.#map.delete(key);
-    this.#map.set(key, { value, at: this.now() });
-    while (this.#map.size > this.max) {
-      const oldest = this.#map.keys().next().value;
-      if (oldest === undefined) break;
-      this.#map.delete(oldest);
+    const old = this.#map.get(key);
+    if (old) {
+      this.#map.delete(key);
+      this.#totalBytes -= old.bytes;
+    }
+    const bytes = Number.isFinite(this.maxBytes) ? this.sizeOf(value) : 0;
+    this.#map.set(key, { value, at: this.now(), bytes });
+    this.#totalBytes += bytes;
+    while (this.#map.size > this.max || (this.#map.size > 1 && this.#totalBytes > this.maxBytes)) {
+      const oldest = this.#map.entries().next().value;
+      if (!oldest) break;
+      this.#map.delete(oldest[0]);
+      this.#totalBytes -= oldest[1].bytes;
     }
   }
 
   delete(key: string): void {
-    this.#map.delete(key);
+    const old = this.#map.get(key);
+    if (old) {
+      this.#map.delete(key);
+      this.#totalBytes -= old.bytes;
+    }
   }
 
   /** Drop every key starting with `prefix`. */
   invalidate(prefix: string): void {
-    for (const k of [...this.#map.keys()]) if (k.startsWith(prefix)) this.#map.delete(k);
+    for (const [k, e] of [...this.#map.entries()]) {
+      if (k.startsWith(prefix)) {
+        this.#map.delete(k);
+        this.#totalBytes -= e.bytes;
+      }
+    }
   }
 
   get size(): number {
     return this.#map.size;
   }
+
+  get bytes(): number {
+    return this.#totalBytes;
+  }
 }
 
-export const prListCache = new SwrCache<PrListResp>(64);
-export const prDetailCache = new SwrCache<PrDetail>(64);
-export const prCommitsCache = new SwrCache<PrCommit[]>(64);
+export const prListCache = new SwrCache<PrListResp>(64, PR_FRESH_MS, PR_MAX_AGE_MS, () => Date.now(), 4 * 1024 * 1024);
+export const prDetailCache = new SwrCache<PrDetail>(64, PR_FRESH_MS, PR_MAX_AGE_MS, () => Date.now(), 8 * 1024 * 1024);
+export const prCommitsCache = new SwrCache<PrCommit[]>(64, PR_FRESH_MS, PR_MAX_AGE_MS, () => Date.now(), 2 * 1024 * 1024);
 
 export const prListKey = (repoId: string, state: string, page: number): string => `${repoId}|${state}|${page}`;
 export const prKey = (repoId: string, num: number): string => `${repoId}|${num}`;

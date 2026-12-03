@@ -379,9 +379,18 @@ impl SessionManager {
             tokio::time::sleep(PASTE_TO_ENTER).await;
             let deadline = Instant::now() + PASTE_ECHO_WAIT;
             let late_deadline = deadline + PASTE_LATE_WAIT;
+            let mut seen_rev: Option<(u64, u64)> = None;
+            let mut echoed = false;
             loop {
-                if paste_echoed(self, sid, &probe) {
-                    break;
+                let rev = self
+                    .live_handle(sid)
+                    .map(|h| (h.spawn_seq(), h.screen_revision()));
+                if rev.is_some() && rev != seen_rev {
+                    seen_rev = rev;
+                    if paste_echoed_async(self, sid, &probe).await {
+                        echoed = true;
+                        break;
+                    }
                 }
                 let now = Instant::now();
                 if now >= late_deadline || (now >= deadline && !tui_busy(self, sid)) {
@@ -389,7 +398,7 @@ impl SessionManager {
                 }
                 tokio::time::sleep(PASTE_ECHO_POLL).await;
             }
-            if paste_echoed(self, sid, &probe) {
+            if echoed {
                 return true;
             }
             if attempt == 0 {
@@ -397,7 +406,10 @@ impl SessionManager {
                 // time before re-sending — a paste that landed during the
                 // settle must not be pasted again.
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if paste_echoed(self, sid, &probe) {
+                let rev = self
+                    .live_handle(sid)
+                    .map(|h| (h.spawn_seq(), h.screen_revision()));
+                if rev.is_some() && rev != seen_rev && paste_echoed_async(self, sid, &probe).await {
                     return true;
                 }
                 tracing::warn!("prompt paste did not echo in session {sid}; re-pasting once");
@@ -425,18 +437,37 @@ pub(crate) fn paste_probe(prompt: &str) -> String {
 /// Matching the RAW PTY bytes missed pastes whose echo was interleaved with
 /// colour/cursor sequences, and every miss re-pasted a prompt that had in fact
 /// landed — 23 of 201 re-pasted review transcripts held the prompt twice.
-fn paste_echoed(manager: &SessionManager, sid: &Id, probe: &str) -> bool {
+const PASTE_RAW_TAIL_CAP: usize = 64 * 1024;
+
+fn paste_echoed_sync(h: &otto_pty::PtyHandle, probe: &str) -> bool {
+    let rows = h.screen_rows();
+    if [rows.join(" "), rows.concat()]
+        .iter()
+        .any(|text| screen_shows_paste(&normalize_ws(text), probe))
+    {
+        return true;
+    }
+    let raw = h.scrollback(200);
+    let tail_slice = if raw.len() > PASTE_RAW_TAIL_CAP {
+        &raw[raw.len() - PASTE_RAW_TAIL_CAP..]
+    } else {
+        &raw
+    };
+    let tail = strip_ansi(tail_slice);
+    screen_shows_paste(&normalize_ws(&tail), probe)
+}
+
+async fn paste_echoed_async(manager: &SessionManager, sid: &Id, probe: &str) -> bool {
     if probe.is_empty() {
         return true;
     }
     let Some(h) = manager.live_handle(sid) else {
         return false;
     };
-    let rows = h.screen_rows();
-    let tail = strip_ansi(&h.scrollback(200));
-    [rows.join(" "), rows.concat(), tail]
-        .iter()
-        .any(|text| screen_shows_paste(&normalize_ws(text), probe))
+    let probe = probe.to_string();
+    tokio::task::spawn_blocking(move || paste_echoed_sync(&h, &probe))
+        .await
+        .unwrap_or(false)
 }
 
 /// Escape-free printable text of a screen snapshot (control bytes dropped,

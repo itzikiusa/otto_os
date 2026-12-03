@@ -28,6 +28,7 @@
   import MetricsPanel from './MetricsPanel.svelte';
   import { fmtAgo, fmtDate, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
+  import { awsRegional } from './regionalState.svelte';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import { router } from '../../lib/router.svelte';
   import { RDS_PREFILL_STORAGE_KEY, rdsToConnectionPrefill } from './crossLinks';
@@ -46,9 +47,10 @@
   let auto = $state(false);
   let loading = $state(false);
   let error = $state('');
+  $effect(() => { awsRegional.syncRevision(aws.accessRevision); });
   const instances = $derived(aws.rds[`${account.id}:${region}`] ?? null);
   const allRegions = $derived(region === ALL_REGIONS);
-  const regionErrors = $derived(aws.regionErrors[`${account.id}:${region}`] ?? []);
+  const regionErrors = $derived(awsRegional.getErrors('rds', account.id, region));
   /** The region an instance lives in (rows of an "All regions" list carry it). */
   const rowRegion = (i: RdsInstance): string => i.region ?? region;
 
@@ -69,10 +71,13 @@
   async function load(): Promise<void> {
     const seq = ++loadSeq;
     const rg = region;
+    const rev = aws.accessRevision;
     loading = true;
     try {
-      await aws.loadRds(account.id, rg);
-      if (seq !== loadSeq) return;
+      const r = await awsApi.rdsInstances(account.id, rg || undefined);
+      if (seq !== loadSeq || rev !== aws.accessRevision) return;
+      aws.rds = { ...aws.rds, [`${account.id}:${rg}`]: r.instances };
+      awsRegional.setErrors('rds', account.id, rg, r.region_errors);
       error = '';
     } catch (e) {
       if (seq !== loadSeq) return;
@@ -222,7 +227,7 @@
             class:sel={detail?.inst.identifier === i.identifier && detail.inst.region === rowRegion(i)}
             tabindex="0"
             onclick={() => void openDetail(i)}
-            onkeydown={(e) => { if (e.key === 'Enter') void openDetail(i); }}
+            onkeydown={(e) => { if (e.target === e.currentTarget && e.key === 'Enter') { e.preventDefault(); void openDetail(i); } }}
             oncontextmenu={(e) => menu(e, i)}
           >
             <td><Badge tone={statusTone(i.status)} label={sentenceCase(i.status)} /></td>

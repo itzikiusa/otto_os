@@ -13,6 +13,7 @@
 // • pending — what a job was for (kind, idea, where), kept in localStorage so
 //             a reload still files the finished model with its idea.
 
+import { ApiError } from '../../../lib/api/client';
 import * as mapi from '../../../lib/api/media';
 import * as papi from '../../../lib/api/productions';
 import { updateArtifact } from '../../../lib/api/design';
@@ -155,6 +156,8 @@ class CreateStore {
   lastNotes = $state<Record<string, string[]>>({});
   private jobPoll: Poller | null = null;
   private prodPoll: Poller | null = null;
+  private jobFails = new Map<string, number>();
+  private jobNextPollAt = new Map<string, number>();
 
   async loadSoundEngine(): Promise<void> {
     try {
@@ -204,27 +207,61 @@ class CreateStore {
     this.jobs[jobId] = await mapi.cancel3dJob(jobId);
   }
 
+  activeJobForArtifact(artifactId: string): Media3dJob | null {
+    let newest: Media3dJob | null = null;
+    for (const j of Object.values(this.jobs)) {
+      if (!ACTIVE.has(j.status)) continue;
+      if (j.target_artifact_id !== artifactId && j.artifact_id !== artifactId) continue;
+      if (!newest || j.created_at > newest.created_at) newest = j;
+    }
+    return newest;
+  }
+
   track(job: Media3dJob): void {
     this.jobs[job.id] = job;
+    this.jobFails.delete(job.id);
+    this.jobNextPollAt.delete(job.id);
     this.jobPoll ??= pollWhileVisible(() => this.pollJobs(), { ms: 2000, immediate: false });
   }
 
   async refreshJob(jobId: string): Promise<Media3dJob> {
     const j = await mapi.get3dJob(jobId);
     this.jobs[jobId] = j;
+    this.jobFails.delete(jobId);
+    this.jobNextPollAt.delete(jobId);
     if (ACTIVE.has(j.status)) this.track(j);
     else await this.settle(j);
     return j;
   }
 
   private async pollJobs(): Promise<void> {
+    const now = Date.now();
     const live = Object.values(this.jobs).filter((j) => ACTIVE.has(j.status));
     if (!live.length) {
       this.jobPoll?.stop();
       this.jobPoll = null;
       return;
     }
-    await Promise.all(live.map((j) => this.refreshJob(j.id).catch(() => undefined)));
+    const due = live.filter((j) => (this.jobNextPollAt.get(j.id) ?? 0) <= now);
+    if (!due.length) return;
+    await Promise.all(
+      due.map((j) =>
+        this.refreshJob(j.id).catch(async (e: unknown) => {
+          const terminal = e instanceof ApiError && (e.status === 401 || e.status === 403 || e.status === 404 || e.status === 410);
+          const fails = (this.jobFails.get(j.id) ?? 0) + 1;
+          if (terminal || fails >= 6) {
+            this.jobFails.delete(j.id);
+            this.jobNextPollAt.delete(j.id);
+            const settled: Media3dJob = { ...j, status: 'failed', error: loadErrorText(e) };
+            this.jobs[j.id] = settled;
+            await this.settle(settled);
+          } else {
+            this.jobFails.set(j.id, fails);
+            this.jobNextPollAt.set(j.id, Date.now() + Math.min(30_000, 2000 * 2 ** (fails - 1)));
+          }
+        }),
+      ),
+    );
   }
 
   /** A finished job files its model with the idea it came from (artifact meta `create`). */

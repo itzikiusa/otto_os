@@ -172,21 +172,25 @@ impl Drop for SshControlSocket {
     }
 }
 
+/// Timeout and stdout/stderr byte caps for bounded command execution.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecLimits {
+    pub timeout: Duration,
+    pub stdout_cap: usize,
+    pub stderr_cap: usize,
+}
+
 impl TargetManager {
-    /// Execute a bounded command (`program` + `args`) on `target`.
-    pub async fn exec_command(
+    /// Execute a bounded command (`program` + `args`) on `target` with explicit timeout and stdout/stderr caps.
+    pub async fn exec_command_capped(
         &self,
         target: &ResolvedTarget,
         program: &str,
         args: &[String],
         cwd: Option<&str>,
         env: &BTreeMap<String, String>,
-        timeout: Duration,
+        limits: ExecLimits,
     ) -> Result<ExecOutput> {
-        // Single-flight SSH ControlMaster bootstrap: if the control socket does
-        // not exist yet, serialize the first command on this control path so
-        // concurrent probes multiplex over one established master instead of
-        // racing N full SSH handshakes.
         let _master_guard = if let ResolvedTarget::Ssh { spec, actor_id, .. } = target {
             let ctl = self.acquire_ssh_socket(actor_id, spec)?;
             if !Path::new(&ctl.ctl_path).exists() {
@@ -208,7 +212,39 @@ impl TargetManager {
         if preamble.is_none() {
             cmd.stdin(Stdio::null());
         }
-        run_command_bounded(cmd, preamble, timeout).await
+        run_command_bounded_with_caps(
+            cmd,
+            preamble,
+            limits.timeout,
+            limits.stdout_cap,
+            limits.stderr_cap,
+        )
+        .await
+    }
+
+    /// Execute a bounded command (`program` + `args`) on `target`.
+    pub async fn exec_command(
+        &self,
+        target: &ResolvedTarget,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> Result<ExecOutput> {
+        self.exec_command_capped(
+            target,
+            program,
+            args,
+            cwd,
+            env,
+            ExecLimits {
+                timeout,
+                stdout_cap: MAX_EXEC_STDOUT_BYTES,
+                stderr_cap: MAX_EXEC_STDERR_BYTES,
+            },
+        )
+        .await
     }
 
     /// Execute a bounded POSIX `sh -c <script>` command on `target`.
@@ -222,6 +258,20 @@ impl TargetManager {
     ) -> Result<ExecOutput> {
         let args = vec!["-c".to_string(), script.to_string()];
         self.exec_command(target, "sh", &args, cwd, env, timeout)
+            .await
+    }
+
+    /// Execute a bounded POSIX `sh -c <script>` command on `target` with explicit timeout and stdout/stderr caps.
+    pub async fn exec_shell_capped(
+        &self,
+        target: &ResolvedTarget,
+        script: &str,
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        limits: ExecLimits,
+    ) -> Result<ExecOutput> {
+        let args = vec!["-c".to_string(), script.to_string()];
+        self.exec_command_capped(target, "sh", &args, cwd, env, limits)
             .await
     }
 
@@ -789,21 +839,6 @@ pub(crate) async fn run_command_bounded_with_caps(
             timeout.as_secs()
         ))),
     }
-}
-
-async fn run_command_bounded(
-    cmd: Command,
-    preamble: Option<Vec<u8>>,
-    timeout: Duration,
-) -> Result<ExecOutput> {
-    run_command_bounded_with_caps(
-        cmd,
-        preamble,
-        timeout,
-        MAX_EXEC_STDOUT_BYTES,
-        MAX_EXEC_STDERR_BYTES,
-    )
-    .await
 }
 
 #[cfg(test)]

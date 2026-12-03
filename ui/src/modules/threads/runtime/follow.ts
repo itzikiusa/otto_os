@@ -76,7 +76,13 @@ export function timelineRowKey(r: { kind: string; id?: string; item?: { id: stri
  *  the end, RuntimeFollow) keeps the window from starting after it, so a new
  *  row at the end never drops a row off the top and slides the text they are
  *  reading (`.rt-scroll` has `overflow-anchor: none`). */
-export function renderWindow<R>(rows: R[], cap: number, holdFrom: string | null, key: (r: R) => string): R[] {
+export function renderWindowRange<R>(
+  rows: readonly R[],
+  cap: number,
+  holdFrom: string | null,
+  key: (r: R) => string,
+  maxMounted = Infinity,
+): { start: number; end: number } {
   let start = Math.max(0, rows.length - cap);
   if (start > 0 && holdFrom) {
     for (let i = 0; i < start; i++) {
@@ -86,5 +92,11 @@ export function renderWindow<R>(rows: R[], cap: number, holdFrom: string | null,
       }
     }
   }
-  return start > 0 ? rows.slice(start) : rows;
+  const end = Number.isFinite(maxMounted) ? Math.min(rows.length, start + Math.max(1, maxMounted)) : rows.length;
+  return { start, end };
+}
+
+export function renderWindow<R>(rows: R[], cap: number, holdFrom: string | null, key: (r: R) => string, maxMounted = Infinity): R[] {
+  const { start, end } = renderWindowRange(rows, cap, holdFrom, key, maxMounted);
+  return start > 0 || end < rows.length ? rows.slice(start, end) : rows;
 }

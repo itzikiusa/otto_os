@@ -64,6 +64,9 @@ pub enum InstallState {
     /// longer matches): the person edited it without bumping `version:`.
     /// Install-all leaves it alone; a single update asks and always backs up.
     Modified { installed: u32, bundled: u32 },
+    /// One or more installed skill files could not be read or hashed to verify
+    /// against the bundle; never misreport it as up to date.
+    VerificationFailed { installed: u32, bundled: u32 },
 }
 
 /// Read a single scalar `key:` from the first frontmatter block of a SKILL.md body.
@@ -249,17 +252,42 @@ fn collect_bundled(dir: &Dir<'_>, base: &Path, out: &mut Vec<String>) {
 /// to the current bundle is up to date whatever its `version:` says. Copies
 /// installed before the record existed fall back to the version comparison.
 pub fn install_state(library: &Library, name: &str) -> Option<InstallState> {
+    install_state_inner(library, name, false)
+}
+
+/// Like [`install_state`], but bypasses the in-memory tree-hash cache and
+/// re-reads every file on disk before making an install/backup decision.
+pub fn install_state_fresh(library: &Library, name: &str) -> Option<InstallState> {
+    install_state_inner(library, name, true)
+}
+
+fn install_state_inner(library: &Library, name: &str, fresh: bool) -> Option<InstallState> {
     let bundled = bundled_version(name)?;
-    let installed = installed_version(library, name);
-    let Some(installed) = installed else {
-        return Some(InstallState::NotInstalled);
+    let safe = safe_component(name)?;
+    let dir = library.root.join("skills").join(safe);
+    let md_path = dir.join("SKILL.md");
+    let installed = match std::fs::read_to_string(&md_path) {
+        Ok(body) => frontmatter_version(&body).unwrap_or(1),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(InstallState::NotInstalled),
+        Err(_) => {
+            return Some(InstallState::VerificationFailed {
+                installed: 0,
+                bundled,
+            });
+        }
     };
-    let dir = library.root.join("skills").join(safe_component(name)?);
-    let on_disk = tree_hash(&dir).ok();
-    if on_disk.is_some() && on_disk == bundled_tree_hash(name) {
+    let on_disk = if fresh {
+        tree_hash_fresh(&dir)
+    } else {
+        tree_hash(&dir)
+    };
+    let Ok(now) = on_disk else {
+        return Some(InstallState::VerificationFailed { installed, bundled });
+    };
+    if Some(&now) == bundled_tree_hash(name).as_ref() {
         return Some(InstallState::UpToDate { installed });
     }
-    if let (Some(recorded), Some(now)) = (recorded_hash(library, name), on_disk) {
+    if let Some(recorded) = recorded_hash(library, name) {
         if recorded != now {
             return Some(InstallState::Modified { installed, bundled });
         }
@@ -298,25 +326,88 @@ fn record_hash(library: &Library, name: &str, hash: &str) -> io::Result<()> {
     otto_context::library::write_atomic(&path, hash.as_bytes())
 }
 
+type DiskMeta = Vec<(String, u64, Option<std::time::SystemTime>)>;
+
+fn tree_hash_cache() -> &'static std::sync::Mutex<HashMap<std::path::PathBuf, (DiskMeta, String)>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, (DiskMeta, String)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Drop any cached tree hash for `dir` (called after Otto writes to `dir`).
+pub fn invalidate_tree_hash(dir: &Path) {
+    let mut guard = tree_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(dir);
+}
+
+fn hash_file_streaming(path: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// A content hash of a skill tree: every regular file's skill-relative path and
 /// bytes, in path order. Hidden entries (editor temp files, `.DS_Store`) are
-/// skipped so they never read as an edit.
+/// skipped so they never read as an edit. Uses a `(rel, size, mtime)` cache for
+/// repeated catalog checks and streams file bytes in fixed chunks.
 pub fn tree_hash(dir: &Path) -> io::Result<String> {
-    let mut files = Vec::new();
-    collect_disk(dir, dir, &mut files)?;
-    files.sort();
+    let mut metas = Vec::new();
+    collect_disk_meta(dir, dir, &mut metas)?;
+    metas.sort_by(|a, b| a.0.cmp(&b.0));
+    {
+        let guard = tree_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_meta, cached_hash)) = guard.get(dir) {
+            if *cached_meta == metas {
+                return Ok(cached_hash.clone());
+            }
+        }
+    }
+    let hash = compute_tree_hash_from_paths(dir, metas.iter().map(|(rel, _, _)| rel.as_str()))?;
+    let mut guard = tree_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 256 && !guard.contains_key(dir) {
+        guard.clear();
+    }
+    guard.insert(dir.to_path_buf(), (metas, hash.clone()));
+    Ok(hash)
+}
+
+/// Bypass the stat cache and stream-hash every file on disk directly.
+pub fn tree_hash_fresh(dir: &Path) -> io::Result<String> {
+    let mut metas = Vec::new();
+    collect_disk_meta(dir, dir, &mut metas)?;
+    metas.sort_by(|a, b| a.0.cmp(&b.0));
+    let hash = compute_tree_hash_from_paths(dir, metas.iter().map(|(rel, _, _)| rel.as_str()))?;
+    let mut guard = tree_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 256 && !guard.contains_key(dir) {
+        guard.clear();
+    }
+    guard.insert(dir.to_path_buf(), (metas, hash.clone()));
+    Ok(hash)
+}
+
+fn compute_tree_hash_from_paths<'a>(
+    dir: &Path,
+    rels: impl Iterator<Item = &'a str>,
+) -> io::Result<String> {
     let mut manifest = String::new();
-    for rel in files {
-        let bytes = std::fs::read(dir.join(&rel))?;
-        manifest.push_str(&format!(
-            "{rel}\0{}\n",
-            otto_core::text::bytes_sha256(&bytes)
-        ));
+    for rel in rels {
+        let digest = hash_file_streaming(&dir.join(rel))?;
+        manifest.push_str(&format!("{rel}\0{digest}\n"));
     }
     Ok(otto_core::text::content_sha256(&manifest))
 }
 
-fn collect_disk(base: &Path, dir: &Path, out: &mut Vec<String>) -> io::Result<()> {
+fn collect_disk_meta(base: &Path, dir: &Path, out: &mut DiskMeta) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with('.') {
@@ -325,10 +416,15 @@ fn collect_disk(base: &Path, dir: &Path, out: &mut Vec<String>) -> io::Result<()
         let ty = entry.file_type()?;
         let path = entry.path();
         if ty.is_dir() {
-            collect_disk(base, &path, out)?;
+            collect_disk_meta(base, &path, out)?;
         } else if ty.is_file() {
             if let Ok(rel) = path.strip_prefix(base) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+                let meta = entry.metadata()?;
+                out.push((
+                    rel.to_string_lossy().replace('\\', "/"),
+                    meta.len(),
+                    meta.modified().ok(),
+                ));
             }
         }
     }
@@ -374,11 +470,12 @@ pub fn install_into(library: &Library, name: &str) -> io::Result<bool> {
     };
     let dest = library.root.join("skills").join(name);
     replace_tree(&dest, |tmp| seed_dir(skill_dir, tmp))?;
+    invalidate_tree_hash(&dest);
     // Record what Otto wrote, reusing the cached bundled tree hash instead of
     // re-walking and re-hashing the freshly copied directory on disk.
     let hash = match bundled_tree_hash(name) {
         Some(h) => h,
-        None => tree_hash(&dest)?,
+        None => tree_hash_fresh(&dest)?,
     };
     record_hash(library, name, &hash)?;
     Ok(true)

@@ -116,3 +116,19 @@ export function matchesFileMask(baseName: string, relPath: string, rawMask: stri
   const matcher = compileFileMask(rawMask);
   return matcher ? matcher(baseName, relPath) : true;
 }
+
+export const QUICK_OPEN_TABS: readonly { id: QuickOpenTab; label: string; testid: string }[] = [
+  { id: 'all', label: 'All', testid: 'ide-se-tab-all' },
+  { id: 'files', label: 'Files', testid: 'ide-se-tab-files' },
+  { id: 'symbols', label: 'Symbols', testid: 'ide-se-tab-symbols' },
+  { id: 'text', label: 'Find in path', testid: 'ide-se-tab-text' },
+  { id: 'actions', label: 'Actions', testid: 'ide-se-tab-actions' },
+];
+
+export function quickOpenPlaceholder(t: QuickOpenTab): string {
+  if (t === 'files') return 'File name, file.go:42, or :42 for a line…';
+  if (t === 'symbols') return 'Functions, structs, classes, types…';
+  if (t === 'text') return 'Find in path across the project…';
+  if (t === 'actions') return 'Type an IDE command…';
+  return 'Files (file:line), symbols, text, or actions…';
+}

@@ -115,12 +115,21 @@ where
             jira_ctx,
             diff_path_str,
         );
-        let _ = tokio::fs::write(crate::session::prompt_path(review_id, i), &prompt).await;
-        if let Err(e) = reviews.set_agent_prompt(review_id, i, &prompt).await {
-            tracing::warn!(review = %review_id, agent = i, "could not persist agent prompt: {e}");
-        }
         prepared.push((i, run, lens_slugs, prompt));
     }
+    futures_util::future::join_all(prepared.iter().map(|(i, _, _, prompt)| {
+        let path = crate::session::prompt_path(review_id, *i);
+        async move {
+            let _ = tokio::fs::write(path, prompt).await;
+        }
+    }))
+    .await;
+    futures_util::future::join_all(prepared.iter().map(|(i, _, _, prompt)| async move {
+        if let Err(e) = reviews.set_agent_prompt(review_id, *i, prompt).await {
+            tracing::warn!(review = %review_id, agent = *i, "could not persist agent prompt: {e}");
+        }
+    }))
+    .await;
     prepared
 }
 

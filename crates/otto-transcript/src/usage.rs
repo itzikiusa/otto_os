@@ -790,7 +790,142 @@ impl From<&ParsedUsage> for CodexCounters {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct CodexCounterState {
     counters: HashMap<String, CodexCounters>,
-    order: std::collections::VecDeque<String>,
+    #[serde(default)]
+    order: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CodexCounterStateRef<'a> {
+    counters: &'a HashMap<String, CodexCounters>,
+    order: Vec<&'a str>,
+}
+
+#[derive(Debug)]
+struct LruNode {
+    key: String,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Index-backed doubly-linked list for O(1) LRU `touch` and `evict`.
+#[derive(Debug, Default)]
+struct LruOrder {
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    index: HashMap<String, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl LruOrder {
+    fn from_order(order: Vec<String>, counters: &HashMap<String, CodexCounters>) -> Self {
+        let mut lru = Self::default();
+        for key in order {
+            if counters.contains_key(&key) {
+                lru.touch(&key);
+            }
+        }
+        lru
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(&idx) = self.index.get(key) {
+            self.move_to_tail(idx);
+            return;
+        }
+        let idx = if let Some(slot) = self.free.pop() {
+            slot
+        } else {
+            self.nodes.push(None);
+            self.nodes.len() - 1
+        };
+        let owned = key.to_string();
+        let prev = self.tail;
+        self.nodes[idx] = Some(LruNode {
+            key: owned.clone(),
+            prev,
+            next: None,
+        });
+        if let Some(t) = prev {
+            if let Some(node) = self.nodes[t].as_mut() {
+                node.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        self.index.insert(owned, idx);
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        let (prev, next) = {
+            let Some(node) = self.nodes[idx].as_ref() else {
+                return;
+            };
+            (node.prev, node.next)
+        };
+        if let Some(p) = prev {
+            if let Some(node) = self.nodes[p].as_mut() {
+                node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(node) = self.nodes[n].as_mut() {
+                node.prev = prev;
+            }
+        }
+        let old_tail = self.tail;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = old_tail;
+            node.next = None;
+        }
+        if let Some(t) = old_tail {
+            if let Some(node) = self.nodes[t].as_mut() {
+                node.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+    }
+
+    fn pop_front(&mut self) -> Option<String> {
+        let idx = self.head?;
+        let node = self.nodes[idx].take()?;
+        self.head = node.next;
+        if let Some(n) = node.next {
+            if let Some(next_node) = self.nodes[n].as_mut() {
+                next_node.prev = None;
+            }
+        } else {
+            self.tail = None;
+        }
+        self.index.remove(&node.key);
+        self.free.push(idx);
+        Some(node.key)
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn ordered_keys(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(self.index.len());
+        let mut cur = self.head;
+        while let Some(idx) = cur {
+            let Some(node) = self.nodes[idx].as_ref() else {
+                break;
+            };
+            out.push(node.key.as_str());
+            cur = node.next;
+        }
+        out
+    }
 }
 
 /// Bounded, persisted cumulative counters keyed by Codex session id.
@@ -805,16 +940,22 @@ struct CodexCounterState {
 pub struct CodexCounterStore {
     path: PathBuf,
     cap: usize,
-    state: CodexCounterState,
+    counters: HashMap<String, CodexCounters>,
+    lru: LruOrder,
 }
 
 impl CodexCounterStore {
     pub fn checkpoint(&self) -> Value {
-        serde_json::json!(self.state)
+        serde_json::json!(CodexCounterStateRef {
+            counters: &self.counters,
+            order: self.lru.ordered_keys(),
+        })
     }
 
     pub fn restore_checkpoint(&mut self, value: Value) -> Result<(), serde_json::Error> {
-        self.state = serde_json::from_value(value)?;
+        let parsed: CodexCounterState = serde_json::from_value(value)?;
+        self.lru = LruOrder::from_order(parsed.order, &parsed.counters);
+        self.counters = parsed.counters;
         self.evict();
         Ok(())
     }
@@ -825,15 +966,13 @@ impl CodexCounterStore {
             .ok()
             .and_then(|s| serde_json::from_str::<CodexCounterState>(&s).ok())
             .unwrap_or_default();
+        let lru = LruOrder::from_order(state.order, &state.counters);
         let mut store = Self {
             path,
             cap: cap.max(1),
-            state,
+            counters: state.counters,
+            lru,
         };
-        store
-            .state
-            .order
-            .retain(|key| store.state.counters.contains_key(key));
         store.evict();
         store
     }
@@ -842,7 +981,7 @@ impl CodexCounterStore {
     /// byte cursor skips pre-existing transcript history at startup.
     pub fn seed(&mut self, session_id: &str, usage: &ParsedUsage) {
         let current = CodexCounters::from(usage);
-        if self.state.counters.get(session_id).is_some_and(|previous| {
+        if self.counters.get(session_id).is_some_and(|previous| {
             current.input < previous.input
                 || current.output < previous.output
                 || current.cache_read < previous.cache_read
@@ -850,7 +989,7 @@ impl CodexCounterStore {
         }) {
             return;
         }
-        self.state.counters.insert(session_id.to_string(), current);
+        self.counters.insert(session_id.to_string(), current);
         self.touch(session_id);
         self.evict();
     }
@@ -858,7 +997,7 @@ impl CodexCounterStore {
     /// Apply a cumulative snapshot and return only its newly accrued usage.
     pub fn apply(&mut self, session_id: &str, usage: &ParsedUsage) -> Option<ParsedUsage> {
         let current = CodexCounters::from(usage);
-        let previous = match self.state.counters.get(session_id).copied() {
+        let previous = match self.counters.get(session_id).copied() {
             Some(previous) => previous,
             None => {
                 self.seed(session_id, usage);
@@ -885,42 +1024,45 @@ impl CodexCounterStore {
         {
             return None;
         }
-        self.state.counters.insert(session_id.to_string(), current);
+        self.counters.insert(session_id.to_string(), current);
         self.touch(session_id);
         self.evict();
         Some(delta)
     }
 
     fn touch(&mut self, session_id: &str) {
-        self.state.order.retain(|key| key != session_id);
-        self.state.order.push_back(session_id.to_string());
+        self.lru.touch(session_id);
     }
 
     fn evict(&mut self) {
-        while self.state.order.len() > self.cap {
-            if let Some(old) = self.state.order.pop_front() {
-                self.state.counters.remove(&old);
+        while self.lru.len() > self.cap {
+            if let Some(old) = self.lru.pop_front() {
+                self.counters.remove(&old);
             }
         }
     }
 
     pub fn len(&self) -> usize {
-        self.state.counters.len()
+        self.counters.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.state.counters.is_empty()
+        self.counters.is_empty()
     }
 
     pub fn contains(&self, session_id: &str) -> bool {
-        self.state.counters.contains_key(session_id)
+        self.counters.contains_key(session_id)
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string(&self.state).map_err(std::io::Error::other)?;
+        let json = serde_json::to_string(&CodexCounterStateRef {
+            counters: &self.counters,
+            order: self.lru.ordered_keys(),
+        })
+        .map_err(std::io::Error::other)?;
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, json.as_bytes())?;
         std::fs::rename(&tmp, &self.path)?;
@@ -1856,5 +1998,34 @@ mod tests {
         c.set(Path::new("/b"), 1);
         assert_eq!(c.retain(|k| k != "/b"), 1);
         assert_eq!(c.keys().collect::<Vec<_>>(), vec!["/a"]);
+    }
+
+    #[test]
+    fn codex_counter_store_o1_lru_evicts_lru_and_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex.json");
+        let usage = |input: u64| ParsedUsage {
+            model: "gpt-5".into(),
+            input,
+            output: 10,
+            cache_read: 0,
+            cache_write: 0,
+        };
+        let mut store = CodexCounterStore::load(&path, 2);
+        store.seed("s1", &usage(100));
+        store.seed("s2", &usage(200));
+        // Touch s1 via apply so s2 becomes the LRU entry.
+        assert!(store.apply("s1", &usage(150)).is_some());
+        store.seed("s3", &usage(300));
+        assert!(!store.contains("s2"), "s2 should be evicted as LRU");
+        assert!(store.contains("s1"));
+        assert!(store.contains("s3"));
+        store.save().unwrap();
+
+        let reloaded = CodexCounterStore::load(&path, 2);
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded.contains("s1"));
+        assert!(reloaded.contains("s3"));
+        assert_eq!(reloaded.lru.ordered_keys(), vec!["s1", "s3"]);
     }
 }

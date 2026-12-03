@@ -59,6 +59,9 @@
   let graph = $state<WorkflowGraph>({ nodes: [], edges: [] });
   let workflowName = $state('');
   let fellBackToCurrentDef = $state(false);
+  let defUnavailable = $state(false);
+  let defError = $state<string | null>(null);
+  let defRetrying = $state(false);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let missing = $state(false);
@@ -84,6 +87,66 @@
     };
   });
 
+  async function fetchDefinition(
+    wfId: string,
+    version: number | null | undefined,
+    signal?: AbortSignal,
+    prefetchedWf?: Workflow | null,
+  ): Promise<{ g: Pick<Workflow, 'graph' | 'name'> | null; fellBack: boolean; err: string | null }> {
+    const matchedWf = prefetchedWf && prefetchedWf.id === wfId ? prefetchedWf : null;
+    let g: Pick<Workflow, 'graph' | 'name'> | null = matchedWf;
+    let fellBack = false;
+    let err: string | null = null;
+    if (version && matchedWf?.version !== version) {
+      try {
+        g = await api.get<WorkflowVersion>(`/workflows/${encodeURIComponent(wfId)}/versions/${version}`, signal);
+      } catch (e) {
+        fellBack = true;
+        err = loadErrorText(e);
+        if (matchedWf) {
+          g = matchedWf;
+        } else {
+          try {
+            g = await api.get<Workflow>(`/workflows/${encodeURIComponent(wfId)}`, signal);
+          } catch (e2) {
+            err = loadErrorText(e2);
+            g = null;
+          }
+        }
+      }
+    } else if (!g) {
+      try {
+        g = await api.get<Workflow>(`/workflows/${encodeURIComponent(wfId)}`, signal);
+      } catch (e) {
+        err = loadErrorText(e);
+        g = null;
+      }
+    }
+    return { g, fellBack, err };
+  }
+
+  async function retryDefinition(): Promise<void> {
+    if (!run || defRetrying) return;
+    const targetRunId = run.id;
+    defRetrying = true;
+    try {
+      const res = await fetchDefinition(run.workflow_id, run.workflow_version);
+      if (runId !== targetRunId) return;
+      if (res.g) {
+        graph = res.g.graph;
+        workflowName = res.g.name;
+        fellBackToCurrentDef = res.fellBack;
+        defUnavailable = false;
+        defError = null;
+      } else {
+        defUnavailable = true;
+        defError = res.err ?? 'Step names, wiring, and criteria couldn’t be loaded.';
+      }
+    } finally {
+      defRetrying = false;
+    }
+  }
+
   const currentRunId = $derived(runId);
   let loadSeq = 0;
   $effect(() => {
@@ -96,6 +159,8 @@
     loading = true;
     error = null;
     missing = false;
+    defUnavailable = false;
+    defError = null;
     (async () => {
       try {
         // Kick off workflow fetch in parallel with get_run when workflowId is known.
@@ -107,23 +172,13 @@
           wfPromise,
         ]);
         if (seq !== loadSeq || ac.signal.aborted || id !== currentRunId) return;
-        const matchedWf = prefetchedWf && prefetchedWf.id === run.workflow_id ? prefetchedWf : null;
-        let g: Pick<Workflow, 'graph' | 'name'> | null = matchedWf;
-        let fellBack = false;
-        if (run.workflow_version && matchedWf?.version !== run.workflow_version) {
-          g = await api
-            .get<WorkflowVersion>(`/workflows/${encodeURIComponent(run.workflow_id)}/versions/${run.workflow_version}`, ac.signal)
-            .catch(() => {
-              fellBack = true;
-              return matchedWf ?? api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`, ac.signal).catch(() => null);
-            });
-        } else if (!g) {
-          g = await api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`, ac.signal).catch(() => null);
-        }
+        const { g, fellBack, err } = await fetchDefinition(run.workflow_id, run.workflow_version, ac.signal, prefetchedWf);
         if (seq !== loadSeq || ac.signal.aborted || id !== currentRunId) return;
         graph = g?.graph ?? { nodes: [], edges: [] };
         workflowName = g?.name ?? '';
         fellBackToCurrentDef = fellBack && !!g;
+        defUnavailable = !g;
+        defError = !g ? (err ?? 'Step names, wiring, and criteria couldn’t be loaded.') : null;
         sync.run = run;
       } catch (e) {
         if (seq !== loadSeq || ac.signal.aborted) return;
@@ -276,7 +331,7 @@
   type Primary = { action: 'retry' | 'run-again' | 'resume'; label: string; icon: 'refresh' | 'play'; go: () => void } | null;
   const primary = $derived.by((): Primary => {
     if (!run) return null;
-    if (runState === 'failed' && failedNode) return { action: 'retry', label: 'Retry from this step…', icon: 'refresh', go: () => void retryStep(run.id, failedNode) };
+    if (runState === 'failed' && failedNode) return { action: 'retry', label: 'Retry from this step…', icon: 'refresh', go: () => void retryStep(run.id, failedNode, true, { stepName: nodeName(failedNode), canRetryOnly: true }) };
     if (runState === 'paused') return { action: 'resume', label: 'Resume', icon: 'play', go: () => void resumeRun(run.id) };
     if ((runState === 'succeeded' || runState === 'canceled') && onrunagain) return { action: 'run-again', label: 'Run again…', icon: 'play', go: () => onrunagain(run) };
     return null;
@@ -347,7 +402,7 @@
     if (runState === 'failed' && failedNode) items.push({ label: 'Retry this step only', icon: 'refresh', action: () => void retryStep(r.id, failedNode, false) });
     if (runState === 'canceled' && steps.some((s) => s.start !== null)) {
       const last = [...steps].reverse().find((s) => s.start !== null)!;
-      items.push({ label: 'Retry from this step…', icon: 'refresh', action: () => void retryStep(r.id, last.id) });
+      items.push({ label: 'Retry from this step…', icon: 'refresh', action: () => void retryStep(r.id, last.id, true, { stepName: last.name, canRetryOnly: last.node.status === 'error' }) });
     }
     if (runState === 'succeeded' && graph.nodes.some((n) => n.kind === 'review_run')) items.push({ label: 'Re-review', icon: 'refresh', action: () => void rereview(r.id) });
     if (runState === 'running' || runState === 'waiting') {
@@ -405,7 +460,7 @@
         {#snippet list()}
           <ListPane testid="wf-run-column">
             <div class="col">
-              <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} />
+              <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} {defUnavailable} {defError} {defRetrying} onretrydef={() => void retryDefinition()} />
               <StepList
                 {entries}
                 {runState}

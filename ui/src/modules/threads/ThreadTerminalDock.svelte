@@ -11,6 +11,7 @@
   import { focusOnMount } from '../../lib/focusOnMount';
   import { paneResizer, RESIZE_TITLE } from '../../lib/paneResizer';
   import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
+  import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
   import { threadsChrome } from './threadsChrome.svelte';
   import { threads } from './threadsStore.svelte';
@@ -31,6 +32,13 @@
   let customHeight = $state<number | null>(null);
   let renamingId = $state<string | null>(null);
   let renameDraft = $state('');
+  let renameError = $state<string | null>(null);
+  let renameBusy = $state(false);
+  const tabBtns = new Map<string, HTMLButtonElement>();
+  function bindTabBtn(el: HTMLButtonElement, id: string) {
+    tabBtns.set(id, el);
+    return { destroy() { if (tabBtns.get(id) === el) tabBtns.delete(id); } };
+  }
   const effectiveHeight = $derived(customHeight ?? (tall ? 420 : 240));
   const clampH = (px: number): number => Math.max(120, Math.min(560, Math.round(px)));
 
@@ -60,18 +68,33 @@
 
   function beginRenameTab(t: { id: string; title: string }, i: number): void {
     renamingId = t.id;
+    renameError = null;
     renameDraft = t.title.startsWith('Terminal · ') ? `Terminal ${i + 1}` : t.title;
   }
 
-  async function commitRenameTab(t: { id: string; title: string }): Promise<void> {
-    if (renamingId !== t.id) return;
+  function cancelRenameTab(id: string): void {
     renamingId = null;
+    renameError = null;
+    void tick().then(() => tabBtns.get(id)?.focus());
+  }
+
+  async function commitRenameTab(t: { id: string; title: string }): Promise<void> {
+    if (renamingId !== t.id || renameBusy) return;
     const next = renameDraft.trim();
-    if (!next || next === t.title) return;
+    if (!next || next === t.title) {
+      cancelRenameTab(t.id);
+      return;
+    }
+    renameBusy = true;
+    renameError = null;
     try {
       await ws.renameSession(t.id, next);
+      renamingId = null;
+      void tick().then(() => tabBtns.get(t.id)?.focus());
     } catch (e) {
-      toastError('Couldn’t rename terminal', e);
+      renameError = loadErrorText(e);
+    } finally {
+      renameBusy = false;
     }
   }
 
@@ -182,27 +205,41 @@
     <div class="ttd-tabs" role="group" aria-label="Terminals">
       {#each terms as t, i (t.id)}
         {#if renamingId === t.id}
-          <input
-            class="ttd-rename"
-            dir="auto"
-            aria-label="Terminal tab name"
-            bind:value={renameDraft}
-            use:focusOnMount
-            onblur={() => void commitRenameTab(t)}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') { e.preventDefault(); void commitRenameTab(t); }
-              else if (e.key === 'Escape') { e.preventDefault(); renamingId = null; void tick(); }
-            }}
-          />
+          <div class="ttd-rename-wrap">
+            <input
+              class="ttd-rename"
+              dir="auto"
+              aria-label="Terminal tab name"
+              aria-invalid={renameError !== null}
+              disabled={renameBusy}
+              bind:value={renameDraft}
+              use:focusOnMount
+              oninput={() => (renameError = null)}
+              onblur={() => { if (!renameError) void commitRenameTab(t); }}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') { e.preventDefault(); void commitRenameTab(t); }
+                else if (e.key === 'Escape') { e.preventDefault(); cancelRenameTab(t.id); }
+              }}
+            />
+            {#if renameError}
+              <span class="ttd-rename-err" title={renameError}>{renameError}</span>
+              <button type="button" class="btn small ghost" disabled={renameBusy} onclick={() => void commitRenameTab(t)}>Save</button>
+              <button type="button" class="btn small ghost" disabled={renameBusy} onclick={() => cancelRenameTab(t.id)}>Cancel</button>
+            {/if}
+          </div>
         {:else}
           <button
             type="button"
+            use:bindTabBtn={t.id}
             class="ttd-tab"
             class:on={t.id === active?.id || t.id === second?.id}
             aria-pressed={t.id === active?.id}
-            title="{t.cwd ?? t.title} — double-click to rename"
+            title="{t.cwd ?? t.title} — press F2 or double-click to rename"
             onclick={() => (threadsChrome.terminalActive = t.id)}
             ondblclick={() => beginRenameTab(t, i)}
+            onkeydown={(e) => {
+              if (e.key === 'F2') { e.preventDefault(); beginRenameTab(t, i); }
+            }}
           >
             <Icon name="terminal" size={12} />
             <span class="ellipsis">{tabLabel(t, i)}</span>
@@ -211,6 +248,11 @@
       {/each}
     </div>
     <span class="ttd-grow"></span>
+    {#if active && renamingId !== active.id}
+      <button type="button" class="icon-btn" aria-label="Rename active terminal" title="Rename terminal (F2)" onclick={() => beginRenameTab(active, terms.indexOf(active))}>
+        <Icon name="edit" size={12} />
+      </button>
+    {/if}
     <button type="button" class="icon-btn" aria-label="New terminal" title="New terminal" disabled={busy} onclick={() => void newTerminal()}>
       <Icon name="plus" size={12} />
     </button>
@@ -329,6 +371,20 @@
     gap: 2px;
     min-width: 0;
     overflow-x: auto;
+  }
+  .ttd-rename-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  .ttd-rename-err {
+    color: var(--danger);
+    font-size: var(--fs-xs);
+    white-space: nowrap;
+    max-inline-size: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .ttd-tab {
     display: inline-flex;

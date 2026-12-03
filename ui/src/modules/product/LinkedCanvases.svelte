@@ -51,19 +51,33 @@
     }
   }
 
+  const PICKER_PAGE = 40;
+  let pickerQuery = $state('');
+  let pickerLimit = $state(PICKER_PAGE);
   $effect(() => {
     const id = storyId;
     untrack(() => {
       scenes = [];
       loadError = null;
       picking = false;
+      pickerQuery = '';
+      pickerLimit = PICKER_PAGE;
       if (id) void load(id);
       else ++loadSeq;
     });
   });
 
-  // Existing canvases that aren't already linked to this story (the picker).
-  const candidates = $derived(canvas.scenes.filter((c) => !scenes.some((l) => l.id === c.id)));
+  // Existing canvases that aren't already linked to this story (O(1) membership + search + page).
+  const linkedIds = $derived(new Set(scenes.map((l) => l.id)));
+  const candidates = $derived.by(() => {
+    const q = pickerQuery.trim().toLowerCase();
+    return canvas.scenes.filter((c) => {
+      if (linkedIds.has(c.id)) return false;
+      if (!q) return true;
+      return c.title.toLowerCase().includes(q) || (c.section ?? '').toLowerCase().includes(q);
+    });
+  });
+  const shownCandidates = $derived(candidates.slice(0, pickerLimit));
 
   // The picker's own load: a failure shows inline with Retry, and the
   // "No other canvases" line waits for a finished, successful load.
@@ -84,7 +98,11 @@
 
   async function openPicker(): Promise<void> {
     picking = !picking;
-    if (picking && !canvas.scenes.length) await loadPicker();
+    if (picking) {
+      pickerQuery = '';
+      pickerLimit = PICKER_PAGE;
+      if (!canvas.scenes.length) await loadPicker();
+    }
   }
 
   async function link(sceneId: string): Promise<void> {
@@ -195,16 +213,32 @@
       {/if}
       {#if pickerLoading || (pickerError && !canvas.scenes.length)}
         <!-- Loading / failed: the LoadState above says so. -->
-      {:else if !candidates.length}
-        <p class="lc-empty">No other canvases to link.</p>
       {:else}
-        {#each candidates as c (c.id)}
-          <button class="lc-cand" onclick={() => link(c.id)} disabled={!!linkingId}>
-            <Icon name="shapes" size={12} />
-            <span class="lc-name">{label(c)}</span>
-            {#if linkingId === c.id}<span class="lc-busy">Linking…</span>{:else}<Icon name="plus" size={12} />{/if}
-          </button>
-        {/each}
+        <input
+          type="search"
+          dir="auto"
+          class="input lc-filter"
+          placeholder="Filter canvases…"
+          aria-label="Filter canvases to link"
+          bind:value={pickerQuery}
+          oninput={() => (pickerLimit = PICKER_PAGE)}
+        />
+        {#if !candidates.length}
+          <p class="lc-empty">{pickerQuery.trim() ? 'No matching canvases.' : 'No other canvases to link.'}</p>
+        {:else}
+          {#each shownCandidates as c (c.id)}
+            <button class="lc-cand" onclick={() => link(c.id)} disabled={!!linkingId}>
+              <Icon name="shapes" size={12} />
+              <span class="lc-name">{label(c)}</span>
+              {#if linkingId === c.id}<span class="lc-busy">Linking…</span>{:else}<Icon name="plus" size={12} />{/if}
+            </button>
+          {/each}
+          {#if candidates.length > pickerLimit}
+            <button type="button" class="btn small ghost" onclick={() => (pickerLimit += PICKER_PAGE)}>
+              Show more ({candidates.length - pickerLimit} remaining)
+            </button>
+          {/if}
+        {/if}
       {/if}
     </div>
   {/if}

@@ -743,3 +743,52 @@ async fn eslint_servers_have_their_own_cap_and_never_evict_the_language_servers(
     assert_eq!(fake.spawns.load(Ordering::SeqCst), 6);
     drop((ts, e2));
 }
+
+#[tokio::test]
+async fn client_ingress_byte_cap_bounds_queued_bytes_and_admits_single_large_frame() {
+    let spawner: Spawner = Arc::new(|_key: &PoolKey, _launch: &SpawnLaunch| {
+        let (pool_side_w, server_r) = tokio::io::duplex(1024);
+        let (_server_w, pool_side_r) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            let _hold = (server_r, _server_w);
+            std::future::pending::<()>().await;
+        });
+        Ok(ServerIo {
+            reader: Box::new(BufReader::new(pool_side_r)),
+            writer: Box::new(pool_side_w),
+            child: None,
+        })
+    });
+    // Small 4 KiB cap: ingress byte reservation must backpressure long before 1024 slots fill.
+    let pool = LspPool::with_write_cap(spawner, IDLE_TIMEOUT, 4 * 1024);
+    let a = pool.attach(key("/r-ingress"), "tsls", &[]).unwrap();
+    let big_msg = json!({"jsonrpc":"2.0","method":"textDocument/didChange",
+        "params":{"text": "x".repeat(6 * 1024)}})
+    .to_string();
+    // Single frame larger than cap is admitted when ingress backlog is 0 (no deadlock).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), a.send(big_msg))
+            .await
+            .expect("single oversized frame must not deadlock")
+    );
+    let chunk_msg = json!({"jsonrpc":"2.0","method":"textDocument/didChange",
+        "params":{"text": "y".repeat(2 * 1024)}})
+    .to_string();
+    let mut accepted = 0usize;
+    let mut blocked = false;
+    for _ in 0..64 {
+        match tokio::time::timeout(Duration::from_millis(120), a.send(chunk_msg.clone())).await {
+            Ok(true) => accepted += 1,
+            Ok(false) => panic!("server went away"),
+            Err(_) => {
+                blocked = true;
+                break;
+            }
+        }
+    }
+    assert!(blocked, "ingress byte cap must backpressure client sends");
+    assert!(
+        accepted <= 16,
+        "ingress byte cap should block far below DATA_CAPACITY: accepted={accepted}"
+    );
+}

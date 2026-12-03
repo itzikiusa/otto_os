@@ -430,7 +430,7 @@
 
   function onComposerKeydown(e: KeyboardEvent): void {
     if (e.isComposing || mentionEl?.onKey(e) || emojiEl?.onKey(e)) return;
-    if (e.key === 'Tab' && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && !cmdOpen) {
+    if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === 'P' || e.key === 'p' || e.code === 'KeyP') && !cmdOpen) {
       if (modeSupported) {
         e.preventDefault();
         interactionMode = nextInteractionModeToggle(interactionMode);
@@ -471,6 +471,7 @@
     ]);
   }
 
+  let mentionAria = $state<{ listId: string | null; activeId: string | null }>({ listId: null, activeId: null });
   const shownError = $derived(ownError || error);
   // A council's seats are read-only by design, and a terminal agent takes the
   // meta row's mode menu instead.
@@ -508,6 +509,7 @@
       onpickfile={handleMentionFile}
       onpickagent={handleMentionAgent}
       ondrilldir={(nextText) => { prompt = nextText; }}
+      onaria={(s) => (mentionAria = s)}
     />
   {/if}
   {#if EmojiAssistView.component}<EmojiAssistView.component bind:this={emojiEl} textareaEl={composerEl} />{/if}
@@ -527,12 +529,12 @@
     autocapitalize="off"
     autocomplete="off"
     placeholder={planShown
-      ? 'Describe what to explore and plan. @ files, / commands, ⇧⇥ leaves Plan'
+      ? 'Describe what to explore and plan. @ files, / commands, ⌃⇧P leaves Plan'
       : (placeholder ?? 'Ask anything. @ files or agents, / commands')}
     aria-label={inputLabel}
     aria-autocomplete="list"
-    aria-controls={cmdOpen ? `${slashPopId}-list` : undefined}
-    aria-activedescendant={cmdOpen ? `${slashPopId}-opt-${cmdIdx}` : undefined}
+    aria-controls={mentionAria.listId ?? (cmdOpen ? `${slashPopId}-list` : undefined)}
+    aria-activedescendant={mentionAria.activeId ?? (cmdOpen && slashSuggestions[cmdIdx] ? `${slashPopId}-opt-${cmdIdx}` : undefined)}
     data-testid="new-thread-input"
     disabled={busy}
     onfocus={() => { MentionMenuView.prefetch(); StageSlashView.prefetch(); }}

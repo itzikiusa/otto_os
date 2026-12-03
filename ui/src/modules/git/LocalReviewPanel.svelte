@@ -56,6 +56,7 @@
     refsGen++;
     reviewGen++;
     if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
+    if (pinnedTimer !== null) { clearTimeout(pinnedTimer); pinnedTimer = null; }
   });
   let pollCount = $state(0);
   const MAX_POLLS = 90;
@@ -76,29 +77,36 @@
   let pinned: Review | null = $state(null);
   let pinnedLoading = $state(false);
   let pinnedError = $state<string | null>(null);
+  let pinnedTimer: ReturnType<typeof setTimeout> | null = null;
+  function clearPinnedTimer(): void { if (pinnedTimer !== null) { clearTimeout(pinnedTimer); pinnedTimer = null; } }
   $effect(() => {
     const id = focusId;
     pinned = null;
     pinnedError = null;
+    clearPinnedTimer();
     if (id) void loadPinned(id);
+    return () => clearPinnedTimer();
   });
 
-  async function loadPinned(id: string): Promise<void> {
-    pinnedLoading = true;
+  async function loadPinned(id: string, silent = false): Promise<void> {
+    clearPinnedTimer();
+    if (!silent) pinnedLoading = true;
     try {
       const r = await api.get<Review>(`/reviews/${encodeURIComponent(id)}`);
-      if (focusId === id) pinned = r;
+      if (focusId !== id || disposed) return;
+      pinned = r;
+      if (r.status === 'running') {
+        pinnedTimer = setTimeout(() => { if (!disposed && focusId === id) void loadPinned(id, true); }, appLive.connected() ? 10_000 : 2500);
+      }
     } catch (e) {
-      if (focusId === id) pinnedError = e instanceof ApiError && e.status === 404 ? 'This review no longer exists.' : loadErrorText(e);
+      if (focusId === id && !disposed && !silent) pinnedError = e instanceof ApiError && e.status === 404 ? 'This review no longer exists.' : loadErrorText(e);
     } finally {
-      if (focusId === id) pinnedLoading = false;
+      if (focusId === id && !disposed && !silent) pinnedLoading = false;
     }
   }
 
   /** Leave the linked review for the normal local-review panel. */
-  function closePinned(): void {
-    router.go(`git/${encodeURIComponent(repoId)}/review`);
-  }
+  function closePinned(): void { router.go(`git/${encodeURIComponent(repoId)}/review`); }
 
   // Reviewer providers from the live registry (built-ins + custom, e.g. grok).
   const PROVIDER_OPTIONS = $derived(agentProviders());
@@ -144,9 +152,11 @@
   $effect(() => {
     void reviewBus.tick;
     const evId = reviewBus.reviewId;
+    if (!evId) return;
     const cur = untrack(() => review);
-    if (!evId || !cur || cur.id !== evId) return;
-    void poll(true);
+    if (cur && cur.id === evId) void poll(true);
+    const p = untrack(() => pinned);
+    if (p && p.id === evId && p.status === 'running') void loadPinned(p.id, true);
   });
 
   /** Why the base-branch list or the review history failed to load — shown
@@ -342,23 +352,15 @@
   // Select all / none helpers
   // ---------------------------------------------------------------------------
 
-  function allComments(): ReviewComment[] {
-    return review?.comments ?? [];
-  }
-
+  function allComments(): ReviewComment[] { return review?.comments ?? []; }
   function selectAll(): void {
     const next: Record<string, boolean> = {};
-    for (const c of allComments()) {
-      next[c.id] = true;
-    }
+    for (const c of allComments()) next[c.id] = true;
     checked = next;
   }
-
   function selectNone(): void {
     const next: Record<string, boolean> = {};
-    for (const c of allComments()) {
-      next[c.id] = false;
-    }
+    for (const c of allComments()) next[c.id] = false;
     checked = next;
   }
 
@@ -408,9 +410,7 @@
   }
 
   const timeAgo = (iso: string): string => rel(iso);
-  function toggleHistoryRun(idx: number): void {
-    historyExpanded = { ...historyExpanded, [idx]: !historyExpanded[idx] };
-  }
+  function toggleHistoryRun(idx: number): void { historyExpanded = { ...historyExpanded, [idx]: !historyExpanded[idx] }; }
   const allBranches = $derived(buildBranchOptions(refs));
   $effect(() => registry.register(`local-review:${repoId}`, reviewLoading || focusId ? [] : [
     review?.status === 'running'
@@ -441,9 +441,9 @@
           {#if pinned.summary_fallback}<span title={summaryFallbackTitle(summaryFallback(pinned.agents), 'these findings')}>· findings ranked mechanically ({summaryFallback(pinned.agents).provider} summary not used)</span>{/if}
         </p>
         {#if pinned.status === 'running'}
-          <p class="dim">This review is still running — findings appear here when it finishes.</p>
+          <p class="dim">This review is still running — findings appear here automatically when it finishes.</p>
         {:else if ws.currentId}
-          <FindingsBoard reviewId={pinned.id} workspaceId={ws.currentId} />
+          <FindingsBoard reviewId={pinned.id} workspaceId={ws.currentId} readOnly />
         {/if}
       {/if}
     </section>

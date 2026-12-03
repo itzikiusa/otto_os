@@ -8,7 +8,9 @@
 //! §3.2). Streams use the no-`--request-timeout` base flags — kubectl applies
 //! that flag to the HTTP client and would cut a long follow.
 
+use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -17,14 +19,107 @@ use otto_core::{Error, Result};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cli::{self, Kubectl};
 use crate::resources;
 
-/// One-shot budget.
+/// One-shot budget (covers both admission wait and execution).
 pub const LOGS_TIMEOUT: Duration = Duration::from_secs(60);
 /// One-shot byte cap.
 pub const LOGS_CAP: usize = 5 * 1024 * 1024;
+/// Daemon-wide cap on concurrent `kubectl logs` children (one-shot + follow).
+/// Selector streams consume [`SELECTOR_LOG_WEIGHT`] permits because one child
+/// fans out across multiple pod streams on the cluster API server.
+pub const MAX_CONCURRENT_LOG_STREAMS: usize = 16;
+/// Per-cluster cap on concurrent `kubectl logs` permits.
+pub const MAX_CLUSTER_LOG_STREAMS: usize = 6;
+/// Permit weight for selector-based log streams (which fan out across pods).
+pub const SELECTOR_LOG_WEIGHT: u32 = 2;
+/// Structured control-line prefix emitted when a follow child exits non-zero,
+/// so the UI surfaces an inline stream error instead of log text + disconnect.
+pub const STREAM_ERROR_PREFIX: &str = "\x1eotto-k8s-stream-error:";
+
+struct LogPermits {
+    _global: OwnedSemaphorePermit,
+    _cluster: OwnedSemaphorePermit,
+}
+
+fn global_log_sem() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_LOG_STREAMS)))
+}
+
+fn cluster_log_sem(cluster_key: &str) -> Arc<Semaphore> {
+    static MAP: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
+    let mut m = MAP
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if m.len() > 128 {
+        m.retain(|_, s| s.available_permits() < MAX_CLUSTER_LOG_STREAMS);
+    }
+    m.entry(cluster_key.to_string())
+        .or_insert_with(|| Arc::new(Semaphore::new(MAX_CLUSTER_LOG_STREAMS)))
+        .clone()
+}
+
+fn target_weight(target: &LogTarget<'_>) -> u32 {
+    match target {
+        LogTarget::Pod(_) => 1,
+        LogTarget::Selector(_) => SELECTOR_LOG_WEIGHT,
+    }
+}
+
+fn try_acquire_log_permits(cluster_key: &str, weight: u32) -> Result<LogPermits> {
+    let cluster_sem = cluster_log_sem(cluster_key);
+    let cluster = cluster_sem.try_acquire_many_owned(weight).map_err(|_| {
+        Error::Upstream(
+            "too many concurrent log streams for this cluster — close another log view and retry"
+                .into(),
+        )
+    })?;
+    let global = global_log_sem()
+        .clone()
+        .try_acquire_many_owned(weight)
+        .map_err(|_| {
+            Error::Upstream(
+                "too many concurrent Kubernetes log streams — close another log view and retry"
+                    .into(),
+            )
+        })?;
+    Ok(LogPermits {
+        _global: global,
+        _cluster: cluster,
+    })
+}
+
+async fn acquire_log_permits_until(
+    cluster_key: &str,
+    weight: u32,
+    deadline: tokio::time::Instant,
+) -> Result<LogPermits> {
+    let cluster_sem = cluster_log_sem(cluster_key);
+    let cluster = tokio::time::timeout_at(deadline, cluster_sem.acquire_many_owned(weight))
+        .await
+        .map_err(|_| {
+            Error::Upstream(
+                "kubectl logs busy: too many concurrent log requests for this cluster".into(),
+            )
+        })?
+        .map_err(|_| Error::Internal("k8s log limiter closed".into()))?;
+    let global = tokio::time::timeout_at(
+        deadline,
+        global_log_sem().clone().acquire_many_owned(weight),
+    )
+    .await
+    .map_err(|_| Error::Upstream("kubectl logs busy: too many concurrent log requests".into()))?
+    .map_err(|_| Error::Internal("k8s log limiter closed".into()))?;
+    Ok(LogPermits {
+        _global: global,
+        _cluster: cluster,
+    })
+}
 
 /// `GET …/logs` query (contract §3.2).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -203,6 +298,16 @@ pub async fn fetch_target(
     q: &LogsQuery,
 ) -> Result<String> {
     validate_target(ns, &target, q)?;
+    let deadline = tokio::time::Instant::now() + LOGS_TIMEOUT;
+    let weight = target_weight(&target);
+    let _permits = acquire_log_permits_until(&k.cluster_key(), weight, deadline).await?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(Error::Upstream(format!(
+            "{} logs busy: timed out waiting for a log slot",
+            k.program
+        )));
+    }
     let mut q = q.clone();
     q.follow = Some(false);
     let argv = k.argv(target_args(ns, target, &q));
@@ -216,16 +321,17 @@ pub async fn fetch_target(
     .stderr(Stdio::piped())
     .kill_on_drop(true);
     let child = cmd.spawn().map_err(|e| cli::spawn_error(&k.program, &e))?;
-    let (status, text, stderr) = read_capped(child, LOGS_CAP, LOGS_TIMEOUT)
-        .await
-        .map_err(|e| match e {
-            ReadCapped::Timeout => Error::Upstream(format!(
-                "{} logs timed out after {}s",
-                k.program,
-                LOGS_TIMEOUT.as_secs()
-            )),
-            ReadCapped::Io(e) => Error::Internal(format!("{}: {e}", k.program)),
-        })?;
+    let (status, text, stderr) =
+        read_capped(child, LOGS_CAP, remaining)
+            .await
+            .map_err(|e| match e {
+                ReadCapped::Timeout => Error::Upstream(format!(
+                    "{} logs timed out after {}s",
+                    k.program,
+                    LOGS_TIMEOUT.as_secs()
+                )),
+                ReadCapped::Io(e) => Error::Internal(format!("{}: {e}", k.program)),
+            })?;
     if status != 0 {
         return Err(cli::classify_failure(&k.program, &stderr));
     }
@@ -312,6 +418,8 @@ pub fn follow(k: &Kubectl, ns: &str, pod: &str, q: &LogsQuery) -> Result<Body> {
 pub fn follow_target(k: &Kubectl, ns: &str, target: LogTarget<'_>, q: &LogsQuery) -> Result<Body> {
     let mut q = q.clone();
     validate_target(ns, &target, &q)?;
+    let weight = target_weight(&target);
+    let permits = try_acquire_log_permits(&k.cluster_key(), weight)?;
     q.follow = Some(true);
     let argv = k.argv_stream(target_args(ns, target, &q));
     let mut cmd = Command::new(&k.program);
@@ -329,7 +437,13 @@ pub fn follow_target(k: &Kubectl, ns: &str, target: LogTarget<'_>, q: &LogsQuery
         .take()
         .ok_or_else(|| Error::Internal("kubectl logs: no stdout".into()))?;
     let stderr = child.stderr.take();
-    Ok(Body::from_stream(child_stream(child, stdout, stderr)))
+    Ok(Body::from_stream(child_stream_with_permits(
+        child,
+        stdout,
+        stderr,
+        k.program.clone(),
+        Some(permits),
+    )))
 }
 
 /// Last bytes of stderr kept while a follow stream runs.
@@ -369,21 +483,36 @@ fn drain_stderr(
     (ring, Some(task))
 }
 
-/// Chunked reader over the child's stdout; the `Child` travels inside the
-/// state so it is dropped (⇒ killed) together with the stream. stderr is
-/// drained concurrently (see [`drain_stderr`]); when stdout closes its tail is
-/// appended so an auth/RBAC failure that produced no log lines is still
-/// visible to the client.
+/// Chunked reader over the child's stdout; the `Child` (and any admission
+/// permits) travels inside the state so it is dropped (⇒ killed & permits
+/// released) together with the stream. stderr is drained concurrently (see
+/// [`drain_stderr`]); when stdout closes we await the child's exit code:
+/// - non-zero exit ⇒ emits a structured [`STREAM_ERROR_PREFIX`] control line
+///   carrying the classified error and exit code;
+/// - zero exit with stderr warnings ⇒ appends `[kubectl] <stderr>` tail.
+#[cfg(test)]
 fn child_stream(
     child: Child,
     stdout: tokio::process::ChildStdout,
     stderr: Option<tokio::process::ChildStderr>,
+) -> impl futures_util::Stream<Item = std::result::Result<axum::body::Bytes, std::io::Error>> {
+    child_stream_with_permits(child, stdout, stderr, "kubectl".into(), None)
+}
+
+fn child_stream_with_permits(
+    child: Child,
+    stdout: tokio::process::ChildStdout,
+    stderr: Option<tokio::process::ChildStderr>,
+    program: String,
+    permits: Option<LogPermits>,
 ) -> impl futures_util::Stream<Item = std::result::Result<axum::body::Bytes, std::io::Error>> {
     struct St {
         child: Child,
         stdout: tokio::process::ChildStdout,
         ring: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
         drain: Option<tokio::task::JoinHandle<()>>,
+        program: String,
+        _permits: Option<LogPermits>,
         buf: Vec<u8>,
         done: bool,
     }
@@ -401,6 +530,8 @@ fn child_stream(
             stdout,
             ring,
             drain,
+            program,
+            _permits: permits,
             buf: vec![0u8; 16 * 1024],
             done: false,
         },
@@ -416,13 +547,32 @@ fn child_stream(
                     if let Some(t) = st.drain.take() {
                         let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
                     }
+                    let exit_status =
+                        match tokio::time::timeout(Duration::from_secs(2), st.child.wait()).await {
+                            Ok(Ok(s)) => Some(s),
+                            _ => {
+                                let _ = st.child.start_kill();
+                                None
+                            }
+                        };
                     let raw =
                         std::mem::take(&mut *st.ring.lock().unwrap_or_else(|p| p.into_inner()));
-                    let s = cli::redact(String::from_utf8_lossy(&raw).trim());
-                    if !s.is_empty() {
+                    let raw_str = String::from_utf8_lossy(&raw);
+                    let s = cli::redact(raw_str.trim());
+                    let exit_code = exit_status.and_then(|st| st.code());
+                    if exit_code != Some(0) && exit_status.is_some() {
+                        let classified = cli::classify_failure(&st.program, &raw_str);
+                        let payload = serde_json::json!({
+                            "exit_code": exit_code.unwrap_or(-1),
+                            "code": classified.code(),
+                            "message": classified.to_string(),
+                        });
+                        tail.extend_from_slice(
+                            format!("\n{STREAM_ERROR_PREFIX}{payload}\n").as_bytes(),
+                        );
+                    } else if !s.is_empty() {
                         tail.extend_from_slice(format!("\n[kubectl] {s}\n").as_bytes());
                     }
-                    let _ = st.child.start_kill();
                     if tail.is_empty() {
                         None
                     } else {

@@ -23,6 +23,7 @@ import { councilMenuItems } from './councilStore.svelte';
 import { mcpServersSheet } from './mcpServersSheet.svelte';
 import { runtimeThreads } from './runtimeThreads.svelte';
 import { runtimeViews } from './runtimeView.svelte';
+import { stopFamily } from './taskStops.svelte';
 
 /** The toolbar ⋯ leaves out what the sidebar row keeps (threadsPageMenu.ts). */
 export const MOVE_TO_HISTORY = 'Move to History';
@@ -62,7 +63,24 @@ export function runtimeThreadMenu(id: string): MenuItem[] {
   const r = runtimeThreads.get(id);
   const cwd = (r?.cwd ?? '').trim().replace(/\/+$/, '');
   const status = r?.status ?? '';
+  const openKids = openDescendants(Object.values(runtimeThreads.byId), id).filter((k) => k.status === 'working' || k.status === 'starting' || k.status === 'awaiting_permission' || (k.background_tasks?.length ?? 0) > 0);
   return [
+    ...(openKids.length > 0
+      ? [{
+          label: `Stop thread and ${openKids.length} ${openKids.length === 1 ? 'subagent' : 'subagents'}…`,
+          icon: 'stop' as const,
+          danger: true,
+          title: `Stops this thread and: ${openKids.map((k) => k.title).slice(0, 3).join(', ')}${openKids.length > 3 ? ` (+${openKids.length - 3} more)` : ''}`,
+          action: () => void (async () => {
+            const names = openKids.map((k) => k.title).slice(0, 4).join(', ');
+            const ok = await confirmer.ask(
+              `This stops the current thread and ${openKids.length} active ${openKids.length === 1 ? 'subagent' : 'subagents'}: ${names}${openKids.length > 4 ? ` (+${openKids.length - 4} more)` : ''}.`,
+              { title: 'Stop thread and subagents?', confirmLabel: 'Stop all', danger: true },
+            );
+            if (ok) await stopFamily(id, true).catch((e) => toastError('Couldn’t stop thread and subagents', e));
+          })(),
+        }]
+      : []),
     { label: threads.isPinned(id) ? 'Unpin thread' : 'Pin thread', icon: 'star', action: () => threads.togglePin(id) },
     { label: 'Open beside', icon: 'split', action: () => threads.openBeside(id) },
     ...(cwd && cwd !== '~'

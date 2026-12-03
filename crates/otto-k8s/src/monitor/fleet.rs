@@ -657,6 +657,9 @@ pub struct FleetQuery {
     pub dir: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    /// Table quick-filter substring (applied server-side before pagination).
+    #[serde(default)]
+    pub q: Option<String>,
     // series
     pub metric: Option<String>,
     /// `series/batch`: comma list of metrics (perf K6).
@@ -712,43 +715,53 @@ fn sink_of(ctx: &dyn K8sCtx) -> ApiResult<std::sync::Arc<dyn MonitorSink>> {
         .ok_or_else(|| Error::Conflict("usage engine (ClickHouse) is not available".into()).into())
 }
 
-async fn cluster_names(ctx: &dyn K8sCtx) -> HashMap<String, Value> {
-    let mut m = HashMap::new();
-    if let Ok(list) = Clusters::new(ctx).list().await {
-        for c in list {
-            m.insert(
-                c.id.to_string(),
-                json!({"id": c.id, "name": c.name, "environment": c.environment, "color": c.color}),
-            );
-        }
+fn cluster_names_from(list: &[otto_state::K8sCluster]) -> HashMap<String, Value> {
+    let mut m = HashMap::with_capacity(list.len());
+    for c in list {
+        m.insert(
+            c.id.to_string(),
+            json!({"id": c.id, "name": c.name, "environment": c.environment, "color": c.color}),
+        );
     }
     m
 }
 
-/// Resolve the caller's fleet scope (S6-05): root reads everything; anyone
-/// else sees only clusters they can discover, each whole when `metrics` is
-/// granted cluster-wide, else limited to the namespaces granted `metrics`.
-async fn scoped(ctx: &dyn K8sCtx, user: &User, mut q: FleetQuery) -> ApiResult<FleetQuery> {
+/// Resolve the caller's fleet scope (S6-05) AND load the cluster registry ONCE
+/// per request, batching policy reads into one SQLite query instead of serial
+/// per-cluster policy lookups before reaching the cache.
+async fn resolve_fleet_context(
+    ctx: &dyn K8sCtx,
+    user: &User,
+    mut q: FleetQuery,
+) -> ApiResult<(
+    FleetQuery,
+    Vec<otto_state::K8sCluster>,
+    HashMap<String, Value>,
+)> {
     q.scope = None;
+    let clusters = Clusters::new(ctx).list().await?;
+    let mut names = cluster_names_from(&clusters);
     if user.is_root && !user.disabled {
-        return Ok(q);
+        return Ok((q, clusters, names));
     }
-    let mut scope: FleetScope = Vec::new();
-    // Tier + groups once per request, each cluster's policy once (S6-309).
     let pool = ctx.pool();
     let ev = crate::access::Evaluator::load(&pool, user).await?;
-    for c in Clusters::new(ctx).list().await? {
-        match super::http::metrics_scope_with(&ev, &pool, &c.id).await? {
+    let ids: Vec<otto_core::Id> = clusters.iter().map(|c| c.id.clone()).collect();
+    let scopes = super::http::metrics_scopes_for_clusters(&ev, &pool, &ids).await?;
+    let mut scope: FleetScope = Vec::new();
+    for c in &clusters {
+        match scopes.get(&c.id) {
             Some(super::http::NsScope::All) => scope.push((c.id.to_string(), None)),
             Some(super::http::NsScope::Only(set)) if !set.is_empty() => {
-                scope.push((c.id.to_string(), Some(set.into_iter().collect())))
+                scope.push((c.id.to_string(), Some(set.iter().cloned().collect())))
             }
             _ => {}
         }
     }
     scope.sort();
     q.scope = Some(scope);
-    Ok(q)
+    names = visible_names(names, q.scope.as_ref());
+    Ok((q, clusters, names))
 }
 
 /// Registry names limited to the clusters the scope shows.
@@ -800,9 +813,8 @@ async fn filters(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<Arc<Value>>> {
-    let q = scoped(&ctx, &user, q).await?;
+    let (q, _, names) = resolve_fleet_context(&ctx, &user, q).await?;
     // Cluster names / colours decorate the rows: a registry change is a new key.
-    let names = visible_names(cluster_names(&ctx).await, q.scope.as_ref());
     let key = format!("fleet:filters:{q:?}:{}", registry_stamp(&names));
     cached(key, || filters_body(ctx, q, names)).await
 }
@@ -911,24 +923,181 @@ const TABLE_SORT_KEYS: [&str; 16] = [
     "latency_ms",
 ];
 
-/// `GET /k8s/monitor/fleet/table?window=&cluster=&ns=&workload=&pod=&group=&sort=&dir=&limit=&offset=`.
+/// Precomputed table row stored inside a shared [`TableSnapshot`], with
+/// borrowed sort keys and a lowercased quick-filter haystack so paging,
+/// sorting, and filtering never allocate strings or re-query ClickHouse.
+struct SnapshotRow {
+    cluster: Value,
+    cluster_name_lower: String,
+    cluster_id: String,
+    namespace: String,
+    workload: String,
+    pod: String,
+    search_haystack: String,
+    pods: usize,
+    restarts: RestartCounts,
+    restarts_total: u32,
+    churn: u32,
+    mem_last: f64,
+    mem_avg: f64,
+    mem_max: f64,
+    rps: f64,
+    err_pct: f64,
+    latency_kind: &'static str,
+    latency_ms: f64,
+}
+
+/// Selection-wide KPIs computed across EVERY row in the snapshot (independent
+/// of table pagination, sorting, or quick-filter paging).
+#[derive(Clone, serde::Serialize)]
+struct TableSummary {
+    restarts: u64,
+    oom: u64,
+    crash: u64,
+    probe: u64,
+    unknown: u64,
+    churn: u64,
+    mem_last: f64,
+    rps: f64,
+    err_pct: f64,
+    pods: u64,
+    workloads: usize,
+}
+
+type SortedOrdersCache = std::sync::Mutex<HashMap<(String, bool), Arc<Vec<usize>>>>;
+
+struct TableSnapshot {
+    window: String,
+    group: &'static str,
+    rows: Vec<SnapshotRow>,
+    summary: TableSummary,
+    /// Memoised sorted row-index permutations by `(sort_key, desc)` so paging
+    /// through an uncached offset slices directly without re-sorting.
+    sorted_orders: SortedOrdersCache,
+}
+
+struct TableSnapEntry {
+    gen: u64,
+    at: std::time::Instant,
+    snap: Arc<TableSnapshot>,
+}
+
+const TABLE_SNAP_CAP: usize = 64;
+const TABLE_SNAP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn table_snap_map() -> &'static std::sync::Mutex<HashMap<String, TableSnapEntry>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<String, TableSnapEntry>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn get_table_snap(key: &str) -> Option<Arc<TableSnapshot>> {
+    let m = table_snap_map().lock().ok()?;
+    let e = m.get(key)?;
+    let age = e.at.elapsed();
+    let same_gen = e.gen == cache::generation();
+    (age < cache::FLEET_FLOOR || (same_gen && age < TABLE_SNAP_MAX_AGE)).then(|| e.snap.clone())
+}
+
+fn put_table_snap(key: String, gen: u64, snap: Arc<TableSnapshot>) {
+    if let Ok(mut m) = table_snap_map().lock() {
+        if m.len() >= TABLE_SNAP_CAP && !m.contains_key(&key) {
+            m.retain(|_, e| e.at.elapsed() < TABLE_SNAP_MAX_AGE);
+            if m.len() >= TABLE_SNAP_CAP {
+                if let Some(oldest) = m.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) {
+                    m.remove(&oldest);
+                }
+            }
+        }
+        m.insert(
+            key,
+            TableSnapEntry {
+                gen,
+                at: std::time::Instant::now(),
+                snap,
+            },
+        );
+    }
+}
+
+fn compare_snapshot_rows(
+    a: &SnapshotRow,
+    b: &SnapshotRow,
+    sort: &str,
+    desc: bool,
+) -> std::cmp::Ordering {
+    let o = match sort {
+        "cluster" => a.cluster_name_lower.cmp(&b.cluster_name_lower),
+        "namespace" => a.namespace.cmp(&b.namespace),
+        "workload" => a.workload.cmp(&b.workload),
+        "pod" => a.pod.cmp(&b.pod),
+        _ => {
+            let num = |r: &SnapshotRow| -> f64 {
+                match sort {
+                    "pods" => r.pods as f64,
+                    "restarts" => f64::from(r.restarts_total),
+                    "oom" => f64::from(r.restarts.oom),
+                    "crash" => f64::from(r.restarts.crash),
+                    "probe" => f64::from(r.restarts.probe),
+                    "churn" => f64::from(r.churn),
+                    "mem_last" => r.mem_last,
+                    "mem_avg" => r.mem_avg,
+                    "mem_max" => r.mem_max,
+                    "rps" => r.rps,
+                    "err_pct" => r.err_pct,
+                    "latency_ms" => r.latency_ms,
+                    _ => 0.0,
+                }
+            };
+            num(a)
+                .partial_cmp(&num(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }
+    };
+    // Deterministic tiebreak so paging never duplicates a row.
+    let o = o.then_with(|| {
+        (&a.cluster_id, &a.namespace, &a.workload, &a.pod).cmp(&(
+            &b.cluster_id,
+            &b.namespace,
+            &b.workload,
+            &b.pod,
+        ))
+    });
+    if desc {
+        o.reverse()
+    } else {
+        o
+    }
+}
+
+impl TableSnapshot {
+    fn sorted_indices(&self, sort: &str, desc: bool) -> Arc<Vec<usize>> {
+        let key = (sort.to_string(), desc);
+        if let Ok(m) = self.sorted_orders.lock() {
+            if let Some(existing) = m.get(&key) {
+                return existing.clone();
+            }
+        }
+        let mut order: Vec<usize> = (0..self.rows.len()).collect();
+        order.sort_by(|&ia, &ib| compare_snapshot_rows(&self.rows[ia], &self.rows[ib], sort, desc));
+        let arc = Arc::new(order);
+        if let Ok(mut m) = self.sorted_orders.lock() {
+            if m.len() >= 16 {
+                m.clear();
+            }
+            m.insert(key, arc.clone());
+        }
+        arc
+    }
+}
+
+/// `GET /k8s/monitor/fleet/table?window=&cluster=&ns=&workload=&pod=&group=&sort=&dir=&limit=&offset=&q=`.
 async fn table(
     State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
-) -> ApiResult<Json<Arc<Value>>> {
-    let q = scoped(&ctx, &user, q).await?;
-    // Cluster names / colours decorate the rows: a registry change is a new key.
-    let names = visible_names(cluster_names(&ctx).await, q.scope.as_ref());
-    let key = format!("fleet:table:{q:?}:{}", registry_stamp(&names));
-    cached(key, || table_body(ctx, q, names)).await
-}
-
-async fn table_body(
-    ctx: Arc<dyn K8sCtx>,
-    q: FleetQuery,
-    names: HashMap<String, Value>,
 ) -> ApiResult<Json<Value>> {
+    let (q, _, names) = resolve_fleet_context(&ctx, &user, q).await?;
     let (label, window, f) = parse_common(&q, "24h")?;
     let g = Group::parse(q.group.as_deref())?;
     let sort = q.sort.clone().unwrap_or_else(|| "restarts".into());
@@ -936,6 +1105,99 @@ async fn table_body(
         return Err(Error::Invalid(format!("bad sort '{sort}'")).into());
     }
     let desc = q.dir.as_deref().unwrap_or("desc") != "asc";
+    let group_str = if g == Group::Pod { "pod" } else { "workload" };
+    // Snapshot key excludes sort/dir/limit/offset/q so every page, sort change,
+    // and quick filter shares one cached snapshot with zero ClickHouse work.
+    let snap_key = format!(
+        "fleet:table-snap:{label}:{group_str}:{:?}:{:?}:{:?}:{:?}:{:?}:{}",
+        q.cluster,
+        q.ns,
+        q.workload,
+        q.pod,
+        q.scope,
+        registry_stamp(&names)
+    );
+    let snap = match get_table_snap(&snap_key) {
+        Some(s) => s,
+        None => {
+            let _flight = cache::flight(&snap_key).await;
+            match get_table_snap(&snap_key) {
+                Some(s) => s,
+                None => {
+                    let gen = cache::generation();
+                    let s = Arc::new(build_table_snapshot(ctx, label, window, f, g, &names).await?);
+                    put_table_snap(snap_key, gen, s.clone());
+                    s
+                }
+            }
+        }
+    };
+
+    let order = snap.sorted_indices(&sort, desc);
+    let q_filter =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+    let offset = q.offset.unwrap_or(0) as usize;
+    let limit = q.limit.unwrap_or(200).clamp(1, 2000) as usize;
+
+    let (total, page_indices): (usize, Vec<usize>) = match q_filter.as_deref() {
+        None => {
+            let indices = order.iter().skip(offset).take(limit).copied().collect();
+            (order.len(), indices)
+        }
+        Some(needle) => {
+            let mut matched = 0usize;
+            let mut indices = Vec::with_capacity(limit.min(order.len()));
+            for &idx in order.iter() {
+                if snap.rows[idx].search_haystack.contains(needle) {
+                    if matched >= offset && indices.len() < limit {
+                        indices.push(idx);
+                    }
+                    matched += 1;
+                }
+            }
+            (matched, indices)
+        }
+    };
+
+    let page: Vec<Value> = page_indices
+        .into_iter()
+        .map(|idx| {
+            let r = &snap.rows[idx];
+            json!({
+                "cluster": r.cluster,
+                "cluster_id": r.cluster_id, "namespace": r.namespace, "workload": r.workload, "pod": r.pod,
+                "pods": r.pods,
+                "restarts": r.restarts, "churn": r.churn,
+                "mem_last": r.mem_last, "mem_avg": r.mem_avg, "mem_max": r.mem_max,
+                "rps": r.rps, "err_pct": r.err_pct,
+                "latency_kind": r.latency_kind, "latency_ms": r.latency_ms,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "window": snap.window,
+        "group": snap.group,
+        "sort": sort,
+        "dir": if desc { "desc" } else { "asc" },
+        "total": total,
+        "unfiltered_total": snap.rows.len(),
+        "offset": offset,
+        "summary": snap.summary,
+        "rows": page,
+    })))
+}
+
+async fn build_table_snapshot(
+    ctx: Arc<dyn K8sCtx>,
+    label: String,
+    window: Duration,
+    f: FleetFilter,
+    g: Group,
+    names: &HashMap<String, Value>,
+) -> ApiResult<TableSnapshot> {
     let sink = sink_of(&ctx)?;
 
     // Memory, rates and latency: ONE wide read (workload tier, or the pod
@@ -1007,103 +1269,107 @@ async fn table_body(
             _ => {}
         }
     }
-    // Row 'pods': in pod grouping the pod itself; for a workload the wide
-    // tier's max concurrent pods, or the distinct pods with events if more.
-    for row in rows.values_mut() {
-        if g == Group::Pod {
-            row.pods.clear();
-            row.pods.insert(row.pod.clone());
-        }
-        row.pods.remove("");
-    }
-    let pods_of = |r: &Row| -> usize { (r.pods_n as usize).max(r.pods.len()) };
 
-    let mut list: Vec<Row> = rows.into_values().collect();
-    let total = list.len();
-    let num = |r: &Row| -> f64 {
-        match sort.as_str() {
-            "pods" => pods_of(r) as f64,
-            "restarts" => f64::from(r.restarts.total()),
-            "oom" => f64::from(r.restarts.oom),
-            "crash" => f64::from(r.restarts.crash),
-            "probe" => f64::from(r.restarts.probe),
-            "churn" => f64::from(r.churn),
-            "mem_last" => r.mem_last,
-            "mem_avg" => r.mem_avg,
-            "mem_max" => r.mem_max,
-            "rps" => r.rps,
-            "err_pct" => {
-                if r.rps > 0.0 {
-                    100.0 * r.err_rps / r.rps
-                } else {
-                    0.0
-                }
-            }
-            "latency_ms" => r.latency_ms,
-            _ => 0.0,
+    let mut snap_rows: Vec<SnapshotRow> = Vec::with_capacity(rows.len());
+    let mut sum_restarts = 0u64;
+    let mut sum_oom = 0u64;
+    let mut sum_crash = 0u64;
+    let mut sum_probe = 0u64;
+    let mut sum_unknown = 0u64;
+    let mut sum_churn = 0u64;
+    let mut sum_mem_last = 0.0f64;
+    let mut sum_rps = 0.0f64;
+    let mut sum_err_rps = 0.0f64;
+    let mut sum_pods = 0u64;
+
+    for (_, mut r) in rows {
+        if g == Group::Pod {
+            r.pods.clear();
+            r.pods.insert(r.pod.clone());
         }
-    };
-    let text = |r: &Row| -> String {
-        match sort.as_str() {
-            "cluster" => names
-                .get(&r.cluster_id)
-                .and_then(|c| c.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or(&r.cluster_id)
-                .to_lowercase(),
-            "namespace" => r.namespace.clone(),
-            "workload" => r.workload.clone(),
-            "pod" => r.pod.clone(),
-            _ => String::new(),
-        }
-    };
-    let textual = matches!(sort.as_str(), "cluster" | "namespace" | "workload" | "pod");
-    list.sort_by(|a, b| {
-        let o = if textual {
-            text(a).cmp(&text(b))
+        r.pods.remove("");
+        let pods_count = if g == Group::Pod {
+            1
         } else {
-            num(a)
-                .partial_cmp(&num(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            (r.pods_n as usize).max(r.pods.len())
         };
-        // Deterministic tiebreak so paging never duplicates a row.
-        let o = o.then_with(|| {
-            (&a.cluster_id, &a.namespace, &a.workload, &a.pod).cmp(&(
-                &b.cluster_id,
-                &b.namespace,
-                &b.workload,
-                &b.pod,
-            ))
-        });
-        if desc {
-            o.reverse()
+        let restarts_total = r.restarts.total();
+        let err_pct = if r.rps > 0.0 {
+            100.0 * r.err_rps / r.rps
         } else {
-            o
-        }
-    });
-    let offset = q.offset.unwrap_or(0) as usize;
-    let limit = q.limit.unwrap_or(200).clamp(1, 2000) as usize;
-    let page: Vec<Value> = list
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|r| {
-            json!({
-                "cluster": cluster_json(&names, &r.cluster_id),
-                "cluster_id": r.cluster_id, "namespace": r.namespace, "workload": r.workload, "pod": r.pod,
-                "pods": if g == Group::Pod { 1 } else { pods_of(r) },
-                "restarts": r.restarts, "churn": r.churn,
-                "mem_last": r.mem_last, "mem_avg": r.mem_avg, "mem_max": r.mem_max,
-                "rps": r.rps, "err_pct": if r.rps > 0.0 { 100.0 * r.err_rps / r.rps } else { 0.0 },
-                "latency_kind": r.latency_kind, "latency_ms": r.latency_ms,
-            })
-        })
-        .collect();
-    Ok(Json(json!({
-        "window": label, "group": if g == Group::Pod { "pod" } else { "workload" },
-        "sort": sort, "dir": if desc { "desc" } else { "asc" },
-        "total": total, "offset": offset, "rows": page,
-    })))
+            0.0
+        };
+        sum_restarts += u64::from(restarts_total);
+        sum_oom += u64::from(r.restarts.oom);
+        sum_crash += u64::from(r.restarts.crash);
+        sum_probe += u64::from(r.restarts.probe);
+        sum_unknown += u64::from(r.restarts.unknown);
+        sum_churn += u64::from(r.churn);
+        sum_mem_last += r.mem_last;
+        sum_rps += r.rps;
+        sum_err_rps += r.err_rps;
+        sum_pods += pods_count as u64;
+
+        let cluster = cluster_json(names, &r.cluster_id);
+        let cluster_name_lower = cluster
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&r.cluster_id)
+            .to_lowercase();
+        let search_haystack = format!(
+            "{} {} {} {}",
+            cluster_name_lower,
+            r.namespace.to_lowercase(),
+            r.workload.to_lowercase(),
+            r.pod.to_lowercase()
+        );
+        snap_rows.push(SnapshotRow {
+            cluster,
+            cluster_name_lower,
+            cluster_id: r.cluster_id,
+            namespace: r.namespace,
+            workload: r.workload,
+            pod: r.pod,
+            search_haystack,
+            pods: pods_count,
+            restarts: r.restarts,
+            restarts_total,
+            churn: r.churn,
+            mem_last: r.mem_last,
+            mem_avg: r.mem_avg,
+            mem_max: r.mem_max,
+            rps: r.rps,
+            err_pct,
+            latency_kind: r.latency_kind,
+            latency_ms: r.latency_ms,
+        });
+    }
+
+    let summary = TableSummary {
+        restarts: sum_restarts,
+        oom: sum_oom,
+        crash: sum_crash,
+        probe: sum_probe,
+        unknown: sum_unknown,
+        churn: sum_churn,
+        mem_last: sum_mem_last,
+        rps: sum_rps,
+        err_pct: if sum_rps > 0.0 {
+            100.0 * sum_err_rps / sum_rps
+        } else {
+            0.0
+        },
+        pods: sum_pods,
+        workloads: snap_rows.len(),
+    };
+
+    Ok(TableSnapshot {
+        window: label,
+        group: if g == Group::Pod { "pod" } else { "workload" },
+        rows: snap_rows,
+        summary,
+        sorted_orders: std::sync::Mutex::new(HashMap::new()),
+    })
 }
 
 /// `GET /k8s/monitor/fleet/series?metric=&by=&window=&step=&cluster=&ns=&workload=&pod=`.
@@ -1112,9 +1378,8 @@ async fn series(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<Arc<Value>>> {
-    let q = scoped(&ctx, &user, q).await?;
+    let (q, _, names) = resolve_fleet_context(&ctx, &user, q).await?;
     // Cluster names / colours decorate the rows: a registry change is a new key.
-    let names = visible_names(cluster_names(&ctx).await, q.scope.as_ref());
     let key = format!("fleet:series:{q:?}:{}", registry_stamp(&names));
     cached(key, || series_body(ctx, q, names)).await
 }
@@ -1136,7 +1401,7 @@ async fn series_batch(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<SeriesBatchResp>> {
-    let q = scoped(&ctx, &user, q).await?;
+    let (q, _, names) = resolve_fleet_context(&ctx, &user, q).await?;
     let mut list: Vec<String> = Vec::new();
     for m in q.metrics.as_deref().unwrap_or("").split(',').map(str::trim) {
         if !m.is_empty() && !list.iter().any(|x| x == m) {
@@ -1152,7 +1417,6 @@ async fn series_batch(
     for m in &list {
         SeriesMetric::parse(m)?;
     }
-    let names = visible_names(cluster_names(&ctx).await, q.scope.as_ref());
     let stamp = registry_stamp(&names);
     let futs = list.into_iter().map(|m| {
         let mut one = q.clone();
@@ -1241,9 +1505,8 @@ async fn events(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<Arc<Value>>> {
-    let q = scoped(&ctx, &user, q).await?;
+    let (q, _, names) = resolve_fleet_context(&ctx, &user, q).await?;
     // Cluster names / colours decorate the rows: a registry change is a new key.
-    let names = visible_names(cluster_names(&ctx).await, q.scope.as_ref());
     let key = format!("fleet:events:{q:?}:{}", registry_stamp(&names));
     cached(key, || events_body(ctx, q, names)).await
 }
@@ -1291,11 +1554,16 @@ async fn requests(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<Value>> {
-    let q = scoped(&ctx, &user, q).await?;
-    requests_body(ctx, q).await
+    let (q, clusters, names) = resolve_fleet_context(&ctx, &user, q).await?;
+    requests_body(ctx, q, clusters, names).await
 }
 
-async fn requests_body(ctx: Arc<dyn K8sCtx>, q: FleetQuery) -> ApiResult<Json<Value>> {
+async fn requests_body(
+    ctx: Arc<dyn K8sCtx>,
+    q: FleetQuery,
+    clusters: Vec<otto_state::K8sCluster>,
+    names: HashMap<String, Value>,
+) -> ApiResult<Json<Value>> {
     let (label, window, f) = parse_common(&q, "24h")?;
     let sink = sink_of(&ctx)?;
     // Which registered clusters keep request labels — so the page can say
@@ -1303,32 +1571,27 @@ async fn requests_body(ctx: Arc<dyn K8sCtx>, q: FleetQuery) -> ApiResult<Json<Va
     let repo = otto_state::K8sMonitorRepo::new(ctx.pool());
     let mut enabled_on: Vec<Value> = Vec::new();
     let mut disabled_on: Vec<Value> = Vec::new();
-    if let Ok(list) = Clusters::new(&ctx).list().await {
-        for c in list
-            .into_iter()
-            .filter(|c| scope_has_cluster(q.scope.as_ref(), c.id.as_str()))
-        {
-            let on = repo
-                .get_config(c.id.as_str())
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.request_labels)
-                .unwrap_or(false);
-            let v = json!({"id": c.id, "name": c.name});
-            if on {
-                enabled_on.push(v);
-            } else {
-                disabled_on.push(v);
-            }
+    for c in clusters
+        .into_iter()
+        .filter(|c| scope_has_cluster(q.scope.as_ref(), c.id.as_str()))
+    {
+        let on = repo
+            .get_config(c.id.as_str())
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.request_labels)
+            .unwrap_or(false);
+        let v = json!({"id": c.id, "name": c.name});
+        if on {
+            enabled_on.push(v);
+        } else {
+            disabled_on.push(v);
         }
     }
     // Only the ClickHouse half is cached — the enabled/disabled lists above
     // follow a config change at once.
-    let key = format!(
-        "fleet:requests-rows:{q:?}:{}",
-        registry_stamp(&visible_names(cluster_names(&ctx).await, q.scope.as_ref()))
-    );
+    let key = format!("fleet:requests-rows:{q:?}:{}", registry_stamp(&names));
     let Json(raw) = cached(key, || async {
         Ok(Json(Value::Array(
             sink.query_rows(&requests_sql(&f, window)).await?,

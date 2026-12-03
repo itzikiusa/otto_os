@@ -28,6 +28,12 @@ pub struct IdeFsTreeQuery {
     pub paths: Option<String>,
     #[serde(default)]
     pub show_hidden: bool,
+    /// Optional entry offset for paging a single directory listing.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Optional per-directory entry limit (clamped against the server budget).
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 impl IdeFsTreeQuery {
@@ -78,6 +84,15 @@ pub struct IdeFsTreeResp {
     /// The listings of `IdeFsTreeQuery::paths`, in request order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listings: Vec<IdeFsTreeListing>,
+    /// Total entries in the primary directory before paging (`offset`/`limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_entries: Option<usize>,
+    /// True when the primary directory or batch hit its entry/byte budget.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Requested `paths` deferred because the batch entry/byte budget was exhausted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_paths: Vec<String>,
 }
 
 /// One extra folder listing of a batched tree read; `path` echoes the requested path.

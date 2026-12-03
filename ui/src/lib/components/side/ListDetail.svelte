@@ -34,7 +34,7 @@
   //     {#snippet list()}<ListPane count={reports.length} …>…</ListPane>{/snippet}
   //     <ReportView id={selectedId} />
   //   </ListDetail>
-  import { getContext, setContext, type Snippet } from 'svelte';
+  import { getContext, setContext, tick, untrack, type Snippet } from 'svelte';
   import PaneDivider from '../PaneDivider.svelte';
   import { viewport } from '../../stores/viewport.svelte';
   import { pageNav } from './pageNav.svelte';
@@ -94,6 +94,43 @@
   // Only a real phone hands the pane's header to the page header.
   const phoneList = $derived(viewport.navDrawer && listShown);
 
+  let listEl: HTMLDivElement | null = $state(null);
+  let mainEl: HTMLDivElement | null = $state(null);
+  let lastListFocus: HTMLElement | null = null;
+  let prevPhoneOpen = untrack(() => phone && open);
+
+  // Phone push / Back focus management: hiding the previously focused pane
+  // must not leave keyboard focus stranded in a hidden subtree.
+  $effect(() => {
+    const isPhoneOpen = phone && open && !empty;
+    const prev = prevPhoneOpen;
+    prevPhoneOpen = isPhoneOpen;
+    if (!phone || empty || prev === isPhoneOpen) return;
+    if (isPhoneOpen) {
+      void tick().then(() => {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && mainEl?.contains(active)) return;
+        const heading = mainEl?.querySelector<HTMLElement>('h1, h2, h3');
+        if (heading) {
+          if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
+          heading.focus({ preventScroll: true });
+        } else {
+          mainEl?.focus({ preventScroll: true });
+        }
+      });
+    } else {
+      void tick().then(() => {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && listEl?.contains(active)) return;
+        const target =
+          (lastListFocus && listEl?.contains(lastListFocus) ? lastListFocus : null) ??
+          listEl?.querySelector<HTMLElement>('[aria-selected="true"], [aria-current="true"], button:not([disabled]), [tabindex="0"]') ??
+          listEl;
+        target?.focus({ preventScroll: true });
+      });
+    }
+  });
+
   function setHidden(h: boolean): void {
     hidden = h;
     savePaneHidden(store, module, pane, h);
@@ -140,14 +177,23 @@
 
 <div class="ld" class:phone bind:clientWidth={rowW} data-testid={testid}>
   {#if !empty}
-    <div class="ld-list" hidden={!listShown} style:inline-size={phone ? undefined : `${Math.min(width, max)}px`}>
+    <div
+      bind:this={listEl}
+      class="ld-list"
+      hidden={!listShown}
+      tabindex="-1"
+      style:inline-size={phone ? undefined : `${Math.min(width, max)}px`}
+      onfocusin={(e) => {
+        if (e.target instanceof HTMLElement && e.target !== listEl) lastListFocus = e.target;
+      }}
+    >
       <ListHost {ctx}>{@render list()}</ListHost>
     </div>
     {#if listShown && !phone}
       <PaneDivider bind:width storageKey={paneKey(module, pane, 'w')} min={range.min} {max} defaultWidth={fallback} label="Resize {name}" />
     {/if}
   {/if}
-  <div class="ld-main" hidden={!contentShown}>
+  <div bind:this={mainEl} class="ld-main" hidden={!contentShown} tabindex="-1">
     <div class="ld-content">{@render children()}</div>
     {@render detail?.()}
   </div>

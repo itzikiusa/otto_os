@@ -11,6 +11,7 @@
   import { databaseAccessChild } from '../../lib/access-options';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -81,6 +82,7 @@
   const hasSource = $derived(source === 'upload' ? !!file : !!filePath.trim());
   $effect(()=>{if(database.selectedConnId)void resourceAccess.load('connection',database.selectedConnId,databaseAccessChild(targetNode));});
   const connName = $derived(database.selectedConn?.name ?? 'this connection');
+  const qualifiedTarget = $derived((targetNode ? `${targetNode}.` : '') + (table.trim() || 'target_table'));
 
   /** `dbImport` with a cancel signal: stream the NDJSON lines into `progress`
    *  and resolve with the final {done…}/{error} line (mirrors api/client). */
@@ -179,7 +181,8 @@
 
       if (typeof res.error === 'string' && res.error.startsWith('write_blocked:')) {
         if (!current() || importAbort?.signal.aborted) return;
-        const answer = await confirmGuardedWrite(origin);
+        const targetLabel = importNode ? `${importNode}.${tbl}` : tbl;
+        const answer = await confirmGuardedWrite(origin, targetLabel);
         if (answer !== 'confirmed' || !current() || importAbort?.signal.aborted) {
           // A mistyped name was already explained by the gate.
           if (answer !== 'mismatch') toasts.info('Import canceled');
@@ -235,12 +238,13 @@
    *  as a plain cancel. */
   async function confirmGuardedWrite(
     conn: { name: string; environment?: string | null } | null,
+    targetLabel: string,
   ): Promise<'confirmed' | 'declined' | 'mismatch'> {
     if (!conn) return 'declined';
     const prod = conn.environment === 'prod';
     const label = prod ? 'PRODUCTION' : 'read-only';
     const typed = await confirmer.promptText(
-      `You are about to IMPORT rows into the ${label} connection "${conn.name}". ` +
+      `You are about to IMPORT rows into ${targetLabel} on the ${label} connection "${conn.name}". ` +
         `This writes data. Type the connection name to confirm.`,
       {
         title: prod ? 'Confirm production import' : 'Confirm import on a read-only connection',
@@ -351,8 +355,11 @@
     {#if batchSizeError(batchSize)}<p class="imp-err" id="imp-batch-err">{batchSizeError(batchSize)}</p>{/if}
 
     <div class="imp-dest" title="Where the rows are written">
-      → <span class="mono">{table.trim() || 'target_table'}</span> on
+      → <span class="mono">{qualifiedTarget}</span> on
       <span class="mono">{connName}</span>
+      {#if database.selectedConn}
+        <EnvBadge env={database.selectedConn.environment} readOnly={database.selectedConn.read_only} />
+      {/if}
     </div>
 
     {#if importing || progress}

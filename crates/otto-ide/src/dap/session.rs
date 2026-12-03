@@ -461,6 +461,21 @@ impl DapManager {
         Ok(self.get_entry(id)?.events_tx.subscribe())
     }
 
+    /// Subscribe to real-time delta [`IdeDebugSessionSnapshot`] updates (output tails
+    /// and state changes with omitted output) along with the initial full snapshot.
+    pub(crate) fn subscribe_deltas(
+        &self,
+        id: &str,
+    ) -> Result<(
+        IdeDebugSessionSnapshot,
+        broadcast::Receiver<Arc<IdeDebugSessionSnapshot>>,
+    )> {
+        let entry = self.get_entry(id)?;
+        let rx = entry.delta_events_tx.subscribe();
+        let snap = entry.read_snapshot();
+        Ok((snap, rx))
+    }
+
     fn register_entry(
         &self,
         req: &mut IdeStartDebugReq,
@@ -837,6 +852,7 @@ impl DapManager {
             .wire
             .request_within("ottoHotSwap", None, crate::proc_group::BUILD_STEP_TIMEOUT)
             .await?;
+        entry.bump_source_revision();
         let notice = resp
             .body
             .as_ref()

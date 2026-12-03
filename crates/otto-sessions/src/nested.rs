@@ -202,6 +202,49 @@ pub fn has_children(_pid: u32) -> bool {
     true
 }
 
+/// Reusable parent-to-children index over a [`ProcInfo`] slice so a nested-agent
+/// sweep over `S` shells builds the adjacency table once instead of `S` times.
+pub struct ProcessIndex<'a> {
+    table: &'a [ProcInfo],
+    children: std::collections::HashMap<u32, Vec<usize>>,
+}
+
+impl<'a> ProcessIndex<'a> {
+    pub fn new(table: &'a [ProcInfo]) -> Self {
+        let mut children: std::collections::HashMap<u32, Vec<usize>> =
+            std::collections::HashMap::with_capacity(table.len() / 2 + 1);
+        for (i, p) in table.iter().enumerate() {
+            children.entry(p.ppid).or_default().push(i);
+        }
+        Self { table, children }
+    }
+
+    pub fn find_nested_agent(&self, root: u32) -> Option<(ProcInfo, &'static str)> {
+        let mut best: Option<(ProcInfo, &'static str)> = None;
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<usize> = self.children.get(&root).cloned().unwrap_or_default();
+        while let Some(i) = stack.pop() {
+            let p = &self.table[i];
+            if !seen.insert(p.pid) {
+                continue; // defensive: a malformed table must not loop forever
+            }
+            if let Some(provider) = agent_from_args(&p.args) {
+                let replace = match &best {
+                    Some((cur, _)) => p.started < cur.started,
+                    None => true,
+                };
+                if replace {
+                    best = Some((p.clone(), provider));
+                }
+            }
+            if let Some(kids) = self.children.get(&p.pid) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        best
+    }
+}
+
 /// Find the agent CLI running underneath `root` (the session's PTY process).
 ///
 /// Walks the whole descendant tree, not just direct children: the user's shell
@@ -209,33 +252,7 @@ pub fn has_children(_pid: u32) -> bool {
 /// agent that shelled out to another agent) the OLDEST wins — that is the one
 /// the user launched and the one whose conversation the terminal is really in.
 pub fn find_nested_agent(root: u32, table: &[ProcInfo]) -> Option<(ProcInfo, &'static str)> {
-    use std::collections::HashMap;
-    let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (i, p) in table.iter().enumerate() {
-        children.entry(p.ppid).or_default().push(i);
-    }
-    let mut best: Option<(ProcInfo, &'static str)> = None;
-    let mut seen: HashSet<u32> = HashSet::new();
-    let mut stack: Vec<usize> = children.get(&root).cloned().unwrap_or_default();
-    while let Some(i) = stack.pop() {
-        let p = &table[i];
-        if !seen.insert(p.pid) {
-            continue; // defensive: a malformed table must not loop forever
-        }
-        if let Some(provider) = agent_from_args(&p.args) {
-            let replace = match &best {
-                Some((cur, _)) => p.started < cur.started,
-                None => true,
-            };
-            if replace {
-                best = Some((p.clone(), provider));
-            }
-        }
-        if let Some(kids) = children.get(&p.pid) {
-            stack.extend(kids.iter().copied());
-        }
-    }
-    best
+    ProcessIndex::new(table).find_nested_agent(root)
 }
 
 /// The working directory a live process is running in, via
@@ -637,5 +654,41 @@ mod tests {
             resume_command("claude", "id", Some("/tmp/it's")).as_deref(),
             Some(r"cd '/tmp/it'\''s' && claude --resume 'id'")
         );
+    }
+
+    #[test]
+    fn process_index_finds_oldest_nested_agent() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let table = vec![
+            ProcInfo {
+                pid: 10,
+                ppid: 1,
+                started: now,
+                args: "/bin/zsh".into(),
+            },
+            ProcInfo {
+                pid: 20,
+                ppid: 10,
+                started: now + std::time::Duration::from_secs(10),
+                args: "/bin/sh -c sub".into(),
+            },
+            ProcInfo {
+                pid: 30,
+                ppid: 20,
+                started: now + std::time::Duration::from_secs(20),
+                args: "codex --model gpt-5".into(),
+            },
+            ProcInfo {
+                pid: 40,
+                ppid: 10,
+                started: now + std::time::Duration::from_secs(15),
+                args: "claude --resume abc".into(),
+            },
+        ];
+        let idx = ProcessIndex::new(&table);
+        let (found, provider) = idx.find_nested_agent(10).expect("nested agent found");
+        assert_eq!(found.pid, 40);
+        assert_eq!(provider, "claude");
+        assert!(idx.find_nested_agent(999).is_none());
     }
 }

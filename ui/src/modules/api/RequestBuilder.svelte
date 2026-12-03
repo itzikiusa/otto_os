@@ -6,7 +6,7 @@
   interface GrpcService { name: string; methods: GrpcMethod[]; }
   const grpcServicesCache = new Map<string, GrpcService[]>();
   const lastGrpcTemplateByTab = new Map<string, string>();
-  const wsSavedBody = new Map<string, { method: string; body_mode: ModuleApiBodyMode; body: string }>();
+  const wsSavedBody = new Map<string, { method: string; body_mode: ModuleApiBodyMode; body: string; ssh_connection_id?: string | null }>();
   const authBackupByTab = new Map<string, Partial<Record<ModuleApiAuth['type'], ModuleApiAuth>>>();
   let grpcCacheWorkspace: string | null = null;
 </script>
@@ -36,14 +36,14 @@
   import { buildMoveToMenuItems, moveSavedRequest } from './requestActions';
   import {
     beautifyXml, BODY_CHOICES, COMMON_HEADERS, contentTypeFor, fileToBase64, headerValues,
-    QUICK_HEADERS, RAW_LANG, RAW_PATH, TEXT_TYPES, withAutoContentType,
+    QUICK_HEADERS, RAW_LANG, RAW_PATH, TEXT_TYPES, validateMultipartFile, withAutoContentType,
     type BodyChoice, type RawType,
   } from './builderHelpers';
   import { apiClient, HTTP_METHODS, defaultSettings, confirmNewHost, draftSecrets, type ApiDraft, type ApiRequestKind, type ApiSettings } from '../../lib/stores/apiClient.svelte';
   import { apiStream } from '../../lib/stores/apiStream.svelte';
   import { api, baseUrl, isAbortError, newHostConfirmHost } from '../../lib/api/client';
   import { confirmProd } from '../../lib/confirmProd';
-  import { isMutatingApiCall, isProdApiEnv } from './prodGuard';
+  import { classifyProdTarget } from './prodGuard';
   import { generateCode, CODE_LANGS, type CodeLang } from '../../lib/api/codegen';
   import { collectionPaths, fullRequestUrl, requestVarNames, resolveVarForSend, splitVars, varNames } from '../../lib/api/apiVars';
   import type { ApiAuth, ApiBodyMode, ApiKeyVal, ApiSecretable, GrpcReflectReq } from '../../lib/api/types';
@@ -298,6 +298,12 @@
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
+    // Validate single-file and aggregate size BEFORE reading into webview memory.
+    const sizeErr = validateMultipartFile(file.size, formRows, i);
+    if (sizeErr) {
+      toasts.error('File too large for multipart body', sizeErr);
+      return;
+    }
     // Scope completion to (workspace, tabId, rowId) rather than full draft object
     // identity so editing an unrelated header/URL while reading never drops the file (UX #66).
     const tabId = apiClient.draft.tabId;
@@ -430,9 +436,18 @@
     if (apiStream.active) apiStream.disconnect(draft.tabId);
     const tabKey = draft.tabId;
     if (k === 'websocket' && draft.kind !== 'websocket') {
-      // Preserve HTTP body & method across HTTP↔WebSocket round-trip (UX #67).
-      if (tabKey) wsSavedBody.set(tabKey, { method: draft.method, body_mode: draft.body_mode, body: draft.body });
-      apiClient.draft = { ...draft, kind: k, method: 'GET', body_mode: 'none', body: '' };
+      // Preserve HTTP body, method & SSH tunnel across HTTP↔WebSocket round-trip
+      // while clearing ssh_connection_id so hidden HTTP tunnel settings never
+      // silently block WebSocket connections.
+      if (tabKey) {
+        wsSavedBody.set(tabKey, {
+          method: draft.method,
+          body_mode: draft.body_mode,
+          body: draft.body,
+          ssh_connection_id: draft.ssh_connection_id ?? null,
+        });
+      }
+      apiClient.draft = { ...draft, kind: k, method: 'GET', body_mode: 'none', body: '', ssh_connection_id: null };
       return;
     }
     if (draft.kind === 'websocket' && k !== 'websocket' && tabKey) {
@@ -627,17 +642,41 @@
   // ── actions ────────────────────────────────────────────────────────────────
   async function send(): Promise<void> {
     if (isStreaming && apiStream.active) { apiStream.disconnect(draft.tabId); return; }
+    const envId = apiClient.activeEnv?.id ?? null;
     const envName = apiClient.activeEnv?.name;
-    if (isProdApiEnv(envName) && isMutatingApiCall(draft)) {
-      const tabId = draft.tabId, wid = ws.currentId, targetUrl = draft.url.trim() || '(no URL)';
+    const plainVars = { ...apiClient.activeEnv?.variables, ...apiClient.runtimeVars };
+    const prod = classifyProdTarget({
+      envName,
+      url: draft.url,
+      vars: plainVars,
+      kind: draft.kind,
+      method: draft.method,
+      preRequestScript: draft.pre_request_script,
+    });
+    if (prod.isProd && prod.mayMutate) {
+      const tabId = draft.tabId, wid = ws.currentId;
+      const snapUrl = draft.url, snapMethod = draft.method, snapKind = draft.kind, snapPre = draft.pre_request_script ?? '';
+      const targetUrl = prod.resolvedUrl || '(no URL)';
       const isGrpc = draft.kind === 'grpc';
+      const scriptNote = prod.scriptCanAlterRequest ? ' (pre-request script may modify URL or method)' : '';
       const ok = await confirmProd({
         env: 'prod', verb: isGrpc ? 'Invoke' : 'Send', danger: true,
         title: isGrpc ? 'Invoke gRPC on production?' : 'Send request to production?',
-        where: `Environment “${envName}” · ${targetUrl}`,
-        what: isGrpc ? `gRPC ${draft.grpc_method || '(no method)'}` : `${draft.method.toUpperCase()} ${targetUrl}`,
+        where: `${prod.reason} · ${targetUrl}`,
+        what: (isGrpc ? `gRPC ${draft.grpc_method || '(no method)'}` : `${draft.method.toUpperCase()} ${targetUrl}`) + scriptNote,
       });
-      if (!ok || ws.currentId !== wid || apiClient.draft.tabId !== tabId) return;
+      // Bind consent strictly to the confirmed draft, environment, and script.
+      const cur = apiClient.draft;
+      if (
+        !ok ||
+        ws.currentId !== wid ||
+        cur.tabId !== tabId ||
+        (apiClient.activeEnv?.id ?? null) !== envId ||
+        cur.url !== snapUrl ||
+        cur.method !== snapMethod ||
+        cur.kind !== snapKind ||
+        (cur.pre_request_script ?? '') !== snapPre
+      ) return;
     }
     switch (draft.kind) {
       case 'http': void apiClient.execute(); break;
@@ -651,7 +690,8 @@
           timeout_ms: draft.settings?.timeout_ms ?? null,
           follow_redirects: draft.settings?.follow_redirects ?? true,
           verify_ssl: draft.settings?.verify_ssl ?? true,
-          ssh_connection_id: draft.ssh_connection_id ?? null,
+          // WebSocket relay does not support SSH tunnels; omit any leftover tunnel id.
+          ssh_connection_id: draft.kind === 'websocket' ? null : (draft.ssh_connection_id ?? null),
         }, draft.tabId);
         break;
     }

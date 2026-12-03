@@ -3,6 +3,7 @@
   // edits: Compare (disk vs your buffer), Reload from disk (confirmed: it discards edits),
   // Keep mine (dismiss; the next save overwrites the disk copy knowingly). It also runs the
   // dirty-tab disk watcher (see store/ideDiskChange.svelte.ts) while the editor area is up.
+  import { removeIdeUndoDraft } from '../../../lib/components/cm-ide-drafts';
   import { announceShown } from '../../../lib/announce.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -38,6 +39,7 @@
   });
 
   const notice = $derived(ideDiskChange.notices[tab.path] ?? null);
+  const recovery = $derived(tab.crashRecovery ?? null);
   const rel = $derived(ide.relativePath(tab.path));
   let reloading = $state(false);
   let reloadError = $state<string | null>(null);
@@ -54,6 +56,26 @@
     }));
   }
 
+  function compareRecovery(): void {
+    if (!recovery) return;
+    window.dispatchEvent(new CustomEvent('otto:ide-open-compare', {
+      detail: { mode: 'clipboard', path: tab.path, clipboardText: recovery.draftContent, leftLabel: 'Recovered draft' },
+    }));
+  }
+
+  function restoreRecovery(): void {
+    if (!recovery) return;
+    const draft = recovery.draftContent;
+    tab.crashRecovery = null;
+    if (!ide.replaceBufferContent(tab.path, draft)) ide.updateBuffer(tab.path, draft);
+    else ide.updateBuffer(tab.path, draft);
+  }
+
+  function discardRecovery(): void {
+    tab.crashRecovery = null;
+    removeIdeUndoDraft(tab.path);
+  }
+
   async function reload(skipConfirm = false): Promise<void> {
     if (reloading) return;
     if (!skipConfirm) {
@@ -65,7 +87,7 @@
     reloading = true;
     reloadError = null;
     try {
-      await ide.openFile(tab.path, { reload: true });
+      await ide.openFile(tab.path, { reload: true, background: true });
       const current = ide.tabs.find((t) => t.path === tab.path);
       if (!current || current.error) {
         reloadError = current?.error || 'Couldn’t reload file from disk.';
@@ -75,6 +97,7 @@
         reloadError = 'Reload did not replace unsaved edits.';
         return;
       }
+      ide.replaceBufferContent(tab.path, current.content);
       ideDiskChange.forget(tab.path, conflicts());
     } catch (e) {
       reloadError = loadErrorText(e);
@@ -83,6 +106,17 @@
     }
   }
 </script>
+
+{#if recovery}
+  <div class="ide-disk-banner" use:announceShown={`Recovered draft differs from disk for ${rel}`} data-testid="ide-crash-recovery-banner">
+    <Icon name="warning" size={12} />
+    <span class="msg">Recovered unsaved draft for <span class="mono path" dir="ltr">{rel}</span> differs from the newer file on disk.</span>
+    <span class="grow"></span>
+    <button type="button" class="btn small ghost" onclick={compareRecovery} data-testid="ide-recovery-compare">Compare</button>
+    <button type="button" class="btn small ghost" onclick={restoreRecovery} data-testid="ide-recovery-restore">Restore draft</button>
+    <button type="button" class="btn small" onclick={discardRecovery} data-testid="ide-recovery-discard">Discard draft</button>
+  </div>
+{/if}
 
 {#if notice}
   <div class="ide-disk-banner" use:announceShown={`${rel} changed on disk`} data-testid="ide-disk-changed-banner">

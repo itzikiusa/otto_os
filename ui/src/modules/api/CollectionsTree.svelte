@@ -14,7 +14,7 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import MethodTag, { methodWord } from './MethodTag.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
-  import { api } from '../../lib/api/client';
+  import { authedBlobUrl } from '../../lib/api/client';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -299,24 +299,28 @@
     onopen?.();
   }
 
-  // Export the collection to OpenAPI: fetch the JSON and download it.
+  // Export the collection to OpenAPI directly as a Blob without parsing and
+  // re-stringifying the entire specification in the webview.
+  let exportingColId = $state<string | null>(null);
   async function exportOpenApi(col: ApiCollection): Promise<void> {
     const wsId = ws.currentId;
-    if (!wsId) return;
+    if (!wsId || exportingColId === col.id) return;
+    exportingColId = col.id;
+    let url = '';
     try {
-      const spec = await api.get<unknown>(`/workspaces/${wsId}/api-client/collections/${col.id}/openapi`);
-      const blob = new Blob([JSON.stringify(spec, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
+      url = await authedBlobUrl(`/workspaces/${wsId}/api-client/collections/${encodeURIComponent(col.id)}/openapi`);
       const a = document.createElement('a');
       a.href = url;
       a.download = `${col.name.replace(/[^\w.-]+/g, '_') || 'collection'}.openapi.json`;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
       toasts.success('Exported as OpenAPI', a.download);
     } catch (e) {
       toastError('Couldn’t export the collection', e);
+    } finally {
+      exportingColId = null;
+      if (url) setTimeout(() => URL.revokeObjectURL(url), 1500);
     }
   }
 

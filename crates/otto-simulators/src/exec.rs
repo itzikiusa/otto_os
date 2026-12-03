@@ -11,9 +11,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
+
+use crate::types::MAX_LOG_LINE_BYTES;
 
 /// Specification for running a host CLI command.
 #[derive(Debug, Clone)]
@@ -23,6 +25,7 @@ pub struct CmdSpec {
     pub env: Vec<(String, String)>,
     pub stdin: Option<Vec<u8>>,
     pub timeout: Duration,
+    pub max_output_bytes: Option<usize>,
 }
 
 impl CmdSpec {
@@ -36,6 +39,7 @@ impl CmdSpec {
             env: Vec::new(),
             stdin: None,
             timeout: Duration::from_secs(30),
+            max_output_bytes: None,
         }
     }
 
@@ -51,6 +55,11 @@ impl CmdSpec {
 
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn with_max_output_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_output_bytes = Some(max_bytes);
         self
     }
 }
@@ -141,6 +150,48 @@ pub trait CommandRunner: Send + Sync {
 
     /// Spawn a streaming command whose stdout and stderr lines are pushed over a channel.
     async fn spawn_log_stream(&self, spec: CmdSpec) -> otto_core::Result<LogStreamHandle>;
+
+    /// Run a command and stream bounded stdout lines through `tx` up to
+    /// `max_bytes` total output so large command output is filtered in O(ring)
+    /// memory. Default delegates to `run` for test fakes.
+    async fn stream_stdout_lines(
+        &self,
+        spec: CmdSpec,
+        max_bytes: usize,
+        tx: mpsc::Sender<String>,
+    ) -> otto_core::Result<CmdOutput> {
+        let out = self.run(spec).await?;
+        let mut sent_bytes = 0usize;
+        let mut slice = out.stdout.as_slice();
+        if slice.ends_with(b"\n") {
+            slice = &slice[..slice.len() - 1];
+        }
+        if !slice.is_empty() {
+            for raw_line in slice.split(|&b| b == b'\n') {
+                let line_bytes = raw_line
+                    .split_last()
+                    .filter(|(&last, _)| last == b'\r')
+                    .map_or(raw_line, |(_, rest)| rest);
+                let line = if line_bytes.len() > MAX_LOG_LINE_BYTES {
+                    let mut s =
+                        String::from_utf8_lossy(&line_bytes[..MAX_LOG_LINE_BYTES]).into_owned();
+                    s.push_str("… [truncated]");
+                    s
+                } else {
+                    String::from_utf8_lossy(line_bytes).into_owned()
+                };
+                sent_bytes = sent_bytes.saturating_add(line.len().saturating_add(1));
+                if tx.send(line).await.is_err() || sent_bytes >= max_bytes {
+                    break;
+                }
+            }
+        }
+        Ok(CmdOutput {
+            exit_code: out.exit_code,
+            stdout: Vec::new(),
+            stderr: out.stderr,
+        })
+    }
 }
 
 /// Host filesystem and environment probe for dynamic SDK discovery.
@@ -157,6 +208,79 @@ pub trait HostProbe: Send + Sync {
 // ---------------------------------------------------------------------------
 // Production implementations
 // ---------------------------------------------------------------------------
+
+async fn read_to_end_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut exceeded = false;
+    loop {
+        let n = reader.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining > 0 {
+            let take = n.min(remaining);
+            buf.extend_from_slice(&tmp[..take]);
+            if n > take {
+                exceeded = true;
+            }
+        } else {
+            exceeded = true;
+        }
+    }
+    Ok((buf, exceeded))
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut saw_any = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        saw_any = true;
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let take = pos.min(max_bytes.saturating_sub(buf.len()));
+                buf.extend_from_slice(&chunk[..take]);
+                if pos > take {
+                    truncated = true;
+                }
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        if !truncated {
+            let take = chunk.len().min(max_bytes.saturating_sub(buf.len()));
+            buf.extend_from_slice(&chunk[..take]);
+            if chunk.len() > take {
+                truncated = true;
+            }
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let mut s = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        s.push_str("… [truncated]");
+    }
+    Ok(Some(s))
+}
 
 #[derive(Debug, Default)]
 pub struct SystemCommandRunner;
@@ -181,6 +305,59 @@ impl CommandRunner for SystemCommandRunner {
             otto_core::Error::Upstream(format!("failed to spawn {}: {e}", spec.program))
         })?;
         let stdin_bytes = spec.stdin;
+        if let Some(limit) = spec.max_output_bytes {
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let err_limit = limit.min(1024 * 1024);
+            let prog = spec.program.clone();
+            let res = tokio::time::timeout(spec.timeout, async move {
+                if let Some(input) = stdin_bytes {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&input).await;
+                        let _ = stdin.shutdown().await;
+                    }
+                }
+                let out_fut = async {
+                    match stdout {
+                        Some(out) => read_to_end_bounded(out, limit).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                };
+                let err_fut = async {
+                    match stderr {
+                        Some(err) => read_to_end_bounded(err, err_limit).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                };
+                let (out_res, err_res, status_res) = tokio::join!(out_fut, err_fut, child.wait());
+                let (stdout_buf, stdout_exceeded) = out_res?;
+                let (stderr_buf, _) = err_res?;
+                let status = status_res?;
+                Ok::<_, std::io::Error>((status, stdout_buf, stderr_buf, stdout_exceeded))
+            })
+            .await
+            .map_err(|_| {
+                otto_core::Error::Upstream(format!(
+                    "{} timed out after {}s",
+                    spec.program,
+                    spec.timeout.as_secs()
+                ))
+            })?
+            .map_err(|e| {
+                otto_core::Error::Upstream(format!("{} execution failed: {e}", spec.program))
+            })?;
+            let (status, stdout_buf, stderr_buf, stdout_exceeded) = res;
+            if stdout_exceeded {
+                return Err(otto_core::Error::PayloadTooLarge(format!(
+                    "{prog} output exceeded {limit} byte limit"
+                )));
+            }
+            return Ok(CmdOutput {
+                exit_code: status.code().unwrap_or(-1),
+                stdout: stdout_buf,
+                stderr: stderr_buf,
+            });
+        }
         let out = tokio::time::timeout(spec.timeout, async move {
             if let Some(input) = stdin_bytes {
                 if let Some(mut stdin) = child.stdin.take() {
@@ -266,7 +443,8 @@ impl CommandRunner for SystemCommandRunner {
         })?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (tx, rx) = mpsc::channel::<String>(256);
+        // 64 * 8 KiB = 512 KiB aggregate queued log byte budget.
+        let (tx, rx) = mpsc::channel::<String>(64);
         let (exit_tx, exit_rx) = oneshot::channel::<i32>();
 
         let handle = tokio::spawn(async move {
@@ -275,8 +453,10 @@ impl CommandRunner for SystemCommandRunner {
             let out_tx = tx.clone();
             let out_task = tokio::spawn(async move {
                 if let Some(out) = stdout {
-                    let mut lines = BufReader::new(out).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
+                    let mut reader = BufReader::new(out);
+                    while let Ok(Some(line)) =
+                        read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES).await
+                    {
                         if out_tx.send(line).await.is_err() {
                             break;
                         }
@@ -286,8 +466,10 @@ impl CommandRunner for SystemCommandRunner {
             let err_tx = tx.clone();
             let err_task = tokio::spawn(async move {
                 if let Some(err) = stderr {
-                    let mut lines = BufReader::new(err).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
+                    let mut reader = BufReader::new(err);
+                    while let Ok(Some(line)) =
+                        read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES).await
+                    {
                         if err_tx.send(line).await.is_err() {
                             break;
                         }
@@ -304,6 +486,72 @@ impl CommandRunner for SystemCommandRunner {
             exit_rx,
             Some(handle.abort_handle()),
         ))
+    }
+
+    async fn stream_stdout_lines(
+        &self,
+        spec: CmdSpec,
+        max_bytes: usize,
+        tx: mpsc::Sender<String>,
+    ) -> otto_core::Result<CmdOutput> {
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            otto_core::Error::Upstream(format!("failed to spawn {}: {e}", spec.program))
+        })?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let res = tokio::time::timeout(spec.timeout, async move {
+            let out_fut = async move {
+                let mut total = 0usize;
+                if let Some(out) = stdout {
+                    let mut reader = BufReader::new(out);
+                    while let Some(line) =
+                        read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES).await?
+                    {
+                        total = total.saturating_add(line.len().saturating_add(1));
+                        if tx.send(line).await.is_err() || total >= max_bytes {
+                            break;
+                        }
+                    }
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            let err_fut = async move {
+                match stderr {
+                    Some(err) => read_to_end_bounded(err, 64 * 1024).await.map(|(b, _)| b),
+                    None => Ok(Vec::new()),
+                }
+            };
+            let (out_res, err_res, status_res) = tokio::join!(out_fut, err_fut, child.wait());
+            out_res?;
+            let stderr_buf = err_res?;
+            let status = status_res?;
+            Ok::<_, std::io::Error>((status, stderr_buf))
+        })
+        .await
+        .map_err(|_| {
+            otto_core::Error::Upstream(format!(
+                "{} timed out after {}s",
+                spec.program,
+                spec.timeout.as_secs()
+            ))
+        })?
+        .map_err(|e| {
+            otto_core::Error::Upstream(format!("{} execution failed: {e}", spec.program))
+        })?;
+        Ok(CmdOutput {
+            exit_code: res.0.code().unwrap_or(-1),
+            stdout: Vec::new(),
+            stderr: res.1,
+        })
     }
 }
 

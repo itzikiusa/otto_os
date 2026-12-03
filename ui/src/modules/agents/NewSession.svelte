@@ -6,8 +6,11 @@
   import { toastError } from '../../lib/toastError'; import { loadErrorText } from '../../lib/loadError';
   import ModelPicker from '../../lib/components/ModelPicker.svelte';
   import AccountPicker from '../../lib/components/AccountPicker.svelte';
-  import NetworkProfilePicker from '../connections/NetworkProfilePicker.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import FolderPicker from '../../lib/components/LazyFolderPicker.svelte';
+
+  const NetworkProfilePickerLazy = lazyComponent(() => import('../connections/NetworkProfilePicker.svelte'));
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import ContextPreview from './ContextPreview.svelte';
@@ -57,7 +60,10 @@
   function setScratch(on: boolean): void {
     const prev = on ? (ws.current?.root_path ?? '') : scratchHome;
     const next = on ? scratchHome : (ws.current?.root_path ?? '');
-    if (cwd.trim() === '' || cwd === prev) cwd = next;
+    if (cwd.trim() === '' || cwd === prev) {
+      cwd = next;
+      initialCwd = next.trim();
+    }
     scratch = on;
   }
 
@@ -101,10 +107,11 @@
   /** Optional opening message (A6) — delivered by the daemon once the CLI is ready. */
   let prompt = $state('');
   let cwd = $state('');
+  let initialCwd = '';
   let cwdInputEl = $state<HTMLInputElement | null>(null);
   /** Inline reason a typed working folder was refused (missing / a file). */
   let cwdError = $state('');
-  let checkingCwd = false;
+  let checkingCwd = $state(false);
   let submitSeq = 0;
   let modalOpen = true;
   onDestroy(() => { modalOpen = false; submitSeq += 1; });
@@ -272,20 +279,18 @@
   });
 
   // Sheet-level keys: ⌘/Ctrl+Enter starts the session from anywhere in the
-  // modal; arrows switch provider unless they belong to a text field (caret
-  // movement) or to the grid itself (its radiogroup handler already ran).
+  // modal (unless a nested surface like FolderPicker or ContextPreview owns focus).
+  let previewBoxEl = $state<HTMLDivElement | null>(null);
   function onGlobalKeydown(e: KeyboardEvent): void {
-    if (browsing !== null || showPreview) return;
+    if (browsing !== null) return;
     const t = e.target as HTMLElement | null;
+    if (optionsOpen && showPreview && previewBoxEl && t && previewBoxEl.contains(t)) return;
     // ⌘↩ anywhere; ↩ on a provider tile (not its − / +: that steps the count), in the first message (⇧↩ = new line) or the title.
     const plainEnter = e.key === 'Enter' && !e.shiftKey && !e.isComposing && !!t && (t.id === 'ns-prompt' || t.id === 'ns-title' || (!!gridEl?.contains(t) && t.getAttribute('role') === 'radio'));
     if (((e.metaKey || e.ctrlKey) && e.key === 'Enter') || plainEnter) {
       e.preventDefault();
-      if (!busy && (total > 0 || kind === 'chat')) void create();
-      return;
+      if (!busy && !checkingCwd && (total > 0 || kind === 'chat')) void create();
     }
-    if (e.defaultPrevented || (t && (t.closest('input, textarea, select, [contenteditable="true"], [role="radiogroup"]') || gridEl?.contains(t)))) return;
-    providerKeys(e, provider);
   }
 
   /** Click / arrow selection: exclusive, exactly as before the batch stepper
@@ -347,7 +352,14 @@
         return; // let other keys (Tab, Enter, Space) behave normally
     }
     e.preventDefault();
-    selectProvider(nextProvider, true);
+    if (kind === 'terminal' && total > 1) {
+      // Preserve a configured multi-session batch while moving keyboard focus across providers.
+      selectPrimary(nextProvider);
+      const nextIdx = providers.indexOf(nextProvider);
+      queueMicrotask(() => cardEls[nextIdx]?.focus());
+    } else {
+      selectProvider(nextProvider, true);
+    }
   }
 
   // Browser tools attach the `otto-browser` MCP server through each CLI's own
@@ -392,6 +404,8 @@
     busy = false;
     if (!ok) return;
     prompt = title = '';
+    if (typeof dirDraft === 'string') dirDraft = '';
+    if (typeof initialCwd === 'string' && initialCwd !== '') cwd = initialCwd;
     extraDirs = []; // a terminal option: nothing left to discard
     void requestClose();
   }
@@ -408,13 +422,16 @@
       if (initial) selectProvider(initial);
     }
     if (cwd === '') {
-      if (scratchMode) cwd = scratchHome;
-      else if (ws.current) cwd = ws.current.root_path;
+      const defCwd = scratchMode ? scratchHome : (ws.current?.root_path ?? '');
+      if (defCwd) {
+        cwd = defCwd;
+        if (initialCwd === '') initialCwd = defCwd.trim();
+      }
     }
   });
 
   async function create(): Promise<void> {
-    if (busy) return;
+    if (busy || checkingCwd) return;
     if (kind === 'chat') {
       if (!provider || (typeof isRuntimeProvider === 'function' && !isRuntimeProvider(provider, auth.meta))) {
         toasts.error('Choose a Chat provider', 'Pick an available agent that supports structured Chat.');
@@ -438,9 +455,9 @@
         model,
         prompt: prompt.trim(),
       };
+      if (checkingCwd) return;
       const seq = typeof submitSeq === 'number' ? ++submitSeq : 0;
       if (chatDir !== '') {
-        if (checkingCwd) return;
         checkingCwd = true;
         cwdError = '';
         try {
@@ -478,9 +495,9 @@
     const snapBrowser = browser;
     const snapMcp = [...mcpProfileIds];
     const spawns = chosen.flatMap((p) => Array.from({ length: counts[p] }, () => p));
+    if (checkingCwd) return;
     const termSeq = typeof submitSeq === 'number' ? ++submitSeq : 0;
     if (dir !== '') {
-      if (checkingCwd) return;
       checkingCwd = true;
       cwdError = '';
       try {
@@ -563,7 +580,9 @@
    *  vanish on a stray key — ask first when something was entered. */
   async function requestClose(): Promise<boolean> {
     if (typeof busy !== 'undefined' && busy) return false;
-    const edited = prompt.trim() !== '' || title.trim() !== '' || extraDirs.length > 0;
+    const cwdEdited = typeof initialCwd === 'string' && initialCwd !== '' && cwd.trim() !== '' && cwd.trim() !== initialCwd;
+    const extraDraftEdited = typeof kind === 'string' && kind === 'terminal' && typeof dirDraft === 'string' && dirDraft.trim() !== '';
+    const edited = prompt.trim() !== '' || title.trim() !== '' || extraDirs.length > 0 || ((cwdEdited || extraDraftEdited) && typeof confirmer !== 'undefined');
     if (edited) {
       const ok = await confirmer.ask('The title, opening message and folders you entered will be lost.', {
         title: 'Discard this new session?',
@@ -676,7 +695,7 @@
 
   <!-- Everything else keeps its default until asked for: Options (Terminal + Chat model/folder/title). -->
   <div class="opts-row">
-    <button type="button" class="btn small ghost" aria-expanded={optionsOpen} data-testid="ns-options" onclick={() => (optionsOpen = !optionsOpen)}>
+    <button type="button" class="btn small ghost" aria-expanded={optionsOpen} data-testid="ns-options" onclick={() => { optionsOpen = !optionsOpen; if (!optionsOpen) showPreview = false; }}>
       <Icon name={optionsOpen ? 'chevronDown' : 'chevronRight'} size={12} /> Options
     </button>
     {#if !optionsOpen}
@@ -730,7 +749,7 @@
   {/if}
 
   {#if kind === 'terminal' && auth.can('connections', 'view')}
-    <NetworkProfilePicker workspaceId={networkWorkspace} value={networkProfileId} onchange={(id) => networkProfileId = id} editable={auth.can('connections', 'edit') && (scratchMode || ws.myRole !== 'viewer')} disabled={busy} />
+    <LazyMount lazy={NetworkProfilePickerLazy} what="network profile picker" quiet props={{ workspaceId: networkWorkspace, value: networkProfileId, onchange: (id: string) => (networkProfileId = id), editable: auth.can('connections', 'edit') && (scratchMode || ws.myRole !== 'viewer'), disabled: busy }} />
   {/if}
 
 
@@ -808,7 +827,7 @@
         <span class="hint">— exactly what Otto would inject before spawning</span>
       </button>
       {#if showPreview}
-        <div class="preview-box">
+        <div class="preview-box" bind:this={previewBoxEl}>
           <ContextPreview
             wsId={ws.currentId}
             {provider}
@@ -841,8 +860,8 @@
 
   {#snippet footer()}
     <button class="btn" disabled={busy} onclick={requestClose}>Cancel</button>
-    <button class="btn primary" disabled={busy || (kind === 'chat' ? !provider : pendingSpawns.length === 0 && total === 0)} onclick={create}>
-      {busy ? (batchProgress ? `${batchProgress.done} of ${batchProgress.total} started…` : 'Starting…') : kind === 'chat' ? 'Start chat' : pendingSpawns.length ? `Retry ${pendingSpawns.length} failed` : total > 1 ? `Start ${total} sessions` : 'Start session'}
+    <button class="btn primary" disabled={busy || checkingCwd || (kind === 'chat' ? !provider : pendingSpawns.length === 0 && total === 0)} onclick={create}>
+      {checkingCwd ? 'Checking folder…' : busy ? (batchProgress ? `${batchProgress.done} of ${batchProgress.total} started…` : 'Starting…') : kind === 'chat' ? 'Start chat' : pendingSpawns.length ? `Retry ${pendingSpawns.length} failed` : total > 1 ? `Start ${total} sessions` : 'Start session'}
     </button>
   {/snippet}
 </Modal>

@@ -87,7 +87,7 @@ pub async fn list(ctx: &dyn RoomsCtx, owner: &str) -> Result<Vec<RoomSnapshot>> 
             room.driver = auth.driver.unwrap_or_else(|| room.host.clone());
             room.grant_epoch = auth.epoch;
         }
-        result.push(room.snapshot(&room.host)?);
+        result.push(room.summary_snapshot(&room.host)?);
     }
     Ok(result)
 }

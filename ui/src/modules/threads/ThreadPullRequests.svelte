@@ -23,6 +23,9 @@
 
   type Sort = 'updated' | 'oldest' | 'number';
   let items = $state<PrSummary[]>([]);
+  let loadedRepoId = $state<string | null>(null);
+  let loadedState = $state<PrState | 'all'>('open');
+  let loadSeq = 0;
   let hasMore = $state(false);
   let page = $state(1);
   let loading = $state(false);
@@ -68,24 +71,34 @@
   });
 
   async function load(reset: boolean): Promise<void> {
+    const seq = ++loadSeq;
+    const targetRepo = repo;
+    const targetState = prState;
     // Refresh after "No account linked" re-reads the accounts: one may have just been added.
     if (reset && noAccount) accountProviders = null;
     noAccount = false;
-    if (!repo || !repo.provider || !forge) {
-      if (reset) items = [];
+    if (!targetRepo || !targetRepo.provider || !forgeLabel(targetRepo)) {
+      if (reset) { items = []; loadedRepoId = null; hasMore = false; }
       return;
     }
-    if (!repo.git_account_id) {
+    if (reset) {
+      items = [];
+      loadedRepoId = null;
+      hasMore = false;
+    }
+    if (!targetRepo.git_account_id) {
       let providers: Set<GitProviderKind>;
       try {
         providers = await ensureAccounts();
       } catch (e) {
+        if (seq !== loadSeq) return;
         error = loadErrorText(e);
-        if (reset) items = [];
+        if (reset) { items = []; loadedRepoId = null; }
         return;
       }
-      if (!providers.has(repo.provider)) {
-        if (reset) items = [];
+      if (seq !== loadSeq || repo?.id !== targetRepo.id || prState !== targetState) return;
+      if (!providers.has(targetRepo.provider)) {
+        if (reset) { items = []; loadedRepoId = null; }
         hasMore = false;
         error = null;
         noAccount = true;
@@ -96,15 +109,19 @@
     loading = true;
     error = null;
     try {
-      const r = await gitApi.prs.list(repo.id, prState, next, 50);
+      const r = await gitApi.prs.list(targetRepo.id, targetState, next, 50);
+      if (seq !== loadSeq || repo?.id !== targetRepo.id || prState !== targetState) return;
       items = reset ? r.items : [...items, ...r.items];
+      loadedRepoId = targetRepo.id;
+      loadedState = targetState;
       hasMore = r.has_more;
       page = next;
     } catch (e) {
+      if (seq !== loadSeq) return;
       error = loadErrorText(e);
-      if (reset) items = [];
+      if (reset) { items = []; loadedRepoId = null; }
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
@@ -116,6 +133,7 @@
   });
 
   const shown = $derived.by(() => {
+    if (!repo || loadedRepoId !== repo.id || loadedState !== prState) return [];
     const raw = query.trim().toLowerCase();
     const labels = [...raw.matchAll(/label:(\S+)/g)].map((m) => m[1]);
     const text = raw.replace(/label:\S+/g, '').trim();
@@ -219,17 +237,24 @@
             variant="panel"
             icon="pr"
             title={query.trim() || mine ? 'No pull requests match' : 'No pull requests'}
-            body={query.trim() || mine ? 'Clear the search or switch to All.' : `Nothing ${prState === 'all' ? '' : `${prState} `}on ${forge}.`}
+            body={query.trim() || mine
+              ? hasMore
+                ? `Searched ${items.length} loaded pull requests (${page} ${page === 1 ? 'page' : 'pages'}). Load more pages to keep searching, or adjust the filter.`
+                : 'Clear the search or switch to All.'
+              : `Nothing ${prState === 'all' ? '' : `${prState} `}on ${forge}.`}
+            actionLabel={(query.trim() || mine) && hasMore ? (loading ? 'Loading more…' : 'Load more') : undefined}
+            onaction={(query.trim() || mine) && hasMore ? () => void load(false) : undefined}
           />
         {/snippet}
         <ul class="tpr-list">
           {#each shown as p (p.number)}
+            {@const targetRepoId = loadedRepoId ?? repo!.id}
             <li class="tpr-row reveal-host">
               <button
                 type="button"
                 class="tpr-main"
                 title="Open #{p.number} in Git"
-                onclick={() => router.go(`git/${encodeURIComponent(repo!.id)}/pr/${p.number}`)}
+                onclick={() => router.go(`git/${encodeURIComponent(targetRepoId)}/pr/${p.number}`)}
               >
                 <Icon name="pr" size={14} />
                 <span class="tpr-name">

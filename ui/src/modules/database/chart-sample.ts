@@ -87,6 +87,49 @@ export function decimateMinMax(values: number[], target: number): number[] {
 }
 
 /**
+ * Min-max decimation aligned across labels + all series, preserving each kept
+ * point's original row index so axis ticks and hover readouts pair accurately.
+ */
+export function decimateSeriesMinMax(
+  labels: string[],
+  series: Series[],
+  target: number,
+): { labels: string[]; series: Series[]; indices: number[]; aggregated: number } {
+  const n = labels.length;
+  if (n <= target || target < 4 || series.length === 0) {
+    return { labels, series, indices: labels.map((_, i) => i), aggregated: 0 };
+  }
+  const indices: number[] = [];
+  for (const [s, e] of bounds(n, Math.floor(target / 2))) {
+    const picked = new Set<number>();
+    for (const sr of series) {
+      let lo = -1;
+      let hi = -1;
+      for (let i = s; i < e; i++) {
+        const v = sr.values[i];
+        if (Number.isNaN(v)) continue;
+        if (lo < 0 || v < sr.values[lo]) lo = i;
+        if (hi < 0 || v > sr.values[hi]) hi = i;
+      }
+      if (lo >= 0) picked.add(lo);
+      if (hi >= 0) picked.add(hi);
+    }
+    if (picked.size === 0) {
+      indices.push(s);
+    } else {
+      const sorted = [...picked].sort((a, b) => a - b);
+      for (const idx of sorted) indices.push(idx);
+    }
+  }
+  return {
+    labels: indices.map((i) => labels[i]),
+    series: series.map((sr) => ({ name: sr.name, values: indices.map((i) => sr.values[i]) })),
+    indices,
+    aggregated: n,
+  };
+}
+
+/**
  * Pie: keep the `max - 1` largest slices (in their original order) and merge
  * the rest into one "Other" slice. NaN / negatives count as 0, as in the chart.
  */

@@ -5,6 +5,7 @@
   import { onDestroy, untrack } from 'svelte';
   import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { ensureHljs, escapeHtml, highlightLines, langFromPath } from '../../../lib/hl';
   import { scrollBehavior } from '../../../lib/motion';
   import { plural } from '../../../lib/plural';
@@ -12,7 +13,6 @@
   import { markWords } from '../../../lib/diff/diff-words';
   import {
     applyLeftHunkToRight,
-    CompareEditDebouncer,
     computeSideBySideComparison,
   } from './ideCompareEngine';
   import { buildLocalHistoryDiff } from './ideLocalHistoryDiff';
@@ -25,7 +25,8 @@
     rightText: string;
     rightExists?: boolean;
     canEditRight?: boolean;
-    onApplyRight?: (nextText: string, reason: string, destPath: string) => void | Promise<void>;
+    onApplyRight?: (nextText: string, reason: string, destPath: string) => boolean | void | Promise<boolean | void>;
+    onUnsavedChange?: (dirty: boolean) => void;
     /** The stacked (phone) sheet: side by side cannot fit, so unified only, no layout toggle. */
     unifiedOnly?: boolean;
   }
@@ -39,29 +40,41 @@
     rightExists = true,
     canEditRight = true,
     onApplyRight,
+    onUnsavedChange,
     unifiedOnly = false,
   }: Props = $props();
 
   let chosenMode = $state<'split' | 'unified'>('split');
   const viewMode = $derived<'split' | 'unified'>(unifiedOnly ? 'unified' : chosenMode);
-  // Touch devices have no keys to press: no "(F7)" hints in the titles there.
   const coarsePointer = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
   const kh = (keys: string): string => (coarsePointer ? '' : ` (${keys})`);
   let activeHunkIdx = $state(0);
   let editingRight = $state(false);
   let editDraft = $state('');
   let debouncedEditDraft = $state('');
+  let savingEdit = $state(false);
+  let wrapLines = $state(false);
   let swapped = $state(false);
   let dismissedIdentical = $state(false);
   let hlReady = $state(false);
   let scrollEl = $state<HTMLDivElement | undefined>(undefined);
   let unifiedWrapEl = $state<HTMLDivElement | undefined>(undefined);
+  let leftHBarEl = $state<HTMLDivElement | undefined>(undefined);
+  let rightHBarEl = $state<HTMLDivElement | undefined>(undefined);
+  let leftScrollX = $state(0);
+  let rightScrollX = $state(0);
   const CMP_VIRTUAL_MIN = 250;
   const CMP_ROW_H = 20;
   const CMP_OVERSCAN = 30;
   let cmpScrollTop = $state(0);
   let cmpViewportH = $state(480);
   let cmpScrollRaf = 0;
+
+  const hasUnsavedEdit = $derived(editingRight && editDraft !== rightText);
+
+  $effect(() => {
+    onUnsavedChange?.(hasUnsavedEdit);
+  });
 
   function onCmpScroll(e: Event): void {
     const el = e.currentTarget as HTMLDivElement;
@@ -84,9 +97,6 @@
     return () => ro.disconnect();
   });
 
-  const editDebouncer = new CompareEditDebouncer((text, reason, destPath) => {
-    void onApplyRight?.(text, reason, destPath);
-  });
   let lastFilePath = untrack(() => filePath);
 
   $effect(() => {
@@ -105,13 +115,10 @@
     });
   });
 
-  // Reset inline edit mode and flush any pending debounced write to the previous file
-  // before adopting the new file's content.
   $effect(() => {
     const nextPath = filePath;
     if (nextPath !== lastFilePath) {
       untrack(() => {
-        editDebouncer.flush();
         lastFilePath = nextPath;
         editingRight = false;
         editDraft = rightText;
@@ -119,21 +126,18 @@
     }
   });
 
-  // Reset identical-banner dismissal when inputs change.
   $effect(() => {
     void leftText;
     void rightText;
     dismissedIdentical = false;
   });
 
-  // Keep inline editor draft synced when external rightText changes while not typing.
   $effect(() => {
     if (!editingRight) editDraft = rightText;
   });
 
   onDestroy(() => {
     if (cmpScrollRaf) cancelAnimationFrame(cmpScrollRaf);
-    editDebouncer.flush();
   });
 
   const effectiveRight = $derived(editingRight ? debouncedEditDraft : rightText);
@@ -161,7 +165,7 @@
   const cmpWindow = $derived.by(() => {
     const rows = cmp.rows;
     const total = rows.length;
-    if (total <= CMP_VIRTUAL_MIN) {
+    if (wrapLines || total <= CMP_VIRTUAL_MIN) {
       return { virtual: false, start: 0, end: total, topPx: 0, bottomPx: 0 };
     }
     const viewH = Math.max(cmpViewportH, 240);
@@ -177,6 +181,26 @@
       bottomPx: Math.max(0, (total - end) * CMP_ROW_H),
     };
   });
+
+  const sideContentWidthPx = $derived.by(() => {
+    let maxL = 0;
+    let maxR = 0;
+    for (let i = 0; i < cmp.rows.length; i++) {
+      const r = cmp.rows[i];
+      if (r.leftText && r.leftText.length > maxL) maxL = r.leftText.length;
+      if (r.rightText && r.rightText.length > maxR) maxR = r.rightText.length;
+    }
+    return { left: Math.max(200, maxL * 7.5 + 64), right: Math.max(200, maxR * 7.5 + 64) };
+  });
+
+  function onSideWheel(side: 'left' | 'right', e: WheelEvent): void {
+    if (wrapLines || Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+    const bar = side === 'left' ? leftHBarEl : rightHBarEl;
+    if (!bar) return;
+    bar.scrollLeft += e.deltaX;
+    if (side === 'left') leftScrollX = bar.scrollLeft;
+    else rightScrollX = bar.scrollLeft;
+  }
 
   // Memoize word-diff HTML spans per (cmp, leftHl, rightHl) and only compute for the
   // currently visible window so hunk navigation & scrolling never recompute untouched rows.
@@ -246,7 +270,6 @@
 
   function revertHunk(idx: number): void {
     if (!canWriteRight || !onApplyRight) return;
-    editDebouncer.cancel();
     const curRight = editingRight ? editDraft : rightText;
     const pre = editingRight && editDraft !== debouncedEditDraft ? undefined : cmp;
     const next = applyLeftHunkToRight(leftText, curRight, idx, pre);
@@ -259,7 +282,6 @@
 
   function revertAllHunks(): void {
     if (!canWriteRight || !onApplyRight) return;
-    editDebouncer.cancel();
     const next = leftText.replace(/\r\n/g, '\n');
     if (editingRight) {
       editDraft = next;
@@ -269,19 +291,68 @@
   }
 
   function onDraftInput(next: string): void {
-    const destPath = filePath;
     editDraft = next;
-    if (!canEditRight || !onApplyRight) return;
-    editDebouncer.schedule(destPath, next);
+  }
+
+  async function saveEditedRight(): Promise<void> {
+    if (!canEditRight || !onApplyRight || !hasUnsavedEdit || savingEdit) return;
+    savingEdit = true;
+    try {
+      const ok = await onApplyRight(editDraft, 'Saved comparison edits', filePath);
+      if (ok !== false) {
+        debouncedEditDraft = editDraft;
+        editingRight = false;
+      }
+    } finally {
+      savingEdit = false;
+    }
+  }
+
+  function discardEditedRight(): void {
+    editDraft = rightText;
+    debouncedEditDraft = rightText;
+    editingRight = false;
   }
 
   function toggleEditRight(): void {
     if (editingRight) {
-      editDebouncer.flush();
+      if (hasUnsavedEdit) { void saveEditedRight(); return; }
+      editingRight = false;
     } else {
       editDraft = rightText;
+      debouncedEditDraft = rightText;
+      editingRight = true;
     }
-    editingRight = !editingRight;
+  }
+
+  function openToolbarOverflow(e: MouseEvent): void {
+    const items: MenuItem[] = [];
+    if (canWriteRight && cmp.hunks.length > 0) {
+      items.push({ label: `Accept all (${cmp.hunks.length})`, icon: 'chevronRight', action: revertAllHunks });
+    }
+    items.push(
+      { label: `Copy ${shownLeftLabel}`, icon: 'copy', action: () => void copyWithToast(shownLeftText, shownLeftLabel) },
+      {
+        label: swapped ? 'Restore left/right order' : 'Swap left and right sides',
+        icon: 'swap',
+        checked: swapped,
+        action: () => { if (!swapped && editingRight) editingRight = false; swapped = !swapped; },
+      },
+    );
+    if (viewMode === 'split') {
+      items.push({ label: 'Wrap long lines', icon: 'wrap', checked: wrapLines, action: () => (wrapLines = !wrapLines) });
+    }
+    if (canWriteRight && viewMode === 'split' && !editingRight) {
+      items.push({ label: 'Edit Current', icon: 'edit', action: toggleEditRight });
+    }
+    if (!unifiedOnly) {
+      items.push(
+        { separator: true },
+        { label: 'Side-by-side diff', checked: viewMode === 'split', action: () => (chosenMode = 'split') },
+        { label: 'Unified diff', checked: viewMode === 'unified', action: () => (chosenMode = 'unified') },
+      );
+    }
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
 
   function onPaneKeydown(e: KeyboardEvent): void {
@@ -326,10 +397,10 @@
       {cmp.hunks.length === 0 ? 'No differences' : plural(cmp.hunks.length, 'difference')}
     </span>
 
-    {#if canWriteRight && cmp.hunks.length > 0}
+    {#if canWriteRight && cmp.hunks.length > 0 && !editingRight}
       <button
         type="button"
-        class="btn small ghost cmp-bar-btn"
+        class="btn small ghost cmp-bar-btn cmp-toolbar-secondary"
         title="Apply all changes from the left pane into Current"
         onclick={revertAllHunks}
         data-testid="ide-compare-accept-all"
@@ -341,65 +412,110 @@
 
     <span class="grow"></span>
 
-    <button
-      type="button"
-      class="cmp-icon-btn"
-      aria-label="Copy left pane content"
-      title={`Copy ${shownLeftLabel}`}
-      onclick={() => void copyWithToast(shownLeftText, shownLeftLabel)}
-      data-testid="ide-compare-copy-left"
-    >
-      <Icon name="copy" size={12} />
-    </button>
-    <button
-      type="button"
-      class="cmp-icon-btn"
-      class:is-on={swapped}
-      aria-pressed={swapped}
-      aria-label="Swap left and right sides"
-      title={swapped ? 'Restore original left/right order' : 'Swap left and right sides'}
-      onclick={() => {
-        if (!swapped && editingRight) toggleEditRight();
-        swapped = !swapped;
-      }}
-      data-testid="ide-compare-swap"
-    >
-      <Icon name="swap" size={12} />
-    </button>
-
-    {#if canWriteRight && viewMode === 'split'}
+    {#if editingRight}
+      <button
+        type="button"
+        class="btn small primary cmp-bar-btn"
+        disabled={!hasUnsavedEdit || savingEdit}
+        onclick={() => void saveEditedRight()}
+        data-testid="ide-compare-save-edit"
+      >
+        {savingEdit ? 'Saving…' : 'Apply & Save'}
+      </button>
       <button
         type="button"
         class="btn small ghost cmp-bar-btn"
-        class:active-pill={editingRight}
-        aria-pressed={editingRight}
-        title="Edit Current file inline while comparing"
-        onclick={toggleEditRight}
-        data-testid="ide-compare-edit-toggle"
+        disabled={savingEdit}
+        onclick={discardEditedRight}
+        data-testid="ide-compare-discard-edit"
       >
-        <Icon name="edit" size={12} />
-        <span>{editingRight ? 'Done editing' : 'Edit Current'}</span>
+        {hasUnsavedEdit ? 'Discard' : 'Cancel'}
       </button>
     {/if}
 
-    {#if !unifiedOnly}
-    <div class="segmented cmp-seg" role="group" aria-label="Diff layout">
+    <div class="cmp-toolbar-secondary">
       <button
         type="button"
-        class:active={viewMode === 'split'}
-        aria-pressed={viewMode === 'split'}
-        onclick={() => (chosenMode = 'split')}
-        data-testid="ide-compare-mode-split"
-      >Side-by-side</button>
+        class="cmp-icon-btn"
+        aria-label="Copy left pane content"
+        title={`Copy ${shownLeftLabel}`}
+        onclick={() => void copyWithToast(shownLeftText, shownLeftLabel)}
+        data-testid="ide-compare-copy-left"
+      >
+        <Icon name="copy" size={12} />
+      </button>
       <button
         type="button"
-        class:active={viewMode === 'unified'}
-        aria-pressed={viewMode === 'unified'}
-        onclick={() => (chosenMode = 'unified')}
-        data-testid="ide-compare-mode-unified"
-      >Unified</button>
+        class="cmp-icon-btn"
+        class:is-on={swapped}
+        aria-pressed={swapped}
+        aria-label="Swap left and right sides"
+        title={swapped ? 'Restore original left/right order' : 'Swap left and right sides'}
+        onclick={() => {
+          if (!swapped && editingRight) editingRight = false;
+          swapped = !swapped;
+        }}
+        data-testid="ide-compare-swap"
+      >
+        <Icon name="swap" size={12} />
+      </button>
+      {#if viewMode === 'split'}
+        <button
+          type="button"
+          class="cmp-icon-btn"
+          class:is-on={wrapLines}
+          aria-pressed={wrapLines}
+          aria-label="Wrap long lines"
+          title="Toggle soft line wrap"
+          onclick={() => (wrapLines = !wrapLines)}
+          data-testid="ide-compare-wrap-toggle"
+        >
+          <Icon name="wrap" size={12} />
+        </button>
+      {/if}
+
+      {#if canWriteRight && viewMode === 'split' && !editingRight}
+        <button
+          type="button"
+          class="btn small ghost cmp-bar-btn"
+          title="Edit Current file inline while comparing"
+          onclick={toggleEditRight}
+          data-testid="ide-compare-edit-toggle"
+        >
+          <Icon name="edit" size={12} />
+          <span>Edit Current</span>
+        </button>
+      {/if}
+
+      {#if !unifiedOnly}
+      <div class="segmented cmp-seg" role="group" aria-label="Diff layout">
+        <button
+          type="button"
+          class:active={viewMode === 'split'}
+          aria-pressed={viewMode === 'split'}
+          onclick={() => (chosenMode = 'split')}
+          data-testid="ide-compare-mode-split"
+        >Side-by-side</button>
+        <button
+          type="button"
+          class:active={viewMode === 'unified'}
+          aria-pressed={viewMode === 'unified'}
+          onclick={() => (chosenMode = 'unified')}
+          data-testid="ide-compare-mode-unified"
+        >Unified</button>
+      </div>
+      {/if}
     </div>
-    {/if}
+    <button
+      type="button"
+      class="cmp-icon-btn cmp-toolbar-overflow"
+      aria-label="More comparison actions"
+      title="More comparison actions"
+      onclick={openToolbarOverflow}
+      data-testid="ide-compare-more"
+    >
+      <Icon name="more" size={12} />
+    </button>
   </header>
 
   {#if cmp.identical && rightExists && !dismissedIdentical}
@@ -436,7 +552,7 @@
         {#if !swapped && !rightExists}
           <span class="cmp-del-tag">Deleted on disk</span>
         {:else if canWriteRight}
-          <span class="cmp-edit-hint dim">{editingRight ? 'Editing live' : 'Editable'}</span>
+          <span class="cmp-edit-hint dim">{editingRight ? (hasUnsavedEdit ? 'Unsaved draft' : 'Editing (staged)') : 'Editable'}</span>
         {/if}
       </div>
     </div>
@@ -467,7 +583,7 @@
         ></textarea>
       </div>
     {:else}
-      <div class="cmp-scroll" class:is-virtual={cmpWindow.virtual} bind:this={scrollEl} onscroll={onCmpScroll} dir="ltr">
+      <div class="cmp-scroll" class:is-virtual={cmpWindow.virtual} class:is-wrap={wrapLines} bind:this={scrollEl} onscroll={onCmpScroll} dir="ltr">
         {#if cmpWindow.topPx > 0}<div style:block-size="{cmpWindow.topPx}px" aria-hidden="true"></div>{/if}
         {#each renderedRows as { row, lHtml, rHtml } (row.index)}
           <div
@@ -475,9 +591,9 @@
             class:is-active-hunk={row.hunkIndex !== null && row.hunkIndex === activeHunkIdx}
             data-hunk-start={row.isHunkStart && row.hunkIndex !== null ? row.hunkIndex : undefined}
           >
-            <div class="cmp-cell cmp-left-cell" class:is-empty={row.leftLineNo === null}>
+            <div class="cmp-cell cmp-left-cell" class:is-empty={row.leftLineNo === null} onwheel={(e) => onSideWheel('left', e)}>
               <span class="cmp-ln mono">{row.leftLineNo ?? ''}</span>
-              <span class="cmp-code mono">{@html lHtml}</span>
+              <span class="cmp-code-clip"><span class="cmp-code mono" style:transform={wrapLines ? undefined : `translateX(-${leftScrollX}px)`}>{@html lHtml}</span></span>
             </div>
 
             <div class="cmp-gutter">
@@ -497,20 +613,33 @@
               {/if}
             </div>
 
-            <div class="cmp-cell cmp-right-cell" class:is-empty={row.rightLineNo === null}>
+            <div class="cmp-cell cmp-right-cell" class:is-empty={row.rightLineNo === null} onwheel={(e) => onSideWheel('right', e)}>
               <span class="cmp-ln mono">{row.rightLineNo ?? ''}</span>
-              <span class="cmp-code mono">{@html rHtml}</span>
+              <span class="cmp-code-clip"><span class="cmp-code mono" style:transform={wrapLines ? undefined : `translateX(-${rightScrollX}px)`}>{@html rHtml}</span></span>
             </div>
           </div>
         {/each}
         {#if cmpWindow.bottomPx > 0}<div style:block-size="{cmpWindow.bottomPx}px" aria-hidden="true"></div>{/if}
       </div>
+      {#if !wrapLines}
+        <div class="cmp-hscroll-row" dir="ltr">
+          <div class="cmp-hscroll" bind:this={leftHBarEl} onscroll={(e) => (leftScrollX = (e.currentTarget as HTMLDivElement).scrollLeft)} aria-label="Scroll left side horizontally"><div class="cmp-hscroll-inner" style:inline-size="{sideContentWidthPx.left}px"></div></div>
+          <div class="cmp-hscroll-mid" aria-hidden="true"></div>
+          <div class="cmp-hscroll" bind:this={rightHBarEl} onscroll={(e) => (rightScrollX = (e.currentTarget as HTMLDivElement).scrollLeft)} aria-label="Scroll right side horizontally"><div class="cmp-hscroll-inner" style:inline-size="{sideContentWidthPx.right}px"></div></div>
+        </div>
+      {/if}
     {/if}
   {/if}
 </div>
 
 <style>
-  .cmp-pane { display: flex; flex-direction: column; flex: 1; min-block-size: 0; min-inline-size: 0; overflow: hidden; background: var(--surface); }
+  .cmp-pane { display: flex; flex-direction: column; flex: 1; min-block-size: 0; min-inline-size: 0; overflow: hidden; background: var(--surface); container-type: inline-size; }
+  .cmp-toolbar-secondary { display: inline-flex; align-items: center; gap: 6px; }
+  .cmp-toolbar-overflow { display: none; }
+  @container (max-width: 560px) {
+    .cmp-toolbar-secondary { display: none; }
+    .cmp-toolbar-overflow { display: inline-flex; }
+  }
   .cmp-toolbar {
     display: flex; align-items: center; gap: 6px;
     block-size: 32px; min-block-size: 32px; max-block-size: 32px;
@@ -548,11 +677,16 @@
   .cmp-scroll { flex: 1; min-block-size: 0; overflow: auto; font-size: var(--fs-xs); line-height: 1.45; }
   .cmp-row { display: grid; grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr); min-block-size: 20px; }
   .cmp-scroll.is-virtual .cmp-row { block-size: 20px; overflow: hidden; }
-  .cmp-cell { display: flex; align-items: flex-start; min-inline-size: 0; overflow-x: auto; scrollbar-width: none; }
-  .cmp-cell::-webkit-scrollbar { display: none; }
+  .cmp-cell { display: flex; align-items: flex-start; min-inline-size: 0; overflow: hidden; }
   .cmp-cell.is-empty { background: var(--surface-2); opacity: 0.55; }
   .cmp-ln { inline-size: 40px; padding-inline: 6px; text-align: end; color: var(--text-dim); user-select: none; flex-shrink: 0; }
-  .cmp-code { flex: 1; padding-inline: 6px 10px; white-space: pre; color: var(--text); }
+  .cmp-code-clip { flex: 1; min-inline-size: 0; overflow: hidden; }
+  .cmp-code { display: inline-block; min-inline-size: 100%; padding-inline: 6px 10px; white-space: pre; color: var(--text); }
+  .cmp-scroll.is-wrap .cmp-code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cmp-hscroll-row { display: grid; grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr); border-block-start: 1px solid var(--border); background: var(--surface-2); flex-shrink: 0; }
+  .cmp-hscroll { overflow-x: auto; overflow-y: hidden; block-size: 12px; }
+  .cmp-hscroll-inner { block-size: 1px; }
+  .cmp-hscroll-mid { border-inline: 1px solid var(--border); }
   .cmp-row.is-modify .cmp-left-cell { background: var(--info-soft); }
   .cmp-row.is-modify .cmp-right-cell { background: var(--accent-soft); }
   .cmp-row.is-delete .cmp-left-cell { background: var(--danger-soft); }

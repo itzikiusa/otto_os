@@ -13,7 +13,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import AutomateGuide from '../../lib/components/AutomateGuide.svelte';
+  import AutomateGuide from '../../lib/components/LazyAutomateGuide.svelte';
   import AutomateGuideButton from '../../lib/components/AutomateGuideButton.svelte';
   import { api } from '../../lib/api/client';
   import type { RunWorkflowReq, Workflow, WorkflowRun, WorkflowValidationIssue } from '../../lib/api/types';
@@ -33,9 +33,8 @@
   import GoalHost from './goal/GoalHost.svelte';
   import OlderLoopsLink from './goal/OlderLoopsLink.svelte';
   import { openGoal } from './goal/goalLauncher.svelte';
-  import WorkflowList from './list/WorkflowList.svelte';
   import { createBlankWorkflow, deleteWorkflow, duplicateWorkflow, renameWorkflow } from './list/workflowActions';
-  import { EditorLazy, NewWorkflowLazy, OptimizeLazy, RunPageLazy, StartRunLazy } from './lazyViews';
+  import { EditorLazy, NewWorkflowLazy, OptimizeLazy, RunPageLazy, StartRunLazy, WorkflowListLazy } from './lazyViews';
   import RunsInbox from './runs/RunsInbox.svelte';
   import { stopRun } from './runs/runActions';
   import { clockTime, fromActive, inboxFold, runTitle, type InboxRun } from './runs/runWords';
@@ -50,6 +49,7 @@
   let workflows = $state<Workflow[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
+  let runsRefreshTick = $state(0);
   let loadSeq = 0;
   let loadAc: AbortController | null = null;
   onDestroy(() => loadAc?.abort());
@@ -88,6 +88,14 @@
       }
     });
   });
+
+  function refreshActiveView(tab: 'runs' | 'list'): void {
+    if (tab === 'runs') {
+      void ws.refreshActiveWorkflowRuns();
+      runsRefreshTick++;
+    }
+    void load();
+  }
 
   const needsCount = $derived(ws.activeWorkflowRuns.filter((r) => inboxFold(fromActive(r).state) === 'needs').length);
 
@@ -201,7 +209,7 @@
 <div class="wf-root">
 {#if route.view === 'runs' || route.view === 'list'}
   {@const tab = route.view}
-  <PageHeader title="Workflows" tabsPlacement={viewport.isPhone ? 'below' : 'inline'} more={() => [{ label: 'Refresh', icon: 'refresh', action: () => void load() }]}>
+  <PageHeader title="Workflows" tabsPlacement={viewport.isPhone ? 'below' : 'inline'} more={() => [{ label: 'Refresh', icon: 'refresh', action: () => refreshActiveView(tab) }]}>
     {#snippet tabs()}
       <div class="segmented" role="tablist" tabindex="-1" aria-label="Workflows view" onkeydown={(e) => onTabKey(e, { activate: 'click' })}>
         <button type="button" role="tab" data-testid="wf-tab-runs" tabindex={tab === 'runs' ? 0 : -1} aria-selected={tab === 'runs'} class:active={tab === 'runs'} onclick={() => router.go('workflows')}>
@@ -229,13 +237,13 @@
       <div class="read-col"><LoadState what="workflows" variant="page" {error} onretry={() => void load()} /></div>
     {:else if tab === 'runs' && ws.currentId}
       <!-- Mounted once a workspace is selected: a cold load would otherwise ask for `/workspaces//workflow-runs`, then load Recent a second time. -->
-      <RunsInbox workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} bind:workflowFilter={workflowsUi.runsFilter}
+      <RunsInbox workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} bind:workflowFilter={workflowsUi.runsFilter} refreshKey={runsRefreshTick}
         onopen={(wf, run) => router.go(runRoutePath(wf, run))} menu={runMenu} onrun={() => startRun()} onnewworkflow={viewport.isPhone ? undefined : () => (creating = true)} />
       <div class="read-col wf-older"><OlderLoopsLink workspaceId={ws.currentId} /></div>
     {:else if tab === 'runs'}
       <!-- No workspace selected yet. -->
     {:else}
-      <WorkflowList {workflows} {loading} {error} onretry={() => void load()} onopen={(wf) => router.go(`workflows/${wf.id}`)} onrun={(wf) => startRun(wf)} menu={workflowMenu} onnew={viewport.isPhone ? undefined : () => (creating = true)} />
+      <LazyMount lazy={WorkflowListLazy} what="workflows" props={{ workflows, loading, error, onretry: () => void load(), onopen: (wf: Workflow) => router.go(`workflows/${wf.id}`), onrun: (wf: Workflow) => startRun(wf), menu: workflowMenu, onnew: viewport.isPhone ? undefined : () => (creating = true) }} />
     {/if}
   </PageBody>
 {:else if route.view === 'run'}

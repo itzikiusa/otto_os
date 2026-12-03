@@ -66,12 +66,28 @@ const PREFIX = 'otto_viewed:';
 /** Oldest keys are evicted past this many stored PR diffs. */
 const MAX_KEYS = 200;
 
+const parsedCache = new Map<string, { storage: Storage; raw: string | null; rec: Record<string, string> }>();
+const MAX_PARSED_CACHE = 8;
+
 function read(key: string): Record<string, string> {
   try {
-    const raw = localStorage.getItem(PREFIX + key);
-    if (!raw) return {};
-    const v: unknown = JSON.parse(raw);
-    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, string>) : {};
+    const ls = localStorage;
+    const raw = ls.getItem(PREFIX + key);
+    const hit = parsedCache.get(key);
+    if (hit && hit.storage === ls && hit.raw === raw) return hit.rec;
+    let rec: Record<string, string> = {};
+    if (raw) {
+      const v: unknown = JSON.parse(raw);
+      if (v && typeof v === 'object' && !Array.isArray(v)) rec = v as Record<string, string>;
+    }
+    parsedCache.delete(key);
+    parsedCache.set(key, { storage: ls, raw, rec });
+    while (parsedCache.size > MAX_PARSED_CACHE) {
+      const oldest = parsedCache.keys().next().value;
+      if (oldest === undefined) break;
+      parsedCache.delete(oldest);
+    }
+    return rec;
   } catch {
     return {};
   }
@@ -92,10 +108,32 @@ export function loadViewed(key: string, files: readonly FileDiff[], loaded?: Loa
 
 /** Paths in `viewed` whose stored mark the just-loaded hunks in `landed`
  *  contradict (same stat, different patch: a push that kept the counts). */
-export function staleViewed(key: string, files: readonly FileDiff[], viewed: ReadonlySet<string>, landed: ReadonlyMap<string, FileDiff>): string[] {
+export function staleViewed(
+  key: string,
+  files: readonly FileDiff[],
+  viewed: ReadonlySet<string>,
+  landed: ReadonlyMap<string, FileDiff>,
+  byPath?: ReadonlyMap<string, FileDiff>,
+): string[] {
   const out: string[] = [];
   if (landed.size === 0 || viewed.size === 0) return out;
   const stored = read(key);
+  if (landed.size <= files.length / 4 || byPath) {
+    let index = byPath;
+    for (const [path, fd] of landed) {
+      if (!viewed.has(path)) continue;
+      const sig = stored[path];
+      if (typeof sig !== 'string') continue;
+      if (!index) {
+        const built = new Map<string, FileDiff>();
+        for (const file of files) built.set(file.path, file);
+        index = built;
+      }
+      const f = index.get(path);
+      if (f && !markHolds(sig, f, fd)) out.push(path);
+    }
+    return out;
+  }
   for (const f of files) {
     const fd = landed.get(f.path);
     const sig = stored[f.path];
@@ -123,11 +161,15 @@ export function saveViewed(key: string, files: readonly FileDiff[], viewed: Read
       rec[f.path] = typeof prev === 'string' && prev.includes('#') && !next.includes('#') && markHolds(prev, f, fd) ? prev : next;
     }
     const k = PREFIX + key;
-    if (Object.keys(rec).length === 0) localStorage.removeItem(k);
-    else {
+    if (Object.keys(rec).length === 0) {
+      localStorage.removeItem(k);
+      parsedCache.set(key, { storage: localStorage, raw: null, rec });
+    } else {
+      const encoded = JSON.stringify(rec);
       // Re-insert so this key is the newest for eviction order.
       localStorage.removeItem(k);
-      localStorage.setItem(k, JSON.stringify(rec));
+      localStorage.setItem(k, encoded);
+      parsedCache.set(key, { storage: localStorage, raw: encoded, rec });
     }
     evict();
   } catch {

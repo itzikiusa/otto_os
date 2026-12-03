@@ -127,14 +127,37 @@ pub async fn spawn_background(
         std::env::var("OTTO_SELF_IMPROVE").as_deref(),
         Ok("0") | Ok("false") | Ok("off")
     );
-    if let Some(h) = start_channel_manager(ctx, root_user_id, self_improve_enabled).await {
+    let (ch_handle, si_handles, sched_handle) = tokio::join!(
+        start_channel_manager(ctx, root_user_id, self_improve_enabled),
+        async {
+            if self_improve_enabled {
+                let scheduler =
+                    Scheduler::new(Arc::clone(&ctx.improve_engine), ctx.workspaces.clone())
+                        .start()
+                        .await;
+                tracing::info!("self-improvement scheduler started");
+                let evolver = LiveEvolver::new(
+                    Arc::clone(&ctx.improve_engine),
+                    ctx.workspaces.clone(),
+                    SessionsRepo::new(ctx.pool.clone()),
+                )
+                .start(ctx.events.subscribe());
+                tracing::info!("live skill evolver started");
+                Some((scheduler, evolver))
+            } else {
+                tracing::info!("self-improvement disabled (OTTO_SELF_IMPROVE=off)");
+                None
+            }
+        },
+        start_scheduled_tasks(ctx),
+    );
+    if let Some(h) = ch_handle {
         bg.keep(h);
     }
     bg.keep(start_story_watcher(ctx));
-    if self_improve_enabled {
-        start_self_improvement(ctx, &mut bg).await;
-    } else {
-        tracing::info!("self-improvement disabled (OTTO_SELF_IMPROVE=off)");
+    if let Some((scheduler, evolver)) = si_handles {
+        bg.keep(scheduler);
+        bg.keep(evolver);
     }
 
     start_notices(ctx);
@@ -147,7 +170,7 @@ pub async fn spawn_background(
     bg.keep(start_workflow_event_triggers(ctx));
     bg.keep(start_workflow_schedule_triggers(ctx));
     bg.keep(start_k8s_monitor(ctx));
-    bg.keep(start_scheduled_tasks(ctx).await);
+    bg.keep(sched_handle);
     bg.keep(start_personal_agents(ctx));
     start_model_catalog(ctx);
     bg.keep(AbortOnDrop(start_usage_tracking(
@@ -691,28 +714,6 @@ fn start_story_watcher(ctx: &ServerCtx) -> impl Send + 'static {
     let handle = watcher.start();
     tracing::info!("story watcher: supervisor started");
     handle
-}
-
-/// Self-improvement: the per-workspace self-reflection scheduler and the
-/// live in-loop skill evolver (both gated by OTTO_SELF_IMPROVE).
-async fn start_self_improvement(ctx: &ServerCtx, bg: &mut Background) {
-    // Background supervisor that fires due per-workspace self-reflection runs.
-    let scheduler = Scheduler::new(Arc::clone(&ctx.improve_engine), ctx.workspaces.clone())
-        .start()
-        .await;
-    tracing::info!("self-improvement scheduler started");
-    bg.keep(scheduler);
-
-    // Subscribes to the event bus; evolves a watched session's skills after
-    // its interaction goes idle (workspace `live_evolve` / session `meta.evolve`).
-    let evolver = LiveEvolver::new(
-        Arc::clone(&ctx.improve_engine),
-        ctx.workspaces.clone(),
-        SessionsRepo::new(ctx.pool.clone()),
-    )
-    .start(ctx.events.subscribe());
-    tracing::info!("live skill evolver started");
-    bg.keep(evolver);
 }
 
 // -- Notices, conversation view, recovery tasks ---------------------------

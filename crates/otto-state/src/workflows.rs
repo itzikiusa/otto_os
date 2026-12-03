@@ -25,6 +25,16 @@ pub struct RunHead {
     pub workflow_name: Option<String>,
 }
 
+/// Compact snapshot row for daemon-wide queue position and admission checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveQueueRow {
+    pub id: Id,
+    pub workspace_id: Id,
+    pub lane: Option<String>,
+    pub waiting_approval: bool,
+    pub is_queued: bool,
+}
+
 /// Why a scheduled task stopped when the workflow it runs was deleted
 /// (data-integrity-5-03) — the paused task's run history shows it.
 pub const WORKFLOW_DELETED_NOTE: &str = "workflow deleted – task paused";
@@ -282,6 +292,23 @@ impl WorkflowsRepo {
             .collect()
     }
 
+    /// Sum active_ms across inner checkpoints of `loop_id` in SQL without
+    /// fetching or parsing checkpoint outputs.
+    pub async fn loop_active_ms(&self, run_id: &Id, loop_id: &str) -> Result<u64> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(COALESCE(CAST(json_extract(checkpoint_json, '$.active_ms') AS INTEGER), 0)), 0)
+             FROM workflow_checkpoints
+             WHERE run_id = ? AND node_id != ? AND json_extract(checkpoint_json, '$.loop_id') = ?",
+        )
+        .bind(run_id)
+        .bind(loop_id)
+        .bind(loop_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("sum loop active ms"))?;
+        Ok(total.max(0) as u64)
+    }
+
     /// Compact checkpoint read for goal progress (`goal_progress::compute`):
     /// pulls only iteration/active-time metadata and settled `check` outputs
     /// via SQLite `json_extract`, avoiding full deserialization of unrelated
@@ -457,44 +484,76 @@ impl WorkflowsRepo {
         if changed == 0 {
             return Err(Error::Conflict("run is still active".into()));
         }
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT checkpoint_json FROM workflow_checkpoints WHERE run_id = ?")
-                .bind(run_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(dberr("read loop checkpoints"))?;
-        for (json,) in rows {
-            let mut cp: WorkflowCheckpoint =
-                serde_json::from_str(&json).map_err(|e| Error::Internal(e.to_string()))?;
-            if !node_ids
-                .iter()
-                .any(|id| cp.node_id == *id || cp.node_id.starts_with(&format!("{id}#")))
-            {
-                continue;
-            }
+        if !node_ids.is_empty() {
+            let prefixes: Vec<String> = node_ids.iter().map(|id| format!("{id}#")).collect();
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT node_id, json_extract(checkpoint_json, '$.status') FROM workflow_checkpoints WHERE run_id = ?",
+            )
+            .bind(run_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(dberr("read loop checkpoints"))?;
+            let matching: Vec<String> = rows
+                .into_iter()
+                .filter(|(nid, status)| {
+                    let in_scope = node_ids.iter().any(|id| nid == id)
+                        || prefixes.iter().any(|p| nid.starts_with(p));
+                    in_scope && (replay || matches!(status.as_deref(), Some("error" | "running")))
+                })
+                .map(|(nid, _)| nid)
+                .collect();
             if replay {
-                sqlx::query("DELETE FROM workflow_checkpoints WHERE run_id = ? AND node_id = ?")
-                    .bind(run_id)
-                    .bind(&cp.node_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(dberr("reset loop checkpoint"))?;
-            } else if matches!(cp.status, NodeStatus::Error | NodeStatus::Running) {
-                cp.status = NodeStatus::Pending;
-                cp.attempts = 0;
-                cp.error = None;
-                let json =
-                    serde_json::to_string(&cp).map_err(|e| Error::Internal(e.to_string()))?;
-                sqlx::query("UPDATE workflow_checkpoints SET checkpoint_json = ? WHERE run_id = ? AND node_id = ?")
-                    .bind(json).bind(run_id).bind(&cp.node_id).execute(&mut *tx).await.map_err(dberr("reset loop checkpoint"))?;
-                let projection = crate::workflow_progress::checkpoint_projection(&cp)?;
-                crate::workflow_progress::publish_checkpoint(
-                    &mut tx,
-                    run_id,
-                    &cp.node_id,
-                    &projection,
-                )
-                .await?;
+                for chunk in matching.chunks(400) {
+                    let marks = vec!["?"; chunk.len()].join(",");
+                    let sql = format!(
+                        "DELETE FROM workflow_checkpoints WHERE run_id = ? AND node_id IN ({marks})"
+                    );
+                    let mut del = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(run_id);
+                    for nid in chunk {
+                        del = del.bind(nid);
+                    }
+                    del.execute(&mut *tx)
+                        .await
+                        .map_err(dberr("reset loop checkpoint"))?;
+                }
+            } else {
+                for chunk in matching.chunks(400) {
+                    let marks = vec!["?"; chunk.len()].join(",");
+                    let sql = format!(
+                        "SELECT checkpoint_json FROM workflow_checkpoints WHERE run_id = ? AND node_id IN ({marks})"
+                    );
+                    let mut sel =
+                        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.as_str()))
+                            .bind(run_id);
+                    for nid in chunk {
+                        sel = sel.bind(nid);
+                    }
+                    let bodies = sel
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(dberr("read loop checkpoints"))?;
+                    for json in bodies {
+                        let mut cp: WorkflowCheckpoint = serde_json::from_str(&json)
+                            .map_err(|e| Error::Internal(e.to_string()))?;
+                        if matches!(cp.status, NodeStatus::Error | NodeStatus::Running) {
+                            cp.status = NodeStatus::Pending;
+                            cp.attempts = 0;
+                            cp.error = None;
+                            let json = serde_json::to_string(&cp)
+                                .map_err(|e| Error::Internal(e.to_string()))?;
+                            sqlx::query("UPDATE workflow_checkpoints SET checkpoint_json = ? WHERE run_id = ? AND node_id = ?")
+                                .bind(json).bind(run_id).bind(&cp.node_id).execute(&mut *tx).await.map_err(dberr("reset loop checkpoint"))?;
+                            let projection = crate::workflow_progress::checkpoint_projection(&cp)?;
+                            crate::workflow_progress::publish_checkpoint(
+                                &mut tx,
+                                run_id,
+                                &cp.node_id,
+                                &projection,
+                            )
+                            .await?;
+                        }
+                    }
+                }
             }
         }
         tx.commit().await.map_err(dberr("commit workflow retry"))?;
@@ -1007,7 +1066,8 @@ impl WorkflowsRepo {
     pub async fn interrupted_runs(&self) -> Result<Vec<(WorkflowRun, Option<String>)>> {
         let rows = sqlx::query(
             "SELECT * FROM workflow_runs
-             WHERE status = 'running' OR (status = 'pending' AND nodes_json != '[]')
+             WHERE status IN ('pending','running')
+               AND (status = 'running' OR (status = 'pending' AND nodes_json != '[]'))
              ORDER BY started_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -1096,7 +1156,7 @@ impl WorkflowsRepo {
     pub async fn queued_run_ids(&self) -> Result<Vec<Id>> {
         sqlx::query_scalar::<_, String>(
             "SELECT id FROM workflow_runs
-             WHERE status = 'pending' AND nodes_json = '[]'
+             WHERE status IN ('pending','running') AND status = 'pending' AND nodes_json = '[]'
              ORDER BY started_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -1193,11 +1253,13 @@ impl WorkflowsRepo {
         thread: &str,
     ) -> Result<Option<Id>> {
         sqlx::query_scalar::<_, String>(
-            "SELECT id FROM workflow_runs WHERE json_valid(input_json)
-             AND json_extract(input_json, '$.channel') = ?
-             AND json_extract(input_json, '$.chat') = ?
-             AND json_extract(input_json, '$.thread') = ?
-             AND (json_extract(input_json, '$.origin_workspace_id') = ? OR workspace_id = ?)
+            "SELECT id FROM workflow_runs
+             WHERE json_valid(input_json)
+               AND json_extract(input_json, '$.thread') IS NOT NULL
+               AND (CASE WHEN json_valid(input_json) THEN json_extract(input_json, '$.channel') END) = ?
+               AND (CASE WHEN json_valid(input_json) THEN json_extract(input_json, '$.chat') END) = ?
+               AND (CASE WHEN json_valid(input_json) THEN json_extract(input_json, '$.thread') END) = ?
+               AND (json_extract(input_json, '$.origin_workspace_id') = ? OR workspace_id = ?)
              ORDER BY started_at DESC, id DESC LIMIT 1",
         )
         .bind(channel)
@@ -1965,6 +2027,60 @@ impl WorkflowsRepo {
         Ok(lane.flatten())
     }
 
+    /// Single-query daemon-wide snapshot of in-flight runs for queue position
+    /// and slot-outlook calculations, using `idx_workflow_runs_active`.
+    pub async fn active_run_queue_snapshot(&self) -> Result<Vec<ActiveQueueRow>> {
+        let rows: Vec<(String, String, Option<String>, i64, i64)> = sqlx::query_as(
+            "SELECT id, workspace_id, lane, COALESCE(waiting_approval, 0), (nodes_json = '[]')
+             FROM workflow_runs
+             WHERE status IN ('pending','running')
+             ORDER BY started_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("active run queue snapshot"))?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, workspace_id, lane, waiting_approval, is_queued)| ActiveQueueRow {
+                    id,
+                    workspace_id,
+                    lane,
+                    waiting_approval: waiting_approval != 0,
+                    is_queued: is_queued != 0,
+                },
+            )
+            .collect())
+    }
+
+    /// Subset of `ids` that are currently active or effectively held (so worktree
+    /// sweeps check batches in one query rather than one query per directory).
+    pub async fn active_or_held_run_ids_in(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut active = std::collections::HashSet::new();
+        for chunk in ids.chunks(400) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id FROM workflow_runs WHERE id IN ({marks}) AND (status IN ('pending','running') OR {HOLD_SQL})"
+            );
+            let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.as_str()));
+            for id in chunk {
+                q = q.bind(id);
+            }
+            let rows = q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("active or held run ids"))?;
+            active.extend(rows);
+        }
+        Ok(active)
+    }
+
     /// Where a workflow came from (server-set: `goal` + `review:<id>` …).
     pub async fn set_origin(
         &self,
@@ -2105,14 +2221,28 @@ impl WorkflowsRepo {
         let mut pruned = PrunedRuns::default();
         for chunk in ids.chunks(RUN_PRUNE_BATCH) {
             let marks = vec!["?"; chunk.len()].join(",");
-            let mut tx = self
+            let chunk_json =
+                serde_json::to_string(chunk).map_err(|e| Error::Internal(e.to_string()))?;
+            // Extract thread references on a read snapshot BEFORE acquiring
+            // the sole SQLite writer lock (`BEGIN IMMEDIATE`).
+            let mut rtx = self
                 .pool
-                .begin()
+                .begin_read()
                 .await
-                .map_err(dberr("prune runs: begin"))?;
-            // The threads the runs name (runtime ones only: a PTY step's
-            // `thread` is a session id), read before the rows go.
-            let threads: Vec<(String, String)> = sqlx::query_as(
+                .map_err(dberr("prune runs: read snapshot"))?;
+            let rev_sql = format!("SELECT id, rev FROM workflow_runs WHERE id IN ({marks})");
+            let mut rev_q =
+                sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(rev_sql.as_str()));
+            for id in chunk {
+                rev_q = rev_q.bind(id);
+            }
+            let snap_revs: std::collections::HashMap<String, i64> = rev_q
+                .fetch_all(&mut *rtx)
+                .await
+                .map_err(dberr("prune runs: snap revs"))?
+                .into_iter()
+                .collect();
+            let mut threads: Vec<(String, String)> = sqlx::query_as(
                 "SELECT r.id, json_extract(n.value, '$.thread.thread_id')
                  FROM workflow_runs r, json_each(r.nodes_json) n
                  WHERE r.id IN (SELECT value FROM json_each(?))
@@ -2124,11 +2254,60 @@ impl WorkflowsRepo {
                  WHERE r.id IN (SELECT value FROM json_each(?))
                    AND json_extract(c.value, '$.thread_id') IS NOT NULL",
             )
-            .bind(serde_json::to_string(chunk).map_err(|e| Error::Internal(e.to_string()))?)
-            .bind(serde_json::to_string(chunk).map_err(|e| Error::Internal(e.to_string()))?)
-            .fetch_all(&mut *tx)
+            .bind(&chunk_json)
+            .bind(&chunk_json)
+            .fetch_all(&mut *rtx)
             .await
             .map_err(dberr("prune runs: threads"))?;
+            rtx.rollback()
+                .await
+                .map_err(dberr("prune runs: end snapshot"))?;
+
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(dberr("prune runs: begin"))?;
+            // Verify revisions before deleting: only re-scan the rare row whose
+            // rev changed between the reader snapshot and `BEGIN IMMEDIATE`.
+            let mut live_q =
+                sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(rev_sql.as_str()));
+            for id in chunk {
+                live_q = live_q.bind(id);
+            }
+            let changed_ids: Vec<String> = live_q
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(dberr("prune runs: live revs"))?
+                .into_iter()
+                .filter(|(id, rev)| snap_revs.get(id).copied() != Some(*rev))
+                .map(|(id, _)| id)
+                .collect();
+            if !changed_ids.is_empty() {
+                let changed_set: std::collections::HashSet<&str> =
+                    changed_ids.iter().map(String::as_str).collect();
+                threads.retain(|(id, _)| !changed_set.contains(id.as_str()));
+                let changed_json = serde_json::to_string(&changed_ids)
+                    .map_err(|e| Error::Internal(e.to_string()))?;
+                let fresh: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT r.id, json_extract(n.value, '$.thread.thread_id')
+                     FROM workflow_runs r, json_each(r.nodes_json) n
+                     WHERE r.id IN (SELECT value FROM json_each(?))
+                       AND json_extract(n.value, '$.thread.runner') = 'threads'
+                     UNION
+                     SELECT r.id, json_extract(c.value, '$.thread_id')
+                     FROM workflow_runs r, json_each(r.nodes_json) n,
+                          json_each(n.value, '$.children') c
+                     WHERE r.id IN (SELECT value FROM json_each(?))
+                       AND json_extract(c.value, '$.thread_id') IS NOT NULL",
+                )
+                .bind(&changed_json)
+                .bind(&changed_json)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(dberr("prune runs: changed threads"))?;
+                threads.extend(fresh);
+            }
             // Re-check terminal status under the write lock: a run retried
             // between the scan and here is live again and must survive.
             let q = format!(
@@ -3822,5 +4001,57 @@ mod tests {
                 .and_then(|o| o["verdict"].as_str()),
             Some("continue")
         );
+        assert_eq!(repo.loop_active_ms(&run.id, "lp").await.unwrap(), 45_000);
+    }
+
+    #[tokio::test]
+    async fn queue_snapshot_and_active_batch_and_chat_thread_index_work() {
+        let pool = mem_pool().await;
+        let repo = WorkflowsRepo::new(pool.clone());
+        let ws: Id = "ws".into();
+        let wf = repo
+            .create(
+                &ws,
+                "wf",
+                "",
+                "",
+                &WorkflowGraph::default(),
+                &"owner".into(),
+            )
+            .await
+            .unwrap();
+        let r1 = repo
+            .create_run(
+                &wf.id,
+                &ws,
+                &serde_json::json!({"channel":"slack","chat":"C1","thread":"1700.1"}),
+                None,
+            )
+            .await
+            .unwrap();
+        let r2 = repo
+            .create_run(&wf.id, &ws, &serde_json::json!({}), None)
+            .await
+            .unwrap();
+        repo.set_run_lane(&r2.id, Some("long")).await.unwrap();
+
+        let snap = repo.active_run_queue_snapshot().await.unwrap();
+        assert_eq!(snap.len(), 2);
+        assert!(snap[0].is_queued && snap[0].lane.is_none());
+        assert!(snap[1].is_queued && snap[1].lane.as_deref() == Some("long"));
+
+        let active = repo
+            .active_or_held_run_ids_in(&[r1.id.clone(), r2.id.clone(), "missing".into()])
+            .await
+            .unwrap();
+        assert!(active.contains(&r1.id));
+        assert!(active.contains(&r2.id));
+        assert!(!active.contains("missing"));
+
+        let found = repo
+            .latest_run_for_chat_thread(&ws, "slack", "C1", "1700.1")
+            .await
+            .unwrap();
+        assert_eq!(found.as_deref(), Some(r1.id.as_str()));
     }
 }

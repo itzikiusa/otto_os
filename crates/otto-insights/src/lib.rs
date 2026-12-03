@@ -214,6 +214,9 @@ pub struct ScheduleAttempt {
     pub last_error: Option<String>,
     /// The scheduler stopped retrying this period (attempt cap reached).
     pub gave_up: bool,
+    /// True when the period finished with zero agent sessions across providers.
+    #[serde(default)]
+    pub no_activity: bool,
     pub at: DateTime<Utc>,
 }
 
@@ -373,6 +376,15 @@ pub fn period_done(dir: &Path, kind: Kind, start: NaiveDate, end: NaiveDate) -> 
         && base.join(format!("metrics-{stem}.json")).is_file()
 }
 
+fn period_no_activity(dir: &Path, kind: Kind, start: NaiveDate, end: NaiveDate) -> bool {
+    let key = period_key(kind, start, end);
+    let Some((base, stem)) = artifact_stem(dir, &key) else {
+        return false;
+    };
+    completion_manifest(&base.join(format!("completion-{stem}.json")))
+        .is_some_and(|m| m["complete"] == true && m["no_activity"] == true)
+}
+
 fn artifact_stem(dir: &Path, key: &str) -> Option<(PathBuf, String)> {
     let (kind, range) = key.split_once(':')?;
     let kind = Kind::from_period(kind)?;
@@ -405,6 +417,7 @@ fn catch_up_allowed(dir: &Path, key: &str) -> bool {
         return true;
     };
     match completion_manifest(&base.join(format!("completion-{stem}.json"))) {
+        Some(m) if m["complete"] == true && m["no_activity"] == true => false,
         Some(m) if m["complete"] != true => {
             m["stopped"] != true
                 && m["attempt"].as_u64().unwrap_or(0) < u64::from(MAX_PERIOD_ATTEMPTS)
@@ -698,11 +711,27 @@ pub struct ReportStatus {
     pub report: Option<ReportView>,
     /// Only the HTML artifact determines completion; summary may land first.
     pub html_revision: Option<String>,
+    /// Authoritative completion state (manifest + index + all three artifacts,
+    /// or a terminal no-activity manifest).
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_activity: bool,
 }
 
 /// Three metadata reads and at most one bounded summary read, independent of
 /// archive size. The strict key parser prevents directory traversal.
 fn report_status(dir: &Path, key: &str, summary: bool) -> Result<ReportStatus, otto_core::Error> {
+    report_status_checked(dir, key, summary, false)
+}
+
+fn report_status_checked(
+    dir: &Path,
+    key: &str,
+    summary: bool,
+    check_completion: bool,
+) -> Result<ReportStatus, otto_core::Error> {
     let (kind, range) = key
         .split_once(':')
         .ok_or_else(|| otto_core::Error::Invalid("invalid report key".into()))?;
@@ -728,10 +757,31 @@ fn report_status(dir: &Path, key: &str, summary: bool) -> Result<ReportStatus, o
         )
     };
     let html_revision = meta[0].as_ref().map(revision);
+    let (complete, completed_run_id, no_activity) = if check_completion {
+        let manifest = completion_manifest(&base.join(format!("completion-{stem}.json")));
+        let all_files = meta[0].is_some() && meta[1].is_some() && meta[2].is_some();
+        match manifest {
+            Some(m) => {
+                let done_flag = m["complete"] == true;
+                let run_id = done_flag
+                    .then(|| m["run_id"].as_str().map(str::to_owned))
+                    .flatten();
+                let no_act = done_flag && m["no_activity"] == true;
+                let full_pub = done_flag && all_files && index_has_period(dir, key);
+                (no_act || full_pub, run_id, no_act)
+            }
+            None => (all_files && index_has_period(dir, key), None, false),
+        }
+    } else {
+        (meta[0].is_some(), None, false)
+    };
     if meta.iter().all(Option::is_none) {
         return Ok(ReportStatus {
             report: None,
             html_revision,
+            complete,
+            completed_run_id,
+            no_activity,
         });
     }
     let created_at = meta
@@ -757,6 +807,9 @@ fn report_status(dir: &Path, key: &str, summary: bool) -> Result<ReportStatus, o
             created_at,
         }),
         html_revision,
+        complete,
+        completed_run_id,
+        no_activity,
     })
 }
 
@@ -1016,9 +1069,13 @@ fn run_completed(dir: &Path, run: &ActiveRun) -> bool {
     let Some(manifest) = completion_manifest(&base.join(format!("completion-{stem}.json"))) else {
         return false;
     };
-    manifest["complete"] == true
-        && manifest["run_id"].as_str() == Some(run.run_id.as_str())
-        && index_has_period(dir, &run.report_key)
+    if manifest["complete"] != true || manifest["run_id"].as_str() != Some(run.run_id.as_str()) {
+        return false;
+    }
+    if manifest["no_activity"] == true {
+        return true;
+    }
+    index_has_period(dir, &run.report_key)
         && [
             format!("report-{stem}.html"),
             format!("summary-{stem}.md"),
@@ -1381,8 +1438,14 @@ pub async fn run_insights(
     let manifest_temp =
         serde_json::to_string(&format!("{}.tmp", manifest_path.display())).unwrap_or_default();
     let completion = serde_json::json!({"run_id":sid,"complete":true});
+    let no_activity_completion =
+        serde_json::json!({"run_id":sid,"complete":true,"no_activity":true});
     prompt.push_str(&format!(
-        "\n\nAfter ALL report HTML, summary markdown, metrics JSON, index.json and index.action_ledger \
+        "\n\nIf the collector returns `\"no_activity\": true` (zero sessions across all providers), \
+         write {no_activity_completion} to {manifest_temp} and atomically rename it to {manifest_final} \
+         instead of creating empty report artifacts, then stop. \
+         Otherwise, update `index.json` atomically via a temp file + rename (`os.replace`), and after \
+         ALL report HTML, summary markdown, metrics JSON, index.json and index.action_ledger \
          updates are complete and closed, write exactly {completion} to {manifest_temp}. \
          Your LAST action must be an atomic rename from {manifest_temp} to {manifest_final}, \
          replacing its pending manifest. Never write directly to the final manifest."
@@ -1593,7 +1656,7 @@ async fn get_report_status(
 ) -> ApiResult<Json<ReportStatus>> {
     require_root(&user)?;
     let dir = insights_dir(ctx.as_ref());
-    let status = ctx::blocking(move || report_status(&dir, &q.key, q.summary))
+    let status = ctx::blocking(move || report_status_checked(&dir, &q.key, q.summary, true))
         .await
         .map_err(ApiError)?;
     Ok(Json(status))
@@ -1796,12 +1859,25 @@ impl PeriodAttempts {
 /// in-flight set used to be keyed per cadence, so a boot catch-up — or a
 /// Monday that is the 1st — started the daily, weekly and monthly agents at
 /// once, each for up to [`RUN_HARD_CAP`].)
+#[cfg(test)]
 fn next_scheduled(
     dir: &Path,
     cfg: &InsightsConfig,
     today: NaiveDate,
     busy: bool,
     attempts: &mut PeriodAttempts,
+) -> Option<(Kind, NaiveDate, NaiveDate)> {
+    next_scheduled_at(dir, cfg, today, busy, attempts, None, Utc::now())
+}
+
+fn next_scheduled_at(
+    dir: &Path,
+    cfg: &InsightsConfig,
+    today: NaiveDate,
+    busy: bool,
+    attempts: &mut PeriodAttempts,
+    retry_after: Option<&std::collections::HashMap<String, DateTime<Utc>>>,
+    now: DateTime<Utc>,
 ) -> Option<(Kind, NaiveDate, NaiveDate)> {
     if busy {
         return None;
@@ -1812,10 +1888,43 @@ fn next_scheduled(
         }
         let (start, end) = due_period(kind, today);
         let key = period_key(kind, start, end);
+        if retry_after
+            .and_then(|m| m.get(&key))
+            .is_some_and(|until| *until > now)
+        {
+            return None;
+        }
         // `admit` last: only a period that will really start counts a try.
-        (!period_done(dir, kind, start, end) && catch_up_allowed(dir, &key) && attempts.admit(&key))
-            .then_some((kind, start, end))
+        (!period_done(dir, kind, start, end)
+            && !period_no_activity(dir, kind, start, end)
+            && catch_up_allowed(dir, &key)
+            && attempts.admit(&key))
+        .then_some((kind, start, end))
     })
+}
+
+fn any_cadence_pending(
+    dir: &Path,
+    cfg: &InsightsConfig,
+    today: NaiveDate,
+    attempts: &PeriodAttempts,
+) -> bool {
+    Kind::ALL.into_iter().any(|kind| {
+        if !cfg.enabled(kind) {
+            return false;
+        }
+        let (start, end) = due_period(kind, today);
+        let key = period_key(kind, start, end);
+        !period_done(dir, kind, start, end)
+            && !period_no_activity(dir, kind, start, end)
+            && catch_up_allowed(dir, &key)
+            && attempts.count(&key) < MAX_PERIOD_ATTEMPTS
+    })
+}
+
+fn failure_backoff(attempt_no: u32) -> chrono::Duration {
+    let shift = attempt_no.saturating_sub(1).min(4);
+    chrono::Duration::minutes(5_i64 << shift)
 }
 
 /// Handle that cancels the supervisor on drop.
@@ -1857,6 +1966,13 @@ impl Drop for InFlightGuard {
     }
 }
 
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 /// The opt-in, catch-up insights scheduler. Ticks ~hourly; for each ENABLED
 /// cadence whose currently-due period has no report, it runs the skill (one run
 /// at a time via an in-flight set).
@@ -1884,31 +2000,51 @@ impl InsightsScheduler {
         // is alive, cleared by that run's task (see [`next_scheduled`]).
         let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut attempts = PeriodAttempts::default();
+        let retry_after = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            DateTime<Utc>,
+        >::new()));
+        let wake = Arc::new(tokio::sync::Notify::new());
 
         // Run the due-check immediately on startup (catch-up after the app was
-        // closed), then sleep the full hourly gate (`cancel.sleep` wakes
-        // immediately on shutdown — no 60 s wakeup polling).
+        // closed). Whenever a run completes and more cadences are due, wake
+        // immediately so short sessions don't starve weekly/monthly catch-up.
         loop {
             if cancel.is_cancelled() {
                 return;
             }
             let today = local_today(Utc::now(), &chrono::Local);
-            self.tick(today, &in_flight, &mut attempts).await;
-            if cancel.sleep(HOURLY_GATE).await {
-                return;
+            let more_due = self
+                .tick(today, &in_flight, &mut attempts, &retry_after, &wake)
+                .await;
+            let wait = if more_due {
+                Duration::from_secs(5 * 60)
+            } else {
+                HOURLY_GATE
+            };
+            tokio::select! {
+                cancelled = cancel.sleep(wait) => {
+                    if cancelled {
+                        return;
+                    }
+                }
+                _ = wake.notified() => {}
             }
         }
     }
 
-    /// One hourly due-check on the local calendar day `today`: start at most
+    /// One due-check on the local calendar day `today`: start at most
     /// ONE scheduled run (offset 1), for the first enabled cadence whose
-    /// most-recent period has no report — see [`next_scheduled`].
+    /// most-recent period has no report and is not in backoff. Returns `true`
+    /// when any enabled cadence still has pending work (in flight or in backoff).
     async fn tick(
         &self,
         today: NaiveDate,
         in_flight: &Arc<std::sync::atomic::AtomicBool>,
         attempts: &mut PeriodAttempts,
-    ) {
+        retry_after: &Arc<std::sync::Mutex<std::collections::HashMap<String, DateTime<Utc>>>>,
+        wake: &Arc<tokio::sync::Notify>,
+    ) -> bool {
         use std::sync::atomic::Ordering;
         let dir = insights_dir(self.ctx.as_ref());
         let due: Vec<String> = Kind::ALL
@@ -1919,35 +2055,54 @@ impl InsightsScheduler {
             })
             .collect();
         attempts.retain_due(&due);
+        let backoff_snapshot = {
+            let mut guard = retry_after.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|k, _| due.contains(k));
+            guard.clone()
+        };
 
         let busy = in_flight.load(Ordering::SeqCst);
+        let now = Utc::now();
         // `tick` runs on the one supervisor task and only a finished run
         // clears the flag, so check-then-set here cannot race another start.
         let mut taken = std::mem::take(attempts);
-        let (scheduled, restored) = ctx::blocking(move || {
+        let (scheduled, more_due, restored) = ctx::blocking(move || {
             let cfg = read_config(&dir);
-            let next = next_scheduled(&dir, &cfg, today, busy, &mut taken);
-            (next, taken)
+            let next = next_scheduled_at(
+                &dir,
+                &cfg,
+                today,
+                busy,
+                &mut taken,
+                Some(&backoff_snapshot),
+                now,
+            );
+            let pending = any_cadence_pending(&dir, &cfg, today, &taken);
+            (next, pending, taken)
         })
         .await;
         *attempts = restored;
         let Some((kind, start, end)) = scheduled else {
-            return;
+            return more_due;
         };
         let Some(flight_guard) = InFlightGuard::claim(in_flight) else {
-            return;
+            return true;
         };
         let key = period_key(kind, start, end);
         let attempt_no = attempts.count(&key);
 
         let ctx = Arc::clone(&self.ctx);
+        let retry_after = Arc::clone(retry_after);
+        let wake = Arc::clone(wake);
         let word = kind.word();
         info!(kind = word, "insights: scheduled catch-up run is due");
         tokio::spawn(async move {
+            let _notify = NotifyOnDrop(wake);
             let mut failure: Option<String> = None;
             let session_id = {
                 // The guard clears `in_flight` on drop — including on panic —
                 // while holding the slot until the headless run archives.
+                // Declared after `_notify` so `_guard` drops BEFORE `_notify` wakes `supervise`!
                 let _guard = flight_guard;
                 // `today` (local) is both the due check's day and the
                 // collector's `--as-of`, so the run's key is the due key.
@@ -1978,20 +2133,48 @@ impl InsightsScheduler {
                 session_id
             };
 
-            // After the grace window, check whether the period's report landed.
-            // If so, emit `InsightReady` so the channel notifier + UI can react
-            // without polling. Best-effort: a missed send is not an error.
+            // After the grace window, check whether the period's report landed
+            // (or terminated cleanly with no activity).
             let dir = insights_dir(ctx.as_ref());
             let dir_check = dir.clone();
-            let done = ctx::blocking(move || period_done(&dir_check, kind, start, end)).await;
+            let (done, no_act) = ctx::blocking(move || {
+                (
+                    period_done(&dir_check, kind, start, end),
+                    period_no_activity(&dir_check, kind, start, end),
+                )
+            })
+            .await;
             if done {
+                retry_after
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
                 let _ = ctx::blocking(move || write_schedule_status(&dir, word, None)).await;
                 let period_label = format!("{} {}", word, start.format("%Y-%m-%d"));
                 let _ = ctx.events().send(Event::InsightReady {
                     period: period_label,
                     session_id,
                 });
+            } else if no_act {
+                retry_after
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                let status = ScheduleAttempt {
+                    period: key,
+                    attempts: attempt_no,
+                    last_error: None,
+                    gave_up: false,
+                    no_activity: true,
+                    at: Utc::now(),
+                };
+                let _ =
+                    ctx::blocking(move || write_schedule_status(&dir, word, Some(status))).await;
             } else {
+                retry_after
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone(), Utc::now() + failure_backoff(attempt_no));
                 // error-handling-6-03: a scheduled run that produced no
                 // report leaves a trace the Insights page reads.
                 let status = ScheduleAttempt {
@@ -2001,12 +2184,14 @@ impl InsightsScheduler {
                         "the run ended without writing a report (is the provider signed in?)".into()
                     })),
                     gave_up: attempt_no >= MAX_PERIOD_ATTEMPTS,
+                    no_activity: false,
                     at: Utc::now(),
                 };
                 let _ =
                     ctx::blocking(move || write_schedule_status(&dir, word, Some(status))).await;
             }
         });
+        true
     }
 }
 
@@ -2069,6 +2254,7 @@ mod tests {
             attempts: 3,
             last_error: Some("the run ended without writing a report".into()),
             gave_up: true,
+            no_activity: false,
             at: Utc::now(),
         };
         write_schedule_status(dir, "daily", Some(failed.clone()));

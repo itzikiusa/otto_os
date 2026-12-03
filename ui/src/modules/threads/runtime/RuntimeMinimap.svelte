@@ -13,6 +13,7 @@
   import { tick as flush, untrack } from 'svelte';
   import type { ProviderTurn, TurnItem } from '../../../lib/api/types';
   import Modal from '../../../lib/components/Modal.svelte';
+  import VirtualList from '../../../lib/components/VirtualList.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { currentTick, MINIMAP_MIN, minimapTicks, type MinimapTick } from './minimap';
 
@@ -47,12 +48,52 @@
     return q ? list.filter(({ t }) => t.text.toLowerCase().includes(q)) : list;
   });
 
+  const MAX_RAIL_MARKERS = 64;
+  interface RailMarker {
+    tick: MinimapTick;
+    index: number;
+    endIndex: number;
+    mark: MinimapTick['mark'];
+  }
+  const railMarkers = $derived.by((): RailMarker[] => {
+    const total = ticks.length;
+    if (total <= MAX_RAIL_MARKERS) {
+      return ticks.map((tick, index) => ({ tick, index, endIndex: index, mark: tick.mark }));
+    }
+    const out: RailMarker[] = [];
+    for (let b = 0; b < MAX_RAIL_MARKERS; b++) {
+      const start = Math.floor((b * total) / MAX_RAIL_MARKERS);
+      const end = Math.max(start, Math.floor(((b + 1) * total) / MAX_RAIL_MARKERS) - 1);
+      let rep = start;
+      let mark: MinimapTick['mark'] = null;
+      for (let i = start; i <= end; i++) {
+        const m = ticks[i].mark;
+        if (m === 'failed') { mark = 'failed'; rep = i; break; }
+        if (m === 'approval' && mark !== 'approval') { mark = 'approval'; rep = i; }
+      }
+      out.push({ tick: ticks[rep], index: start, endIndex: end, mark });
+    }
+    return out;
+  });
+  const curMarkerIdx = $derived.by(() => {
+    if (railMarkers.length === 0) return -1;
+    for (let i = 0; i < railMarkers.length; i++) {
+      if (cur >= railMarkers[i].index && cur <= railMarkers[i].endIndex) return i;
+    }
+    return railMarkers.length - 1;
+  });
+  const tickIndexById = $derived.by(() => {
+    const m = new Map<string, number>();
+    for (let i = 0; i < ticks.length; i++) m.set(ticks[i].id, i);
+    return m;
+  });
+
   const el = (id: string): HTMLElement | null => scroller?.querySelector<HTMLElement>(`[data-rt-msg="${CSS.escape(id)}"]`) ?? null;
 
-  // Cached scroll-relative vertical offsets for every mounted tick so scrolling
-  // never runs N×querySelector + N×getBoundingClientRect per frame.
+  // Cached scroll-relative vertical offsets for MOUNTED ticks only (O(mounted)
+  // instead of walking all historical ticks on every rebuild).
   const REBUILD_THROTTLE_MS = 250;
-  let cachedTops: number[] = [];
+  let mountedOffsets: Array<{ idx: number; top: number }> = [];
   let cacheDirty = true;
   let lastRebuildAt = 0;
 
@@ -60,19 +101,20 @@
     cacheDirty = false;
     lastRebuildAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (!scroller) {
-      cachedTops = [];
+      mountedOffsets = [];
       return;
     }
     const base = scroller.getBoundingClientRect().top - scroller.scrollTop;
-    const byId = new Map<string, HTMLElement>();
+    const next: Array<{ idx: number; top: number }> = [];
     for (const node of scroller.querySelectorAll<HTMLElement>('[data-rt-msg]')) {
       const id = node.dataset.rtMsg;
-      if (id) byId.set(id, node);
+      if (!id) continue;
+      const idx = tickIndexById.get(id);
+      if (idx === undefined) continue;
+      next.push({ idx, top: node.getBoundingClientRect().top - base });
     }
-    cachedTops = ticks.map((t) => {
-      const node = byId.get(t.id);
-      return node ? node.getBoundingClientRect().top - base : NaN;
-    });
+    if (next.length > 1) next.sort((a, b) => a.idx - b.idx);
+    mountedOffsets = next;
   }
 
   $effect(() => {
@@ -89,23 +131,19 @@
       return;
     }
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (cachedTops.length !== ticks.length || (cacheDirty && now - lastRebuildAt >= REBUILD_THROTTLE_MS)) {
+    if (cacheDirty && (mountedOffsets.length === 0 || now - lastRebuildAt >= REBUILD_THROTTLE_MS)) {
       rebuildOffsets();
     }
+    if (mountedOffsets.length === 0) return;
     const scrollTop = scroller.scrollTop;
     const band = scroller.clientHeight * 0.35;
     const target = scrollTop + band;
-    // Binary search the last mounted tick whose top <= target.
     let lo = 0;
-    let hi = cachedTops.length - 1;
+    let hi = mountedOffsets.length - 1;
     let best = -1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      const v = cachedTops[mid];
-      if (Number.isNaN(v)) {
-        // Unmounted older rows live above mounted rows: advance lo.
-        lo = mid + 1;
-      } else if (v <= target) {
+      if (mountedOffsets[mid].top <= target) {
         best = mid;
         lo = mid + 1;
       } else {
@@ -113,10 +151,11 @@
       }
     }
     if (best >= 0) {
-      cur = best;
+      cur = mountedOffsets[best].idx;
     } else {
-      const rel = cachedTops.map((v) => v - scrollTop);
-      cur = currentTick(rel, scroller.clientHeight, atEnd);
+      const rel = mountedOffsets.map((o) => o.top - scrollTop);
+      const local = currentTick(rel, scroller.clientHeight, atEnd);
+      cur = mountedOffsets[local]?.idx ?? 0;
     }
   }
 
@@ -202,37 +241,40 @@
   });
 
   function railKey(e: KeyboardEvent, i: number): void {
-    const d = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : e.key === 'Home' ? -i : e.key === 'End' ? ticks.length - 1 - i : 0;
+    const nTotal = railMarkers.length;
+    const d = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : e.key === 'Home' ? -i : e.key === 'End' ? nTotal - 1 - i : 0;
     if (!d) return;
     e.preventDefault();
-    const n = Math.min(ticks.length - 1, Math.max(0, i + d));
+    const n = Math.min(nTotal - 1, Math.max(0, i + d));
     hover = n;
     ((e.currentTarget as HTMLElement).parentElement?.children[n] as HTMLElement | undefined)?.focus();
   }
 </script>
 
 {#if shown}
-  <nav class="mm" style:--n={ticks.length} aria-label="Your messages in this thread" data-testid="runtime-minimap" onmouseleave={() => (hover = null)}>
-    {#each ticks as t, i (t.id)}
+  <nav class="mm" style:--n={railMarkers.length} aria-label="Your messages in this thread" data-testid="runtime-minimap" onmouseleave={() => (hover = null)}>
+    {#each railMarkers as m, mi (m.tick.id)}
+      {@const isCur = mi === curMarkerIdx}
       <button
         type="button"
         class="mm-tick"
-        class:on={i === cur}
-        class:failed={t.mark === 'failed'}
-        class:approval={t.mark === 'approval'}
-        aria-label="{i + 1}. {t.text}{t.mark === 'failed' ? ' (failed)' : t.mark === 'approval' ? ' (asked for approval)' : ''}"
-        aria-current={i === cur ? 'location' : undefined}
-        tabindex={i === cur ? 0 : -1}
+        class:on={isCur}
+        class:failed={m.mark === 'failed'}
+        class:approval={m.mark === 'approval'}
+        aria-label="{m.index + 1}{m.endIndex > m.index ? `–${m.endIndex + 1}` : ''}. {m.tick.text}{m.mark === 'failed' ? ' (failed)' : m.mark === 'approval' ? ' (asked for approval)' : ''}"
+        aria-current={isCur ? 'location' : undefined}
+        tabindex={isCur ? 0 : -1}
         data-testid="runtime-minimap-tick"
-        onmouseenter={() => (hover = i)}
-        onfocus={() => (hover = i)}
+        onmouseenter={() => (hover = mi)}
+        onfocus={() => (hover = mi)}
         onblur={() => (hover = null)}
-        onkeydown={(e) => railKey(e, i)}
-        onclick={() => void jump(i)}
+        onkeydown={(e) => railKey(e, mi)}
+        onclick={() => void jump(m.index)}
       ></button>
     {/each}
-    {#if hover !== null && ticks[hover]}
-      <span class="mm-label" style:--at="{(hover + 0.5) / ticks.length}" aria-hidden="true" data-testid="runtime-minimap-label">{hover + 1}/{ticks.length} · {ticks[hover].text}</span>
+    {#if hover !== null && railMarkers[hover]}
+      {@const hm = railMarkers[hover]}
+      <span class="mm-label" style:--at="{(hover + 0.5) / railMarkers.length}" aria-hidden="true" data-testid="runtime-minimap-label">{hm.index + 1}{hm.endIndex > hm.index ? `–${hm.endIndex + 1}` : ''}/{ticks.length} · {hm.tick.text}</span>
     {/if}
   </nav>
 {/if}
@@ -258,18 +300,33 @@
         />
       </div>
     {/if}
-    <ol class="mm-list" data-testid="runtime-jump-list">
-      {#each filteredTicks as { t, i } (t.id)}
-        <li>
-          <button type="button" class="mm-row" class:on={i === cur} onclick={() => { sheet = false; void jump(i); }}>
-            <span class="mm-n">{i + 1}</span><span class="ellipsis" dir="auto">{t.text}</span>
-            {#if t.mark === 'failed'}<span class="mm-mark failed">Failed</span>{:else if t.mark === 'approval'}<span class="mm-mark approval">Approval</span>{/if}
-          </button>
-        </li>
-      {:else}
+    {#if filteredTicks.length === 0}
+      <ol class="mm-list" data-testid="runtime-jump-list">
         <li class="mm-empty">{sheetQuery.trim() ? 'No matching messages.' : 'No messages yet.'}</li>
-      {/each}
-    </ol>
+      </ol>
+    {:else if filteredTicks.length > 40}
+      <div class="mm-vlist-wrap" data-testid="runtime-jump-list">
+        <VirtualList items={filteredTicks} estimateHeight={40} key={(entry) => entry.t.id}>
+          {#snippet row(entry)}
+            <button type="button" class="mm-row" class:on={entry.i === cur} onclick={() => { sheet = false; void jump(entry.i); }}>
+              <span class="mm-n">{entry.i + 1}</span><span class="ellipsis" dir="auto">{entry.t.text}</span>
+              {#if entry.t.mark === 'failed'}<span class="mm-mark failed">Failed</span>{:else if entry.t.mark === 'approval'}<span class="mm-mark approval">Approval</span>{/if}
+            </button>
+          {/snippet}
+        </VirtualList>
+      </div>
+    {:else}
+      <ol class="mm-list" data-testid="runtime-jump-list">
+        {#each filteredTicks as { t, i } (t.id)}
+          <li>
+            <button type="button" class="mm-row" class:on={i === cur} onclick={() => { sheet = false; void jump(i); }}>
+              <span class="mm-n">{i + 1}</span><span class="ellipsis" dir="auto">{t.text}</span>
+              {#if t.mark === 'failed'}<span class="mm-mark failed">Failed</span>{:else if t.mark === 'approval'}<span class="mm-mark approval">Approval</span>{/if}
+            </button>
+          </li>
+        {/each}
+      </ol>
+    {/if}
   </Modal>
 {/if}
 
@@ -355,6 +412,16 @@
     margin: 0;
     padding: 0;
     list-style: none;
+  }
+  .mm-vlist-wrap {
+    display: flex;
+    flex-direction: column;
+    height: min(60vh, 420px);
+  }
+  .mm-vlist-wrap > :global(*) {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
   }
   .mm-row {
     display: flex;

@@ -6,6 +6,7 @@ import * as plural from '../src/lib/plural.ts';
 // The grid's "Review & apply" (EditFlow.runReview) against a stub store: what
 // a successful write does to the parked drafts, and which cancel reasons toast.
 const reviewBatch = loadSource(new URL('../src/modules/database/review-batch.ts', import.meta.url), {}, {}, { relative: true });
+const reviewReconcile = loadSource(new URL('../src/modules/database/review-reconcile.ts', import.meta.url), {}, {}, { relative: true });
 
 type Built = { title: string; sql: string; diff: unknown[]; stmtRows: number[] };
 function setup(
@@ -34,6 +35,8 @@ function setup(
   const { EditFlow } = loadSource(new URL('../src/modules/database/EditFlow.svelte.ts', import.meta.url), {
     '../../lib/toast.svelte': { toasts: { info: (t: string) => toasts.push(`info:${t}`), success: (t: string) => toasts.push(`success:${t}`), warn: (t: string) => toasts.push(`warn:${t}`), error: (t: string) => toasts.push(`error:${t}`) } },
     './review-batch': reviewBatch,
+    './review-reconcile': reviewReconcile,
+    './delete-guard': { resolveDeleteTargets: async (s: ReadonlySet<number>, n: number) => [...s].filter((i) => i >= 0 && i < n) },
     '../../lib/stores/database.svelte': { database },
     './results-format': {}, './edit-types': { adapterFor: () => adapter },
     './edit-sql': { scopeDatabase: (n: string | null) => n },

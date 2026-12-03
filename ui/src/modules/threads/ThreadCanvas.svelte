@@ -51,7 +51,9 @@
   const panes = $derived(threads.paneIds);
   const zoomedId = $derived(
     panes.length > 1 && threadsChrome.zoomedPaneId && panes.includes(threadsChrome.zoomedPaneId)
-      ? threadsChrome.zoomedPaneId
+      ? (threads.focusedSessionId && panes.includes(threads.focusedSessionId)
+          ? threads.focusedSessionId
+          : threadsChrome.zoomedPaneId)
       : null,
   );
   const hasCouncil = $derived(

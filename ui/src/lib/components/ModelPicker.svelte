@@ -1,8 +1,20 @@
 <script lang="ts" module>
-  // One catalog fetch per page load, shared by every picker instance. The
-  // /providers/models route may not exist yet (older daemon) — a 404/error
-  // resolves to null ONCE and every picker falls back to free-text, silently.
-  let catalogPromise: Promise<Record<string, CatalogModel[]> | null> | null = null;
+  // Shared catalog cache across pickers. A transient failure is NEVER cached
+  // permanently as null — any picker can retry and repopulate the shared cache.
+  interface CatalogResult {
+    catalog: Record<string, CatalogModel[]> | null;
+    failed: boolean;
+  }
+  let catalogResult: CatalogResult | null = null;
+  let catalogInFlight: Promise<CatalogResult> | null = null;
+
+  function isNotFoundError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const status = (err as { status?: unknown }).status;
+    if (status === 404 || status === 501) return true;
+    const msg = err instanceof Error ? err.message : String(err);
+    return /\b(404|not found)\b/i.test(msg);
+  }
 
   export interface CatalogModel {
     id: string;
@@ -56,6 +68,7 @@
   // no model-flag template (`/meta.model_flags`) — a model the CLI would drop
   // is never offered.
   import { tick } from 'svelte';
+  import { announceShown } from '../announce.svelte';
   import { api } from '../api/client';
   import { providerSupportsModel } from '../providers';
 
@@ -86,19 +99,79 @@
   const CUSTOM = '\u0000custom'; // sentinel select value, never a real model id
   const supported = $derived(providerSupportsModel(provider));
 
-  let catalog = $state<Record<string, CatalogModel[]> | null>(null);
+  let catalog = $state<Record<string, CatalogModel[]> | null>(catalogResult?.catalog ?? null);
+  let catalogFailed = $state(catalogResult?.failed ?? false);
+  let catalogRetrying = $state(false);
   // Whether the user explicitly chose "Custom…" (keeps the text input open
   // even while it's empty).
   let customMode = $state(false);
+  let selectEl = $state<HTMLSelectElement | null>(null);
   let customInputEl = $state<HTMLInputElement | null>(null);
 
-  $effect(() => {
-    catalogPromise ??= api
+  function fetchCatalog(force = false): Promise<CatalogResult> {
+    if (!force && catalogResult && !catalogResult.failed) return Promise.resolve(catalogResult);
+    if (!force && catalogInFlight) return catalogInFlight;
+    const req = api
       .get<unknown>('/providers/models')
-      .then(normalizeCatalog)
-      .catch(() => null);
-    void catalogPromise.then((c) => (catalog = c));
+      .then((raw): CatalogResult => {
+        const res: CatalogResult = { catalog: normalizeCatalog(raw), failed: false };
+        catalogResult = res;
+        return res;
+      })
+      .catch((err: unknown): CatalogResult => {
+        // Older daemon without /providers/models (404): quiet fallback.
+        // Transient network/server failure: allow inline Retry without caching failure forever.
+        if (isNotFoundError(err)) {
+          const res: CatalogResult = { catalog: null, failed: false };
+          catalogResult = res;
+          return res;
+        }
+        return { catalog: null, failed: true };
+      })
+      .finally(() => {
+        if (catalogInFlight === req) catalogInFlight = null;
+      });
+    catalogInFlight = req;
+    return req;
+  }
+
+  function applyCatalog(res: CatalogResult): void {
+    const hadInputFocus = typeof document !== 'undefined' && document.activeElement === customInputEl;
+    const hadText = value.trim() !== '';
+    catalog = res.catalog;
+    catalogFailed = res.failed;
+    // Preserve the user's active control when the catalog resolves asynchronously:
+    // if they are already typing in the free-text field, keep custom mode open;
+    // if the field was empty and gets replaced by the select, transfer focus to it.
+    if (hadInputFocus) {
+      if (hadText) {
+        customMode = true;
+      } else if (res.catalog?.[provider]?.length) {
+        void tick().then(() => selectEl?.focus());
+      }
+    }
+  }
+
+  $effect(() => {
+    let alive = true;
+    void fetchCatalog(false).then((res) => {
+      if (alive) applyCatalog(res);
+    });
+    return () => {
+      alive = false;
+    };
   });
+
+  async function retryCatalog(): Promise<void> {
+    if (catalogRetrying) return;
+    catalogRetrying = true;
+    try {
+      const res = await fetchCatalog(true);
+      applyCatalog(res);
+    } finally {
+      catalogRetrying = false;
+    }
+  }
 
   // The catalog route plus `extra` (the caller's known models).
   const models = $derived.by((): CatalogModel[] => {
@@ -135,7 +208,7 @@
     <label for={id} class:sr-only={compact}>Model <span class="dim">(optional)</span></label>
     <div class="controls">
       {#if models.length > 0}
-        <select {id} class="select" value={selectValue} onchange={onSelect}>
+        <select bind:this={selectEl} {id} class="select" value={selectValue} onchange={onSelect}>
           <option value="">Provider default</option>
           {#each models as m (m.id)}
             <option value={m.id}>{m.label ? `${m.label} — ${m.id}` : m.id}</option>
@@ -156,6 +229,14 @@
         />
       {/if}
     </div>
+    {#if catalogFailed}
+      <div class="mp-retry-row" use:announceShown={'Couldn’t load model list. You can still enter a model ID.'}>
+        <span>Couldn’t load model list. You can still enter a model ID.</span>
+        <button type="button" class="mp-retry" disabled={catalogRetrying} onclick={() => void retryCatalog()}>
+          {catalogRetrying ? 'Retrying…' : 'Retry'}
+        </button>
+      </div>
+    {/if}
     {#if !compact}<span class="hint">{hint}</span>{/if}
   </div>
 {/if}
@@ -181,13 +262,35 @@
   }
   .select,
   .input {
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface-2);
     padding: 6px 8px;
     font-size: var(--fs-s);
     color: var(--text);
     min-width: 0;
+  }
+  .mp-retry-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .mp-retry {
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--accent-text);
+    font: inherit;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .mp-retry:disabled {
+    opacity: var(--disabled-opacity);
+    cursor: default;
   }
   .select {
     flex: 1;

@@ -280,6 +280,10 @@ pub enum BodyCapture {
     /// drains small remainders without storing them so keep-alive connections can be reused,
     /// and drops oversized streams early instead of buffering 25 MiB that will be discarded.
     PreviewOnly,
+    /// Discard the response body (status/header/timing-only automation steps):
+    /// never allocates a body buffer, drains up to a small bounded remainder for
+    /// keep-alive reuse, and drops larger responses immediately.
+    DrainOnly,
 }
 
 /// Build the outbound request and send it, returning an `ApiResponse` plus
@@ -423,71 +427,101 @@ pub async fn build_and_send_captured(
     const MAX_TEXT_DISPLAY: usize = 512 * 1024; // 512 KB rendered as text
     const PREVIEW_BUF_MAX: usize = MAX_TEXT_DISPLAY + 4;
     const PREVIEW_DRAIN_MAX: u64 = 1024 * 1024; // drain up to 1 MiB for keep-alive reuse
+    const DRAIN_ONLY_MAX: u64 = 64 * 1024; // bounded drain for body-free steps
     let dl_start = Instant::now();
     let mut response = resp;
     let declared_len = response.content_length();
-    let (mut bytes, size_bytes, skipped_too_large, preview_truncated, downloaded_bytes) =
-        if let Some(cl) = declared_len.filter(|&cl| cl > MAX_INLINE as u64) {
-            // Skip downloading bodies whose Content-Length already exceeds MAX_INLINE.
+    let (mut bytes, size_bytes, skipped_too_large, preview_truncated, downloaded_bytes) = if capture
+        == BodyCapture::DrainOnly
+    {
+        let mut total_read: u64 = 0;
+        let mut stopped_early = false;
+        if declared_len.is_some_and(|cl| cl > DRAIN_ONLY_MAX) {
+            stopped_early = true;
             drop(response);
-            (Vec::new(), cl.min(i64::MAX as u64) as i64, true, false, 0)
-        } else if capture == BodyCapture::PreviewOnly {
-            let cap = declared_len
-                .map(|cl| (cl as usize).min(PREVIEW_BUF_MAX))
-                .unwrap_or(0);
-            let mut buf = Vec::with_capacity(cap);
-            let mut total_read: u64 = 0;
-            let mut stopped_early = false;
-            let drain_for_reuse = declared_len.is_none_or(|cl| cl <= PREVIEW_DRAIN_MAX);
+        } else {
             while let Some(chunk) = response
                 .chunk()
                 .await
                 .map_err(|e| describe_reqwest_error(&e, timeout))?
             {
                 total_read = total_read.saturating_add(chunk.len() as u64);
-                if buf.len() < PREVIEW_BUF_MAX {
-                    let take = (PREVIEW_BUF_MAX - buf.len()).min(chunk.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-                if buf.len() >= PREVIEW_BUF_MAX
-                    && (!drain_for_reuse || total_read > PREVIEW_DRAIN_MAX)
-                {
+                if total_read > DRAIN_ONLY_MAX {
                     stopped_early = true;
                     drop(response);
                     break;
                 }
             }
-            let unknown_oversized = declared_len.is_none() && stopped_early;
-            let reported_size = declared_len.unwrap_or(total_read).min(i64::MAX as u64) as i64;
-            let more_bytes = stopped_early
-                || total_read > buf.len() as u64
-                || declared_len.is_some_and(|cl| cl > buf.len() as u64);
-            (
-                buf,
-                reported_size,
-                unknown_oversized,
-                more_bytes,
-                total_read.min(usize::MAX as u64) as usize,
-            )
-        } else {
-            let cap = declared_len
-                .map(|cl| (cl as usize).min(MAX_INLINE))
-                .unwrap_or(0);
-            let mut buf = Vec::with_capacity(cap);
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| describe_reqwest_error(&e, timeout))?
-            {
-                let remaining = (MAX_INLINE + 1).saturating_sub(buf.len());
-                buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                if buf.len() > MAX_INLINE {
-                    break;
-                }
+        }
+        let reported_size = declared_len.unwrap_or(total_read).min(i64::MAX as u64) as i64;
+        let more_bytes = stopped_early || total_read > 0 || declared_len.is_some_and(|cl| cl > 0);
+        (
+            Vec::new(),
+            reported_size,
+            false,
+            more_bytes,
+            total_read.min(usize::MAX as u64) as usize,
+        )
+    } else if let Some(cl) = declared_len.filter(|&cl| cl > MAX_INLINE as u64) {
+        // Skip downloading bodies whose Content-Length already exceeds MAX_INLINE.
+        drop(response);
+        (Vec::new(), cl.min(i64::MAX as u64) as i64, true, false, 0)
+    } else if capture == BodyCapture::PreviewOnly {
+        let cap = declared_len
+            .map(|cl| (cl as usize).min(PREVIEW_BUF_MAX))
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(cap);
+        let mut total_read: u64 = 0;
+        let mut stopped_early = false;
+        let drain_for_reuse = declared_len.is_none_or(|cl| cl <= PREVIEW_DRAIN_MAX);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| describe_reqwest_error(&e, timeout))?
+        {
+            total_read = total_read.saturating_add(chunk.len() as u64);
+            if buf.len() < PREVIEW_BUF_MAX {
+                let take = (PREVIEW_BUF_MAX - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
             }
-            let len = buf.len();
-            (buf, len as i64, false, false, len)
-        };
+            if buf.len() >= PREVIEW_BUF_MAX && (!drain_for_reuse || total_read > PREVIEW_DRAIN_MAX)
+            {
+                stopped_early = true;
+                drop(response);
+                break;
+            }
+        }
+        let unknown_oversized = declared_len.is_none() && stopped_early;
+        let reported_size = declared_len.unwrap_or(total_read).min(i64::MAX as u64) as i64;
+        let more_bytes = stopped_early
+            || total_read > buf.len() as u64
+            || declared_len.is_some_and(|cl| cl > buf.len() as u64);
+        (
+            buf,
+            reported_size,
+            unknown_oversized,
+            more_bytes,
+            total_read.min(usize::MAX as u64) as usize,
+        )
+    } else {
+        let cap = declared_len
+            .map(|cl| (cl as usize).min(MAX_INLINE))
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(cap);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| describe_reqwest_error(&e, timeout))?
+        {
+            let remaining = (MAX_INLINE + 1).saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if buf.len() > MAX_INLINE {
+                break;
+            }
+        }
+        let len = buf.len();
+        (buf, len as i64, false, false, len)
+    };
     let download_ms = dl_start.elapsed().as_millis() as i64;
     let duration_ms = started.elapsed().as_millis() as i64;
     trace.push(trace_step(
@@ -518,7 +552,10 @@ pub async fn build_and_send_captured(
         },
     ));
 
-    let (body, truncated, too_large) = if skipped_too_large || bytes.len() > MAX_INLINE {
+    let (body, truncated, too_large) = if capture == BodyCapture::DrainOnly {
+        bytes = Vec::new();
+        (String::new(), preview_truncated, false)
+    } else if skipped_too_large || bytes.len() > MAX_INLINE {
         bytes = Vec::new();
         (String::new(), false, true)
     } else {

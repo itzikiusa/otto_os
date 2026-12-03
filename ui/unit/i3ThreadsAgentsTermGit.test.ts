@@ -13,7 +13,8 @@ const comp = (rel: string) => new URL(`../src/lib/components/${rel}`, import.met
 test('HIGH #6 RuntimeQueueBar Undo re-enqueues removed prompt without unqueuing B or C', async () => {
   const unqueued: string[] = [];
   const prompted: { sessionId: string; body: Record<string, unknown> }[] = [];
-  const undoHolder: { run: (() => void) | null } = { run: null };
+  const pushed: { lvl: string; title: string; body: unknown; action?: { label: string; run: () => void } }[] = [];
+  const edited: { text: string; sessionId: string }[] = [];
   let failPrompt = true;
 
   const s = componentFunctions(threads('runtime/RuntimeQueueBar.svelte'), ['requeueEntry', 'remove'], {
@@ -23,6 +24,10 @@ test('HIGH #6 RuntimeQueueBar Undo re-enqueues removed prompt without unqueuing 
       { id: 'q-b', text: 'Prompt B', attachments: 0, created_at: '2026-12-01T00:00:01Z' },
       { id: 'q-c', text: 'Prompt C', attachments: 0, created_at: '2026-12-01T00:00:02Z' },
     ],
+    loadErrorText: (err: unknown) => (err instanceof Error ? err.message : String(err)),
+    onedit: (text: string, _atts: unknown[], targetSessionId: string) => {
+      edited.push({ text, sessionId: targetSessionId });
+    },
     runtimeThreads: {
       unqueue: async (_sid: string, id: string) => {
         unqueued.push(id);
@@ -34,8 +39,8 @@ test('HIGH #6 RuntimeQueueBar Undo re-enqueues removed prompt without unqueuing 
       },
     },
     toasts: {
-      push: (_lvl: string, _title: string, _body: unknown, _ms: number, opts?: { action?: { run: () => void } }) => {
-        undoHolder.run = opts?.action?.run ?? null;
+      push: (lvl: string, title: string, body: unknown, _ms: number, opts?: { action?: { label: string; run: () => void } }) => {
+        pushed.push({ lvl, title, body, action: opts?.action });
       },
     },
     toastError() {},
@@ -43,23 +48,33 @@ test('HIGH #6 RuntimeQueueBar Undo re-enqueues removed prompt without unqueuing 
 
   await s.remove({ id: 'q-a', text: 'Prompt A', attachments: 0, created_at: '2026-12-01T00:00:00Z' });
   assert.deepEqual(unqueued, ['q-a']);
-  assert.ok(undoHolder.run, 'Undo action must be offered');
+  const undoAction = pushed[0]?.action;
+  assert.ok(undoAction, 'Undo action must be offered');
+  assert.equal(undoAction.label, 'Undo');
 
-  // Even when re-enqueuing A fails, B and C must NEVER be unqueued!
-  undoHolder.run();
+  // Even when re-enqueuing A fails, B and C must NEVER be unqueued, and a
+  // recovery "Move to draft" toast is offered for the removed prompt.
+  undoAction.run();
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(unqueued, ['q-a'], 'B and C must never be deleted during Undo');
   assert.equal(prompted.length, 1);
   assert.equal(prompted[0].body.text, 'Prompt A');
   assert.equal(prompted[0].body.effort, 'high');
   assert.equal(prompted[0].body.delivery, 'queue');
+  assert.equal(pushed.length, 2);
+  assert.equal(pushed[1].lvl, 'error');
+  assert.equal(pushed[1].action?.label, 'Move to draft');
 
   // Retrying Undo after transient error succeeds cleanly.
   failPrompt = false;
-  undoHolder.run();
+  undoAction.run();
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(unqueued, ['q-a']);
   assert.equal(prompted.length, 2);
+
+  // Move to draft recovery puts the removed prompt back in the composer.
+  pushed[1].action?.run();
+  assert.deepEqual(edited, [{ text: 'Prompt A', sessionId: 'sess-1' }]);
 });
 
 // ── HIGH #7 · NewThreadStage + RuntimeStartComposer workspace & draft capture ─

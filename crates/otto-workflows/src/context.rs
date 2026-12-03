@@ -769,16 +769,8 @@ impl RunContextFiles {
             return vec![];
         }
         let mut lines = Vec::new();
-        // Raw output, capped.
-        let mut raw = serde_json::to_string_pretty(out).unwrap_or_else(|_| out.to_string());
-        if raw.len() > OUTPUT_JSON_CAP {
-            let mut end = OUTPUT_JSON_CAP;
-            while end > 0 && !raw.is_char_boundary(end) {
-                end -= 1;
-            }
-            raw.truncate(end);
-            raw.push_str("\n… [truncated by otto: output exceeded 5 MiB]");
-        }
+        // Raw output, capped without allocating/pretty-printing past OUTPUT_JSON_CAP.
+        let raw = Self::bounded_pretty_json(out, OUTPUT_JSON_CAP);
         if self.write_file(&format!("{base_name}.output.json"), &raw) {
             lines.push(format!("context: wrote {base_name}.output.json"));
         }
@@ -895,6 +887,51 @@ impl RunContextFiles {
     fn write_repos_json(&self, repos: &[RepoEntry]) {
         let json = serde_json::to_string_pretty(repos).unwrap_or_else(|_| "[]".into());
         self.write_file("repos.json", &json);
+    }
+
+    /// Pretty-print `value` up to `cap` bytes without allocating past the cap.
+    fn bounded_pretty_json(value: &Value, cap: usize) -> String {
+        struct CapWriter {
+            buf: Vec<u8>,
+            cap: usize,
+            truncated: bool,
+        }
+        impl std::io::Write for CapWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let rem = self.cap.saturating_sub(self.buf.len());
+                if rem == 0 {
+                    self.truncated = true;
+                    return Err(std::io::Error::other("cap reached"));
+                }
+                if data.len() > rem {
+                    self.buf.extend_from_slice(&data[..rem]);
+                    self.truncated = true;
+                    return Err(std::io::Error::other("cap reached"));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = CapWriter {
+            buf: Vec::with_capacity(cap.min(64 * 1024)),
+            cap,
+            truncated: false,
+        };
+        let _ = serde_json::to_writer_pretty(&mut w, value);
+        let mut end = w.buf.len();
+        // Trim any incomplete trailing UTF-8 sequence if stopped mid-codepoint.
+        while end > 0 && std::str::from_utf8(&w.buf[..end]).is_err() {
+            end -= 1;
+        }
+        w.buf.truncate(end);
+        let mut out = String::from_utf8(w.buf).unwrap_or_default();
+        if w.truncated {
+            out.push_str("\n… [truncated by otto: output exceeded 5 MiB]");
+        }
+        out
     }
 
     /// Best-effort write; warns (never errors). True on success.

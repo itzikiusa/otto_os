@@ -43,6 +43,11 @@ pub(super) struct RollupDirtyState {
     backfilled_persisted: bool,
     dirty_dates: BTreeMap<String, u64>,
     purged_dates: BTreeSet<String>,
+    /// In-memory only: dirty dates confirmed to have raw rows in ClickHouse
+    /// during this process (live writes / just-probed crash-recovery dates).
+    /// Skips the redundant `SELECT DISTINCT ... FROM usage_accounted` (FINAL)
+    /// probe before `DELETE + INSERT`, while disk-reloaded dates still probe.
+    confirmed_present: BTreeSet<String>,
     seq: u64,
 }
 
@@ -68,6 +73,7 @@ impl RollupDirtyState {
                     backfilled_persisted: persisted.backfilled,
                     dirty_dates,
                     purged_dates,
+                    confirmed_present: BTreeSet::new(),
                     seq: 1,
                 };
             }
@@ -78,6 +84,7 @@ impl RollupDirtyState {
             backfilled_persisted: false,
             dirty_dates: BTreeMap::new(),
             purged_dates: BTreeSet::new(),
+            confirmed_present: BTreeSet::new(),
             seq: 0,
         }
     }
@@ -120,8 +127,13 @@ impl RollupDirtyState {
                 changed_persisted = true;
             }
             self.dirty_dates.insert(d.clone(), self.seq);
-            if purged && self.purged_dates.insert(d) {
-                changed_persisted = true;
+            if purged {
+                self.confirmed_present.remove(&d);
+                if self.purged_dates.insert(d) {
+                    changed_persisted = true;
+                }
+            } else {
+                self.confirmed_present.insert(d);
             }
         }
         if changed_persisted {
@@ -147,13 +159,14 @@ impl RollupDirtyState {
         self.persist();
     }
 
-    fn snapshot_dirty(&self) -> (Vec<(String, u64)>, BTreeSet<String>) {
+    fn snapshot_dirty(&self) -> (Vec<(String, u64)>, BTreeSet<String>, BTreeSet<String>) {
         (
             self.dirty_dates
                 .iter()
                 .map(|(d, s)| (d.clone(), *s))
                 .collect(),
             self.purged_dates.clone(),
+            self.confirmed_present.clone(),
         )
     }
 
@@ -163,6 +176,7 @@ impl RollupDirtyState {
             if self.dirty_dates.get(d) == Some(snap_seq) {
                 self.dirty_dates.remove(d);
                 self.purged_dates.remove(d);
+                self.confirmed_present.remove(d);
                 removed_any = true;
             }
         }
@@ -367,7 +381,7 @@ impl UsageEngine {
             }
         }
 
-        let (dirty_snap, purged_snap) = self
+        let (dirty_snap, purged_snap, confirmed_snap) = self
             .dirty_rollup_dates
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -401,13 +415,23 @@ impl UsageEngine {
                 }
             }
 
-            // For non-purged dates within raw TTL, verify `usage_accounted`
-            // actually has raw rows before issuing `DELETE`, so historical
-            // rollup rows whose raw data was already expired/removed are never
-            // erased.
+            // For non-purged dates within raw TTL, live-written dates already
+            // confirmed raw rows exist (skip the extra `usage_accounted` FINAL
+            // scan). Unconfirmed dates (e.g., reloaded from disk after restart)
+            // still verify `usage_accounted` before issuing `DELETE`, so
+            // historical rollup rows whose raw data was already expired/removed
+            // are never erased.
             let mut replace_dates = purged_dates;
-            if !within_ttl_dates.is_empty() {
-                let in_list = format_date_in_list(&within_ttl_dates);
+            let mut unconfirmed_dates = Vec::new();
+            for d in within_ttl_dates {
+                if confirmed_snap.contains(&d) {
+                    replace_dates.push(d);
+                } else {
+                    unconfirmed_dates.push(d);
+                }
+            }
+            if !unconfirmed_dates.is_empty() {
+                let in_list = format_date_in_list(&unconfirmed_dates);
                 let present_rows = exec
                     .query_rows(&format!(
                         "SELECT DISTINCT toString(event_date) AS d \
@@ -422,7 +446,7 @@ impl UsageEngine {
                             .map(str::to_string)
                     })
                     .collect();
-                for d in within_ttl_dates {
+                for d in unconfirmed_dates {
                     if present.contains(&d) {
                         replace_dates.push(d);
                     }
@@ -753,7 +777,7 @@ mod tests {
         // Simulate an interrupted first backfill: marked started with two days,
         // only the first cleared before restart.
         st.mark_backfill_started(&["2026-10-01".into(), "2026-10-02".into()]);
-        let (snap1, _) = st.snapshot_dirty();
+        let (snap1, _, _) = st.snapshot_dirty();
         assert_eq!(snap1.len(), 2);
         st.clear_chunk(&snap1[..1]);
 
@@ -772,14 +796,22 @@ mod tests {
         st2.clear_chunk(&[("2026-10-02".into(), 1)]);
         st2.mark_backfill_complete();
         st2.mark_dates(["2026-11-28".into()], false);
+        assert!(
+            st2.confirmed_present.contains("2026-11-28"),
+            "live write marks date confirmed present in memory"
+        );
 
         let mut st3 = RollupDirtyState::load(dir.path());
         assert!(st3.backfilled_persisted);
         assert!(st3.dirty_dates.contains_key("2026-11-28"));
+        assert!(
+            !st3.confirmed_present.contains("2026-11-28"),
+            "reloaded dirty dates stay unconfirmed until probed"
+        );
 
         // Snapshot before a concurrent re-dirty of the same date: clearing the
         // older snapshot must NOT drop the newer concurrent write!
-        let (snap_before, _) = st3.snapshot_dirty();
+        let (snap_before, _, _) = st3.snapshot_dirty();
         st3.mark_dates(["2026-11-28".into()], false);
         st3.clear_chunk(&snap_before);
         assert!(

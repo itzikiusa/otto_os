@@ -1,11 +1,11 @@
-// The Side panel's context, shared by the panel (shell/RightPanel.svelte), its
-// Git / Files tabs and the ⌘K commands:
+// The Side panel's context, shared by the on-demand inspector drawer
+// (shell/RightPanel.svelte), its Git / Files tabs and the ⌘K commands:
 //   • where it is — inside an agent session or active thread, Git and Files
 //     follow its cwd/worktree; on any other page they work in a workspace
 //     folder the user can change (one pick per workspace, persisted);
 //   • which tabs exist here — shell tabs (including Workspace Info outside
-//     sessions, minus user-hidden tabs) + page-contributed tabs;
-//   • per-tab width memory + auto-hide rail preference (persisted per device).
+//     sessions) + page-contributed tabs, plus the user's open tabs strip;
+//   • per-tab width memory (persisted per device).
 import type { Component } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import type { IconName } from '../components/Icon.svelte';
@@ -13,7 +13,6 @@ import {
   contextFolder,
   defaultTabWidth,
   parseFolderPicks,
-  parseHiddenTabs,
   parseTabWidths,
   prunePicks,
   shownRightTab,
@@ -22,6 +21,13 @@ import {
   type PageTabId,
   type RightTabDef,
 } from '../rightTabs';
+import {
+  addOpenTab,
+  keepOnlyOpenTab,
+  parseOpenTabs,
+  removeOpenTab,
+  resolveOpenTabs,
+} from '../../shell/rightPanelTabs';
 import { lsGet, lsSet } from '../storage';
 import { router } from '../router.svelte';
 import { ui } from './ui.svelte';
@@ -29,8 +35,7 @@ import { ws } from './workspace.svelte';
 
 export const LS_PICKS = 'otto_right_folder';
 export const LS_TAB_WIDTHS = 'otto_right_tab_widths';
-export const LS_RAIL_AUTOHIDE = 'otto_right_rail_autohide';
-export const LS_HIDDEN_TABS = 'otto_right_hidden_tabs';
+export const LS_OPEN_TABS = 'otto_right_open_tabs';
 
 export interface PageTab {
   id: PageTabId;
@@ -60,10 +65,8 @@ class RightPanelStore {
   picks: Record<string, string> = $state(parseFolderPicks(lsGet(LS_PICKS)));
   /** Per-tab remembered panel widths (px). */
   tabWidths: Record<string, number> = $state(parseTabWidths(lsGet(LS_TAB_WIDTHS)));
-  /** When true, hide the right icon strip completely while collapsed (⌘J / status bar recovers it). */
-  railAutoHide = $state(lsGet(LS_RAIL_AUTOHIDE) === '1');
-  /** Shell tabs the user chose to hide from the rail. */
-  hiddenTabs: string[] = $state(parseHiddenTabs(lsGet(LS_HIDDEN_TABS)));
+  /** Tabs currently open in the inspector drawer header strip (persisted per device). */
+  openTabIds: string[] = $state(parseOpenTabs(lsGet(LS_OPEN_TABS)));
 
   /** The folder of each chat pane on the Agents canvas, published by the pane. */
   readonly paneFolders = new SvelteMap<string, string>();
@@ -99,7 +102,7 @@ class RightPanelStore {
   /** The folder is a pick (not the workspace root): show "Use workspace folder". */
   readonly picked = $derived(!this.session && !this.threadFolder && !!ws.currentId && !!this.picks[ws.currentId]);
 
-  /** All shell tabs eligible here (before applying user-hidden filter). */
+  /** All shell tabs eligible here. */
   readonly allShellTabs: RightTabDef[] = $derived(
     visibleRightTabs({
       module: this.module,
@@ -109,20 +112,17 @@ class RightPanelStore {
     }),
   );
 
-  readonly shellTabs: RightTabDef[] = $derived.by(() => {
-    if (!this.hiddenTabs.length) return this.allShellTabs;
-    const hidden = new Set(this.hiddenTabs);
-    const kept = this.allShellTabs.filter((t) => !hidden.has(t.id));
-    return kept.length > 0 ? kept : this.allShellTabs;
-  });
+  readonly shellTabs: RightTabDef[] = $derived(this.allShellTabs);
 
-  /** Rail order: the page's own tabs first, then the shell's. */
+  /** Tab picker order: the page's own tabs first, then the shell's. */
   readonly tabs: RailTab[] = $derived([
     ...this.pageTabs.map((t) => ({ id: t.id, label: t.label, icon: t.icon, page: true })),
     ...this.shellTabs.map((t) => ({ id: t.id, label: t.label, icon: t.icon, page: false })),
   ]);
   /** What the open panel shows (the chosen tab, or the first one available here). */
   readonly shown = $derived(shownRightTab(ui.rightTabNow, this.tabs.map((t) => t.id)));
+  /** Open tabs currently shown in the inspector's header tab bar. */
+  readonly openTabs: RailTab[] = $derived(resolveOpenTabs(this.tabs, this.openTabIds, this.shown));
 
   /** Preferred width for `tabId`: saved per-tab width, else the tab's ergonomic default. */
   widthFor(tabId: string | null): number {
@@ -150,22 +150,31 @@ class RightPanelStore {
     return defaultTabWidth(tabId);
   }
 
-  setRailAutoHide(on: boolean): void {
-    this.railAutoHide = on;
-    lsSet(LS_RAIL_AUTOHIDE, on ? '1' : '0');
+  ensureOpenTab(id: string | null): void {
+    if (!id) return;
+    const next = addOpenTab(this.openTabIds, id);
+    if (next === this.openTabIds) return;
+    this.openTabIds = next;
+    lsSet(LS_OPEN_TABS, JSON.stringify(next));
   }
 
-  hideTab(id: string): void {
-    if (this.hiddenTabs.includes(id)) return;
-    if (this.shellTabs.length <= 1) return;
-    this.hiddenTabs = [...this.hiddenTabs, id];
-    lsSet(LS_HIDDEN_TABS, JSON.stringify(this.hiddenTabs));
+  closeOpenTab(closingId: string): string | null {
+    const res = removeOpenTab(
+      this.openTabIds,
+      this.tabs.map((t) => t.id),
+      closingId,
+      this.shown,
+    );
+    this.openTabIds = res.openIds;
+    lsSet(LS_OPEN_TABS, JSON.stringify(res.openIds));
+    return res.nextActive;
   }
 
-  showAllTabs(): void {
-    if (!this.hiddenTabs.length) return;
-    this.hiddenTabs = [];
-    lsSet(LS_HIDDEN_TABS, '[]');
+  closeOtherTabs(keepId: string): void {
+    const next = keepOnlyOpenTab(this.openTabIds, keepId);
+    if (next === this.openTabIds) return;
+    this.openTabIds = next;
+    lsSet(LS_OPEN_TABS, JSON.stringify(next));
   }
 
   /** Contribute a tab while the page is mounted; returns the unregister. */

@@ -23,7 +23,10 @@
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import { plural } from '../../lib/plural';
   import { apiStream } from '../../lib/stores/apiStream.svelte';
+  import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { confirmProd } from '../../lib/confirmProd';
+  import { classifyProdTarget } from './prodGuard';
 
   interface Props {
     streamKind: 'sse' | 'websocket';
@@ -59,9 +62,48 @@
     wsSend = value;
     setWsDraft(draftKey, value);
   }
-  function sendWs(): void {
-    if (!wsSend.trim()) return;
-    apiStream.send(wsSend);
+  // Identify the active connection epoch (first `open` item timestamp) so
+  // production confirmation applies once per open WebSocket connection.
+  const openEvent = $derived(apiStream.items.find((it) => it.kind === 'open') ?? null);
+  const prodTarget = $derived.by(() => {
+    const plainVars = { ...apiClient.activeEnv?.variables, ...apiClient.runtimeVars };
+    return classifyProdTarget({
+      envName: apiClient.activeEnv?.name,
+      url: openEvent?.data?.trim() || apiClient.draft.url,
+      vars: plainVars,
+      kind: streamKind,
+      method: 'GET',
+    });
+  });
+  const connectedDest = $derived(prodTarget.resolvedUrl || apiClient.draft.url.trim());
+  const connKey = $derived(`${draftKey}:${openEvent?.t ?? 0}:${connectedDest}`);
+  let confirmedConnKey = $state('');
+  let confirmingWsSend = $state(false);
+
+  async function sendWs(): Promise<void> {
+    const payload = wsSend;
+    if (!payload.trim() || apiStream.status !== 'open' || confirmingWsSend) return;
+    const snapConn = connKey;
+    const snapDraftKey = draftKey;
+    if (prodTarget.isProd && confirmedConnKey !== snapConn) {
+      confirmingWsSend = true;
+      try {
+        const preview = payload.length > 120 ? `${payload.slice(0, 120)}…` : payload;
+        const ok = await confirmProd({
+          env: 'prod',
+          verb: 'Send message',
+          danger: true,
+          title: 'Send WebSocket message to production?',
+          where: `${prodTarget.reason} · ${connectedDest || '(unknown destination)'}`,
+          what: preview,
+        });
+        if (!ok || apiStream.status !== 'open' || connKey !== snapConn || draftKey !== snapDraftKey) return;
+        confirmedConnKey = snapConn;
+      } finally {
+        confirmingWsSend = false;
+      }
+    }
+    apiStream.send(payload);
     wsSend = '';
     setWsDraft(draftKey, '');
   }
@@ -137,6 +179,9 @@
     <span class="chip" class:ok={apiStream.status === 'open'} class:bad={apiStream.status === 'error'}>
       {STREAM_STATUS[apiStream.status] ?? apiStream.status}
     </span>
+    {#if connectedDest && (apiStream.status === 'open' || apiStream.status === 'connecting')}
+      <span class="dest mono" title={connectedDest}>{connectedDest}</span>
+    {/if}
     <span class="meta">
       {plural(apiStream.items.length, 'message')}{apiStream.dropped ? ` · ${apiStream.dropped} older discarded` : ''}
     </span>
@@ -189,10 +234,10 @@
         placeholder={apiStream.status === 'open' ? '{"type":"ping"}' : 'Connect first'}
         value={wsSend}
         oninput={(e) => onWsSendInput((e.currentTarget as HTMLInputElement).value)}
-        disabled={apiStream.status !== 'open'}
-        onkeydown={(e) => { if (e.key === 'Enter') sendWs(); }}
+        disabled={apiStream.status !== 'open' || confirmingWsSend}
+        onkeydown={(e) => { if (e.key === 'Enter') void sendWs(); }}
       />
-      <button class="btn small" onclick={sendWs} disabled={apiStream.status !== 'open' || !wsSend.trim()}>Send message</button>
+      <button class="btn small" onclick={() => void sendWs()} disabled={apiStream.status !== 'open' || !wsSend.trim() || confirmingWsSend}>Send message</button>
     </div>
   {/if}
 </div>
@@ -208,6 +253,14 @@
   .meta {
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  .dest {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .empty-line {
     margin: 0;

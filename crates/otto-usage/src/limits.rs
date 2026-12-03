@@ -5,8 +5,10 @@
 //! profile (`<data_dir>/provider-accounts/<id>`) for its owner. Only the newest
 //! snapshot is served — no history — and only from files the CLIs already
 //! write:
-//!   * Codex: the `rate_limits` of the newest `token_count` line
-//!     (`otto_transcript::limits`), read on demand by [`scan`];
+//!   * Codex: live limits from `codex app-server` (`account/rateLimits/read`,
+//!     cached for five minutes per `CODEX_HOME` in [`codex`], spending zero
+//!     tokens and never reading `auth.json`), falling back seamlessly to the
+//!     newest `token_count` line of local rollout `.jsonl` files ([`scan`]);
 //!   * Claude Code: it writes no plan limits to disk. Its rows come from an
 //!     in-memory store ([`claude`]) fed by the `rate_limit_event` frames of
 //!     structured Claude sessions and, only for a login whose owner turned on
@@ -23,6 +25,7 @@
 
 mod claude;
 mod cli;
+mod codex;
 mod logins;
 mod probes;
 mod scan;
@@ -57,7 +60,10 @@ pub fn write_generation() -> u64 {
 
 pub(crate) fn bump_write_generation() {
     WRITE_GEN.fetch_add(1, Ordering::Release);
-    invalidate_response_cache();
+    response_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 const RESPONSE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
@@ -92,6 +98,7 @@ pub fn invalidate_response_cache() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     scan::invalidate_cache();
+    codex::invalidate_cache();
 }
 
 pub fn cached_response(
@@ -700,9 +707,27 @@ pub async fn remaining_limits_filtered(
         .list(user_id)
         .await?;
     let checks = logins::load_checks(pool).await;
+    let env = RootsEnv::from_process();
+    if !env.isolated && env.explicit.is_none() && active.is_none_or(|a| a.is_enabled("codex")) {
+        let homes_base = data_dir.join("provider-accounts");
+        let profile_homes: Vec<PathBuf> = accounts
+            .iter()
+            .filter(|a| a.provider == "codex")
+            .filter_map(|a| otto_core::paths::safe_component(&a.id))
+            .map(|id| homes_base.join(id))
+            .filter(|dir| dir.is_dir())
+            .collect();
+        if !profile_homes.is_empty() {
+            if let Some(program) = codex::last_program() {
+                let force = codex::take_force_refresh_profiles();
+                codex::refresh_homes(&program, &profile_homes, force).await;
+            }
+        }
+    }
     let data_dir = data_dir.to_path_buf();
     let active = active.cloned();
     let readings = probes::readings();
+    let codex_readings = codex::readings();
     let now = Utc::now();
     let rows = tokio::task::spawn_blocking(move || {
         build_filtered(
@@ -710,9 +735,10 @@ pub async fn remaining_limits_filtered(
             is_root,
             &data_dir,
             &home_dir(),
-            &RootsEnv::from_process(),
+            &env,
             &checks,
             &readings,
+            &codex_readings,
             now,
             active.as_ref(),
         )
@@ -741,7 +767,16 @@ fn build(
     now: DateTime<Utc>,
 ) -> Vec<AccountLimits> {
     build_filtered(
-        accounts, is_root, data_dir, home, env, checks, readings, now, None,
+        accounts,
+        is_root,
+        data_dir,
+        home,
+        env,
+        checks,
+        readings,
+        &Default::default(),
+        now,
+        None,
     )
 }
 
@@ -754,6 +789,7 @@ fn build_filtered(
     env: &RootsEnv,
     checks: &logins::Checks,
     readings: &probes::Readings,
+    codex_readings: &codex::CodexReadings,
     now: DateTime<Utc>,
     active: Option<&ActiveLimitProviders>,
 ) -> Vec<AccountLimits> {
@@ -775,7 +811,15 @@ fn build_filtered(
             let codex: Vec<_> = roots
                 .codex
                 .iter()
-                .filter(|r| r.kind != RootKind::Account && r.dir.is_dir())
+                .filter(|r| {
+                    r.kind != RootKind::Account
+                        && (r.dir.is_dir()
+                            || codex_readings
+                                .get(&codex::home_for_sessions(&r.dir))
+                                .is_some_and(|rd| {
+                                    rd.answer.as_ref().is_ok_and(|p| p.main.is_some())
+                                }))
+                })
                 .collect();
             for (i, root) in codex.iter().enumerate() {
                 let key = if i == 0 {
@@ -788,7 +832,16 @@ fn build_filtered(
                 } else {
                     tilde(root.dir.parent().unwrap_or(&root.dir), home)
                 };
-                rows.push(codex_row(key, None, label, "default", &root.dir, now));
+                let home_key = codex::home_for_sessions(&root.dir);
+                rows.push(codex_row(
+                    key,
+                    None,
+                    label,
+                    "default",
+                    &root.dir,
+                    codex_readings.get(&home_key),
+                    now,
+                ));
             }
         }
         if active.is_none_or(|a| {
@@ -831,12 +884,15 @@ fn build_filtered(
             };
             let key = format!("{}:account:{id}", account.provider);
             if account.provider == "codex" {
+                let acc_home = homes.join(id);
+                let sessions = acc_home.join("sessions");
                 rows.push(codex_row(
                     key,
                     Some(account.id.clone()),
                     account.label.clone(),
                     "account",
-                    &homes.join(id).join("sessions"),
+                    &sessions,
+                    codex_readings.get(&acc_home),
                     now,
                 ));
             }
@@ -902,55 +958,74 @@ fn codex_row(
     label: String,
     source: &str,
     sessions: &Path,
+    live: Option<&codex::CodexReading>,
     now: DateTime<Utc>,
 ) -> AccountLimits {
     let found = scan::latest_cached(sessions);
-    // A refused turn newer than the numbers: the plan is used up until the
-    // reset its error named, whatever the last snapshot said.
-    let hit = found
-        .limit_hit
-        .filter(|h| found.main.as_ref().is_none_or(|m| h.at > m.taken_at));
-    let Some(main) = found.main.as_ref() else {
-        if let Some(
-            h @ scan::LimitHit {
-                resets_at: Some(_), ..
-            },
-        ) = hit
-        {
-            let stale = (now - h.at).num_seconds() > STALE_AFTER_SECS;
-            return AccountLimits {
-                key,
-                provider: "codex".into(),
-                account_id,
-                label,
-                source: source.into(),
-                status: if stale {
-                    LimitStatus::Stale
-                } else {
-                    LimitStatus::Ok
-                },
-                reason: None,
-                plan: None,
-                taken_at: Some(h.at),
-                windows: vec![limit_hit_window(h, now)],
-                credits: None,
-                limit_reached: Some(LIMIT_HIT.into()),
-                check: None,
-            };
-        }
-        let reason = if hit.is_some() {
-            "This login hit its Codex usage limit; new turns wait for the reset."
-        } else if !found.any_rollout {
-            "No Codex session has run on this login yet. Limits appear after its first turn."
-        } else if found.saw_no_limits {
-            "This login reports no plan limits (an API key, or a Codex CLI too old to write them)."
-        } else {
-            "No Codex turn on this login has reported limits yet."
-        };
-        return unknown_row(key, "codex", account_id, label, source, reason);
+    let live_parsed = live
+        .and_then(|r| r.answer.as_ref().ok())
+        .filter(|p| p.main.is_some());
+    let use_live = match (
+        live_parsed.and_then(|p| p.main.as_ref()),
+        found.main.as_ref(),
+    ) {
+        (Some(live_main), Some(rollout_main)) => live_main.taken_at >= rollout_main.taken_at,
+        (Some(_), None) => true,
+        (None, _) => false,
     };
+    let (main, extras): (&LimitSnapshot, &[LimitSnapshot]) = if use_live {
+        let lp = live_parsed.expect("checked Some above");
+        (lp.main.as_ref().expect("checked Some above"), &lp.extra)
+    } else {
+        // A refused turn newer than the numbers: the plan is used up until the
+        // reset its error named, whatever the last snapshot said.
+        let hit = found
+            .limit_hit
+            .filter(|h| found.main.as_ref().is_none_or(|m| h.at > m.taken_at));
+        let Some(main) = found.main.as_ref() else {
+            if let Some(
+                h @ scan::LimitHit {
+                    resets_at: Some(_), ..
+                },
+            ) = hit
+            {
+                let stale = (now - h.at).num_seconds() > STALE_AFTER_SECS;
+                return AccountLimits {
+                    key,
+                    provider: "codex".into(),
+                    account_id,
+                    label,
+                    source: source.into(),
+                    status: if stale {
+                        LimitStatus::Stale
+                    } else {
+                        LimitStatus::Ok
+                    },
+                    reason: None,
+                    plan: None,
+                    taken_at: Some(h.at),
+                    windows: vec![limit_hit_window(h, now)],
+                    credits: None,
+                    limit_reached: Some(LIMIT_HIT.into()),
+                    check: None,
+                };
+            }
+            let reason = if hit.is_some() {
+                "This login hit its Codex usage limit; new turns wait for the reset."
+            } else if !found.any_rollout {
+                "No Codex session has run on this login yet. Limits appear after its first turn."
+            } else if found.saw_no_limits {
+                "This login reports no plan limits (an API key, or a Codex CLI too old to write them)."
+            } else {
+                "No Codex turn on this login has reported limits yet."
+            };
+            return unknown_row(key, "codex", account_id, label, source, reason);
+        };
+        (main, &found.extra)
+    };
+    let hit = found.limit_hit.filter(|h| h.at > main.taken_at);
     let mut windows = codex_windows(main, None, now);
-    for extra in &found.extra {
+    for extra in extras {
         // A model bucket older than the main snapshot is from an earlier
         // session; showing it beside fresh numbers would mix two moments.
         if extra.taken_at >= main.taken_at - chrono::Duration::seconds(STALE_AFTER_SECS) {
@@ -1483,6 +1558,7 @@ mod tests {
             &env,
             &Default::default(),
             &readings,
+            &Default::default(),
             now,
             Some(&active),
         );
@@ -1537,6 +1613,7 @@ mod tests {
             dir.path(),
             &home,
             &env,
+            &Default::default(),
             &Default::default(),
             &Default::default(),
             at("2026-11-15T20:00:00Z"),
@@ -1756,5 +1833,244 @@ mod tests {
             "the account's latest exhausted window"
         );
         assert_eq!(reset_for(&resp, "claude", None, None), None);
+    }
+
+    #[test]
+    fn live_codex_reading_prevents_idle_stale_and_includes_extras() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let codex_home = home.join(".codex");
+        let sessions = codex_home.join("sessions");
+        let old_reset = at("2026-11-12T15:00:00Z").timestamp();
+        // Rollout is 2 hours old (> STALE_AFTER_SECS).
+        rollout(
+            &sessions,
+            &line("2026-11-12T10:00:00Z", 55.0, old_reset, "plus"),
+        );
+        let env = RootsEnv {
+            explicit: None,
+            isolated: false,
+            codex_home: None,
+        };
+        let now = at("2026-11-12T12:00:00Z");
+        let live_taken = at("2026-11-12T11:58:00Z");
+        let live_json = serde_json::json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": {
+                    "usedPercent": 8.0,
+                    "windowDurationMins": 10080,
+                    "resetsAt": at("2026-11-19T12:00:00Z").timestamp()
+                },
+                "secondary": {
+                    "usedPercent": 15.0,
+                    "windowDurationMins": 300,
+                    "resetsAt": at("2026-11-12T17:00:00Z").timestamp()
+                },
+                "credits": {
+                    "hasCredits": true,
+                    "unlimited": false,
+                    "balance": "120.5"
+                },
+                "planType": "pro",
+                "rateLimitReachedType": null
+            },
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "limitId": "codex",
+                    "primary": { "usedPercent": 8.0, "windowDurationMins": 10080 }
+                },
+                "codex_spark": {
+                    "limitName": "Codex Spark",
+                    "primary": {
+                        "usedPercent": 20.0,
+                        "windowDurationMins": 300,
+                        "resetsAt": at("2026-11-12T17:00:00Z").timestamp()
+                    }
+                }
+            }
+        });
+        let parsed = codex::parse_rate_limits(&live_json, live_taken);
+        let codex_readings = codex::CodexReadings::from([(
+            codex_home.clone(),
+            codex::CodexReading {
+                taken_at: live_taken,
+                epoch: 0,
+                answer: Ok(parsed),
+            },
+        )]);
+
+        let rows = build_filtered(
+            &[],
+            true,
+            dir.path(),
+            &home,
+            &env,
+            &Default::default(),
+            &Default::default(),
+            &codex_readings,
+            now,
+            None,
+        );
+        let row = rows.iter().find(|r| r.key == "codex:default").unwrap();
+        assert_eq!(
+            row.status,
+            LimitStatus::Ok,
+            "fresh live reading must not be stale"
+        );
+        assert_eq!(row.plan.as_deref(), Some("pro"));
+        assert_eq!(row.taken_at, Some(live_taken));
+        assert_eq!(row.windows.len(), 3);
+        assert_eq!(row.windows[0].name, "Weekly");
+        assert_eq!(row.windows[0].used_percent, Some(8.0));
+        assert_eq!(row.windows[0].left_percent, Some(92.0));
+        assert_eq!(row.windows[1].name, "5-hour");
+        assert_eq!(row.windows[1].used_percent, Some(15.0));
+        assert_eq!(row.windows[2].name, "Codex Spark · 5-hour");
+        assert_eq!(row.windows[2].used_percent, Some(20.0));
+        assert_eq!(
+            row.credits.as_ref().unwrap().balance.as_deref(),
+            Some("120.5")
+        );
+    }
+
+    #[test]
+    fn codex_probe_failure_falls_back_to_rollout_scan_and_newer_rollout_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let codex_home = home.join(".codex");
+        let sessions = codex_home.join("sessions");
+        let reset = at("2026-11-12T15:00:00Z").timestamp();
+        rollout(&sessions, &line("2026-11-12T10:00:00Z", 33.0, reset, "pro"));
+        let env = RootsEnv {
+            explicit: None,
+            isolated: false,
+            codex_home: None,
+        };
+        let now = at("2026-11-12T10:10:00Z");
+
+        // 1. Live probe errored (signed out / offline / binary missing): rollout scan answers.
+        let failed = codex::CodexReadings::from([(
+            codex_home.clone(),
+            codex::CodexReading {
+                taken_at: now,
+                epoch: 0,
+                answer: Err(
+                    "codex refused account/rateLimits/read: authentication required".into(),
+                ),
+            },
+        )]);
+        let rows = build_filtered(
+            &[],
+            true,
+            dir.path(),
+            &home,
+            &env,
+            &Default::default(),
+            &Default::default(),
+            &failed,
+            now,
+            None,
+        );
+        let row = rows.iter().find(|r| r.key == "codex:default").unwrap();
+        assert_eq!(row.status, LimitStatus::Ok);
+        assert_eq!(row.windows[0].used_percent, Some(33.0));
+        assert_eq!(row.taken_at, Some(at("2026-11-12T10:00:00Z")));
+
+        // 2. Live reading older than a newer rollout turn: newer rollout snapshot wins.
+        let older_live_at = at("2026-11-12T09:57:00Z");
+        let older_parsed = codex::parse_rate_limits(
+            &serde_json::json!({
+                "rateLimits": {
+                    "limitId": "codex",
+                    "primary": { "usedPercent": 10.0, "windowDurationMins": 300, "resetsAt": reset },
+                    "planType": "pro"
+                }
+            }),
+            older_live_at,
+        );
+        let older_live = codex::CodexReadings::from([(
+            codex_home,
+            codex::CodexReading {
+                taken_at: older_live_at,
+                epoch: 0,
+                answer: Ok(older_parsed),
+            },
+        )]);
+        let rows = build_filtered(
+            &[],
+            true,
+            dir.path(),
+            &home,
+            &env,
+            &Default::default(),
+            &Default::default(),
+            &older_live,
+            now,
+            None,
+        );
+        let row = rows.iter().find(|r| r.key == "codex:default").unwrap();
+        assert_eq!(row.windows[0].used_percent, Some(33.0));
+        assert_eq!(row.taken_at, Some(at("2026-11-12T10:00:00Z")));
+    }
+
+    #[test]
+    fn live_codex_reading_works_before_first_rollout_for_default_and_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let default_codex_home = home.join(".codex");
+        let acc_home = dir.path().join("provider-accounts/acc1");
+        std::fs::create_dir_all(&default_codex_home).unwrap();
+        std::fs::create_dir_all(&acc_home).unwrap();
+        // Neither has a `sessions/` directory or any rollout file yet.
+        let env = RootsEnv {
+            explicit: None,
+            isolated: false,
+            codex_home: None,
+        };
+        let now = at("2026-11-12T12:00:00Z");
+        let reset = at("2026-11-19T12:00:00Z").timestamp();
+        let make = |pct: f64, reached: Option<&str>| {
+            let parsed = codex::parse_rate_limits(
+                &serde_json::json!({
+                    "rateLimits": {
+                        "limitId": "codex",
+                        "primary": { "usedPercent": pct, "windowDurationMins": 10080, "resetsAt": reset },
+                        "planType": "pro",
+                        "rateLimitReachedType": reached
+                    }
+                }),
+                now,
+            );
+            codex::CodexReading {
+                taken_at: now,
+                epoch: 0,
+                answer: Ok(parsed),
+            }
+        };
+        let codex_readings = codex::CodexReadings::from([
+            (default_codex_home, make(5.0, None)),
+            (acc_home, make(100.0, Some("primary"))),
+        ]);
+        let accounts = [account("acc1", "codex", "Work Codex")];
+        let rows = build_filtered(
+            &accounts,
+            true,
+            dir.path(),
+            &home,
+            &env,
+            &Default::default(),
+            &Default::default(),
+            &codex_readings,
+            now,
+            None,
+        );
+        let default_row = rows.iter().find(|r| r.key == "codex:default").unwrap();
+        assert_eq!(default_row.status, LimitStatus::Ok);
+        assert_eq!(default_row.windows[0].used_percent, Some(5.0));
+        let acc_row = rows.iter().find(|r| r.key == "codex:account:acc1").unwrap();
+        assert_eq!(acc_row.status, LimitStatus::Ok);
+        assert_eq!(acc_row.windows[0].used_percent, Some(100.0));
+        assert_eq!(acc_row.limit_reached.as_deref(), Some("primary"));
     }
 }

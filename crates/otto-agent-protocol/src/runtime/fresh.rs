@@ -167,7 +167,7 @@ impl AgentRuntime {
             // Before the fresh spawn mints its own (the retire is keyed by session).
             self.inner.host.retire(&session).await;
         }
-        let result = self.prompt_now(id, live, req).await;
+        let result = self.prompt_now_decoded(id, live, req, None).await;
         if result.is_err() {
             let mut st = live.lock();
             // Keep the earlier resumable conversation if the first send failed.

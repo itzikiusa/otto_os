@@ -1057,8 +1057,9 @@ impl ProductService {
 
         // --- Section 1: Story ---
         // Match publication: newest suggested, draft, then source.
+        // Read version summaries once and reuse for both content and plan lookup.
         let all_versions = self.repo.list_versions(story_id).await?;
-        if let Some(version) = self.best_content_version(story_id).await? {
+        if let Some(version) = self.best_content_from(&all_versions).await? {
             if !version.body_md.trim().is_empty() {
                 let body = format!("# {}\n\n{}", story.title, version.body_md.trim());
                 sections.push(InjectSection {
@@ -1305,6 +1306,9 @@ impl ProductService {
         }
 
         // --- Transcripts ---
+        // Bound total transcript bytes in context assembly; keep IDs for full lookup.
+        const MAX_TRANSCRIPT_TOTAL_BYTES: usize = 32 * 1024;
+        const MAX_TRANSCRIPT_EXCERPT_BYTES: usize = 8 * 1024;
         let transcripts = self
             .repo
             .list_transcripts(story_id)
@@ -1312,13 +1316,32 @@ impl ProductService {
             .unwrap_or_default();
         if !transcripts.is_empty() {
             doc.push_str("## Transcripts\n\n");
+            let mut remaining = MAX_TRANSCRIPT_TOTAL_BYTES;
             for t in &transcripts {
                 let heading = if t.title.is_empty() {
                     "(untitled)".to_string()
                 } else {
                     t.title.clone()
                 };
-                doc.push_str(&format!("### {heading}\n\n{}\n\n", t.body.trim()));
+                let trimmed = t.body.trim();
+                if remaining == 0 {
+                    doc.push_str(&format!(
+                        "### {heading} (id: {})\n\n_(omitted to fit context budget; full transcript id: {})_\n\n",
+                        t.id, t.id
+                    ));
+                    continue;
+                }
+                let budget = remaining.min(MAX_TRANSCRIPT_EXCERPT_BYTES);
+                let excerpt = utf8_prefix(trimmed, budget);
+                remaining = remaining.saturating_sub(excerpt.len());
+                if excerpt.len() < trimmed.len() {
+                    doc.push_str(&format!(
+                        "### {heading} (id: {})\n\n{excerpt}\n\n_(truncated to excerpt; full transcript id: {})_\n\n",
+                        t.id, t.id
+                    ));
+                } else {
+                    doc.push_str(&format!("### {heading} (id: {})\n\n{excerpt}\n\n", t.id));
+                }
             }
         }
 
@@ -1329,13 +1352,10 @@ impl ProductService {
     // Discovery mode helpers
     // ---------------------------------------------------------------------------
 
-    /// Pick the best content version for publishing or agent context.
-    /// Priority: newest `suggested` > newest `draft` > newest `source`.
-    pub async fn best_content_version(
+    async fn best_content_from(
         &self,
-        story_id: &Id,
+        all_versions: &[otto_state::ProductStoryVersion],
     ) -> Result<Option<otto_state::ProductStoryVersion>> {
-        let all_versions = self.repo.list_versions(story_id).await?;
         // list_versions returns DESC by version_no, so .find() gives the newest.
         let preferred = all_versions
             .iter()
@@ -1349,6 +1369,16 @@ impl ProductService {
             }
             None => Ok(None),
         }
+    }
+
+    /// Pick the best content version for publishing or agent context.
+    /// Priority: newest `suggested` > newest `draft` > newest `source`.
+    pub async fn best_content_version(
+        &self,
+        story_id: &Id,
+    ) -> Result<Option<otto_state::ProductStoryVersion>> {
+        let all_versions = self.repo.list_versions(story_id).await?;
+        self.best_content_from(&all_versions).await
     }
 
     /// Capture the exact source used by publication. Callers must authorize the
@@ -1985,6 +2015,17 @@ pub fn validate_tree_kind(kind: &str) -> Result<&str> {
             "unknown tree_kind {other:?} (expected story | epic | doc)"
         ))),
     }
+}
+
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 // ---------------------------------------------------------------------------

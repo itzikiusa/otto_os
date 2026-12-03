@@ -1,0 +1,171 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { loadSource } from './sourceHarness.ts';
+
+const { s3Route, parseS3Route, splitBucketSegment } = loadSource(
+  new URL('../src/modules/aws/util.ts', import.meta.url),
+  {
+    '../../lib/metric-format': { formatBytes: (n: number) => `${n} B` },
+    '../../lib/stores/now.svelte': { rel: (s: string) => s },
+    '../../lib/tabKeys': { onTabKey: () => {} },
+  },
+  { URLSearchParams, decodeURIComponent, encodeURIComponent },
+);
+
+const { buildS3BaseIndex, mergeS3SearchRows } = loadSource(
+  new URL('../src/modules/aws/s3Model.ts', import.meta.url),
+  {
+    '../../lib/api/client': { ApiError: Error, getToken: () => null, laneFetch: async () => ({}) },
+  },
+);
+
+const {
+  createAthenaPages,
+  appendAthenaPage,
+  stepAthenaPage,
+  currentAthenaPage,
+  hasNextAthenaPage,
+  hasPrevAthenaPage,
+} = loadSource(new URL('../src/modules/aws/athenaResults.ts', import.meta.url), {});
+
+const { LogsTailCursor } = loadSource(new URL('../src/modules/aws/logsTail.ts', import.meta.url), {});
+
+const { SqsAttrManager } = loadSource(new URL('../src/modules/aws/sqsAttrs.ts', import.meta.url), {});
+
+const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v));
+
+test('S3 folder prefixes with & and special chars round-trip without truncation', () => {
+  const route = s3Route('acct-1', 'prod-bucket', 'team & shared/q?a=1&b=2/');
+  assert.equal(route, 'aws/acct-1/s3/prod-bucket/team%20%26%20shared%2Fq%3Fa%3D1%26b%3D2%2F');
+  const decodedParts = route.split('/').map(decodeURIComponent);
+  assert.deepEqual(plain(parseS3Route(decodedParts, `#/${route}`)), [
+    'prod-bucket',
+    'team & shared/q?a=1&b=2/',
+  ]);
+
+  // Legacy `#/aws/<id>/s3/<bucket>?prefix=<encoded>` link with `%26`
+  const legacyHash = '#/aws/acct-1/s3/prod-bucket?prefix=team%20%26%20shared%2F';
+  const legacyDecodedParts = legacyHash.replace(/^#\//, '').split('/').map(decodeURIComponent);
+  assert.deepEqual(plain(parseS3Route(legacyDecodedParts, legacyHash)), ['prod-bucket', 'team & shared/']);
+  assert.deepEqual(plain(splitBucketSegment(legacyDecodedParts[3])), ['prod-bucket', 'team & shared/']);
+});
+
+test('S3 base row index stays stable and merges search hits without duplicating keys', () => {
+  const base = buildS3BaseIndex(
+    ['logs/2026/'],
+    [
+      { key: 'logs/', size: 0, last_modified: '' },
+      { key: 'logs/a.txt', size: 10, last_modified: '' },
+    ],
+    'logs/',
+  );
+  assert.equal(base.rows.length, 2);
+  assert.equal(mergeS3SearchRows(base, [], [], 'logs/'), base.rows);
+  const merged = mergeS3SearchRows(
+    base,
+    ['logs/2026/', 'logs/2027/'],
+    [
+      { key: 'logs/a.txt', size: 10, last_modified: '' },
+      { key: 'logs/b.txt', size: 20, last_modified: '' },
+    ],
+    'logs/',
+  );
+  assert.deepEqual(
+    plain(merged.map((r: { key: string }) => r.key)),
+    ['logs/2026/', 'logs/a.txt', 'logs/2027/', 'logs/b.txt'],
+  );
+});
+
+test('Athena result pages bound retained memory and support Prev/Next navigation', () => {
+  const mkPage = (tag: string, rows = 2) => ({
+    columns: [{ name: 'c' }],
+    rows: Array.from({ length: rows }, (_, i) => [`${tag}-${i}`]),
+    stats: { duration_ms: 10, row_count: rows },
+    truncated: true,
+  });
+  let st = createAthenaPages(mkPage('p1'), 'tok-2');
+  assert.equal(hasPrevAthenaPage(st), false);
+  assert.equal(hasNextAthenaPage(st), true);
+
+  st = appendAthenaPage(st, mkPage('p2'), 'tok-3', 2);
+  st = appendAthenaPage(st, mkPage('p3'), null, 2);
+  assert.equal(st.pages.length, 2);
+  assert.equal(st.evictedPages, 1);
+  assert.equal(currentAthenaPage(st)?.pageNumber, 3);
+  assert.equal(hasNextAthenaPage(st), false);
+  assert.equal(hasPrevAthenaPage(st), true);
+
+  st = stepAthenaPage(st, -1);
+  assert.equal(currentAthenaPage(st)?.pageNumber, 2);
+  assert.equal(hasNextAthenaPage(st), true);
+});
+
+test('CloudWatch live tail drains equal-timestamp bursts by token before advancing watermark', () => {
+  const cursor = new LogsTailCursor(1000);
+  const r1 = cursor.nextRequest(2000)!;
+  assert.deepEqual(plain(r1), { start: 1000, end: 2000, token: null });
+
+  // Page 1 of a burst: 500 events all at timestamp 1000 with continuation token.
+  const o1 = cursor.recordPage(r1, [1000, 1000, 1000], 'tok-page-2');
+  assert.equal(o1.draining, true);
+  assert.equal(o1.watermark, 1000);
+
+  // Next tick drains the exact same bounded window using tok-page-2.
+  const r2 = cursor.nextRequest(4000)!;
+  assert.deepEqual(plain(r2), { start: 1000, end: 2000, token: 'tok-page-2' });
+
+  // Final page of the burst: token exhausted → watermark advances past 1000 so it never stalls.
+  const o2 = cursor.recordPage(r2, [1000, 1000], null);
+  assert.equal(o2.draining, false);
+  assert.equal(o2.watermark, 1001);
+
+  const r3 = cursor.nextRequest(5000)!;
+  assert.deepEqual(plain(r3), { start: 1001, end: 5000, token: null });
+});
+
+test('SQS attribute manager coalesces concurrent fetches, reports per-queue errors, and cancels on dispose', async () => {
+  const calls: string[] = [];
+  const commits: Record<string, unknown>[] = [];
+  const statuses: Record<string, { loading: boolean; error: string }> = {};
+  let releaseQ1: (() => void) | null = null;
+
+  const mgr = new SqsAttrManager({
+    fetch: async (_id: string, url: string) => {
+      calls.push(url);
+      if (url === 'q1') {
+        await new Promise<void>((r) => {
+          releaseQ1 = r;
+        });
+      }
+      if (url === 'q-err') throw new Error('AccessDenied');
+      return { attributes: { QueueArn: `arn:${url}` }, approx_messages: 3, approx_not_visible: 0, approx_delayed: 0 };
+    },
+    onCommit: (batch: Record<string, unknown>) => commits.push(batch),
+    onStatusChange: (url: string, st: { loading: boolean; error: string }) => {
+      statuses[url] = st;
+    },
+    formatError: (e: unknown) => (e instanceof Error ? e.message : String(e)),
+  });
+
+  // Start selection fetch for q1, then start fanOut including q1: q1 must only be fetched once!
+  const pSel = mgr.loadOne('a1', 'q1', 'us-east-1', { force: true });
+  const pFan = mgr.fanOut('a1', ['q1', 'q-err', 'q2'], 'us-east-1', { force: true });
+  releaseQ1!();
+  await Promise.all([pSel, pFan]);
+
+  assert.equal(calls.filter((u) => u === 'q1').length, 1);
+  assert.equal(statuses['q-err']?.error, 'AccessDenied');
+  assert.equal(statuses['q-err']?.loading, false);
+  assert.ok(commits.some((b) => 'q1' in b));
+  assert.ok(commits.some((b) => 'q2' in b));
+
+  // Non-forced repeat fan-out skips fresh queues (q1 and q2).
+  const before = calls.length;
+  await mgr.fanOut('a1', ['q1', 'q2'], 'us-east-1', { force: false });
+  assert.equal(calls.length, before);
+
+  // Dispose stops future work.
+  mgr.dispose();
+  await mgr.fanOut('a1', ['q3', 'q4'], 'us-east-1', { force: true });
+  assert.equal(calls.filter((u) => u === 'q3' || u === 'q4').length, 0);
+});

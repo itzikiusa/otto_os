@@ -51,6 +51,37 @@ pub(super) async fn process_table_async() -> Vec<ProcRow> {
         .unwrap_or_default()
 }
 
+/// Shared 250 ms cached + single-flight `process_table_async()` for concurrent
+/// `tree_active` checks so N stale sessions share 1 `ps` scan per sample edge.
+pub(super) async fn process_table_cached_async() -> Vec<ProcRow> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const TTL: Duration = Duration::from_millis(250);
+    type ProcTableCache = Mutex<Option<(Instant, Vec<ProcRow>)>>;
+    static CACHE: OnceLock<ProcTableCache> = OnceLock::new();
+    static INFLIGHT: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, rows)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if at.elapsed() < TTL {
+            return rows.clone();
+        }
+    }
+    let _guard = INFLIGHT
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    if let Some((at, rows)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if at.elapsed() < TTL {
+            return rows.clone();
+        }
+    }
+    let rows = process_table_async().await;
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), rows.clone()));
+    rows
+}
+
 /// The process table, taken on FIRST NEED within one sweep (r3-01-09 /
 /// r3-08-08): the idle sweep used to `ps` the whole box every minute even with
 /// no live session, or none past its grace window.

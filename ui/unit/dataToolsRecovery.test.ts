@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { SchemaVersionCache } from '../src/modules/brokers/schemaVersionCache.ts';
+import { tailCoversSelection } from '../src/modules/brokers/topicDetailHelpers.ts';
 import { savedSteps } from '../src/modules/api/automationInput.ts';
 
 // Execute the actual component functions with controlled asynchronous boundaries.
@@ -59,7 +60,8 @@ test('tail failures retain the buffer and cursors, clear new count and recover o
   let fail=true;
   const original={messages:[{partition:0,offset:10}],partitions:[],truncated:false};
   const context=componentFunctions('../src/modules/brokers/TopicDetail.svelte', ['consumeWithTail'], {
-    tailOffsets:new Map([[0,10]]),tailAdded:4,tailError:null,tailLastSuccess:123,tailSeq:0,
+    tailOffsets:new Map([[0,10]]),tailSeededPartition:null,detail:null,tailPaused:false,tailCoversSelection,
+    tailAdded:4,tailError:null,tailLastSuccess:123,tailSeq:0,
     consuming:false,partition:'',decode:true,maskPayloads:false,result:original,
     lastReq:null,keyFilter:'',valueFilter:'',updateTailOffsets(){},
     consumeUrl:()=>'/consume',loadErrorText:(e:Error)=>e.message,
@@ -89,7 +91,8 @@ test('a late tail response cannot revive another topic buffer or failure state',
   const pending=new Promise(resolve=>{release=resolve;});
   let url='/old';
   const context=componentFunctions('../src/modules/brokers/TopicDetail.svelte',['consumeWithTail'],{
-    tailOffsets:new Map([[0,10]]),tailAdded:0,tailError:null,tailLastSuccess:null,tailSeq:0,
+    tailOffsets:new Map([[0,10]]),tailSeededPartition:null,detail:null,tailPaused:false,tailCoversSelection,
+    tailAdded:0,tailError:null,tailLastSuccess:null,tailSeq:0,
     consuming:false,partition:'',decode:true,maskPayloads:false,result:null,
     lastReq:null,keyFilter:'',valueFilter:'',updateTailOffsets(){},
     consumeUrl:()=>url,loadErrorText:(e:Error)=>e.message,api:{post:()=>pending},
@@ -104,7 +107,7 @@ test('schema history fetches two selected bodies, caches revisits and aborts sup
   let pendingSignal: AbortSignal | undefined;
   const cache=new SchemaVersionCache();
   const context=componentFunctions('../src/modules/brokers/SchemaVersionsPanel.svelte', ['loadVersions','cancelLoads','selectVersion'], {
-    AbortController,generation:0,listController:null,detailControllers:{A:null,B:null},cache,
+    AbortController,generation:0,listController:null,compatController:null,detailControllers:{A:null,B:null},cache,
     loading:false,loadError:null,detailErrors:{A:null,B:null},versions:[],diffA:null,diffB:null,
     selectedA:null,selectedB:null,showDiff:false,compatResult:null,compatSeq:0,checkedSchema:null,compatLoading:false,
     versionBase:()=>'/versions',loadErrorText:(e:Error)=>e.message,

@@ -1,5 +1,8 @@
 // Pure helpers extracted from GroupsTab.svelte (state badge class + offset
-// reset payload/label formatting).
+// reset payload/label formatting + incremental lag delta application).
+import type { GroupSummary } from '../../lib/api/types';
+import type { GroupLagDeltasResp } from './types';
+
 export type ResetMode = 'earliest' | 'latest' | 'offset' | 'timestamp';
 
 export function groupStateClass(s: string): string {
@@ -32,4 +35,67 @@ export function resetTargetText(mode: ResetMode, offset: number, ts: string): st
   if (mode === 'offset') return `to offset ${Number(offset)}`;
   if (mode === 'timestamp') return `to ${new Date(ts).toLocaleString()}`;
   return `to ${mode}`;
+}
+
+/** Apply incremental lag deltas onto an existing group catalog without re-fetching metadata. */
+export function applyGroupLagDeltas(
+  groups: GroupSummary[],
+  resp: GroupLagDeltasResp,
+): GroupSummary[] {
+  const byId = new Map(resp.deltas.map((d) => [d.group_id, d]));
+  let changed = false;
+  const next = groups.map((g) => {
+    const delta = byId.get(g.group_id);
+    if (delta) {
+      if (g.total_lag !== delta.total_lag || g.lag_pending !== delta.lag_pending) {
+        changed = true;
+        return { ...g, total_lag: delta.total_lag, lag_pending: delta.lag_pending };
+      }
+      return g;
+    }
+    if (!resp.lag_pending && g.lag_pending) {
+      changed = true;
+      return { ...g, lag_pending: false };
+    }
+    return g;
+  });
+  return changed ? next : groups;
+}
+
+export function filterGroupList(
+  groups: GroupSummary[],
+  query: string,
+  onlyWithLag: boolean,
+): GroupSummary[] {
+  const q = query.trim().toLowerCase();
+  return groups.filter((g) => {
+    if (onlyWithLag && !((g.total_lag ?? 0) > 0)) return false;
+    if (q && !g.group_id.toLowerCase().includes(q) && !g.state.toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+export function computeTopicSubtotals(
+  offsets: { topic: string; lag: number }[] | undefined,
+): [string, number][] {
+  if (!offsets) return [];
+  const m = new Map<string, number>();
+  for (const o of offsets) {
+    m.set(o.topic, (m.get(o.topic) ?? 0) + o.lag);
+  }
+  return [...m.entries()].sort((a, b) => b[1] - a[1]);
+}
+
+export function validateResetInput(
+  resetMode: ResetMode,
+  resetOffset: number,
+  resetTs: string,
+): string | null {
+  if (resetMode === 'timestamp' && (!resetTs || !Number.isFinite(new Date(resetTs).getTime()))) {
+    return 'Choose a valid target time';
+  }
+  if (resetMode === 'offset' && (!Number.isSafeInteger(resetOffset) || resetOffset < 0)) {
+    return 'Offset must be a non-negative whole number';
+  }
+  return null;
 }

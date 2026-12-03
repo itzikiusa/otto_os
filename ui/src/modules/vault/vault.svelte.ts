@@ -2,9 +2,12 @@ import { refreshVisibleTree } from './treeRefresh';
 import { appendBacklinks, toBacklinkPage } from './backlinkPaging';
 import {
   ancestorFoldersOf, buildDirAgentPrefill, buildGroupAgentPrefill, buildReviewFixBundlePrefill,
-  buildReviewFixNotePrompt, closeOtherVaultTabs, closeRightVaultTabs, jumpNavStack, parseVaultViewMode,
-  pushNavHistory, recordRecentPath, stepNavBack, stepNavForward, type VaultNoteViewMode,
+  buildReviewFixNotePrompt, clearPropertyDraft, closeOtherVaultTabs, closeRightVaultTabs,
+  hasDirtyPropertyDraft, jumpNavStack, linkSignature, mergeTreeLevel, parseVaultViewMode,
+  pushNavHistory, quoteSearchPathToken, recordRecentPath, remapVaultRename, sameVaultStatus,
+  stepNavBack, stepNavForward, type VaultNoteViewMode,
 } from './vaultNavigation';
+export { linkSignature };
 // Vault module store — the docs home. One class instance holds the vault
 // list + selection, the lazy file tree, the open note (edit/split/read), panels,
 // and status polling (only while the page is visible).
@@ -113,7 +116,8 @@ class VaultStore {
   recentPaths = $state.raw<string[]>([]);
   pendingMatch = $state<{ path: string; text: string; seq: number } | null>(null);
   revealRequest = $state<{ path: string; seq: number } | null>(null);
-  headingScrollRequest = $state<{ text: string; seq: number } | null>(null);
+  listRevealSeq = $state(0);
+  headingScrollRequest = $state<{ text: string; occ?: number; line?: number; seq: number } | null>(null);
   detailSectionRequest = $state<{ section: string; seq: number } | null>(null);
   activeHeadingId = $state('');
   searchFocusSeq = $state(0);
@@ -388,6 +392,8 @@ class VaultStore {
       // Completed timestamps cover content-only edits and scans too fast to
       // observe the intermediate scanning state.
       const countsChanged = prev.notes !== next.notes || prev.attachments !== next.attachments;
+      const graphKnown = prev.graph_generation != null && next.graph_generation != null;
+      const graphChanged = graphKnown ? prev.graph_generation !== next.graph_generation : true;
       const changed = (next.generation != null ? prev.generation !== next.generation : prev.last_scan_at !== next.last_scan_at) ||
           (prev.scan_state === 'scanning' && next.scan_state === 'idle') || countsChanged;
       if (!changed) return;
@@ -397,10 +403,10 @@ class VaultStore {
         if (this.leftMode === 'search' && this.searchQuery) void this.runSearch();
         return;
       }
-      void this.refreshTree();
-      void this.loadTags();
+      if (countsChanged || (graphChanged && this.leftMode === 'files')) void this.refreshTree();
+      if (prev.tags !== next.tags || (graphChanged && (this.leftMode === 'tags' || this.tags.length > 0))) void this.loadTags();
       await this.refreshOpenNote();
-      if (this.notePath) void this.reloadBacklinks();
+      if (this.notePath && (graphChanged || prev.links !== next.links)) void this.reloadBacklinks();
       if (this.leftMode === 'search' && this.searchQuery) void this.runSearch();
     } catch { /* transient — next poll retries */ }
   }
@@ -500,7 +506,7 @@ class VaultStore {
     try {
       const listing = await vaultDir(wsId, id, '');
       if (!current()) return;
-      this.roots = mergeLevel(this.roots, listing.entries, 0);
+      this.roots = mergeTreeLevel(this.roots, listing.entries, 0);
     } catch (e) {
       if (current()) this.treeError = msg(e);
     } finally {
@@ -605,6 +611,7 @@ class VaultStore {
   async revealInTree(path: string): Promise<void> {
     if (!this.current || !path) return;
     this.leftMode = 'files';
+    this.listRevealSeq += 1;
     const id = this.current.id, wsId = this.wsId, dirs = ancestorFoldersOf(path);
     let walk = this.roots, firstMissing = dirs.length;
     for (let i = 0; i < dirs.length; i++) {
@@ -681,7 +688,7 @@ class VaultStore {
     if (s) await this.commitHistoryOpen(s.target, s.otherStack, s.sourceStack);
   }
 
-  scrollToHeading(text: string): void { this.headingScrollRequest = { text, seq: ++this.headingSeq }; }
+  scrollToHeading(text: string, occ = 0, line?: number): void { this.headingScrollRequest = { text, occ, line, seq: ++this.headingSeq }; }
   openDetailSection(section: string): void { this.detailSectionRequest = { section, seq: ++this.detailSecSeq }; }
 
   /** Open / Rename / Trash / tab switches all pass through here. A refusal
@@ -700,6 +707,14 @@ class VaultStore {
         toasts.warn(`Answer the pending “Save?” for ${this.noteLabel()} first`, 'Otto’s edit is waiting for your OK.');
       }
       return ok;
+    }
+    if (this.current && this.notePath && hasDirtyPropertyDraft(this.current.id, this.notePath)) {
+      const discard = await confirmer.ask(
+        `You have unapplied property edits on ${this.noteLabel()}. Discard them and leave?`,
+        { title: 'Unapplied property edits', confirmLabel: 'Discard edits', danger: true },
+      );
+      if (!discard) return false;
+      clearPropertyDraft(this.current.id, this.notePath);
     }
     return true;
   }
@@ -722,12 +737,15 @@ class VaultStore {
     const current = () => this.current?.id === id && this.wsId === wsId && this.noteLoadSeq === seq;
     this.noteOpenError = null;
     if (!(await this.canLeaveNote()) || !current()) return false;
+    const epochBeforeRead = this.saveEpoch;
+    const prevOpenPath = this.notePath;
     try {
-      const n = await vaultNote(wsId, id, path);
+      let n = await vaultNote(wsId, id, path);
       if (!current()) return false;
       // The existing editor remains usable during the read. Save any edits
       // typed meanwhile before replacing it, and recheck navigation ownership.
       if (!(await this.canLeaveNote()) || !current()) return false;
+      if (path === prevOpenPath && this.saveEpoch !== epochBeforeRead && this.note) n = this.note;
       if (this.notePath !== path) {
         this.backlinksGeneration++;
         this.backlinks = []; this.backlinksTotal = 0;
@@ -1111,20 +1129,27 @@ class VaultStore {
    *  one irreversible choice (the draft is not in revision history), so it is
    *  never a single click. */
   async conflictReload(): Promise<void> {
-    if (this.notePath) {
-      if (this.dirty && !(await confirmer.ask(
-        `Discard your unsaved edits to "${this.notePath}" and load the version on disk? This can’t be undone.`,
-        { title: 'Discard your edits?', confirmLabel: 'Discard my edits', danger: true },
-      ))) return;
-      if (this.current) {
-        const key = this.draftKey(this.current.id, this.notePath);
-        if (this.draftPending?.key === key) this.draftPending = null; // don't resurrect it
-        lsSet(key, 'null');
-      }
+    if (!this.notePath || !this.current) return;
+    const path = this.notePath, id = this.current.id, wsId = this.wsId;
+    if (this.dirty && !(await confirmer.ask(
+      `Discard your unsaved edits to "${path}" and load the version on disk? This can’t be undone.`,
+      { title: 'Discard your edits?', confirmLabel: 'Discard my edits', danger: true },
+    ))) return;
+    if (this.current?.id !== id || this.notePath !== path) return;
+    try {
+      const disk = await vaultNote(wsId, id, path);
+      if (this.current?.id !== id || this.notePath !== path) return;
+      const key = this.draftKey(id, path);
+      if (this.draftPending?.key === key) this.draftPending = null;
+      lsSet(key, 'null');
+      this.note = disk;
+      this.draft = disk.raw;
       this.dirty = false;
       this.conflict = false;
       this.saveError = null;
-      await this.open(this.notePath);
+      void this.reloadBacklinks();
+    } catch (e) {
+      toasts.error('Couldn’t load the version on disk', msg(e));
     }
   }
 
@@ -1178,20 +1203,13 @@ class VaultStore {
         toasts.warn(`Moved, but links in ${failed.length === 1 ? '1 note' : `${failed.length} notes`} weren’t updated`, shown);
       }
       if (!current()) return;
-      const remap = (p: string | null): string | null =>
-        p === from ? to : p?.startsWith(`${from}/`) ? to + p.slice(from.length) : null;
-      const remapList = (list: string[]): string[] => list.map((p) => remap(p) ?? p);
-      this.tabs = this.tabs.map((t) => { const next = remap(t.path); return next ? { ...t, path: next } : t; });
-      const nextNote = remap(this.notePath);
-      this.backStack = remapList(this.backStack).filter((p, i, a) => p !== a[i - 1]);
-      if (nextNote && this.backStack.at(-1) === nextNote) this.backStack = this.backStack.slice(0, -1);
-      this.forwardStack = remapList(this.forwardStack).filter((p, i, a) => p !== a[i - 1]);
-      this.recentPaths = [...new Set(remapList(this.recentPaths))];
+      const mapped = remapVaultRename(from, to, this);
+      this.tabs = mapped.tabs; this.backStack = mapped.backStack;
+      this.forwardStack = mapped.forwardStack; this.recentPaths = mapped.recentPaths;
       lsSet(`${RECENTS_KEY}:${this.current.id}`, JSON.stringify(this.recentPaths));
       this.persistView();
-      if (nextNote) await this.open(nextNote, { fromHistory: true });
-      const nextFile = remap(this.filePath);
-      if (nextFile) { if (this.centerMode === 'file') await this.loadFile(nextFile); else this.filePath = nextFile; }
+      if (mapped.nextNote) await this.open(mapped.nextNote, { fromHistory: true });
+      if (mapped.nextFile) { if (this.centerMode === 'file') await this.loadFile(mapped.nextFile); else this.filePath = mapped.nextFile; }
       await this.refreshTree();
     } catch (e) { toasts.error('Couldn’t rename it', msg(e)); }
   }
@@ -1222,22 +1240,35 @@ class VaultStore {
     } catch (e) { toasts.error('Couldn’t move it to trash', msg(e)); }
   }
 
-  async trashMany(paths: string[]): Promise<void> {
-    if (!this.current || paths.length === 0) return;
+  async trashMany(paths: string[]): Promise<{ moved: string[]; failed: { path: string; reason: string }[] }> {
+    const empty = { moved: [] as string[], failed: [] as { path: string; reason: string }[] };
+    if (!this.current || paths.length === 0) return empty;
     const current = this.selectionOwner();
-    if (!(await this.canLeaveNote()) || !current()) return;
+    if (!(await this.canLeaveNote()) || !current()) return empty;
     const wsId = this.wsId, vaultId = this.current.id;
-    let moved = 0; const failed: string[] = []; const removedSet = new Set<string>();
+    const movedList: string[] = []; const failed: { path: string; reason: string }[] = []; const removedSet = new Set<string>();
     for (const p of paths) {
-      if (!current()) return;
-      try { await deleteVaultNote(wsId, vaultId, p); removedSet.add(p); moved += 1; } catch { failed.push(p); }
+      if (!current()) return { moved: movedList, failed };
+      try { await deleteVaultNote(wsId, vaultId, p); removedSet.add(p); movedList.push(p); }
+      catch (e) { failed.push({ path: p, reason: msg(e) }); }
     }
-    if (!current()) return;
-    if (moved === 0) { if (failed.length) toasts.error('Couldn’t move items to trash', failed.slice(0, 3).join(', ')); return; }
-    await this.dropRemovedPaths((p) => [...removedSet].some((r) => p === r || p.startsWith(`${r}/`)));
-    toasts.push('success', moved === 1 ? 'Moved 1 item to trash' : `Moved ${moved} items to trash`, failed.length ? `${failed.length} couldn’t be moved` : undefined, 6000, { action: { label: 'Show trash', run: () => this.openTrash() } });
+    if (!current()) return { moved: movedList, failed };
+    if (movedList.length > 0) {
+      await this.dropRemovedPaths((p) => [...removedSet].some((r) => p === r || p.startsWith(`${r}/`)));
+      toasts.push('success', movedList.length === 1 ? 'Moved 1 item to trash' : `Moved ${movedList.length} items to trash`, failed.length ? `${failed.length} couldn’t be moved` : undefined, 6000, { action: { label: 'Show trash', run: () => this.openTrash() } });
+    } else if (failed.length) {
+      toasts.error('Couldn’t move items to trash', failed.slice(0, 3).map((f) => f.path).join(', '));
+    }
+    return { moved: movedList, failed };
   }
-  searchInFolder(dir: string): void { this.leftMode = 'search'; const p = dir.replace(/\/+$/, ''); this.searchQuery = p ? `path:${p}/ ` : ''; this.searchFocusSeq += 1; }
+  searchInFolder(dir: string): void {
+    this.leftMode = 'search';
+    const tok = quoteSearchPathToken(dir);
+    this.searchQuery = tok ? `${tok} ` : '';
+    this.listRevealSeq += 1;
+    this.searchFocusSeq += 1;
+    if (tok) void this.runSearch();
+  }
 
   async openHistory(path = '', since = ''): Promise<void> {
     if (!(await this.canLeaveNote())) return;
@@ -1301,6 +1332,8 @@ class VaultStore {
   searchTag(tag: string): void {
     this.leftMode = 'search';
     this.searchQuery = `tag:${tag}`;
+    this.listRevealSeq += 1;
+    this.searchFocusSeq += 1;
     void this.runSearch();
   }
 
@@ -1344,31 +1377,5 @@ class VaultStore {
   }
 }
 
-/** Merge a fresh dir listing into existing nodes, keeping open/loaded state. */
-function mergeLevel(prev: TreeNode[], entries: VaultDirEntry[], depth: number): TreeNode[] {
-  const old = new Map(prev.map((n) => [n.entry.path, n]));
-  return entries.map((e) => {
-    const ex = old.get(e.path);
-    if (ex) { ex.entry = e; ex.depth = depth; return ex; }
-    return { entry: e, depth, open: false, loaded: false, loading: false, children: [] };
-  });
-}
-
 function msg(e: unknown): string { return loadErrorText(e); }
 export const vault = new VaultStore();
-
-/** Field-wise equality of two status snapshots (assign only on change). */
-function sameVaultStatus(a: VaultStatus | null, b: VaultStatus): boolean {
-  return !!a && a.id === b.id && (a.generation ?? null) === (b.generation ?? null) &&
-    a.scan_state === b.scan_state && a.last_scan_at === b.last_scan_at && a.notes === b.notes &&
-    a.links === b.links && a.unresolved === b.unresolved && a.tags === b.tags &&
-    a.attachments === b.attachments && JSON.stringify(a.search_index ?? null) === JSON.stringify(b.search_index ?? null);
-}
-
-/** The note's link targets (`[[wiki]]`, `![[embed]]`, `](md link)`), in
- *  order: equal before/after a save → its resolved `outgoing` list is too. */
-export function linkSignature(raw: string): string {
-  const out: string[] = [];
-  for (const m of raw.matchAll(/\[\[([^\]\n]+)\]\]|\]\(([^)\s]+)/g)) out.push(m[1] ?? m[2] ?? '');
-  return out.join('\n');
-}

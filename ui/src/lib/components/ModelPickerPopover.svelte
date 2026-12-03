@@ -91,10 +91,12 @@
   }
 
   /** The rail's selection: a provider, or the favorites list. */
+  const uid = $props.id();
   let view = $state<string>(untrack(() => provider));
   let query = $state('');
   let showAll = $state(false);
   let activeIdx = $state(0);
+  let customPromptOpen = $state(false);
   let panelEl = $state<HTMLDivElement | null>(null);
   let searchEl = $state<HTMLInputElement | null>(null);
   let pos = $state<{ top: number; left: number; maxH: number }>({ top: -9999, left: 0, maxH: 480 });
@@ -197,8 +199,35 @@
     target?.focus();
   }
 
+  const activeOptionId = $derived(
+    selectableItems.length > 0
+      ? `${uid}-opt-${Math.min(Math.max(activeIdx, 0), selectableItems.length - 1)}`
+      : undefined,
+  );
+
+  function trapSheetTab(e: KeyboardEvent): void {
+    if (!sheet || !panelEl || e.key !== 'Tab') return;
+    const focusables = Array.from(
+      panelEl.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((el) => el.offsetParent !== null);
+    if (focusables.length === 0) return;
+    const cur = document.activeElement as HTMLElement | null;
+    const idx = cur ? focusables.indexOf(cur) : -1;
+    if (e.shiftKey) {
+      if (idx <= 0) {
+        e.preventDefault();
+        focusables[focusables.length - 1].focus();
+      }
+    } else if (idx === -1 || idx === focusables.length - 1) {
+      e.preventDefault();
+      focusables[0].focus();
+    }
+  }
+
   // A phone's Back closes the picker (lib/backCloses.ts).
-  onMount(() => backCloses(() => onclose()));
+  onMount(() => backCloses(() => closePicker()));
   onMount(() => {
     void tick().then(() => {
       place();
@@ -208,6 +237,13 @@
     });
     const onResize = (): void => place();
     const onWinKey = (e: KeyboardEvent): void => {
+      // Suspend picker keyboard handling while the nested Custom model prompt
+      // (or another confirmation dialog) owns the topmost modal layer.
+      if (customPromptOpen || confirmer.open) return;
+      if (sheet && e.key === 'Tab') {
+        trapSheetTab(e);
+        return;
+      }
       if (e.key !== 'Escape') return;
       e.preventDefault();
       e.stopPropagation();
@@ -259,6 +295,11 @@
   }
 
   function onKey(e: KeyboardEvent): void {
+    if (customPromptOpen || confirmer.open) return;
+    if (sheet && e.key === 'Tab') {
+      trapSheetTab(e);
+      return;
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -280,23 +321,31 @@
   }
 
   async function custom(): Promise<void> {
-    const picked = await confirmer.promptText('Enter an exact model ID or alias supported by this CLI harness.', {
-      title: 'Custom model',
-      confirmLabel: 'Use model',
-      initial: model ?? '',
-      placeholder: 'Model ID',
-      validate: (v) => (v.trim() ? null : 'Model ID is required'),
-    });
+    customPromptOpen = true;
+    let picked: string | null = null;
+    try {
+      picked = await confirmer.promptText('Enter an exact model ID or alias supported by this CLI harness.', {
+        title: 'Custom model',
+        confirmLabel: 'Use model',
+        initial: model ?? '',
+        placeholder: 'Model ID',
+        validate: (v) => (v.trim() ? null : 'Model ID is required'),
+      });
+    } finally {
+      customPromptOpen = false;
+    }
     if (picked && picked.trim()) onmodel(picked.trim());
+    else searchEl?.focus();
   }
 </script>
 
-<button type="button" class="mp-catch" aria-label="Close model picker" title="Close model picker" tabindex="-1" onclick={onclose}></button>
+<button type="button" class="mp-catch" aria-label="Close model picker" title="Close model picker" tabindex="-1" onclick={closePicker}></button>
 <div
   bind:this={panelEl}
   class="mp-panel"
   class:sheet
   role="dialog"
+  aria-modal={sheet ? 'true' : undefined}
   aria-label="Model, reasoning and access"
   tabindex="-1"
   style:top={sheet ? null : `${pos.top}px`}
@@ -372,6 +421,11 @@
             bind:this={searchEl}
             bind:value={query}
             type="search"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={`${uid}-list`}
+            aria-autocomplete="list"
+            aria-activedescendant={activeOptionId}
             dir="auto"
             placeholder="Search models…"
             aria-label="Search models"
@@ -379,10 +433,14 @@
             onkeydown={onSearchKeydown}
           />
         </div>
+        <div id={`${uid}-list`} role="listbox" aria-label="Available models">
         {#if hasDefaultRow}
           {@const defaultSelectable = pickable(view)}
           <button
             type="button"
+            id={defaultSelectable ? `${uid}-opt-0` : undefined}
+            role="option"
+            aria-selected={defaultSelectable && activeIdx === 0}
             class="mp-row"
             class:cur={view === provider && model === null}
             class:kbd-active={defaultSelectable && activeIdx === 0}
@@ -403,6 +461,9 @@
           <div class="mp-rowwrap">
             <button
               type="button"
+              id={rowIdx >= 0 ? `${uid}-opt-${rowIdx}` : undefined}
+              role="option"
+              aria-selected={rowIdx >= 0 && activeIdx === rowIdx}
               class="mp-row"
               class:cur={isCur}
               class:kbd-active={rowIdx >= 0 && activeIdx === rowIdx}
@@ -431,6 +492,7 @@
         {:else}
           <p class="mp-empty">{view === '★' ? 'Star a model to keep it here.' : 'No models match.'}</p>
         {/each}
+        </div>
         {#if !showAll && !query.trim() && rows.length > PAGE}
           <button type="button" class="btn small ghost mp-more" onclick={() => void expandMore()}>
             Show {rows.length - PAGE} more
@@ -519,245 +581,44 @@
     color: var(--text-dim);
     cursor: pointer;
   }
-  .mp-prov:hover:not(:disabled) {
-    background: var(--hover);
-  }
-  .mp-prov.on {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .mp-prov:disabled {
-    opacity: var(--disabled-opacity);
-    cursor: default;
-  }
-  .mp-prov-name {
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .mp-sep {
-    inline-size: 20px;
-    margin: 4px auto;
-    border: 0;
-    border-block-start: 1px solid var(--border);
-  }
-  .mp-switch {
-    margin: 0;
-    padding: 0 8px 4px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .mp-main {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-  }
-  .mp-cols {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    overflow: hidden;
-  }
-  .mp-models {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    padding: 6px;
-    overflow-y: auto;
-  }
-  .mp-models {
-    flex: 1;
-    min-width: 0;
-  }
-  /* Reasoning: one compact row under the models (was a tall column). */
-  .mp-effort {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    border-block-start: 1px solid var(--border);
-    flex-shrink: 0;
-    min-width: 0;
-  }
-  .mp-effort-row {
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-  /* The rail is icons only: the picked provider is named here. */
-  .mp-provname {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 0;
-    padding: 4px 8px 2px;
-    font-size: var(--fs-s);
-    font-weight: 600;
-    color: var(--text);
-  }
-  .mp-search {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding-inline: 8px;
-    margin-block-end: 4px;
-    color: var(--text-dim);
-  }
-  .mp-search input {
-    flex: 1;
-    min-width: 0;
-    block-size: 30px;
-    border: 0;
-    padding: 0;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    outline: none;
-  }
-  .mp-search:focus-within {
-    color: var(--text);
-    box-shadow: 0 1px 0 0 var(--accent-text);
-  }
-  .mp-rowwrap {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-  }
-  /* Only the starred row grows sideways; a column row (Default model, the
-     Reasoning levels) keeps its 30px instead of stretching to the rail. */
-  .mp-rowwrap > .mp-row {
-    flex: 1;
-  }
-  .mp-row {
-    flex: none;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    block-size: 30px;
-    padding-inline: 6px 8px;
-    border: 0;
-    border-radius: var(--radius-m);
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    text-align: start;
-    cursor: pointer;
-  }
-  .mp-row:hover:not(:disabled),
-  .mp-row.kbd-active:not(:disabled) {
-    background: var(--hover);
-  }
-  .mp-row.kbd-active:not(:disabled) {
-    outline: 1px solid var(--accent-line);
-    outline-offset: -1px;
-  }
-  .mp-row.cur {
-    font-weight: 500;
-  }
-  .mp-row:disabled {
-    opacity: var(--disabled-opacity);
-    cursor: default;
-  }
-  .mp-check {
-    inline-size: 14px;
-    display: inline-flex;
-    color: var(--accent-text);
-    flex-shrink: 0;
-  }
-  .mp-name {
-    flex: 1;
-    min-width: 0;
-  }
-  /* A phone: a bottom sheet with its title, the providers in one scrolling row. */
-  .mp-panel.sheet {
-    inset-inline: 0;
-    inset-block-end: 0;
-    inline-size: 100%;
-    max-block-size: 85dvh;
-    flex-direction: column;
-    border-end-start-radius: 0;
-    border-end-end-radius: 0;
-    padding-block-end: var(--safe-bottom);
-  }
-  .mp-sheet-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding-block: 6px;
-    padding-inline: 14px 6px;
-    border-block-end: 1px solid var(--border);
-  }
-  .mp-sheet-title {
-    margin: 0;
-    font-size: var(--fs-l);
-    font-weight: 600;
-  }
-  .mp-sheet-close {
-    inline-size: calc(var(--hit-min) + 8px);
-    block-size: calc(var(--hit-min) + 8px);
-  }
-  .mp-panel.sheet .mp-rail {
-    flex-direction: row;
-    overflow-x: auto;
-    border-inline-end: 0;
-    border-block-end: 1px solid var(--border);
-  }
-  .mp-panel.sheet .mp-prov {
-    inline-size: auto;
-    min-inline-size: 0;
-    block-size: calc(var(--hit-min) + 8px);
-    flex-shrink: 0;
-  }
-  .mp-panel.sheet .mp-sep {
-    inline-size: 1px;
-    block-size: 20px;
-    margin: auto 4px;
-    border-block-start: 0;
-    border-inline-start: 1px solid var(--border);
-  }
-  /* A touch screen has no ⌘ key: no shortcut hints there. */
-  @media (pointer: coarse) {
-    .mp-kbd {
-      display: none;
-    }
-  }
-  .mp-hint {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    flex-shrink: 0;
-  }
-  .mp-fav {
-    color: var(--text-dim);
-  }
-  .mp-fav.on {
-    color: var(--warning);
-  }
-  .mp-fav.on :global(svg path) {
-    fill: currentColor;
-  }
-  .mp-empty {
-    margin: 0;
-    padding: 10px 8px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .mp-more {
-    align-self: flex-start;
-    margin: 4px;
-  }
-  .mp-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 10px;
-    border-block-start: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-  .mp-foot-label {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
+  .mp-prov:hover:not(:disabled) { background: var(--hover); }
+  .mp-prov.on { background: var(--accent-soft); color: var(--accent-text); }
+  .mp-prov:disabled { opacity: var(--disabled-opacity); cursor: default; }
+  .mp-prov-name { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mp-sep { inline-size: 20px; margin: 4px auto; border: 0; border-block-start: 1px solid var(--border); }
+  .mp-switch { margin: 0; padding: 0 8px 4px; font-size: var(--fs-s); color: var(--text-dim); }
+  .mp-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .mp-cols { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+  .mp-models { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 6px; overflow-y: auto; }
+  .mp-effort { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-block-start: 1px solid var(--border); flex-shrink: 0; min-width: 0; }
+  .mp-effort-row { flex-wrap: wrap; min-width: 0; }
+  .mp-provname { display: flex; align-items: center; gap: 6px; margin: 0; padding: 4px 8px 2px; font-size: var(--fs-s); font-weight: 600; color: var(--text); }
+  .mp-search { display: flex; align-items: center; gap: 6px; padding-inline: 8px; margin-block-end: 4px; color: var(--text-dim); }
+  .mp-search input { flex: 1; min-width: 0; block-size: 30px; border: 0; padding: 0; background: transparent; color: var(--text); font: inherit; outline: none; }
+  .mp-search:focus-within { color: var(--text); box-shadow: 0 1px 0 0 var(--accent-text); }
+  .mp-rowwrap { display: flex; align-items: center; min-width: 0; }
+  .mp-rowwrap > .mp-row { flex: 1; }
+  .mp-row { flex: none; min-width: 0; display: flex; align-items: center; gap: 6px; block-size: 30px; padding-inline: 6px 8px; border: 0; border-radius: var(--radius-m); background: transparent; color: var(--text); font: inherit; text-align: start; cursor: pointer; }
+  .mp-row:hover:not(:disabled), .mp-row.kbd-active:not(:disabled) { background: var(--hover); }
+  .mp-row.kbd-active:not(:disabled) { outline: 1px solid var(--accent-line); outline-offset: -1px; }
+  .mp-row.cur { font-weight: 500; }
+  .mp-row:disabled { opacity: var(--disabled-opacity); cursor: default; }
+  .mp-check { inline-size: 14px; display: inline-flex; color: var(--accent-text); flex-shrink: 0; }
+  .mp-name { flex: 1; min-width: 0; }
+  .mp-panel.sheet { inset-inline: 0; inset-block-end: 0; inline-size: 100%; max-block-size: 85dvh; flex-direction: column; border-end-start-radius: 0; border-end-end-radius: 0; padding-block-end: var(--safe-bottom); }
+  .mp-sheet-head { display: flex; align-items: center; justify-content: space-between; padding-block: 6px; padding-inline: 14px 6px; border-block-end: 1px solid var(--border); }
+  .mp-sheet-title { margin: 0; font-size: var(--fs-l); font-weight: 600; }
+  .mp-sheet-close { inline-size: calc(var(--hit-min) + 8px); block-size: calc(var(--hit-min) + 8px); }
+  .mp-panel.sheet .mp-rail { flex-direction: row; overflow-x: auto; border-inline-end: 0; border-block-end: 1px solid var(--border); }
+  .mp-panel.sheet .mp-prov { inline-size: auto; min-inline-size: 0; block-size: calc(var(--hit-min) + 8px); flex-shrink: 0; }
+  .mp-panel.sheet .mp-sep { inline-size: 1px; block-size: 20px; margin: auto 4px; border-block-start: 0; border-inline-start: 1px solid var(--border); }
+  @media (pointer: coarse) { .mp-kbd { display: none; } }
+  .mp-hint { font-size: var(--fs-xs); color: var(--text-dim); flex-shrink: 0; }
+  .mp-fav { color: var(--text-dim); }
+  .mp-fav.on { color: var(--warning); }
+  .mp-fav.on :global(svg path) { fill: currentColor; }
+  .mp-empty { margin: 0; padding: 10px 8px; font-size: var(--fs-s); color: var(--text-dim); }
+  .mp-more { align-self: flex-start; margin: 4px; }
+  .mp-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-block-start: 1px solid var(--border); flex-shrink: 0; }
+  .mp-foot-label { font-size: var(--fs-s); color: var(--text-dim); }
 </style>

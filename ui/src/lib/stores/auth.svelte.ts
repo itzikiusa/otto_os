@@ -127,17 +127,30 @@ export const META_BOOT_TIMEOUT_MS = 5_000;
  *  costs a spinner — the shell stays up — so give it more room. */
 export const META_REBOOT_TIMEOUT_MS = 10_000;
 
-/** `GET /meta`, aborted (and rejected) after `ms`. */
-function metaWithin(ms: number): Promise<MetaResp> {
+/** `GET /meta`, aborted (and rejected) after `ms` or when `external` aborts. */
+function metaWithin(ms: number, external?: AbortSignal): Promise<MetaResp> {
   const ctl = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onExternalAbort: (() => void) | undefined;
   const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
+    const abortWith = (reason: string) => {
       ctl.abort();
-      reject(new Error('timeout'));
-    }, ms);
+      reject(new Error(reason));
+    };
+    timer = setTimeout(() => abortWith('timeout'), ms);
+    if (external) {
+      if (external.aborted) {
+        abortWith('aborted');
+        return;
+      }
+      onExternalAbort = () => abortWith('aborted');
+      external.addEventListener('abort', onExternalAbort, { once: true });
+    }
   });
-  return Promise.race([api.get<MetaResp>('/meta', ctl.signal), expired]).finally(() => clearTimeout(timer));
+  return Promise.race([api.get<MetaResp>('/meta', ctl.signal), expired]).finally(() => {
+    clearTimeout(timer);
+    if (external && onExternalAbort) external.removeEventListener('abort', onExternalAbort);
+  });
 }
 
 /** Backoff after a failed `/auth/capabilities` read (ms); the last repeats.
@@ -370,14 +383,32 @@ class AuthStore {
   }
 
   private booting = false;
+  private activeBootCtl: AbortController | null = null;
+  private rerunBootAfterAbort = false;
 
-  async boot(retry = false): Promise<void> {
-    if (this.booting) return;
+  /** Run the boot sequence. When `force` is true (e.g. desktop supervisor just
+   *  reported the restarted daemon healthy), abort any stalled in-flight cold
+   *  boot probe so startup attaches immediately instead of waiting out the
+   *  5 s `META_BOOT_TIMEOUT_MS` deadline. */
+  async boot(retry = false, force = false): Promise<void> {
+    if (this.booting) {
+      if (force && this.phase !== 'ready' && this.activeBootCtl) {
+        this.rerunBootAfterAbort = true;
+        this.activeBootCtl.abort();
+      }
+      return;
+    }
     this.booting = true;
     try {
       await this.performBoot(retry);
     } finally {
       this.booting = false;
+      if (this.rerunBootAfterAbort && this.phase !== 'ready') {
+        this.rerunBootAfterAbort = false;
+        await this.boot(true);
+      } else {
+        this.rerunBootAfterAbort = false;
+      }
     }
   }
 
@@ -386,84 +417,96 @@ class AuthStore {
     // and a re-boot of an already-running app refreshes in place: dropping
     // back to 'loading' unmounts the whole shell (a visible full reload).
     if (!retry && this.phase !== 'ready') this.phase = 'loading';
-    // With a token, identity + grants go out WITH /meta instead of after it
-    // (perf F3: three serial round-trips → one; it matters on a remote
-    // daemon). Onboarding / login / offline below just drop the results.
-    const token = getToken();
-    const early = token
-      ? { me: api.get<MeResp>('/auth/me'), caps: api.get<CapabilitiesResp>('/auth/capabilities') }
-      : null;
-    // Observed now, so a branch that never awaits them can't leave an
-    // unhandled rejection behind.
-    early?.me.catch(() => {});
-    early?.caps.catch(() => {});
-    const running = this.phase === 'ready';
+    const bootCtl = new AbortController();
+    this.activeBootCtl = bootCtl;
     try {
-      this.meta = await metaWithin(running ? META_REBOOT_TIMEOUT_MS : META_BOOT_TIMEOUT_MS);
-      // Background/slow calls move to the daemon's second loopback host
-      // (a separate socket pool) when it advertises one.
-      setAltLoopbackBase(this.meta.alt_loopback_base);
-    } catch {
-      // Like the /auth/me catch below: an in-place re-boot of a running app
-      // keeps the shell (editors, drafts, terminals) up — only a cold boot
-      // falls to the offline screen and its retry loop (S13-304).
-      if (this.phase !== 'ready') this.phase = 'offline';
-      return;
-    }
-    if (this.meta.needs_onboarding) {
-      this.phase = 'onboarding';
-      return;
-    }
-    if (!getToken()) {
-      this.phase = 'login';
-      return;
-    }
-    try {
-      if (early && token === getToken()) {
-        this.applyMe(await early.me);
-        this.resetCapabilitiesRetry();
-        this.capabilities = {};
-        try {
-          const resp = await early.caps;
-          if (token === getToken()) this.capabilitiesLoaded(resp.capabilities);
-        } catch {
-          // Non-fatal for boot, but flagged and retried (capabilitiesError).
-          this.capabilitiesFailed(token);
-        }
-      } else {
-        await this.loadMe();
-        // Errors are non-fatal.
-        await this.loadCapabilities();
+      // With a token, identity + grants go out WITH /meta instead of after it
+      // (perf F3: three serial round-trips → one; it matters on a remote
+      // daemon). Onboarding / login / offline below just drop the results.
+      const token = getToken();
+      const early = token
+        ? {
+            me: api.get<MeResp>('/auth/me', bootCtl.signal),
+            caps: api.get<CapabilitiesResp>('/auth/capabilities', bootCtl.signal),
+          }
+        : null;
+      // Observed now, so a branch that never awaits them can't leave an
+      // unhandled rejection behind.
+      early?.me.catch(() => {});
+      early?.caps.catch(() => {});
+      const running = this.phase === 'ready';
+      try {
+        this.meta = await metaWithin(
+          running ? META_REBOOT_TIMEOUT_MS : META_BOOT_TIMEOUT_MS,
+          running ? undefined : bootCtl.signal,
+        );
+        // Background/slow calls move to the daemon's second loopback host
+        // (a separate socket pool) when it advertises one.
+        setAltLoopbackBase(this.meta.alt_loopback_base);
+      } catch {
+        // Like the /auth/me catch below: an in-place re-boot of a running app
+        // keeps the shell (editors, drafts, terminals) up — only a cold boot
+        // falls to the offline screen and its retry loop (S13-304).
+        if (this.phase !== 'ready') this.phase = 'offline';
+        return;
       }
-      const resume = Number(ssGet(ONBOARDING_RESUME_KEY) ?? '');
-      if (Number.isInteger(resume) && resume >= 2 && resume <= 4) {
-        this.onboardingResumeStep = resume;
+      if (this.meta.needs_onboarding) {
         this.phase = 'onboarding';
         return;
       }
-      this.phase = 'ready';
-      this.scheduleProvisionalMetaRefresh();
-    } catch (e) {
-      // Only a rejected token means "sign in again". A timeout / 5xx / dropped
-      // connection on /auth/me (daemon restarting, sleep/wake) used to land on
-      // the login screen with a perfectly valid token: stay offline instead —
-      // App polls boot(true) every 2 s — or, for an in-place re-boot of a
-      // running app, keep the shell up.
-      if (e instanceof ApiError && e.status === 401) {
-        // An expired impersonation token (S13-302: the 4401 re-boot, a reload
-        // past the 30-minute TTL) falls back to the admin's own session in
-        // this tab instead of signing them out of it.
-        if (token !== null && token === getImpersonationToken()) {
-          endImpersonation();
-          clearIdeAuthStorage();
-          if (getToken()) return this.performBoot(true);
-        }
-        setToken(null);
-        clearIdeAuthStorage();
+      if (!getToken()) {
         this.phase = 'login';
-      } else if (this.phase !== 'ready') {
-        this.phase = 'offline';
+        return;
       }
+      try {
+        if (early && token === getToken()) {
+          this.applyMe(await early.me);
+          this.resetCapabilitiesRetry();
+          this.capabilities = {};
+          try {
+            const resp = await early.caps;
+            if (token === getToken()) this.capabilitiesLoaded(resp.capabilities);
+          } catch {
+            // Non-fatal for boot, but flagged and retried (capabilitiesError).
+            this.capabilitiesFailed(token);
+          }
+        } else {
+          await this.loadMe();
+          // Errors are non-fatal.
+          await this.loadCapabilities();
+        }
+        const resume = Number(ssGet(ONBOARDING_RESUME_KEY) ?? '');
+        if (Number.isInteger(resume) && resume >= 2 && resume <= 4) {
+          this.onboardingResumeStep = resume;
+          this.phase = 'onboarding';
+          return;
+        }
+        this.phase = 'ready';
+        this.scheduleProvisionalMetaRefresh();
+      } catch (e) {
+        // Only a rejected token means "sign in again". A timeout / 5xx / dropped
+        // connection on /auth/me (daemon restarting, sleep/wake) used to land on
+        // the login screen with a perfectly valid token: stay offline instead —
+        // App polls boot(true) every 2 s — or, for an in-place re-boot of a
+        // running app, keep the shell up.
+        if (e instanceof ApiError && e.status === 401) {
+          // An expired impersonation token (S13-302: the 4401 re-boot, a reload
+          // past the 30-minute TTL) falls back to the admin's own session in
+          // this tab instead of signing them out of it.
+          if (token !== null && token === getImpersonationToken()) {
+            endImpersonation();
+            clearIdeAuthStorage();
+            if (getToken()) return this.performBoot(true);
+          }
+          setToken(null);
+          clearIdeAuthStorage();
+          this.phase = 'login';
+        } else if (this.phase !== 'ready') {
+          this.phase = 'offline';
+        }
+      }
+    } finally {
+      if (this.activeBootCtl === bootCtl) this.activeBootCtl = null;
     }
   }
 

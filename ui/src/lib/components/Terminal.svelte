@@ -255,6 +255,7 @@
   import TermKeysBar from './TermKeysBar.svelte';
   import Icon from './Icon.svelte';
   import { terminalReply } from './terminalInput'; import { guardSelection } from './termSelection';
+  import { attachTermWheel, syncViewportScroll } from './termWheel';
   import { plural } from '../plural';
 
   interface Props {
@@ -331,6 +332,7 @@
     return { update, destroy() { node.removeEventListener('keydown', onKey); } };
   }
   let term: Terminal | null = null;
+  let wheelCtl: { syncScrollbar: () => void; destroy: () => void } | null = null;
   let fit: FitAddon | null = null;
   let search: SearchAddon | null = null;
   let webglAddon: WebglAddon | null = null;
@@ -1246,6 +1248,8 @@
     }
     const from = `${term.cols}x${term.rows}`;
     term.resize(g.cols, g.rows);
+    syncViewportScroll(term);
+    wheelCtl?.syncScrollbar();
     const to = `${term.cols}x${term.rows}`;
     if (from !== to) {
       localReflowed = true;
@@ -1285,6 +1289,7 @@
       if (term.element && screen) {
         const scrollbar = term.options.scrollback === 0 ? 0 : (term.options.overviewRuler?.width || 15);
         term.element.style.width = `${Math.ceil(screen.getBoundingClientRect().width + scrollbar)}px`;
+        wheelCtl?.syncScrollbar();
       }
       return false;
     }
@@ -1324,7 +1329,8 @@
     } catch {
       return false; // detached mid-fit
     }
-    if (target !== cur) forceViewportRefresh();
+    if (target !== cur) { forceViewportRefresh(); syncViewportScroll(term); }
+    wheelCtl?.syncScrollbar();
     return true;
   }
 
@@ -2290,6 +2296,8 @@
       sendResize(true);
       verifyFitSoon();
       forceViewportRefresh();
+      syncViewportScroll(term);
+      wheelCtl?.syncScrollbar();
       // Painted at another viewer's grid while parked: take the grid back
       // (primary pane) and rebuild once it is ours (onGridFrame / settleGrid).
       if (gridSync.owed && claimOnAttach && !readOnly) gridSync.claim();
@@ -2457,6 +2465,7 @@
       pasteTextWithGuard(pastedText, term, sessionId, sock, transformFrame);
     };
     container.addEventListener('paste', onPaste, true);
+    wheelCtl = attachTermWheel({ host: container, getTerm: () => term, isReadOnly: () => readOnly });
 
     let didFirstFit = adopted;
     let refitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2564,6 +2573,7 @@
       unregisterSelectAll();
       container.removeEventListener('paste', onPaste, true);
       container.removeEventListener('copy', onCopy, true);
+      wheelCtl?.destroy(); wheelCtl = null;
       // Search decorations live on the engine: a parked one must not come
       // back highlighted (the bar's open/query park with it; this also cancels the local find).
       resetFind(parkable && canPark() ? connectedSid : null);
@@ -2646,14 +2656,14 @@
       term.options.fontSize = size;
       clearWebglAtlas();
       if (safeFit()) sendResize();
-      forceViewportRefresh();
+      forceViewportRefresh(); syncViewportScroll(term); wheelCtl?.syncScrollbar();
     }
   });
 
   // react to a host changing the scrollback depth (tile ↔ primary pane)
   $effect(() => {
     const lines = scrollback;
-    if (term && term.options.scrollback !== lines) term.options.scrollback = lines;
+    if (term && term.options.scrollback !== lines) { term.options.scrollback = lines; syncViewportScroll(term); }
   });
 
   // react to the ⌥-as-Meta / screen-reader settings (live options; the
@@ -3097,9 +3107,13 @@
     inset-inline: 8px 0;
     overflow-x: auto;
     overflow-y: hidden;
+    overscroll-behavior: contain;
     direction: ltr;
     contain: strict;
     touch-action: none;
+  }
+  .term-host :global(.xterm-scrollable-element > .scrollbar.vertical) {
+    transform: translateX(var(--term-vbar-x, 0px));
   }
   .term-host.force-dark {
     background: var(--term-bg);

@@ -1,13 +1,11 @@
 <script lang="ts">
-  // History side tab → "All connections": the recent query history of every
-  // database connection (history-all.ts), newest first, with a connection
-  // filter. Opening a row switches to its connection and opens the statement
-  // in a new tab (never runs it). Connections this user cannot read are
-  // skipped and counted, never shown as an error for the whole list.
-  import { onMount } from 'svelte';
+  // History side tab → "All connections": single authorization-scoped cursor
+  // query (`GET /db/history`) merged server-side, with windowed row rendering.
+  import { onMount, untrack } from 'svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import { api } from '../../lib/api/client';
   import type { DbHistoryEntry } from '../../lib/api/types';
   import { database } from '../../lib/stores/database.svelte';
@@ -15,35 +13,86 @@
   import { stmtPreview } from '../../lib/database/sql-util';
   import { rel } from '../../lib/stores/now.svelte';
   import { plural } from '../../lib/plural';
-  import { ALL_HISTORY_PER_CONN, historyConnections, mergeHistory, type AllHistoryRow, type ConnLike } from './history-all';
+  import {
+    ALL_HISTORY_PER_CONN,
+    buildAllHistoryPath,
+    historyConnections,
+    type AllHistoryCursor,
+    type AllHistoryPageResp,
+    type AllHistoryRow,
+  } from './history-all';
 
   let { search = '' }: { search?: string } = $props();
 
-  let lists = $state.raw<{ conn: ConnLike; rows: DbHistoryEntry[] }[]>([]);
+  let rows = $state.raw<AllHistoryRow[]>([]);
+  let connList = $state.raw<{ id: string; name: string }[]>([]);
   let loading = $state(false);
+  let loadingMore = $state(false);
   let error = $state<string | null>(null);
   let skipped = $state(0);
   let connId = $state('');
+  let nextCursor = $state<AllHistoryCursor | null>(null);
+  let loadSeq = 0;
+  let activeAc: AbortController | null = null;
 
-  async function load(): Promise<void> {
-    if (loading) return;
-    loading = true;
-    const conns = historyConnections(database.connections);
-    const got = await Promise.allSettled(
-      conns.map((c) => api.get<DbHistoryEntry[]>(`/connections/${c.id}/db/history?limit=${ALL_HISTORY_PER_CONN}`)),
-    );
-    lists = conns.flatMap((conn, i) => {
-      const r = got[i];
-      return r.status === 'fulfilled' ? [{ conn, rows: r.value }] : [];
-    });
-    skipped = got.filter((r) => r.status === 'rejected').length;
-    error = conns.length > 0 && lists.length === 0 ? 'No connection’s history could be read.' : null;
-    loading = false;
+  const lw = new ListWindow('.ha-row', { min: 40, overscan: 10 });
+  const win = $derived(lw.range(rows.length));
+  const visibleRows = $derived(rows.slice(win.start, win.end));
+
+  async function load(append = false): Promise<void> {
+    if (append && (!nextCursor || loading || loadingMore)) return;
+    const seq = ++loadSeq;
+    activeAc?.abort();
+    const ac = (activeAc = new AbortController());
+    if (append) loadingMore = true;
+    else loading = true;
+    error = null;
+    try {
+      const conns = historyConnections(database.connections, 50);
+      const path = buildAllHistoryPath({
+        connectionIds: conns.map((c) => c.id),
+        connId: connId || undefined,
+        search,
+        cursor: append ? nextCursor : null,
+        limit: ALL_HISTORY_PER_CONN,
+      });
+      const resp = await api.get<AllHistoryPageResp>(path, ac.signal);
+      if (seq !== loadSeq || ac.signal.aborted) return;
+      rows = append ? [...rows, ...resp.items] : resp.items;
+      if (!append) connList = resp.connections;
+      nextCursor = resp.next_cursor;
+      skipped = resp.skipped;
+      if (conns.length > 0 && resp.connections.length === 0 && rows.length === 0) {
+        error = 'No connection’s history could be read.';
+      }
+    } catch (e) {
+      if (seq !== loadSeq || ac.signal.aborted) return;
+      error = e instanceof Error ? e.message : 'Couldn’t load query history.';
+    } finally {
+      if (seq === loadSeq) {
+        loading = false;
+        loadingMore = false;
+      }
+    }
   }
-  // Once per mount (Refresh reloads): load() reads its own state.
-  onMount(() => void load());
 
-  const rows = $derived(mergeHistory(lists, connId, search));
+  onMount(() => {
+    void load(false);
+    return () => activeAc?.abort();
+  });
+
+  // Reload from server when search or connection scope changes after mount.
+  let initialized = false;
+  $effect(() => {
+    void connId;
+    void search;
+    if (!initialized) {
+      initialized = true;
+      return;
+    }
+    const t = setTimeout(() => void untrack(() => load(false)), 160);
+    return () => clearTimeout(t);
+  });
 
   async function open(h: AllHistoryRow): Promise<void> {
     try {
@@ -62,27 +111,36 @@
 <div class="ha-bar">
   <select class="ha-conn" bind:value={connId} aria-label="Show history of" title="Show history of one connection or all">
     <option value="">All connections</option>
-    {#each lists as l (l.conn.id)}<option value={l.conn.id}>{l.conn.name}</option>{/each}
+    {#each connList as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
   </select>
-  <button class="icon-btn" type="button" onclick={() => void load()} disabled={loading} aria-label="Refresh history" title="Refresh history"><Icon name="refresh" size={12} /></button>
+  <button class="icon-btn" type="button" onclick={() => void load(false)} disabled={loading} aria-label="Refresh history" title="Refresh history"><Icon name="refresh" size={12} /></button>
 </div>
-{#if skipped > 0 && lists.length > 0}
+{#if skipped > 0 && connList.length > 0}
   <p class="ha-note">{plural(skipped, 'connection')} could not be read and {skipped === 1 ? 'is' : 'are'} not listed.</p>
 {/if}
-<LoadState what="query history" variant="compact" {loading} {error} empty={lists.length === 0} onretry={() => void load()}>
+<LoadState what="query history" variant="compact" {loading} {error} empty={rows.length === 0 && !search.trim() && !connId} onretry={() => void load(false)}>
   {#snippet emptyView()}<EmptyState icon="clock" title="No query history yet" body="Queries you run on any connection show up here." />{/snippet}
   {#if rows.length === 0}
     <EmptyState icon="search" title="No matches" body="No history matches this filter." />
   {:else}
-    {#each rows as h (h.connection_id + h.id)}
-      <button class="ha-row" class:bad={!h.ok} onclick={() => void open(h)} title={h.error ? stmtPreview(h.error, 1000) : stmtPreview(h.statement, 1000)} data-testid="db-history-all-row">
-        <span class="ha-dot" class:ok={h.ok}></span>
-        <span class="ha-main">
-          <span class="ha-stmt mono" dir="ltr">{stmtPreview(h.statement)}</span>
-          <span class="ha-meta">{h.connName} · {h.ok ? `${h.row_count}r` : 'err'} · {rel(h.created_at, { compact: true })}</span>
-        </span>
+    <div class="ha-list" {@attach lw.attach}>
+      {#if win.top > 0}<div style="height: {win.top}px" aria-hidden="true"></div>{/if}
+      {#each visibleRows as h (h.connection_id + h.id)}
+        <button class="ha-row" class:bad={!h.ok} onclick={() => void open(h)} title={h.error ? stmtPreview(h.error, 1000) : stmtPreview(h.statement, 1000)} data-testid="db-history-all-row">
+          <span class="ha-dot" class:ok={h.ok}></span>
+          <span class="ha-main">
+            <span class="ha-stmt mono" dir="ltr">{stmtPreview(h.statement)}</span>
+            <span class="ha-meta">{h.connName} · {h.ok ? `${h.row_count}r` : 'err'} · {rel(h.created_at, { compact: true })}</span>
+          </span>
+        </button>
+      {/each}
+      {#if win.bottom > 0}<div style="height: {win.bottom}px" aria-hidden="true"></div>{/if}
+    </div>
+    {#if nextCursor}
+      <button class="ha-more" type="button" onclick={() => void load(true)} disabled={loadingMore}>
+        {loadingMore ? 'Loading history…' : 'Load more'}
       </button>
-    {/each}
+    {/if}
   {/if}
 </LoadState>
 
@@ -148,5 +206,31 @@
   .ha-meta {
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  .ha-list {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .ha-more {
+    display: block;
+    width: calc(100% - 16px);
+    margin: 6px 8px 8px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    cursor: pointer;
+    text-align: center;
+  }
+  .ha-more:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .ha-more:disabled {
+    opacity: var(--disabled-opacity);
+    cursor: default;
   }
 </style>

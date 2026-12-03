@@ -14,6 +14,10 @@ pub const ROOM_TTL: Duration = Duration::from_secs(8 * 3600);
 pub const INVITE_TTL: Duration = Duration::from_secs(600);
 pub const PENDING_TTL: Duration = Duration::from_secs(120);
 pub const GRACE: Duration = Duration::from_secs(30);
+/// Keep full snapshots comfortably below the client's 1 MiB frame ceiling even
+/// when messages contain heavy JSON escaping (quotes, backslashes, control chars).
+const MAX_SNAPSHOT_BYTES: usize = 900 * 1024;
+const MAX_SNAPSHOT_MSG_BYTES: usize = 650 * 1024;
 pub type SharedRoom = Arc<Mutex<Room>>;
 #[derive(Default)]
 struct RoomIndex {
@@ -521,10 +525,68 @@ impl Room {
         self.record_event(&event);
         let _ = self.signal.send(Notice::Event { to, event });
     }
-    pub fn snapshot(&self, id: &str) -> Result<RoomSnapshot> {
+    fn visible_members(&self, id: &str) -> Vec<RoomMember> {
+        let mut members: Vec<_> = self
+            .members
+            .values()
+            .filter(|m| {
+                m.valid() && (id == self.host || m.view.admission == RoomAdmission::Admitted)
+            })
+            .map(|m| m.view.clone())
+            .collect();
+        members.sort_by(|a, b| a.id.cmp(&b.id));
+        members
+    }
+
+    fn bounded_messages(&self) -> Vec<RoomMessage> {
+        let mut kept = Vec::new();
+        let mut used = 0usize;
+        for m in self.messages.iter().rev() {
+            let encoded_len = serde_json::to_string(m)
+                .map(|s| s.len() + 1)
+                .unwrap_or(m.text.len() + 128);
+            if !kept.is_empty() && used.saturating_add(encoded_len) > MAX_SNAPSHOT_MSG_BYTES {
+                break;
+            }
+            used = used.saturating_add(encoded_len);
+            kept.push(m.clone());
+        }
+        kept.reverse();
+        kept
+    }
+
+    /// Lightweight summary projection for the lobby listing (`/rooms`) that avoids
+    /// cloning and serializing chat history, annotations, and presentations.
+    pub fn summary_snapshot(&self, id: &str) -> Result<RoomSnapshot> {
         let member = self.member(id)?;
         let admitted = member.view.admission == RoomAdmission::Admitted;
         Ok(RoomSnapshot {
+            recap: None,
+            room_id: self.id.clone(),
+            member_id: id.into(),
+            admission: member.view.admission,
+            session_id: admitted.then(|| self.session.clone()),
+            session_title: admitted.then(|| self.title.clone()),
+            provider: admitted.then(|| self.provider.clone()),
+            host_member_id: admitted.then(|| self.host.clone()),
+            driver_member_id: admitted.then(|| self.driver.clone()),
+            grant_epoch: admitted.then_some(self.grant_epoch),
+            expires_at: admitted.then(|| self.expires.to_rfc3339()),
+            members: admitted.then(|| self.visible_members(id)),
+            messages: None,
+            presentations: None,
+            annotation_grants: None,
+            annotations: None,
+            annotations_enabled: None,
+            audio_epoch: None,
+            audio_enforced_epoch: None,
+        })
+    }
+
+    pub fn snapshot(&self, id: &str) -> Result<RoomSnapshot> {
+        let member = self.member(id)?;
+        let admitted = member.view.admission == RoomAdmission::Admitted;
+        let mut snap = RoomSnapshot {
             recap: if admitted {
                 self.recap.as_ref().map(|r| r.view.clone())
             } else {
@@ -540,20 +602,8 @@ impl Room {
             driver_member_id: admitted.then(|| self.driver.clone()),
             grant_epoch: admitted.then_some(self.grant_epoch),
             expires_at: admitted.then(|| self.expires.to_rfc3339()),
-            members: admitted.then(|| {
-                let mut members: Vec<_> = self
-                    .members
-                    .values()
-                    .filter(|m| {
-                        m.valid()
-                            && (id == self.host || m.view.admission == RoomAdmission::Admitted)
-                    })
-                    .map(|m| m.view.clone())
-                    .collect();
-                members.sort_by(|a, b| a.id.cmp(&b.id));
-                members
-            }),
-            messages: admitted.then(|| self.messages.iter().cloned().collect()),
+            members: admitted.then(|| self.visible_members(id)),
+            messages: admitted.then(|| self.bounded_messages()),
             presentations: admitted.then(|| self.presentations.clone()),
             annotation_grants: admitted.then(|| self.grants.clone()),
             annotations: admitted.then(|| {
@@ -577,7 +627,15 @@ impl Room {
             annotations_enabled: admitted.then_some(self.annotations_enabled),
             audio_epoch: admitted.then_some(self.audio_epoch),
             audio_enforced_epoch: admitted.then_some(self.audio_enforced_epoch),
-        })
+        };
+        while snap.messages.as_ref().is_some_and(|m| !m.is_empty())
+            && serde_json::to_vec(&snap).is_ok_and(|v| v.len() > MAX_SNAPSHOT_BYTES)
+        {
+            if let Some(msgs) = snap.messages.as_mut() {
+                msgs.remove(0);
+            }
+        }
+        Ok(snap)
     }
     pub fn stop_source(&mut self, id: &str) {
         if let Some(presentation) = self.presentations.iter().find(|p| p.id == id).cloned() {

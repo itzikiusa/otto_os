@@ -72,8 +72,10 @@ use crate::{CommandSpec, PtyHandle, EMULATOR_SCROLLBACK_LINES};
 /// Incompatible-layout version of the wire protocol (see the module docs).
 pub const PROTO_MAJOR: u32 = 1;
 /// Additive revision of the wire protocol.
-pub const PROTO_MINOR: u32 = 2;
+pub const PROTO_MINOR: u32 = 3;
 // 1.1: `HolderInfo::last_output_unix_ms` (additive; older holders send none).
+// 1.2: `frame::HISTORY_CAP`.
+// 1.3: `frame::SNAPSHOT_REQ` / `frame::SNAPSHOT_RESP`.
 
 /// Environment marker the launcher sets on the holder process. A holder entry
 /// point refuses to run without it; it never reaches the session's child.
@@ -133,6 +135,10 @@ pub(crate) mod frame {
     /// restores it on attach, so the holder's copy of the history is bounded
     /// like the daemon's mirror. Older holders ignore it (unknown kind).
     pub const HISTORY_CAP: u8 = 0x13;
+    /// client → holder: `[u32 seq][u32 lines]` — on-demand formatted snapshot.
+    pub const SNAPSHOT_REQ: u8 = 0x14;
+    /// holder → client: `[u32 seq][u16 cols][u16 rows][snapshot bytes]`.
+    pub const SNAPSHOT_RESP: u8 = 0x15;
     /// client → holder: no longer needed — exit once the child is gone. FROZEN.
     pub const RELEASE: u8 = 0x7E;
     /// client → holder: end the child (HUP → TERM → KILL escalation). FROZEN.
@@ -1108,16 +1114,47 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
     let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<InputAck>();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<InputRequest>();
     let input_task = tokio::spawn(input_loop(Arc::clone(&sh.handle), in_rx, ack_tx));
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<ControlOp>();
+    let (snap_req_tx, mut snap_req_rx) = mpsc::unbounded_channel::<(u32, usize)>();
+    let ctrl_handle = Arc::clone(&sh.handle);
+    let ctrl_snap_tx = snap_req_tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(op) = ctrl_rx.recv() {
+            match op {
+                ControlOp::Resize(cols, rows) => {
+                    let _ = ctrl_handle.resize(cols, rows);
+                }
+                ControlOp::HistoryCap(lines) => {
+                    ctrl_handle.set_history_cap(lines);
+                }
+                ControlOp::Snapshot { seq, lines } => {
+                    let _ = ctrl_snap_tx.send((seq, lines));
+                }
+            }
+        }
+    });
     let (eof_tx, mut eof_rx) = oneshot::channel::<()>();
     let mut reader_task = tokio::spawn(client_reader(
         rd,
         Arc::clone(&sh),
         in_tx.clone(),
+        ctrl_tx,
         eof_tx,
         Arc::clone(&superseded),
     ));
 
-    let snap = sh.handle.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES);
+    let init_handle = Arc::clone(&sh.handle);
+    let snap = tokio::task::spawn_blocking(move || {
+        init_handle.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES)
+    })
+    .await;
+    let Ok(snap) = snap else {
+        superseded.store(true, Ordering::SeqCst);
+        input_task.abort();
+        reader_task.abort();
+        sh.release_claim(gen);
+        return;
+    };
     let grid = frame::grid(snap.cols, snap.rows);
     let snapshot_sent = frame::write_parts_async(&mut wr, frame::SNAPSHOT, &[&grid, &snap.data])
         .await
@@ -1125,6 +1162,8 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
     let mut out = snap.output;
     let mut exit_rx = sh.handle.on_exit();
     let mut exit_sent = false;
+    let mut snap_pending: Option<tokio::task::JoinHandle<(Option<u32>, crate::OutputSnapshot)>> =
+        None;
 
     if snapshot_sent {
         loop {
@@ -1137,7 +1176,48 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
                             }
                         }
                         _ = &mut eof_rx => break,
-                        chunk = out.recv() => {
+                        Some((seq, lines)) = snap_req_rx.recv(), if snap_pending.is_none() => {
+                            let h = Arc::clone(&sh.handle);
+                            snap_pending = Some(tokio::task::spawn_blocking(move || {
+                                (Some(seq), h.snapshot_and_subscribe(lines))
+                            }));
+                        }
+                        res = async {
+                            match snap_pending.as_mut() {
+                                Some(task) => task.await,
+                                None => std::future::pending().await,
+                            }
+                        }, if snap_pending.is_some() => {
+                            snap_pending = None;
+                            let Ok((req_seq, snap)) = res else {
+                                break;
+                            };
+                            out = snap.output;
+                            let grid = frame::grid(snap.cols, snap.rows);
+                            let write_res = match req_seq {
+                                Some(seq) => {
+                                    let seq_bytes = seq.to_be_bytes();
+                                    frame::write_parts_async(
+                                        &mut wr,
+                                        frame::SNAPSHOT_RESP,
+                                        &[&seq_bytes, &grid, &snap.data],
+                                    )
+                                    .await
+                                }
+                                None => {
+                                    frame::write_parts_async(
+                                        &mut wr,
+                                        frame::SNAPSHOT,
+                                        &[&grid, &snap.data],
+                                    )
+                                    .await
+                                }
+                            };
+                            if write_res.is_err() {
+                                break;
+                            }
+                        }
+                        chunk = out.recv(), if snap_pending.is_none() => {
                             match chunk {
                                 Ok(bytes) => {
                                     if write_frame(&mut wr, frame::OUTPUT, &bytes).await.is_err() {
@@ -1146,20 +1226,11 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                     // This client fell behind: replace the lost chunks
-                                    // with one fresh snapshot (it rebuilds from it).
-                                    let snap = sh.handle.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES);
-                                    out = snap.output;
-                                    let grid = frame::grid(snap.cols, snap.rows);
-                                    if frame::write_parts_async(
-                                        &mut wr,
-                                        frame::SNAPSHOT,
-                                        &[&grid, &snap.data],
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        break;
-                                    }
+                                    // with one fresh snapshot off the executor.
+                                    let h = Arc::clone(&sh.handle);
+                                    snap_pending = Some(tokio::task::spawn_blocking(move || {
+                                        (None, h.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES))
+                                    }));
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
@@ -1235,6 +1306,9 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
     // once, a superseded daemon closes on SUPERSEDED, a terminate() client
     // within 300 ms.
     superseded.store(true, Ordering::SeqCst);
+    if let Some(task) = snap_pending.take() {
+        task.abort();
+    }
     input_task.abort();
     let _ = wr.shutdown().await;
     let _ = tokio::time::timeout(CLIENT_DRAIN, &mut reader_task).await;
@@ -1242,11 +1316,18 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
     sh.release_claim(gen);
 }
 
+enum ControlOp {
+    Resize(u16, u16),
+    HistoryCap(usize),
+    Snapshot { seq: u32, lines: usize },
+}
+
 /// Inbound frames of the current client.
 async fn client_reader(
     mut rd: tokio::net::unix::OwnedReadHalf,
     sh: Arc<Shared>,
     in_tx: mpsc::UnboundedSender<InputRequest>,
+    ctrl_tx: std::sync::mpsc::Sender<ControlOp>,
     eof_tx: oneshot::Sender<()>,
     superseded: Arc<AtomicBool>,
 ) {
@@ -1279,12 +1360,20 @@ async fn client_reader(
             }
             Ok((frame::RESIZE, payload)) => {
                 if let Some((cols, rows, _)) = frame::parse_grid(&payload) {
-                    let _ = sh.handle.resize(cols, rows);
+                    let _ = ctrl_tx.send(ControlOp::Resize(cols, rows));
                 }
             }
             Ok((frame::HISTORY_CAP, payload)) if payload.len() >= 4 => {
                 let lines = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                sh.handle.set_history_cap(lines as usize);
+                let _ = ctrl_tx.send(ControlOp::HistoryCap(lines as usize));
+            }
+            Ok((frame::SNAPSHOT_REQ, payload)) if payload.len() >= 8 => {
+                let seq = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let lines = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let _ = ctrl_tx.send(ControlOp::Snapshot {
+                    seq,
+                    lines: lines as usize,
+                });
             }
             // KILL / RELEASE; unknown kinds are ignored (forward compatibility).
             Ok((kind, _)) => control_frame(&sh, kind),
@@ -1336,9 +1425,7 @@ async fn input_loop(
                 continue;
             }
         };
-        let res = handle
-            .write_async(&data, Duration::from_secs(24 * 60 * 60))
-            .await;
+        let res = handle.write_async(&data, Duration::from_secs(120)).await;
         let ack = InputAck {
             seq,
             error: res.err().map(|e| e.to_string()),
@@ -1357,22 +1444,14 @@ mod tests {
     /// Deliver to a real PTY, but hold the writer's completion until the test
     /// releases it. This forces the child-exit / input-ack scheduling race.
     struct DelayedCompletion {
-        input: std::sync::mpsc::SyncSender<crate::WriteJob>,
+        input: crate::InputQueue,
         release: std::sync::mpsc::Receiver<()>,
         fail: bool,
     }
 
     impl Write for DelayedCompletion {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            self.input
-                .send(crate::WriteJob {
-                    data: data.to_vec(),
-                    authorization: None,
-                    done: crate::WriteDone::Blocking(tx),
-                })
-                .unwrap();
-            let result = rx.recv().unwrap();
+            let result = self.input.send_blocking(data);
             let _ = self.release.recv();
             if self.fail {
                 return Err(std::io::Error::other("controlled tty write failure"));

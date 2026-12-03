@@ -11,15 +11,92 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::{
-    CollabHub, SharedBufferRecord, MAX_ROOM_EVENT_BYTES, MAX_SELECTIONS_PER_PEER,
-    MAX_SHARED_BUFFER_BYTES, MAX_SUBSCRIBERS_PER_ROOM,
+    CollabHub, SharedBufferRecord, SharedCollabFrame, MAX_ROOM_EVENT_BYTES,
+    MAX_SELECTIONS_PER_PEER, MAX_SHARED_BUFFER_BYTES, MAX_SUBSCRIBERS_PER_ROOM,
 };
 use crate::target::ResolvedTarget;
 use crate::types::{
     IdeCollabCursorReq, IdeCollabDebugActionReq, IdeCollabEditReq, IdeCollabEvent, IdeCollabRole,
-    IdeCollabRoom, IdeCollabStateResp, IdeDebugSessionSnapshot, IdeDebugState, IdeSharedBuffer,
-    IdeTargetSpec,
+    IdeCollabRoom, IdeCollabStateResp, IdeCollabTextPatch, IdeDebugSessionSnapshot, IdeDebugState,
+    IdeSharedBuffer, IdeTargetSpec,
 };
+
+fn utf16_range_to_byte_span(s: &str, from_u16: usize, to_u16: usize) -> Result<(usize, usize)> {
+    if from_u16 > to_u16 {
+        return Err(Error::Invalid(
+            "collab edit patch has 'from' greater than 'to'".into(),
+        ));
+    }
+    let mut u16_pos = 0usize;
+    let mut start_b = None;
+    let mut end_b = None;
+    for (byte_idx, ch) in s.char_indices() {
+        if start_b.is_none() && u16_pos == from_u16 {
+            start_b = Some(byte_idx);
+        }
+        if u16_pos == to_u16 {
+            end_b = Some(byte_idx);
+            break;
+        }
+        u16_pos += ch.len_utf16();
+        if start_b.is_none() && u16_pos > from_u16 {
+            return Err(Error::Conflict(
+                "collab edit patch splits a UTF-16 surrogate pair; resync required".into(),
+            ));
+        }
+        if u16_pos > to_u16 {
+            return Err(Error::Conflict(
+                "collab edit patch splits a UTF-16 surrogate pair; resync required".into(),
+            ));
+        }
+    }
+    if start_b.is_none() && u16_pos == from_u16 {
+        start_b = Some(s.len());
+    }
+    if end_b.is_none() && u16_pos == to_u16 {
+        end_b = Some(s.len());
+    }
+    match (start_b, end_b) {
+        (Some(sb), Some(eb)) => Ok((sb, eb)),
+        _ => Err(Error::Conflict(
+            "collab edit patch offset is out of range; resync required".into(),
+        )),
+    }
+}
+
+fn validate_and_apply_patches(buf: &mut String, edits: &[IdeCollabTextPatch]) -> Result<()> {
+    if edits.len() == 1 {
+        let p = &edits[0];
+        let (sb, eb) = utf16_range_to_byte_span(buf, p.from, p.to)?;
+        let new_len = buf
+            .len()
+            .saturating_sub(eb - sb)
+            .saturating_add(p.insert.len());
+        if new_len > MAX_SHARED_BUFFER_BYTES {
+            return Err(Error::PayloadTooLarge(
+                "shared buffer exceeds 8 MiB limit".into(),
+            ));
+        }
+        buf.replace_range(sb..eb, &p.insert);
+        return Ok(());
+    }
+    let mut staged = buf.clone();
+    for p in edits {
+        let (sb, eb) = utf16_range_to_byte_span(&staged, p.from, p.to)?;
+        let new_len = staged
+            .len()
+            .saturating_sub(eb - sb)
+            .saturating_add(p.insert.len());
+        if new_len > MAX_SHARED_BUFFER_BYTES {
+            return Err(Error::PayloadTooLarge(
+                "shared buffer exceeds 8 MiB limit".into(),
+            ));
+        }
+        staged.replace_range(sb..eb, &p.insert);
+    }
+    *buf = staged;
+    Ok(())
+}
 
 impl CollabHub {
     /// Subscribe to real-time `IdeCollabEvent`s for an invited peer (used by SSE route).
@@ -50,7 +127,9 @@ impl CollabHub {
         room.verify_invite_token(token)?;
         let now = Instant::now();
         room.evict_stale_peers(now);
-        if room.events_tx.receiver_count() >= MAX_SUBSCRIBERS_PER_ROOM {
+        if room.events_tx.receiver_count() + room.frames_tx.receiver_count()
+            >= MAX_SUBSCRIBERS_PER_ROOM
+        {
             return Err(Error::Conflict(format!(
                 "room already has {MAX_SUBSCRIBERS_PER_ROOM} open event streams"
             )));
@@ -62,6 +141,39 @@ impl CollabHub {
             rec.last_seen = now;
         }
         Ok((room.guest_snapshot(), room.events_tx.subscribe()))
+    }
+
+    /// Subscribe to pre-encoded shared SSE frames for an HTTP SSE stream.
+    pub fn subscribe_peer_frames(
+        &self,
+        room_id: &str,
+        token: &str,
+        peer_id: Option<&str>,
+    ) -> Result<(IdeCollabRoom, broadcast::Receiver<SharedCollabFrame>)> {
+        let mut guard = self
+            .rooms
+            .write()
+            .map_err(|_| Error::Internal("collab lock poisoned".into()))?;
+        let room = guard
+            .get_mut(room_id)
+            .ok_or_else(|| Error::NotFound(format!("collab room '{room_id}' not found")))?;
+        room.verify_invite_token(token)?;
+        let now = Instant::now();
+        room.evict_stale_peers(now);
+        if room.events_tx.receiver_count() + room.frames_tx.receiver_count()
+            >= MAX_SUBSCRIBERS_PER_ROOM
+        {
+            return Err(Error::Conflict(format!(
+                "room already has {MAX_SUBSCRIBERS_PER_ROOM} open event streams"
+            )));
+        }
+        if let Some(rec) =
+            peer_id.and_then(|id| room.peers.iter_mut().find(|p| p.peer.peer_id == id))
+        {
+            rec.streams += 1;
+            rec.last_seen = now;
+        }
+        Ok((room.guest_snapshot(), room.frames_tx.subscribe()))
     }
 
     /// The `/events` stream of `peer_id` ended. With no stream left the peer
@@ -130,7 +242,7 @@ impl CollabHub {
         };
         room.last_activity_at = Instant::now();
 
-        let _ = room.events_tx.send(IdeCollabEvent::CursorMoved {
+        room.send_event(IdeCollabEvent::CursorMoved {
             peer_id,
             display_name,
             color,
@@ -235,18 +347,51 @@ impl CollabHub {
         }
     }
 
-    /// Apply a buffer edit from an `Editor` peer, updating the room's shared buffer version
-    /// and broadcasting `IdeCollabEvent::BufferUpdated`.
+    /// Apply a buffer edit (full snapshot or incremental `edits`) from an `Editor` peer,
+    /// updating the room's shared buffer version and broadcasting `BufferUpdated` or `BufferPatched`.
     pub fn apply_edit(
         &self,
         room_id: &str,
         req: &IdeCollabEditReq,
         saved_to_target: bool,
     ) -> Result<u64> {
-        if req.content.len() > MAX_SHARED_BUFFER_BYTES {
+        let (version, _) = self.apply_edit_inner(room_id, req, saved_to_target, false)?;
+        Ok(version)
+    }
+
+    /// Like [`Self::apply_edit`], also returning the assembled buffer content when
+    /// `need_content` is true (used by `collab_guest_edit` when `req.save == true` and
+    /// `req.edits` was sent instead of full `req.content`).
+    pub fn apply_edit_for_save(
+        &self,
+        room_id: &str,
+        req: &IdeCollabEditReq,
+        saved_to_target: bool,
+        need_content: bool,
+    ) -> Result<(u64, Option<String>)> {
+        self.apply_edit_inner(room_id, req, saved_to_target, need_content)
+    }
+
+    fn apply_edit_inner(
+        &self,
+        room_id: &str,
+        req: &IdeCollabEditReq,
+        saved_to_target: bool,
+        need_content: bool,
+    ) -> Result<(u64, Option<String>)> {
+        let is_incremental = !req.edits.is_empty();
+        if !is_incremental && req.content.len() > MAX_SHARED_BUFFER_BYTES {
             return Err(Error::PayloadTooLarge(
                 "shared buffer exceeds 8 MiB limit".into(),
             ));
+        }
+        if is_incremental {
+            let insert_bytes: usize = req.edits.iter().map(|e| e.insert.len()).sum();
+            if insert_bytes > MAX_SHARED_BUFFER_BYTES {
+                return Err(Error::PayloadTooLarge(
+                    "shared buffer exceeds 8 MiB limit".into(),
+                ));
+            }
         }
         if req.path.trim().is_empty() {
             return Err(Error::Invalid("buffer path must not be empty".into()));
@@ -274,11 +419,44 @@ impl CollabHub {
 
         let next_version =
             Self::check_base_version(room.shared_buffers.get(&req.path), req.base_version)?;
-        if room.pinned_event_bytes() + req.content.len() > MAX_ROOM_EVENT_BYTES {
+        let edit_event_bytes = if is_incremental {
+            req.edits.iter().map(|e| e.insert.len()).sum()
+        } else {
+            req.content.len()
+        };
+        if room.pinned_event_bytes() + edit_event_bytes > MAX_ROOM_EVENT_BYTES {
             return Err(Error::Conflict(
                 "a collaborator's connection is not keeping up with edits; try again shortly"
                     .into(),
             ));
+        }
+
+        if is_incremental {
+            let base_ver = req.base_version.ok_or_else(|| {
+                Error::Invalid("base_version is required for incremental edits".into())
+            })?;
+            let rec = room.shared_buffers.get_mut(&req.path).ok_or_else(|| {
+                Error::Conflict("buffer is not initialized in room; resync required".into())
+            })?;
+            validate_and_apply_patches(&mut rec.buf.content, &req.edits)?;
+            rec.buf.version = next_version;
+            rec.clean = saved_to_target;
+            room.buffer_seq = room.buffer_seq.saturating_add(1);
+            rec.touched_seq = room.buffer_seq;
+            let sha256 =
+                saved_to_target.then(|| hex::encode(Sha256::digest(rec.buf.content.as_bytes())));
+            let out_content = need_content.then(|| rec.buf.content.clone());
+            room.enforce_buffer_caps(&req.path);
+            room.send_event(IdeCollabEvent::BufferPatched {
+                peer_id: req.peer_id.clone(),
+                path: req.path.clone(),
+                base_version: base_ver,
+                version: next_version,
+                edits: req.edits.clone(),
+                saved: saved_to_target,
+                sha256,
+            });
+            return Ok((next_version, out_content));
         }
 
         room.buffer_seq = room.buffer_seq.saturating_add(1);
@@ -306,7 +484,7 @@ impl CollabHub {
             sha256,
         });
 
-        Ok(next_version)
+        Ok((next_version, None))
     }
 
     /// Authorize a co-debugger guest action (`IdeCollabDebugActionReq`), verifying `Editor` role
@@ -387,7 +565,7 @@ impl CollabHub {
                 } else {
                     room.active_debug = Some(guest_snap.clone());
                 }
-                let _ = room.events_tx.send(IdeCollabEvent::DebugUpdated {
+                room.send_event(IdeCollabEvent::DebugUpdated {
                     session: Box::new(guest_snap.clone()),
                 });
             }

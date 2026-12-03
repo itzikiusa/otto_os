@@ -523,3 +523,33 @@ fn dedupe_warnings_keeps_first_seen_order() {
         ]
     );
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn source_status_probes_presence_without_parsing_and_bounds_idea_walk() {
+    let dir = std::env::temp_dir().join(format!("otto-import-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wb = dir.join("Library/Application Support/MySQL/Workbench/connections.xml");
+    std::fs::create_dir_all(wb.parent().unwrap()).unwrap();
+    // Invalid XML proves source_status checks file presence only without parsing.
+    std::fs::write(&wb, "<<<not valid xml>>>").unwrap();
+
+    let status = source_status_in(&dir, ImportSource::MysqlWorkbench);
+    assert!(status.present);
+    assert_eq!(status.path.as_deref(), Some(wb.to_str().unwrap()));
+    assert_eq!(status.count, None);
+
+    // Bounded walk stops once max_dirs is reached even on misses.
+    for i in 0..10 {
+        std::fs::create_dir_all(dir.join(format!("proj-{i}"))).unwrap();
+    }
+    let deep_idea = dir.join("proj-9/.idea/dataSources.xml");
+    std::fs::create_dir_all(deep_idea.parent().unwrap()).unwrap();
+    std::fs::write(&deep_idea, "<project/>").unwrap();
+    // With a budget of 2 visited dirs, BFS stops before reaching proj-9.
+    assert!(find_idea_datasources_in(&dir, 50, 2).is_empty());
+    // With enough budget, it finds proj-9's file and stops at max_files=1.
+    assert_eq!(find_idea_datasources_in(&dir, 1, 50).len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

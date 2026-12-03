@@ -6,6 +6,31 @@ import { hiddenFromAgents } from '../lib/stores/sessionBuckets.ts';
 
 export type TriageItemKind = 'approval' | 'session' | 'thread';
 
+export interface TriageApprovalDetails {
+  /** Concrete action lead ("Approve db.write on ledger") so similar asks differ. */
+  summary: string;
+  /** Who or what raised the request (kind + identifier). */
+  requester: string;
+  /** Optional caller-supplied justification / detail distinct from the title. */
+  reason: string | null;
+  /** Risk label when supplied by policy ("high", "medium", etc.). */
+  risk: string | null;
+  /** Compact, redacted argument preview (empty string when no arguments). */
+  argsPreview: string;
+  /** Pretty-formatted redacted JSON when arguments exist (for full inspection). */
+  argsPretty: string;
+}
+
+export interface TriageSessionSummary {
+  id: string;
+  title?: string | null;
+  provider: string;
+  workspace_id?: string | null;
+  archived?: boolean;
+  last_active_at?: string;
+  meta?: { scope?: string; ui_scope?: string; [k: string]: unknown } | null;
+}
+
 export interface TriageItem {
   id: string;
   kind: TriageItemKind;
@@ -15,6 +40,7 @@ export interface TriageItem {
   workspaceName: string;
   at?: string;
   approval?: McpApproval;
+  approvalDetails?: TriageApprovalDetails;
   sessionId?: string;
   provider?: string;
   route?: string;
@@ -54,9 +80,95 @@ export function triageBlockedReason(
     : 'You don’t have approve access to this server';
 }
 
-function isThreadSession(s: Session): boolean {
+function isThreadSession(s: Pick<TriageSessionSummary, 'meta'>): boolean {
   const meta = s.meta as { scope?: string; ui_scope?: string } | null | undefined;
   return meta?.scope === 'threads' || meta?.ui_scope === 'threads';
+}
+
+/** Project a full Session down to the small fields triage needs, avoiding
+ *  retaining arbitrary metadata blobs across workspaces. */
+export function compactTriageSession(s: Session): TriageSessionSummary {
+  const meta = s.meta as Record<string, unknown> | null | undefined;
+  const slimMeta: Record<string, unknown> = {};
+  if (meta) {
+    for (const k of ['scope', 'ui_scope', 'hidden', 'kind', 'origin', 'source', 'automation', 'scheduled_task_id', 'workflow_run_id', 'loop_id', 'personal_agent_id']) {
+      if (meta[k] !== undefined) slimMeta[k] = meta[k];
+    }
+  }
+  return {
+    id: s.id,
+    title: s.title,
+    provider: s.provider,
+    workspace_id: s.workspace_id,
+    archived: s.archived,
+    last_active_at: s.last_active_at,
+    meta: Object.keys(slimMeta).length > 0 ? slimMeta : null,
+  };
+}
+
+/** Build the concrete authorization details (target, requester, reason,
+ *  redacted arguments) shown on a triage approval row before Approve/Deny. */
+export function triageApprovalDetails(
+  a: Pick<
+    McpApproval,
+    'kind' | 'tool' | 'title' | 'detail' | 'args_redacted_json' | 'risk_label' | 'requested_by' | 'requested_by_kind' | 'requested_by_session_id'
+  >,
+): TriageApprovalDetails {
+  const summary = approvalAsk(a);
+  const kindLabel = a.requested_by_kind ? a.requested_by_kind.replace(/_/g, ' ') : '';
+  const who = a.requested_by?.trim() || a.requested_by_session_id?.trim() || '';
+  const requester = [kindLabel, who].filter(Boolean).join(' · ') || 'Unknown requester';
+  const rawDetail = a.detail?.trim() ?? '';
+  const reason = rawDetail && rawDetail !== a.title.trim() ? rawDetail : null;
+  const risk = a.risk_label?.trim() || null;
+
+  let argsPreview = '';
+  let argsPretty = '';
+  const rawArgs = (a.args_redacted_json ?? '').trim();
+  if (rawArgs && rawArgs !== '{}' && rawArgs !== '[]' && rawArgs !== 'null') {
+    try {
+      const parsed: unknown = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const entries = Object.entries(parsed as Record<string, unknown>);
+        if (entries.length > 0) {
+          argsPretty = JSON.stringify(parsed, null, 2);
+          const pairs = entries.slice(0, 4).map(([k, v]) => {
+            const val = typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : JSON.stringify(v);
+            const clipped = val && val.length > 64 ? `${val.slice(0, 61)}…` : val;
+            return `${k}=${clipped}`;
+          });
+          argsPreview = entries.length > 4 ? `${pairs.join(' · ')} (+${entries.length - 4} more)` : pairs.join(' · ');
+        }
+      } else if (parsed !== null && parsed !== undefined) {
+        argsPretty = JSON.stringify(parsed, null, 2);
+        argsPreview = argsPretty.replace(/\s+/g, ' ').slice(0, 180);
+      }
+    } catch {
+      argsPretty = rawArgs;
+      argsPreview = rawArgs.replace(/\s+/g, ' ').slice(0, 180);
+    }
+  }
+
+  return { summary, requester, reason, risk, argsPreview, argsPretty };
+}
+
+/** Resolve ID-based selection across live updates. An item inserted above the
+ *  selected row never shifts selection onto a different request; if the
+ *  selected item disappears, selection clears (`lost: true`) so the user must
+ *  explicitly reselect before approving or denying. */
+export function resolveTriageSelection(
+  items: readonly Pick<TriageItem, 'id'>[],
+  selectedId: string | null,
+  opts: { allowAutoSelect: boolean },
+): { selectedId: string | null; index: number; lost: boolean } {
+  if (items.length === 0) return { selectedId: null, index: -1, lost: selectedId !== null };
+  if (selectedId !== null) {
+    const idx = items.findIndex((i) => i.id === selectedId);
+    if (idx >= 0) return { selectedId, index: idx, lost: false };
+    return { selectedId: null, index: -1, lost: true };
+  }
+  if (opts.allowAutoSelect) return { selectedId: items[0].id, index: 0, lost: false };
+  return { selectedId: null, index: -1, lost: false };
 }
 
 function ts(iso?: string): number {
@@ -70,8 +182,8 @@ function ts(iso?: string): number {
  *  sessions/threads, sorted newest-first within each group. */
 export function buildTriageItems(input: {
   approvals: readonly McpApproval[];
-  sessions: readonly Session[];
-  otherWsSessions: readonly Session[];
+  sessions: readonly TriageSessionSummary[];
+  otherWsSessions: readonly TriageSessionSummary[];
   needsYou: Record<string, boolean>;
   runtimeWaiting: readonly RuntimeWaitingLike[];
   workspaces: readonly Pick<WorkspaceWithRole, 'id' | 'name'>[];
@@ -97,14 +209,15 @@ export function buildTriageItems(input: {
         workspaceName: labelForWs(a.workspace_id),
         at: a.created_at,
         approval: a,
+        approvalDetails: triageApprovalDetails(a),
         route: 'mcp/activity',
       };
     });
 
   const seenSessions = new Set<string>();
   const waitingRows: TriageItem[] = [];
-  const considerSession = (s: Session) => {
-    if (seenSessions.has(s.id) || s.archived || hiddenFromAgents(s)) return;
+  const considerSession = (s: TriageSessionSummary) => {
+    if (seenSessions.has(s.id) || s.archived || hiddenFromAgents(s as Session)) return;
     if (input.needsYou[s.id] !== true) return;
     seenSessions.add(s.id);
     const thread = isThreadSession(s);

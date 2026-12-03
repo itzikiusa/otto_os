@@ -37,8 +37,9 @@ const REPEL_BASE = 40; // charge scale (× repel param × source mass)
 const CENTER_BASE = 0.03; // gravity scale (× center param)
 const MIN_D2 = 1; // repulsion distance² floor (no singularities)
 const MAX_DEPTH = 24; // quadtree subdivision cap (coincident points)
-const BIG_N = 50_000; // past this: theta 1.5 + chunked edge passes
-const EDGE_CHUNK = 600_000; // edges processed per step on big graphs
+const BIG_N = 50_000; // past this: theta 1.5
+const EDGE_CHUNK = 600_000; // max edges processed per step (regardless of node count)
+const ALPHA_DECAY_DENSE = 0.99; // faster adaptive cooling for dense/large graphs
 const CLUSTER_N = 30_000; // past this: group-cluster seeding (needs groups)
 const POST_MS = 33; // ≥33ms between tick posts (≤30/sec)
 
@@ -254,7 +255,7 @@ function repulsion(theta2: number): void {
 function springs(): void {
   const kL = params.link;
   if (kL <= 0 || E === 0) return;
-  const chunk = n > BIG_N ? Math.min(E, EDGE_CHUNK) : E;
+  const chunk = E > EDGE_CHUNK ? EDGE_CHUNK : E;
   const comp = Math.min(3, E / chunk);
   const rest = params.dist;
   const s0 = kL * alpha * comp;
@@ -312,12 +313,13 @@ function integrate(): void {
 
 function step(): void {
   // θ=1.2 for quality; 1.5 past 50k nodes so a step stays under ~50ms.
-  const theta2 = n > BIG_N ? 1.5 * 1.5 : 1.2 * 1.2;
+  const theta2 = n > BIG_N || E > EDGE_CHUNK ? 1.5 * 1.5 : 1.2 * 1.2;
   buildTree();
   repulsion(theta2);
   springs();
   integrate();
-  alpha *= ALPHA_DECAY;
+  const decay = n > BIG_N || E > EDGE_CHUNK ? ALPHA_DECAY_DENSE : ALPHA_DECAY;
+  alpha *= decay;
 }
 
 // ── Posting (double-buffered, transferred) ──────────────────────────────────

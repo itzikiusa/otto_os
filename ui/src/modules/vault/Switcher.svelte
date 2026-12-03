@@ -28,6 +28,9 @@
   let activeAbort: AbortController | null = null;
   const recentSet = $derived(new Set(vault.recentPaths));
   const shownHits = $derived(hits.slice(0, MAX_SHOWN));
+  const resultsStale = $derived(
+    loading || (query.trim().length > 0 ? resolvedQuery !== query : resolvedQuery !== null && resolvedQuery !== query),
+  );
   const canCreate = $derived(!loading && !lookupError && resolvedQuery === query && hits.length === 0 && !!query.trim());
   const emptyVault = $derived(!loading && !lookupError && resolvedQuery === '' && hits.length === 0 && !query.trim());
 
@@ -91,7 +94,7 @@
   }
 
   async function pick(h: VaultSwitchHit | undefined, newTab = false): Promise<void> {
-    if (!h) return;
+    if (!h || loading || (query.trim().length > 0 ? resolvedQuery !== query : resolvedQuery !== null && resolvedQuery !== query)) return;
     if (typeof setOpenError === 'function') setOpenError(null);
     await (newTab ? vault.open(h.path, { newTab: true }) : vault.open(h.path));
     if (vault.notePath === h.path) {
@@ -176,9 +179,9 @@
       {/if}
       <!-- Combobox + listbox: focus stays in the input, ↑/↓ move the active
            option (aria-activedescendant); options are clickable too. -->
-      <div class="hits" class:refreshing={loading && hits.length > 0} id="vs-list" role="listbox" aria-label="Matching notes">
+      <div class="hits" class:refreshing={resultsStale} aria-busy={resultsStale} id="vs-list" role="listbox" aria-label="Matching notes">
         {#each shownHits as h, i (h.path + (h.alias ?? ''))}
-          <button type="button" class="hit" class:sel={i === sel} id="vs-opt-{i}" role="option" aria-selected={i === sel} tabindex="-1" onmouseenter={() => (sel = i)} onclick={(e) => void pick(h, Boolean(e.metaKey || e.ctrlKey))}>
+          <button type="button" class="hit" class:sel={i === sel} id="vs-opt-{i}" role="option" aria-selected={i === sel} aria-disabled={resultsStale} tabindex="-1" onmouseenter={() => { if (!resultsStale) sel = i; }} onclick={(e) => void pick(h, Boolean(e.metaKey || e.ctrlKey))}>
             <span class="t">{h.alias ?? h.title}</span>
             {#if !query.trim() && recentSet.has(h.path)}
               <Badge tone="neutral" label="Recent" />
@@ -236,6 +239,7 @@
   }
   .hits.refreshing {
     opacity: 0.65;
+    pointer-events: none;
   }
   .hit {
     display: flex;

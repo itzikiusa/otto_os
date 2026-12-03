@@ -3,11 +3,14 @@
 // and ⌘K. Each asks and reports for itself (confirm, toast) and resolves what
 // changed, so the caller only updates its list and route.
 import { api } from '../../../lib/api/client';
+import { scheduledTasksApi } from '../../../lib/api/scheduledTasks';
 import { patchWorkflow } from '../../../lib/api/workflows';
-import type { RunListItem, Workflow } from '../../../lib/api/types';
+import type { RunListItem, ScheduledTask, Workflow } from '../../../lib/api/types';
 import { confirmer } from '../../../lib/confirm.svelte';
+import { auth } from '../../../lib/stores/auth.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
+import { canSeeScheduledBy } from '../scheduledBy';
 
 export async function createBlankWorkflow(wsId: string): Promise<Workflow | null> {
   try {
@@ -21,12 +24,20 @@ export async function createBlankWorkflow(wsId: string): Promise<Workflow | null
   }
 }
 
-/** A full copy of the current graph (fetched fresh, not the list row's). */
+/** A full copy of the current graph and instructions (fetched fresh, not the list row's). */
 export async function duplicateWorkflow(wsId: string, wf: Pick<Workflow, 'id'>): Promise<Workflow | null> {
   try {
     const src = await api.get<Workflow>(`/workflows/${wf.id}`);
-    const copy = await api.post<Workflow>(`/workspaces/${wsId}/workflows`, { name: `${src.name} (copy)`, description: src.description, graph: src.graph });
-    toasts.success(`Duplicated → “${copy.name}”`, 'Rename it to trigger it independently.');
+    const copy = await api.post<Workflow>(`/workspaces/${wsId}/workflows`, {
+      name: `${src.name} (copy)`,
+      description: src.description,
+      instructions: src.instructions,
+      graph: src.graph,
+    });
+    toasts.success(
+      `Duplicated → “${copy.name}”`,
+      'Instructions and graph copied. Triggers, webhooks, and scheduled tasks are not copied — rename it to bind a chat trigger.',
+    );
     return copy;
   } catch (e) {
     toastError('Couldn’t duplicate the workflow', e);
@@ -52,18 +63,26 @@ const liveRuns = async (id: string) => (await api.get<Pick<RunListItem, 'id' | '
 /** The server refuses (409) to delete a workflow with live runs, so with runs
  *  going the confirm offers "Cancel N runs and delete": it cancels each, waits
  *  (bounded) for them to settle, then deletes. True once it is gone. */
-export async function deleteWorkflow(wf: Pick<Workflow, 'id' | 'name'>): Promise<boolean> {
-  let live: string[] | null = null;
-  try {
-    live = await liveRuns(wf.id);
-  } catch {
-    live = null; // unknown — the confirm says so rather than claiming none
-  }
+export async function deleteWorkflow(wf: Pick<Workflow, 'id' | 'name'> & { workspace_id?: string }): Promise<boolean> {
+  const canReadTasks = !!wf.workspace_id && canSeeScheduledBy((f, c) => auth.can(f, c));
+  const [liveResult, tasksResult] = await Promise.all([
+    liveRuns(wf.id).catch(() => null),
+    canReadTasks ? scheduledTasksApi.list(wf.workspace_id!).catch(() => null) : Promise.resolve(null),
+  ]);
+  const live = liveResult;
+  const pausedTasks: ScheduledTask[] | null = tasksResult
+    ? tasksResult.filter((t) => t.kind === 'workflow' && t.workflow_id === wf.id && t.enabled)
+    : null;
   const n = live?.length ?? 0;
   const note = live === null
     ? ' Otto couldn’t check for running runs — if one is still going, the delete is refused until it’s canceled.'
     : n > 0 ? ` ${n === 1 ? '1 run is' : `${n} runs are`} still going — ${n === 1 ? 'it is' : 'they are'} canceled first.` : '';
-  const ok = await confirmer.ask(`Delete “${wf.name}”?${note} Its run history and triggers are deleted with it. This can’t be undone.`, {
+  const taskNote = pausedTasks && pausedTasks.length > 0
+    ? ` ${pausedTasks.length === 1 ? 'Enabled scheduled task' : 'Enabled scheduled tasks'} (${pausedTasks.map((t) => `“${t.name}”`).join(', ')}) will be paused.`
+    : pausedTasks === null
+      ? ' Any enabled scheduled tasks referencing it will be paused.'
+      : '';
+  const ok = await confirmer.ask(`Delete “${wf.name}”?${note} Its run history and triggers are deleted with it.${taskNote} This can’t be undone.`, {
     title: 'Delete workflow',
     confirmLabel: n > 0 ? `Cancel ${n === 1 ? 'run' : `${n} runs`} and delete` : 'Delete workflow',
     danger: true,

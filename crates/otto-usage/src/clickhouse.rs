@@ -709,8 +709,15 @@ impl ClickHouse {
     /// wake fail fast instead of spawning anything.
     #[cfg(test)]
     pub(crate) fn for_tests(base_url: &str, parked: bool) -> Self {
+        Self::for_tests_with_bin(PathBuf::new(), base_url, parked)
+    }
+
+    /// [`Self::for_tests`] with an explicit binary path (e.g. a sentinel script
+    /// to assert that shutdown never attempts to spawn/wake a parked server).
+    #[cfg(test)]
+    pub(crate) fn for_tests_with_bin(bin: PathBuf, base_url: &str, parked: bool) -> Self {
         Self {
-            bin: PathBuf::new(),
+            bin,
             data_dir: test_data_dir(),
             http: reqwest::Client::new(),
             proc: Mutex::new(Proc {

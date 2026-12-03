@@ -72,6 +72,11 @@ pub(super) struct RunStateInner {
     flush_pending: bool,
     /// The "Run with Coverage" report, once a step wrote one.
     coverage: Option<Arc<IdeCoverageReport>>,
+    /// Broadcast channel for sequence-based delta events (`?deltas=1`).
+    delta_events_tx: broadcast::Sender<Arc<IdeRunState>>,
+    last_delta_output_seq: u64,
+    last_delta_tests_seq: u64,
+    last_delta_tests_len: usize,
 }
 
 impl RunStateInner {
@@ -81,6 +86,7 @@ impl RunStateInner {
         runner: IdeRunnerKind,
         started_at: String,
     ) -> Self {
+        let (delta_events_tx, _) = broadcast::channel(128);
         Self {
             id,
             title,
@@ -96,6 +102,10 @@ impl RunStateInner {
             active_local_pid: None,
             flush_pending: false,
             coverage: None,
+            delta_events_tx,
+            last_delta_output_seq: 0,
+            last_delta_tests_seq: 0,
+            last_delta_tests_len: 0,
         }
     }
 
@@ -147,6 +157,15 @@ impl RunStateInner {
             }
             _ => self.output.iter().cloned().collect(),
         };
+        let output_from_seq = if output.is_empty() {
+            None
+        } else {
+            Some(
+                self.output_seq
+                    .saturating_sub(output.len() as u64)
+                    .saturating_add(1),
+            )
+        };
         IdeRunState {
             id: self.id.clone(),
             title: self.title.clone(),
@@ -156,10 +175,81 @@ impl RunStateInner {
             started_at: self.started_at.clone(),
             duration_ms: self.duration_ms,
             output_seq: self.output_seq,
+            output_from_seq,
+            output_delta: false,
             output,
+            tests_seq: self.parser.results_seq,
+            tests_delta: false,
+            tests_omitted: false,
             tests: self.parser.results.clone(),
             // The console's percentage when no report file was read (SSH, c8, a Vitest
             // npm script without lcov).
+            coverage_pct: self
+                .coverage
+                .as_ref()
+                .map(|c| c.pct)
+                .or(self.parser.coverage_pct),
+            coverage_summary: match self.coverage.as_deref() {
+                Some(c) => Some(coverage::summary(c)),
+                None => self.parser.coverage_summary.clone(),
+            },
+            coverage_report: self.coverage.is_some(),
+        }
+    }
+
+    fn take_delta_snapshot(&mut self) -> IdeRunState {
+        let new_lines = self.output_seq.saturating_sub(self.last_delta_output_seq) as usize;
+        let (output, output_from_seq, output_delta) = if new_lines == 0 {
+            (Vec::new(), None, true)
+        } else if new_lines <= self.output.len() {
+            let skip = self.output.len() - new_lines;
+            let lines: Vec<String> = self.output.iter().skip(skip).cloned().collect();
+            let from = self.last_delta_output_seq.saturating_add(1);
+            (lines, Some(from), true)
+        } else {
+            let lines: Vec<String> = self.output.iter().cloned().collect();
+            let from = self
+                .output_seq
+                .saturating_sub(lines.len() as u64)
+                .saturating_add(1);
+            (lines, Some(from), false)
+        };
+        self.last_delta_output_seq = self.output_seq;
+
+        let dirty_from = self.parser.take_dirty_from();
+        let (tests, tests_delta, tests_omitted) =
+            if self.parser.results_seq == self.last_delta_tests_seq {
+                (Vec::new(), false, true)
+            } else if dirty_from.is_some_and(|idx| idx >= self.last_delta_tests_len)
+                && self.last_delta_tests_len <= self.parser.results.len()
+            {
+                (
+                    self.parser.results[self.last_delta_tests_len..].to_vec(),
+                    true,
+                    false,
+                )
+            } else {
+                (self.parser.results.clone(), false, false)
+            };
+        self.last_delta_tests_seq = self.parser.results_seq;
+        self.last_delta_tests_len = self.parser.results.len();
+
+        IdeRunState {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            runner: self.runner,
+            status: self.status,
+            exit_code: self.exit_code,
+            started_at: self.started_at.clone(),
+            duration_ms: self.duration_ms,
+            output_seq: self.output_seq,
+            output_from_seq,
+            output_delta,
+            output,
+            tests_seq: self.parser.results_seq,
+            tests_delta,
+            tests_omitted,
+            tests,
             coverage_pct: self
                 .coverage
                 .as_ref()
@@ -230,18 +320,45 @@ impl ActiveRunHandle {
         }
     }
 
+    pub(super) fn subscribe_deltas(
+        &self,
+        tail_lines: Option<usize>,
+    ) -> (IdeRunState, broadcast::Receiver<Arc<IdeRunState>>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let first_subscriber = guard.delta_events_tx.receiver_count() == 0;
+        let rx = guard.delta_events_tx.subscribe();
+        let snap = guard.to_snapshot(tail_lines);
+        if first_subscriber {
+            guard.last_delta_output_seq = guard.output_seq;
+            guard.last_delta_tests_seq = guard.parser.results_seq;
+            guard.last_delta_tests_len = guard.parser.results.len();
+            let _ = guard.parser.take_dirty_from();
+        }
+        (snap, rx)
+    }
+
     pub(super) fn stop(&self) -> IdeRunState {
         let _ = self.stop_tx.send(true);
-        let snap = {
+        let (snap, delta_opt) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.status == IdeRunStatus::Running {
                 guard.status = IdeRunStatus::Stopped;
                 guard.push_line("[Stopped by user]".into());
             }
-            guard.to_snapshot(None)
+            let snap = guard.to_snapshot(None);
+            let delta = (guard.delta_events_tx.receiver_count() > 0).then(|| {
+                (
+                    guard.delta_events_tx.clone(),
+                    Arc::new(guard.take_delta_snapshot()),
+                )
+            });
+            (snap, delta)
         };
         if self.events_tx.receiver_count() > 0 {
             let _ = self.events_tx.send(snap.clone());
+        }
+        if let Some((tx, delta)) = delta_opt {
+            let _ = tx.send(delta);
         }
         snap
     }
@@ -718,6 +835,7 @@ async fn adopt_junit_xml_results(
         if !results.is_empty() {
             let mut guard = handle.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.parser.results = results;
+            guard.parser.mark_all_dirty();
         }
     }
     if cfg.runner != IdeRunnerKind::Kotest {
@@ -728,7 +846,10 @@ async fn adopt_junit_xml_results(
         None => None,
     };
     let mut guard = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-    runner_kotest::check_kotest_results(cfg, cwd, src.as_deref(), &mut guard.parser.results)
+    let err =
+        runner_kotest::check_kotest_results(cfg, cwd, src.as_deref(), &mut guard.parser.results);
+    guard.parser.mark_all_dirty();
+    err
 }
 
 /// Finish the run and trim the finished-run list.
@@ -763,7 +884,9 @@ pub(super) fn append_run_line(handle: &Arc<ActiveRunHandle>, line: String) {
     let schedule = {
         let mut guard = handle.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.push_line(line);
-        let due = handle.events_tx.receiver_count() > 0 && !guard.flush_pending;
+        let due = (handle.events_tx.receiver_count() > 0
+            || guard.delta_events_tx.receiver_count() > 0)
+            && !guard.flush_pending;
         guard.flush_pending |= due;
         due
     };
@@ -771,14 +894,29 @@ pub(super) fn append_run_line(handle: &Arc<ActiveRunHandle>, line: String) {
         let h = Arc::clone(handle);
         tokio::spawn(async move {
             tokio::time::sleep(RUN_OUTPUT_COALESCE).await;
-            let snap = {
+            let (full_opt, delta_opt) = {
                 let mut guard = h.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.flush_pending = false;
                 // A finished or stopped run already sent its final snapshot.
-                (guard.status == IdeRunStatus::Running).then(|| guard.to_snapshot(Some(250)))
+                if guard.status != IdeRunStatus::Running {
+                    (None, None)
+                } else {
+                    let full =
+                        (h.events_tx.receiver_count() > 0).then(|| guard.to_snapshot(Some(250)));
+                    let delta = (guard.delta_events_tx.receiver_count() > 0).then(|| {
+                        (
+                            guard.delta_events_tx.clone(),
+                            Arc::new(guard.take_delta_snapshot()),
+                        )
+                    });
+                    (full, delta)
+                }
             };
-            if let Some(snap) = snap {
+            if let Some(snap) = full_opt {
                 let _ = h.events_tx.send(snap);
+            }
+            if let Some((tx, delta)) = delta_opt {
+                let _ = tx.send(delta);
             }
         });
     }
@@ -791,7 +929,7 @@ pub(super) fn finish_run(
     elapsed: Duration,
     err_msg: Option<String>,
 ) {
-    let snap_opt = {
+    let (snap_opt, delta_opt) = {
         let mut guard = handle.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(msg) = err_msg {
             tracing::warn!(run_id = %guard.id, error = %msg, "IDE run failed");
@@ -804,9 +942,19 @@ pub(super) fn finish_run(
         guard.duration_ms = Some(elapsed.as_millis() as u64);
         guard.active_local_pid = None;
         guard.compact_on_finish();
-        (handle.events_tx.receiver_count() > 0).then(|| guard.to_snapshot(Some(500)))
+        let full = (handle.events_tx.receiver_count() > 0).then(|| guard.to_snapshot(Some(500)));
+        let delta = (guard.delta_events_tx.receiver_count() > 0).then(|| {
+            (
+                guard.delta_events_tx.clone(),
+                Arc::new(guard.take_delta_snapshot()),
+            )
+        });
+        (full, delta)
     };
     if let Some(snap) = snap_opt {
         let _ = handle.events_tx.send(snap);
+    }
+    if let Some((tx, delta)) = delta_opt {
+        let _ = tx.send(delta);
     }
 }

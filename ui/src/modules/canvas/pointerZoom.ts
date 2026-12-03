@@ -7,13 +7,15 @@ import { panDelta } from './panKeys.ts';
 interface Point { x: number; y: number }
 export interface Transform { scale: number; tx: number; ty: number }
 
-/** The scale every gesture clamps into. */
+/** Scale every gesture clamps into. */
 export const MIN_SCALE = 0.1;
 export const MAX_SCALE = 6;
 /** Fit never blows a small diagram up past this. */
 export const FIT_MAX_SCALE = 4;
 /** Fit leaves an 8 % margin around the diagram. */
 const FIT_MARGIN = 0.92;
+/** Shared surface tooltip distinguishing pan vs pinch/Ctrl-scroll zoom. */
+export const CANVAS_PAN_HELP = 'Drag or scroll to pan · pinch or Ctrl+scroll to zoom · arrow keys pan when focused (Shift = bigger steps)';
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
@@ -79,9 +81,46 @@ export class PanZoom {
   private dragging = false;
   private pointers = new PointerZoom();
   private host: PanZoomHost;
+  private gestureRect: { left: number; top: number; width: number; height: number } | null = null;
+  private wheelRect: { left: number; top: number; width: number; height: number } | null = null;
+  private pendingTransform: Transform | null = null;
+  private rafId = 0;
 
   constructor(host: PanZoomHost) {
     this.host = host;
+  }
+
+  private scheduleTransform(next: Transform): void {
+    this.pendingTransform = next;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.flushTransform();
+      return;
+    }
+    if (!this.rafId) {
+      this.rafId = requestAnimationFrame(() => this.flushTransform());
+    }
+  }
+
+  private flushTransform(): void {
+    this.rafId = 0;
+    this.wheelRect = null;
+    const next = this.pendingTransform;
+    this.pendingTransform = null;
+    if (next) this.host.set(next);
+  }
+
+  private cancelPending(): void {
+    this.pendingTransform = null;
+    this.wheelRect = null;
+    this.gestureRect = null;
+    if (this.rafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.rafId);
+    }
+    this.rafId = 0;
+  }
+
+  private currentTransform(): Transform {
+    return this.pendingTransform ?? this.host.get();
   }
 
   /** Pin the rendered `<svg>` to its natural (viewBox) size so the CSS
@@ -105,12 +144,14 @@ export class PanZoom {
   }
 
   fitView(): void {
+    this.cancelPending();
     this.host.setAdjusted(false);
     this.fit();
   }
 
   /** The zoom buttons: about the surface centre. */
   zoomBy(factor: number): void {
+    this.flushTransform();
     const r = this.host.surface()?.getBoundingClientRect();
     if (!r) return;
     this.host.setAdjusted(true);
@@ -118,18 +159,18 @@ export class PanZoom {
   }
 
   /** Pinch (ctrl+wheel on macOS) zooms about the cursor; a plain two-finger
-   *  scroll pans. */
+   *  scroll pans. Bounds are cached for the frame and transforms publish at rAF. */
   wheel(e: WheelEvent): void {
     e.preventDefault();
-    const r = this.host.surface()?.getBoundingClientRect();
+    const r = (this.wheelRect ??= this.host.surface()?.getBoundingClientRect() ?? null);
     if (!r) return;
     this.host.setAdjusted(true);
-    const t = this.host.get();
+    const t = this.currentTransform();
     if (!e.ctrlKey) {
-      this.host.set({ ...t, tx: t.tx - e.deltaX, ty: t.ty - e.deltaY });
+      this.scheduleTransform({ ...t, tx: t.tx - e.deltaX, ty: t.ty - e.deltaY });
       return;
     }
-    this.host.set(zoomAt(t, Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top));
+    this.scheduleTransform(zoomAt(t, Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top));
   }
 
   /** Arrow-key pan while the surface itself has focus (same state as a drag). */
@@ -137,6 +178,7 @@ export class PanZoom {
     const d = panDelta(e);
     if (!d) return;
     e.preventDefault();
+    this.flushTransform();
     this.host.setAdjusted(true);
     const t = this.host.get();
     this.host.set({ ...t, tx: t.tx - d.dx, ty: t.ty - d.dy });
@@ -146,6 +188,7 @@ export class PanZoom {
     const surface = this.host.surface();
     if ((e.target as HTMLElement | null)?.closest?.('a') || !surface) return;
     const r = surface.getBoundingClientRect();
+    this.gestureRect = { left: r.left, top: r.top, width: r.width, height: r.height };
     this.pointers.down(e.pointerId, e.clientX - r.left, e.clientY - r.top);
     this.setDragging(true);
     this.host.setAdjusted(true);
@@ -153,16 +196,18 @@ export class PanZoom {
   }
 
   pointerMove(e: PointerEvent): void {
-    const surface = this.host.surface();
-    if (!surface || !this.dragging) return;
-    const r = surface.getBoundingClientRect();
-    this.host.set(this.pointers.move(e.pointerId, e.clientX - r.left, e.clientY - r.top, this.host.get()));
+    if (!this.dragging) return;
+    const r = this.gestureRect ?? this.host.surface()?.getBoundingClientRect();
+    if (!r) return;
+    this.scheduleTransform(this.pointers.move(e.pointerId, e.clientX - r.left, e.clientY - r.top, this.currentTransform()));
   }
 
   /** Up and cancel alike. */
   pointerUp(e: PointerEvent): void {
+    this.flushTransform();
     this.pointers.up(e.pointerId);
     this.setDragging(this.pointers.active);
+    if (!this.pointers.active) this.gestureRect = null;
     const target = e.currentTarget as HTMLElement | null;
     if (target?.hasPointerCapture?.(e.pointerId)) target.releasePointerCapture(e.pointerId);
   }
@@ -190,6 +235,7 @@ export class PanZoom {
       el.removeEventListener('pointermove', onMove);
       el.removeEventListener('pointerup', onUp);
       el.removeEventListener('pointercancel', onUp);
+      this.cancelPending();
       this.pointers.clear();
       this.setDragging(false);
     };

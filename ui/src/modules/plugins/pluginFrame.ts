@@ -39,6 +39,7 @@ export function postPluginInit(
 
 /** What a frame message asks the shell to do. */
 export type PluginFrameAction =
+  | { kind: 'ready' }
   | { kind: 'focus-leave' }
   | { kind: 'keydown'; init: KeyboardEventInit }
   | null;
@@ -55,6 +56,7 @@ export function pluginFrameAction(
   if (expectedOrigin !== undefined && ev.origin !== expectedOrigin) return null;
   const m = ev.data as ({ type?: unknown; key?: unknown } & KeyboardEventInit) | null;
   if (!m) return null;
+  if (m.type === 'otto:ready') return { kind: 'ready' };
   if (m.type === 'otto:focus-leave') return { kind: 'focus-leave' };
   if (m.type === 'otto:keydown' && typeof m.key === 'string') return { kind: 'keydown', init: m };
   return null;

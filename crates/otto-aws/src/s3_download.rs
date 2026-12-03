@@ -254,6 +254,7 @@ pub async fn start(
         "{name}.{}.otto-part",
         otto_core::new_id().chars().take(8).collect::<String>()
     ));
+    let permit = crate::cli::acquire_transfer_permit(crate::cli::TRANSFER_ACQUIRE_TIMEOUT).await?;
     let (bin, env) = svc.bin_and_env(a, req.region.as_deref()).await?;
     let uri = format!("s3://{bucket}/{}", req.key);
     let mut child = otto_core::aws_env::apply_aws_env(
@@ -303,6 +304,7 @@ pub async fn start(
         let (dir, name) = (dir.clone(), name.clone());
         let id = id.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let outcome = copy_to_file(child, stdout, stderr, &part, &bytes).await;
             let outcome = match outcome {
                 Ok(()) => {
@@ -383,11 +385,34 @@ async fn copy_to_file(
         .await
         .map_err(|e| format!("could not create the file: {e}"))?;
     let mut buf = vec![0u8; 256 * 1024];
+    let overall_deadline = tokio::time::Instant::now() + crate::cli::DOWNLOAD_TIMEOUT;
     loop {
-        let n = stdout
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("read from aws: {e}"))?;
+        let now = tokio::time::Instant::now();
+        if now >= overall_deadline {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(format!(
+                "download timed out after {}s",
+                crate::cli::DOWNLOAD_TIMEOUT.as_secs()
+            ));
+        }
+        let step_deadline = (now + crate::cli::TRANSFER_IDLE_TIMEOUT).min(overall_deadline);
+        let n = match tokio::time::timeout_at(step_deadline, stdout.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(format!("read from aws: {e}"));
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(format!(
+                    "download stalled with no data for {}s",
+                    crate::cli::TRANSFER_IDLE_TIMEOUT.as_secs()
+                ));
+            }
+        };
         if n == 0 {
             break;
         }
@@ -402,7 +427,14 @@ async fn copy_to_file(
     file.sync_all()
         .await
         .map_err(|e| format!("write failed: {e}"))?;
-    let status = child.wait().await.map_err(|e| format!("aws s3 cp: {e}"))?;
+    let status = match tokio::time::timeout(crate::cli::TRANSFER_IDLE_TIMEOUT, child.wait()).await {
+        Ok(res) => res.map_err(|e| format!("aws s3 cp: {e}"))?,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err("aws s3 cp stalled while finalizing".into());
+        }
+    };
     if !status.success() {
         let tail = err_tail.await.unwrap_or_default();
         let first = tail

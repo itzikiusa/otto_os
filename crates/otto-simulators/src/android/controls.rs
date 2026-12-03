@@ -9,7 +9,7 @@ use crate::exec::{CmdSpec, CommandRunner, HostProbe, LogStreamHandle};
 use crate::types::{
     extract_localhost_port, image_dimensions, is_safe_token, resolve_point, validate_open_url,
     ActionOkResp, Appearance, InputAction, OpenSimUrlResp, Orientation, PortForward, ScreenMetrics,
-    ScreenshotData, MAX_INPUT_TEXT_CHARS,
+    ScreenshotData, MAX_CAPTURE_BYTES, MAX_CAPTURE_PIXELS, MAX_INPUT_TEXT_CHARS,
 };
 
 use super::require_adb;
@@ -80,7 +80,8 @@ pub async fn screenshot(
     let out = runner
         .run(
             CmdSpec::new(adb, ["-s", serial, "exec-out", "screencap", "-p"])
-                .with_timeout(Duration::from_secs(15)),
+                .with_timeout(Duration::from_secs(15))
+                .with_max_output_bytes(MAX_CAPTURE_BYTES),
         )
         .await?;
     if !out.success() {
@@ -94,7 +95,17 @@ pub async fn screenshot(
             "adb screencap returned empty image".into(),
         ));
     }
+    if out.stdout.len() > MAX_CAPTURE_BYTES {
+        return Err(otto_core::Error::PayloadTooLarge(
+            "adb screencap exceeded capture byte limit".into(),
+        ));
+    }
     let (width, height) = image_dimensions(&out.stdout).unwrap_or((0, 0));
+    if u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS {
+        return Err(otto_core::Error::PayloadTooLarge(
+            "adb screencap exceeded pixel limit".into(),
+        ));
+    }
     Ok(ScreenshotData {
         mime: "image/png".to_string(),
         width,

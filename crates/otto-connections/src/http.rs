@@ -184,7 +184,7 @@ pub fn api_router(ctx: Arc<dyn ConnectionsCtx>) -> Router {
         // --- SFTP file browser (SSH connections only) ---
         .route(
             "/connections/{id}/sftp/transfers",
-            get(crate::transfers::list).post(crate::transfers::start),
+            get(crate::transfers::list).post(crate::transfers::start_route),
         )
         .route(
             "/connections/{id}/sftp/transfers/{transfer_id}/cancel",
@@ -323,7 +323,7 @@ struct ImportScanBody {
 }
 
 /// GET /workspaces/{id}/connections/import/sources — editor.
-/// Detects all four tools at their default macOS paths (stat + parse-count).
+/// Probes each tool at its default macOS path cheaply (existence only, no file parsing).
 async fn import_sources(
     State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -921,11 +921,17 @@ async fn sftp_upload(
     State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
+    Query(q): Query<crate::transfers::SftpTransferQuery>,
     Json(req): Json<SftpUploadReq>,
 ) -> ApiResult<StatusCode> {
     require_root_for_host_path(&ctx, &user).await?;
     let sftp = open_sftp(&ctx, &user, &id, WorkspaceRole::Editor, "sftp_write").await?;
     let local = expand_home(&req.local_path)?;
+    if !q.overwrite && sftp.exists(&req.remote_path).await.map_err(ApiErr)? {
+        return Err(ApiErr(Error::Conflict(
+            "upload destination already exists; confirm overwrite to replace it".into(),
+        )));
+    }
     sftp.upload(&local.to_string_lossy(), &req.remote_path)
         .await
         .map_err(ApiErr)?;

@@ -23,6 +23,10 @@
    *  Live tick; the newest 5k lines are what anyone reads here (Copy copies
    *  what is shown — the files themselves are in the log folder). */
   const MAX_LINES = 5000;
+  const MAX_LINE_CHARS = 8192;
+  const MAX_TOTAL_BYTES = 1024 * 1024;
+  const RENDER_WINDOW = 300;
+  const RENDER_STEP = 200;
 
   let loading = $state(true);
   let refreshing = $state(false);
@@ -31,6 +35,7 @@
   let mode: LogMode = $state('all');
   let tailLines = $state(2000);
   let selected = $state('');
+  let winStart = $state(0);
   // The input binds to `filterInput`; the (whole-buffer) filter pass runs on
   // `filter`, debounced so typing doesn't re-scan per keystroke.
   let filterInput = $state('');
@@ -43,17 +48,13 @@
   }
   let nextLineId = 1;
 
-  let content = $state('');
   let lines = $state.raw<LogLine[]>([]);
   let endsWithNewline = false;
   let nextOffset = $state(0);
-  // The file Live follows with `mode=since`: the selected file, or for "All
-  // log files" the newest one (the only one still being written).
   let liveFile = '';
-  // Bumped by every full read, so an in-flight Live append that started
-  // before a file/mode switch is discarded instead of landing on the new view.
   let readGen = 0;
-  // True when older lines were dropped — by the ring cap or the daemon's byte cap.
+  let activeReadAbort: AbortController | null = null;
+  // True when older lines were dropped — by the ring cap, byte cap, or daemon cap.
   let clipped = $state(false);
   let payload: DaemonLogs | null = $state(null);
   let logEl: HTMLDivElement | null = $state(null);
@@ -62,12 +63,26 @@
 
   const esc = escapeHtml;
   const LEVEL_RE = /(^|\s)(ERROR|WARN|WARNING)(?=\s)/g;
-  function makeLogLine(raw: string, id = nextLineId++): LogLine {
+  function makeLogLine(rawInput: string, id = nextLineId++): { entry: LogLine; lineClipped: boolean } {
+    const lineClipped = rawInput.length > MAX_LINE_CHARS;
+    const raw = lineClipped ? `${rawInput.slice(0, MAX_LINE_CHARS)} … [line truncated]` : rawInput;
     const html = esc(raw).replace(
       LEVEL_RE,
       (_m, pre: string, lvl: string) => `${pre}<span class="lvl ${lvl === 'ERROR' ? 'err' : 'warn'}">${lvl}</span>`,
     );
-    return { id, raw, lower: raw.toLowerCase(), html };
+    return { entry: { id, raw, lower: raw.toLowerCase(), html }, lineClipped };
+  }
+
+  function enforceByteBudget(entries: LogLine[]): { kept: LogLine[]; cut: boolean } {
+    let bytes = 0;
+    let firstKeep = entries.length;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const len = entries[i].raw.length + 1;
+      if (bytes + len > MAX_TOTAL_BYTES && firstKeep < entries.length) break;
+      bytes += len;
+      firstKeep = i;
+    }
+    return firstKeep > 0 ? { kept: entries.slice(firstKeep), cut: true } : { kept: entries, cut: false };
   }
 
   function countNonEmpty(list: LogLine[]): number {
@@ -91,6 +106,20 @@
   const lineCount = $derived(countNonEmpty(lines));
   const shownCount = $derived(filter.trim() ? countNonEmpty(visibleLines) : lineCount);
   const hasVisibleContent = $derived(shownCount > 0);
+  const hasAnyContent = $derived(lines.some((l) => l.raw.trim().length > 0));
+  const renderedLines = $derived.by(() => {
+    const total = visibleLines.length;
+    if (total <= RENDER_WINDOW) return visibleLines;
+    if (follow) return visibleLines.slice(Math.max(0, total - RENDER_WINDOW));
+    const start = Math.min(Math.max(0, winStart), Math.max(0, total - RENDER_WINDOW));
+    return visibleLines.slice(start, Math.min(total, start + RENDER_WINDOW));
+  });
+  const hiddenAbove = $derived.by(() => {
+    const total = visibleLines.length;
+    if (total <= RENDER_WINDOW) return 0;
+    return follow ? total - RENDER_WINDOW : Math.min(Math.max(0, winStart), Math.max(0, total - RENDER_WINDOW));
+  });
+  const hiddenBelow = $derived(Math.max(0, visibleLines.length - hiddenAbove - renderedLines.length));
 
   const status = $derived.by(() => {
     if (!payload) return '';
@@ -125,27 +154,30 @@
     return mode === 'tail' && selected !== ALL_FILES ? Math.min(Math.max(1, tailLines), MAX_LINES) : MAX_LINES;
   }
 
-  function splitIntoLogLines(s: string): { entries: LogLine[]; trailingNewline: boolean } {
-    if (!s) return { entries: [], trailingNewline: false };
+  function splitIntoLogLines(s: string): { entries: LogLine[]; trailingNewline: boolean; lineClipped: boolean } {
+    if (!s) return { entries: [], trailingNewline: false, lineClipped: false };
     const trailingNewline = s.endsWith('\n');
     const trimmed = trailingNewline ? s.slice(0, -1) : s;
-    if (!trimmed) return { entries: [], trailingNewline };
+    if (!trimmed) return { entries: [], trailingNewline, lineClipped: false };
     const parts = trimmed.split('\n');
     const entries = new Array<LogLine>(parts.length);
-    for (let i = 0; i < parts.length; i++) entries[i] = makeLogLine(parts[i]);
-    return { entries, trailingNewline };
+    let lineClipped = false;
+    for (let i = 0; i < parts.length; i++) {
+      const res = makeLogLine(parts[i]);
+      entries[i] = res.entry;
+      if (res.lineClipped) lineClipped = true;
+    }
+    return { entries, trailingNewline, lineClipped };
   }
 
-  /** Compare-before-assign: an unchanged read must not re-derive/re-render. */
   function setContent(next: string, serverTruncated: boolean): void {
     const { text, cut } = capLines(next, lineCap());
-    if (text !== content) {
-      content = text;
-      const parsed = splitIntoLogLines(text);
-      lines = parsed.entries;
-      endsWithNewline = parsed.trailingNewline;
-    }
-    const c = cut || serverTruncated;
+    const parsed = splitIntoLogLines(text);
+    const budgeted = enforceByteBudget(parsed.entries);
+    lines = budgeted.kept;
+    endsWithNewline = parsed.trailingNewline;
+    winStart = Math.max(0, lines.length - RENDER_WINDOW);
+    const c = cut || serverTruncated || parsed.lineClipped || budgeted.cut;
     if (c !== clipped) clipped = c;
   }
 
@@ -153,30 +185,33 @@
   function appendContent(chunk: string): void {
     if (!chunk) return;
     const cap = lineCap();
-    const prev = lines;
-    const nextLines = prev.slice();
+    const nextLines = lines.slice();
     const chunkEndsNewline = chunk.endsWith('\n');
     const body = chunkEndsNewline ? chunk.slice(0, -1) : chunk;
     const parts = body.length > 0 ? body.split('\n') : [];
     let startIdx = 0;
+    let cut = clipped;
     if (!endsWithNewline && nextLines.length > 0 && parts.length > 0) {
       const tail = nextLines[nextLines.length - 1];
-      nextLines[nextLines.length - 1] = makeLogLine(tail.raw + parts[0], tail.id);
+      const combined = tail.raw.length >= MAX_LINE_CHARS ? tail.raw : tail.raw + parts[0];
+      const res = makeLogLine(combined, tail.id);
+      nextLines[nextLines.length - 1] = res.entry;
+      if (res.lineClipped || tail.raw.length >= MAX_LINE_CHARS) cut = true;
       startIdx = 1;
     }
     for (let i = startIdx; i < parts.length; i++) {
-      nextLines.push(makeLogLine(parts[i]));
+      const res = makeLogLine(parts[i]);
+      nextLines.push(res.entry);
+      if (res.lineClipped) cut = true;
     }
-    let cut = clipped;
     if (nextLines.length > cap) {
       nextLines.splice(0, nextLines.length - cap);
       cut = true;
     }
-    lines = nextLines;
+    const budgeted = enforceByteBudget(nextLines);
+    lines = budgeted.kept;
     endsWithNewline = chunkEndsNewline || (parts.length === 0 && endsWithNewline);
-    const { text } = capLines(content + chunk, cap);
-    content = text;
-    if (cut !== clipped) clipped = cut;
+    if (cut || budgeted.cut !== clipped) clipped = cut || budgeted.cut;
   }
 
   function sameFiles(a: DaemonLogs | null, b: DaemonLogs): boolean {
@@ -195,11 +230,16 @@
   function onLogScroll(): void {
     if (!logEl) return;
     const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 24;
-    if (follow && !atBottom) follow = false;
-    else if (!follow && atBottom) follow = true;
+    if (follow && !atBottom) {
+      winStart = Math.max(0, visibleLines.length - RENDER_WINDOW);
+      follow = false;
+    } else if (!follow && atBottom && hiddenBelow === 0) {
+      follow = true;
+    }
   }
   function jumpToLatest(): void {
     follow = true;
+    winStart = Math.max(0, visibleLines.length - RENDER_WINDOW);
     if (logEl) logEl.scrollTop = logEl.scrollHeight;
   }
   async function copyLog(): Promise<void> {
@@ -209,23 +249,38 @@
     else toasts.error('Couldn’t copy the log', COPY_FAILED_BODY);
   }
 
+  function startReadController(): AbortController {
+    activeReadAbort?.abort();
+    const ctrl = new AbortController();
+    activeReadAbort = ctrl;
+    return ctrl;
+  }
+
   $effect(() => {
     void loadInitial();
+    return () => {
+      readGen++;
+      activeReadAbort?.abort();
+      activeReadAbort = null;
+    };
   });
 
   // Shared poll chain: a slow read never overlaps the next, and nothing runs
   // while the window is hidden (one catch-up read on return).
   $effect(() => {
     if (!autoRefresh) return;
-    const p = pollWhileVisible(() => refreshIncremental(), { ms: 1500, immediate: false });
+    const p = pollWhileVisible((signal) => refreshIncremental(signal), { ms: 1500, immediate: false });
     return () => p.stop();
   });
 
   async function loadInitial(): Promise<void> {
+    const gen = ++readGen;
+    const ctrl = startReadController();
     loading = true;
     loadError = '';
     try {
-      const data = await fetchLogs(mode);
+      const data = await fetchLogs(mode, undefined, undefined, ctrl.signal);
+      if (gen !== readGen || ctrl.signal.aborted) return;
       payload = data;
       selected = data.selected;
       liveFile = liveFileOf(data);
@@ -233,20 +288,22 @@
       nextOffset = data.next_offset;
       await maybeFollow();
     } catch (e) {
+      if (gen !== readGen || ctrl.signal.aborted) return;
       // Inline with Retry (a toast left an empty toolbar with nothing under it).
       loadError = loadErrorText(e);
       autoRefresh = false;
     } finally {
-      loading = false;
+      if (gen === readGen) loading = false;
     }
   }
 
   async function refreshFull(): Promise<void> {
-    refreshing = true;
     const gen = ++readGen;
+    const ctrl = startReadController();
+    refreshing = true;
     try {
-      const data = await fetchLogs(mode);
-      if (gen !== readGen) return;
+      const data = await fetchLogs(mode, undefined, undefined, ctrl.signal);
+      if (gen !== readGen || ctrl.signal.aborted) return;
       if (!sameFiles(payload, data) || payload?.selected !== data.selected || payload?.mode !== data.mode) payload = data;
       selected = data.selected;
       liveFile = liveFileOf(data);
@@ -254,16 +311,17 @@
       nextOffset = data.next_offset;
       await maybeFollow();
     } catch (e) {
+      if (gen !== readGen || ctrl.signal.aborted) return;
       failed('Couldn’t refresh the log', e);
     } finally {
-      refreshing = false;
+      if (gen === readGen) refreshing = false;
     }
   }
 
   /** Live tick: fetch only the bytes written since the last read of the live
    *  file (every mode — "All log files" and Tail included) and append. Falls
    *  back to a full read on rollover (a new newest file) or truncation. */
-  async function refreshIncremental(): Promise<void> {
+  async function refreshIncremental(signal?: AbortSignal): Promise<void> {
     if (refreshing || loading || loadError) return;
     if (!liveFile) {
       await refreshFull();
@@ -275,9 +333,9 @@
     const file = liveFile;
     const from = nextOffset;
     try {
-      const data = await fetchLogs('since', from, file);
+      const data = await fetchLogs('since', from, file, signal);
       // A full read (file/mode switch) landed meanwhile — drop this append.
-      if (gen !== readGen || file !== liveFile || from !== nextOffset) return;
+      if (gen !== readGen || file !== liveFile || from !== nextOffset || signal?.aborted) return;
       if (
         (selected === ALL_FILES && data.files.at(-1)?.name !== liveFile) ||
         data.next_offset < nextOffset
@@ -291,11 +349,12 @@
         if (data.content) await maybeFollow();
       }
     } catch (e) {
+      if (gen !== readGen || file !== liveFile || from !== nextOffset || signal?.aborted) return;
       failed('Couldn’t update the log', e);
     } finally {
-      refreshing = false;
+      if (gen === readGen) refreshing = false;
     }
-    if (full) await refreshFull();
+    if (full && gen === readGen) await refreshFull();
   }
 
   /** A failed read. While Live is on this ran every 1.5 s and stacked a toast
@@ -310,14 +369,14 @@
     }
   }
 
-  async function fetchLogs(fetchMode: LogMode | 'since', offset?: number, file?: string): Promise<DaemonLogs> {
+  async function fetchLogs(fetchMode: LogMode | 'since', offset?: number, file?: string, signal?: AbortSignal): Promise<DaemonLogs> {
     const params = new URLSearchParams();
     const f = file ?? selected;
     if (f) params.set('file', f);
     params.set('mode', fetchMode);
-    if (fetchMode === 'tail') params.set('lines', String(Math.max(1, tailLines)));
+    if (fetchMode === 'tail') params.set('lines', String(Math.min(MAX_LINES, Math.max(1, tailLines))));
     if (fetchMode === 'since') params.set('offset', String(offset ?? 0));
-    return api.get<DaemonLogs>(`/logs/daemon?${params.toString()}`);
+    return api.get<DaemonLogs>(`/logs/daemon?${params.toString()}`, signal);
   }
 
   async function onFileChange(): Promise<void> {
@@ -391,9 +450,9 @@
             class="input mono"
             type="number"
             min="1"
-            max="50000"
+            max={MAX_LINES}
             bind:value={tailLines}
-            title="Up to 50,000 lines — press Enter or Refresh to apply"
+            title="Up to 5,000 lines — press Enter or Refresh to apply"
             onkeydown={(e) => e.key === 'Enter' && refreshFull()}
           />
         </label>
@@ -431,7 +490,7 @@
           No lines match “{filter.trim()}”.
           <button class="btn small ghost" onclick={() => (filterInput = filter = '')}>Clear filter</button>
         </div>
-      {:else if !content.trim()}
+      {:else if !hasAnyContent}
         <!-- A fresh daemon (or a just-rotated file) has nothing yet — say so
              rather than show a blank terminal-coloured pane. -->
         <div class="no-match">
@@ -440,10 +499,16 @@
         </div>
       {/if}
       <div class="log-view" class:nowrap={!wrap} bind:this={logEl} onscroll={onLogScroll} role="textbox" aria-readonly="true" aria-multiline="true" tabindex="0" aria-label="Daemon log">
-        {#each visibleLines as line (line.id)}
+        {#if hiddenAbove > 0}
+          <button class="btn small ghost win-btn" onclick={() => { follow = false; winStart = Math.max(0, hiddenAbove - RENDER_STEP); }}>Show earlier lines ({hiddenAbove} above)</button>
+        {/if}
+        {#each renderedLines as line (line.id)}
           <!-- eslint-disable-next-line svelte/no-at-html-tags -- escaped in `makeLogLine` -->
           <div class="log-line">{@html line.html || '\u200b'}</div>
         {/each}
+        {#if hiddenBelow > 0}
+          <button class="btn small ghost win-btn" onclick={() => { winStart = Math.min(Math.max(0, visibleLines.length - RENDER_WINDOW), hiddenAbove + RENDER_STEP); }}>Show newer lines ({hiddenBelow} below)</button>
+        {/if}
       </div>
       {#if !follow && hasVisibleContent}
         <button class="btn small jump" onclick={jumpToLatest}><Icon name="arrowDown" size={12} /> Jump to latest</button>
@@ -567,6 +632,9 @@
   }
   .log-line {
     min-height: 1.45em;
+  }
+  .win-btn {
+    margin-block: 4px;
   }
   .log-view :global(.lvl) {
     font-weight: 600;

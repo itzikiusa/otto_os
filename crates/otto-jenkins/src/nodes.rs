@@ -38,6 +38,12 @@ fn item(v: &Value) -> QueueItem {
     }
 }
 
+/// Minimal count of waiting queue items (for the strip while the popover is closed).
+pub async fn queue_count(c: &JenkinsClient) -> JResult<usize> {
+    let v: Value = c.get_json("queue/api/json?tree=items[id]").await?;
+    Ok(v.get("items").and_then(Value::as_array).map_or(0, Vec::len))
+}
+
 /// Everything waiting in the build queue.
 pub async fn queue(c: &JenkinsClient) -> JResult<Vec<QueueItem>> {
     let v: Value = c
@@ -94,6 +100,44 @@ pub struct Agents {
     pub busy_executors: u64,
     pub total_executors: u64,
     pub agents: Vec<Agent>,
+}
+
+/// Minimal executor & online-agent counts (for the strip while the popover is closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentsCounts {
+    pub busy_executors: u64,
+    pub total_executors: u64,
+    pub online: usize,
+    pub total: usize,
+}
+
+/// Count-only projection of agents (`offline` flags + executor totals, no labels/reasons).
+pub async fn agents_counts(c: &JenkinsClient) -> JResult<AgentsCounts> {
+    let v: Value = c
+        .get_json("computer/api/json?tree=busyExecutors,totalExecutors,computer[offline]")
+        .await?;
+    let computers = v
+        .get("computer")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let total = computers.len();
+    let online = computers
+        .iter()
+        .filter(|n| !n.get("offline").and_then(Value::as_bool).unwrap_or(false))
+        .count();
+    Ok(AgentsCounts {
+        busy_executors: v
+            .get("busyExecutors")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        total_executors: v
+            .get("totalExecutors")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        online,
+        total,
+    })
 }
 
 /// All nodes with their state and labels.

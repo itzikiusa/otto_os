@@ -458,12 +458,15 @@ impl UsageTailer {
             if self.cursors.contains(&f) {
                 continue;
             }
-            // Preserve legacy default-root history; newly supported account
-            // roots were never ingested and can safely backfill at true time.
-            let legacy = self
-                .roots
-                .claude_root_of(&f)
-                .is_some_and(|root| root.kind == RootKind::Default);
+            // Preserve legacy default-root history on initial startup/migration
+            // only. After a checkpoint has been restored (ordinary restart),
+            // any untracked Claude transcript was created while Otto was down
+            // and must backfill from byte 0 using its original event times.
+            let legacy = !self.checkpoint_initialized
+                && self
+                    .roots
+                    .claude_root_of(&f)
+                    .is_some_and(|root| root.kind == RootKind::Default);
             let offset = if legacy { size } else { 0 };
             self.cursors.set(&f, offset);
             seeded += 1;
@@ -1330,20 +1333,50 @@ fn is_codex_rollout(root: &Path, p: &Path) -> bool {
             .is_some_and(|n| n.starts_with("rollout-"))
 }
 
+/// Hard ceiling on buffering a single transcript line in memory before
+/// falling back to bounded streaming skip-to-newline. Normal usage lines are
+/// a few KB; giant tool-result lines (e.g. screenshots or raw dumps) carry no
+/// token usage and must never balloon daemon RAM.
+const MAX_LINE_BYTES: u64 = READ_WINDOW;
+
+/// Streaming scan chunk size when skipping an oversized single line.
+const OVERSIZED_SCAN_CHUNK: usize = 64 * 1024;
+
 /// One bounded window of `file[cursor..size]`: complete lines only, parsed.
-/// A single line longer than the window widens the read to the next newline
-/// (or EOF), so a giant tool result can't wedge the cursor. Blocking.
+/// Widens up to `MAX_LINE_BYTES` when a line exceeds `window`; a single line
+/// longer than `MAX_LINE_BYTES` drops its buffer and streams forward in fixed
+/// 64 KiB chunks to the next newline (advancing only once complete). Blocking.
 #[allow(clippy::type_complexity)]
 fn read_lines_window<T>(
     path: &Path,
     cursor: u64,
     size: u64,
+    window: u64,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Result<Option<(Vec<(u64, T)>, u64, bool)>, String> {
+    read_lines_window_with_cap(
+        path,
+        cursor,
+        size,
+        window,
+        MAX_LINE_BYTES.max(window),
+        parse,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn read_lines_window_with_cap<T>(
+    path: &Path,
+    cursor: u64,
+    size: u64,
     mut window: u64,
+    max_line: u64,
     parse: impl Fn(&str) -> Option<T>,
 ) -> Result<Option<(Vec<(u64, T)>, u64, bool)>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     f.seek(SeekFrom::Start(cursor)).map_err(|e| e.to_string())?;
+    let cap = max_line.max(window).max(1);
     let mut buf: Vec<u8> = Vec::new();
     let (last_nl, end) = loop {
         let end = size.min(cursor.saturating_add(window));
@@ -1357,7 +1390,31 @@ fn read_lines_window<T>(
         if end >= size {
             return Ok(None); // no complete line yet
         }
-        window = window.saturating_mul(2);
+        if window >= cap {
+            // Single line exceeds `cap`: drop the large buffer immediately and
+            // stream forward in bounded chunks until the terminating newline.
+            drop(buf);
+            let mut pos = end;
+            let mut chunk = vec![0u8; OVERSIZED_SCAN_CHUNK];
+            while pos < size {
+                let to_read = ((size - pos) as usize).min(chunk.len());
+                f.read_exact(&mut chunk[..to_read])
+                    .map_err(|e| e.to_string())?;
+                if let Some(rel) = chunk[..to_read].iter().position(|&b| b == b'\n') {
+                    let consumed = pos + rel as u64 + 1;
+                    let more = consumed < size;
+                    tracing::debug!(
+                        path = %path.display(),
+                        bytes = consumed - cursor,
+                        "usage tailer: skipped oversized transcript line"
+                    );
+                    return Ok(Some((Vec::new(), consumed, more)));
+                }
+                pos += to_read as u64;
+            }
+            return Ok(None); // oversized line still incomplete (no newline yet)
+        }
+        window = window.saturating_mul(2).min(cap);
     };
     buf.truncate(last_nl + 1);
     let consumed = cursor + buf.len() as u64;
@@ -1857,6 +1914,41 @@ mod tests {
         assert!(read_lines_window(&f, off2, size, 4, parse)
             .unwrap()
             .is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_lines_window_skips_oversized_line_with_bounded_memory() {
+        let root = tmp_root("oversized");
+        let f = root.join("t.jsonl");
+        let oversized = "z".repeat(120);
+        // Incomplete oversized line (no newline yet): must NOT advance cursor.
+        std::fs::write(&f, &oversized).unwrap();
+        let size_partial = std::fs::metadata(&f).unwrap().len();
+        let parse = |l: &str| Some(l.trim_end().to_string());
+        assert!(
+            read_lines_window_with_cap(&f, 0, size_partial, 8, 16, parse)
+                .unwrap()
+                .is_none(),
+            "incomplete oversized line must wait for terminating newline"
+        );
+
+        // Once complete with a trailing normal line: skips oversized line and
+        // yields the next normal line on the following step.
+        std::fs::write(&f, format!("{oversized}\nok\n")).unwrap();
+        let size_full = std::fs::metadata(&f).unwrap().len();
+        let (lines, off, more) = read_lines_window_with_cap(&f, 0, size_full, 8, 16, parse)
+            .unwrap()
+            .unwrap();
+        assert!(lines.is_empty(), "oversized line skipped without parsing");
+        assert_eq!(off, 121);
+        assert!(more);
+        let (lines2, off2, more2) = read_lines_window_with_cap(&f, off, size_full, 8, 16, parse)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lines2, vec![(121, "ok".to_string())]);
+        assert_eq!(off2, size_full);
+        assert!(!more2);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2512,6 +2604,88 @@ mod accounting_tests {
         assert!(restarted.pending_events.is_empty(), "restart must neither replay the backfill nor import legacy default-Claude history twice");
         pool.close().await;
         let _ = tokio::fs::remove_dir_all(root).await; // best-effort: the engine may still be closing files
+    }
+
+    #[tokio::test]
+    async fn default_claude_session_created_during_downtime_backfills_on_restart() {
+        let root =
+            std::env::temp_dir().join(format!("otto-downtime-claude-{}", otto_core::new_id()));
+        let home = root.join("home");
+        let projects = home.join(".claude/projects/repo");
+        std::fs::create_dir_all(&projects).unwrap();
+        let legacy = projects.join("pre-existing.jsonl");
+        let legacy_body = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-07-01T10:00:00Z",
+            "message": {
+                "id": "resp-legacy",
+                "model": "claude-sonnet-4",
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 50, "output_tokens": 10 }
+            }
+        })
+        .to_string()
+            + "\n";
+        std::fs::write(&legacy, &legacy_body).unwrap();
+
+        let pool = otto_state::open(&root.join("state.db")).await.unwrap();
+        let usage = UsageEngine::start(
+            crate::UsageConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            root.join("usage"),
+        )
+        .await;
+
+        // Initial boot: seeds pre-existing default-root transcript to EOF.
+        let mut tailer =
+            UsageTailer::new(usage.clone(), pool.clone(), root.join("data"), home.clone());
+        tailer.seed_existing_files().await;
+        tailer.persist().await.unwrap();
+
+        // While Otto is closed, a brand-new Claude session runs under the
+        // default root.
+        let downtime_file = projects.join("during-downtime.jsonl");
+        let downtime_body = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-08-15T14:30:00Z",
+            "message": {
+                "id": "resp-downtime",
+                "model": "claude-sonnet-4",
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 250, "output_tokens": 40 }
+            }
+        })
+        .to_string()
+            + "\n";
+        std::fs::write(&downtime_file, &downtime_body).unwrap();
+
+        // Ordinary restart: restores checkpoint, then seeds newly discovered
+        // default-root transcript at byte 0 so downtime usage is preserved.
+        let mut restarted = UsageTailer::new(usage.clone(), pool.clone(), root.join("data"), home);
+        restarted
+            .restore_checkpoint(usage.ingestion_checkpoint().await.unwrap().unwrap())
+            .unwrap();
+        restarted.seed_existing_files().await;
+        assert_eq!(restarted.cursors.get(&downtime_file), Some(0));
+        let (files, _) = restarted.list_files().await;
+        restarted.tail_listed(&files, &[]).await;
+        assert_eq!(
+            restarted.pending_events.len(),
+            1,
+            "new Claude session created while Otto was closed must backfill"
+        );
+        assert_eq!(restarted.pending_events[0].input_tokens, 250);
+        assert_eq!(restarted.pending_events[0].output_tokens, 40);
+        assert_eq!(
+            restarted.pending_events[0].ts.as_deref(),
+            Some("2026-08-15T14:30:00Z")
+        );
+
+        usage.shutdown().await;
+        pool.close().await;
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 
     #[tokio::test]

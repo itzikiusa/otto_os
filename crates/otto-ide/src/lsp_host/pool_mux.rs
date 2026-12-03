@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use axum::extract::ws::Utf8Bytes;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -88,6 +89,8 @@ pub(super) async fn run_actor(
     io: ServerIo,
     mut ctl_rx: mpsc::UnboundedReceiver<Ctl>,
     mut data_rx: mpsc::Receiver<Data>,
+    ingress_bytes: Arc<AtomicUsize>,
+    ingress_drained: Arc<tokio::sync::Notify>,
     open_docs: Arc<AtomicUsize>,
     _active_clients: Arc<AtomicUsize>,
     last_active: Arc<AtomicU64>,
@@ -238,7 +241,13 @@ pub(super) async fn run_actor(
                 None => break,
             },
             d = data_rx.recv(), if has_room => match d {
-                Some(Data { client, text }) => mux.on_client(client, &text),
+                Some(Data { client, text, reserved_bytes }) => {
+                    if reserved_bytes > 0 {
+                        ingress_bytes.fetch_sub(reserved_bytes, Ordering::AcqRel);
+                        ingress_drained.notify_waiters();
+                    }
+                    mux.on_client(client, &text);
+                }
                 None => break,
             },
             _ = drained.notified(), if !has_room => {}
@@ -282,6 +291,14 @@ pub(super) async fn run_actor(
             idle_at = None;
         }
     }
+
+    data_rx.close();
+    while let Ok(d) = data_rx.try_recv() {
+        if d.reserved_bytes > 0 {
+            ingress_bytes.fetch_sub(d.reserved_bytes, Ordering::AcqRel);
+        }
+    }
+    ingress_drained.notify_waiters();
 
     pool.remove_if(&key, gen);
     if let Some(reason) = evicted {
@@ -352,7 +369,7 @@ fn oversized_response_error(head: &[u8], len: usize) -> Option<Vec<u8>> {
 }
 
 struct Client {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<Utf8Bytes>,
     open: HashSet<String>,
     /// FIFO sizes of frames currently queued in `tx`, pruned against live
     /// channel occupancy (`max_capacity - capacity`) to enforce `CLIENT_QUEUE_MAX_BYTES` (`I20`).
@@ -371,19 +388,27 @@ impl Client {
         in_channel
     }
 
-    fn try_enqueue(&mut self, text: String) -> bool {
-        let in_channel = self.sync_occupancy();
-        let len = text.len();
-        // Allow at least 1 frame through even if larger than the budget, then enforce cap.
-        if in_channel > 0 && self.queued_bytes.saturating_add(len) > CLIENT_QUEUE_MAX_BYTES {
+    fn can_enqueue(&mut self, len: usize) -> bool {
+        if self.tx.capacity() == 0 {
             return false;
         }
-        if self.tx.try_send(text).is_err() {
+        let in_channel = self.sync_occupancy();
+        // Allow at least 1 frame through even if larger than the budget, then enforce cap.
+        !(in_channel > 0 && self.queued_bytes.saturating_add(len) > CLIENT_QUEUE_MAX_BYTES)
+    }
+
+    fn push_checked(&mut self, frame: Utf8Bytes, len: usize) -> bool {
+        if self.tx.try_send(frame).is_err() {
             return false;
         }
         self.frame_sizes.push_back(len);
         self.queued_bytes = self.queued_bytes.saturating_add(len);
         true
+    }
+
+    fn try_enqueue(&mut self, frame: Utf8Bytes) -> bool {
+        let len = frame.len();
+        self.can_enqueue(len) && self.push_checked(frame, len)
     }
 }
 
@@ -507,9 +532,9 @@ impl Mux {
         }
     }
 
-    fn send_client(&mut self, client: u64, text: String) {
+    fn send_client(&mut self, client: u64, frame: impl Into<Utf8Bytes>) {
         let ok = match self.clients.get_mut(&client) {
-            Some(c) => c.try_enqueue(text),
+            Some(c) => c.try_enqueue(frame.into()),
             None => true,
         };
         if !ok {
@@ -518,19 +543,40 @@ impl Mux {
         }
     }
 
-    /// Share one immutable `Arc<str>` notification frame across multiple
-    /// subscribers (`I20`), detaching any subscriber that exceeds the byte or
-    /// frame budget.
-    pub(super) fn broadcast_shared(&mut self, targets: &[u64], frame: Arc<str>) {
+    /// Share one immutable refcounted [`Utf8Bytes`] notification frame across
+    /// multiple subscribers (`I20`), checking capacity before cloning and
+    /// detaching any subscriber that exceeds the byte or frame budget.
+    pub(super) fn broadcast_shared(&mut self, targets: &[u64], frame: Utf8Bytes) {
         if targets.is_empty() {
             return;
         }
-        for &client in targets {
-            self.send_client(client, frame.as_ref().to_owned());
+        let len = frame.len();
+        let mut shared = Some(frame);
+        for (idx, &client) in targets.iter().enumerate() {
+            let is_last = idx + 1 == targets.len();
+            let ok = match self.clients.get_mut(&client) {
+                Some(c) => {
+                    if c.can_enqueue(len) {
+                        let msg = if is_last {
+                            shared.take()
+                        } else {
+                            shared.clone()
+                        };
+                        msg.is_some_and(|m| c.push_checked(m, len))
+                    } else {
+                        false
+                    }
+                }
+                None => true,
+            };
+            if !ok {
+                tracing::warn!(client, "lsp: socket fell behind; detaching it");
+                self.detach(client);
+            }
         }
     }
 
-    fn attach(&mut self, client: u64, tx: mpsc::Sender<String>) {
+    fn attach(&mut self, client: u64, tx: mpsc::Sender<Utf8Bytes>) {
         self.touch();
         self.clients.insert(
             client,
@@ -599,16 +645,18 @@ impl Mux {
     /// Tell every attached socket why its server is going away, so the editor
     /// can reattach (and say so) instead of silently losing intelligence.
     fn notify_evicted(&mut self, reason: EvictReason) {
-        let notice = json!({
-            "jsonrpc": "2.0",
-            "method": "otto/lspEvicted",
-            "params": {
-                "reason": reason.as_str(),
-                "lang": self.key.lang,
-                "root": self.key.root,
-            },
-        })
-        .to_string();
+        let notice = Utf8Bytes::from(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "otto/lspEvicted",
+                "params": {
+                    "reason": reason.as_str(),
+                    "lang": self.key.lang,
+                    "root": self.key.root,
+                },
+            })
+            .to_string(),
+        );
         for c in self.clients.values() {
             let _ = c.tx.try_send(notice.clone());
         }
@@ -666,6 +714,55 @@ mod oversized_tests {
         // A notification has no id to answer.
         assert!(
             oversized_response_error(br#"{"jsonrpc":"2.0","method":"x","params":{"#, 1).is_none()
+        );
+    }
+
+    #[test]
+    fn broadcast_shared_detaches_backlogged_subscriber_without_blocking_healthy_ones() {
+        use axum::extract::ws::Utf8Bytes;
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let (w_tx, _w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let key = crate::lsp_host::pool::PoolKey {
+            owner: "root".into(),
+            lang: "typescript".into(),
+            root: "/tmp/otto-mux-fanout".into(),
+            ssh: None,
+            go_build_tags: Vec::new(),
+        };
+        let mut mux = super::Mux::new(
+            key,
+            w_tx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            Vec::new(),
+            None,
+        );
+        let (slow_tx, _slow_rx) = mpsc::channel::<Utf8Bytes>(1);
+        let (fast_tx, mut fast_rx) = mpsc::channel::<Utf8Bytes>(4);
+        mux.attach(1, slow_tx);
+        mux.attach(2, fast_tx);
+
+        let first = Utf8Bytes::from(r#"{"jsonrpc":"2.0","method":"n1"}"#);
+        let second = Utf8Bytes::from(r#"{"jsonrpc":"2.0","method":"n2"}"#);
+        mux.broadcast_shared(&[1, 2], first);
+        // Client 1's channel (cap=1) is now full, so the second broadcast must detach it
+        // cleanly while still delivering to client 2.
+        mux.broadcast_shared(&[1, 2], second);
+        assert!(!mux.clients.contains_key(&1));
+        assert!(mux.clients.contains_key(&2));
+        assert_eq!(
+            fast_rx.try_recv().unwrap().as_str(),
+            r#"{"jsonrpc":"2.0","method":"n1"}"#
+        );
+        assert_eq!(
+            fast_rx.try_recv().unwrap().as_str(),
+            r#"{"jsonrpc":"2.0","method":"n2"}"#
         );
     }
 }

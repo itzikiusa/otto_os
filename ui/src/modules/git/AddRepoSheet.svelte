@@ -22,6 +22,7 @@
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import Skeleton from '../../lib/components/Skeleton.svelte';
 
   interface Props {
     mode: 'register' | 'clone' | 'browse';
@@ -37,6 +38,8 @@
   let addName = $state('');
   let addAccount = $state('');
   let accounts: GitAccount[] = $state([]);
+  let accountsLoaded = $state(false);
+  let accountsError = $state('');
   let busy = $state(false);
   let pickerOpen = $state(false);
 
@@ -72,16 +75,44 @@
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
   const accountsWithNs = $derived(accounts.filter((a) => a.namespace));
+  let accountsReqSeq = 0;
+
+  function loadAccounts(signal?: AbortSignal): void {
+    const seq = ++accountsReqSeq;
+    accountsLoaded = false;
+    accountsError = '';
+    void api
+      .get<GitAccount[]>('/git/accounts', signal)
+      .then((a) => {
+        if (signal?.aborted || seq !== accountsReqSeq) return;
+        accounts = a;
+        accountsLoaded = true;
+      })
+      .catch((e) => {
+        if (signal?.aborted || seq !== accountsReqSeq) return;
+        accountsError = loadErrorText(e);
+        accountsLoaded = true;
+      });
+  }
+
   // The accounts (clone auth, browse namespaces), read when the sheet opens.
   $effect(() => {
     const ctl = new AbortController();
-    void api.get<GitAccount[]>('/git/accounts', ctl.signal).then((a) => { if (!ctl.signal.aborted) accounts = a; }).catch(() => {});
+    loadAccounts(ctl.signal);
     return () => ctl.abort();
   });
 
   $effect(() => {
-    // default the browse account to the first one that has a namespace
-    if (browseAccount === '' && accountsWithNs.length > 0) browseAccount = accountsWithNs[0].id;
+    if (!accountsLoaded) return;
+    // Default (or repair stale remembered) browse account once accounts arrive.
+    if (accountsWithNs.length === 0) {
+      if (browseAccount !== '') browseAccount = '';
+      return;
+    }
+    if (browseAccount === '' || !accountsWithNs.some((a) => a.id === browseAccount)) {
+      browseAccount = accountsWithNs[0].id;
+      if (untrack(() => addMode === 'browse')) untrack(() => void runRemoteSearch());
+    }
   });
 
   function scheduleRemoteSearch(): void {
@@ -185,7 +216,11 @@
       </div>
     </div>
   {:else if addMode === 'browse'}
-    {#if accountsWithNs.length === 0}
+    {#if !accountsLoaded}
+      <div class="pad"><Skeleton rows={2} height={28} label="Git accounts" /></div>
+    {:else if accountsError}
+      <LoadState variant="compact" what="Git accounts" errorTitle="Couldn’t load Git accounts" error={accountsError} empty onretry={() => loadAccounts()} />
+    {:else if accountsWithNs.length === 0}
       <EmptyState
         icon="key"
         title="No namespace configured"

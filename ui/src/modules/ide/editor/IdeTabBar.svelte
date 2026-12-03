@@ -20,6 +20,7 @@
     isIdeTabPinned,
     navigateIdeBack,
     navigateIdeForward,
+    navigateIdeHistoryIndex,
     pushIdeNavLocation,
     toggleIdeTabPinned,
   } from './ideEditorStoreBridge.svelte';
@@ -133,8 +134,7 @@
       icon: 'file',
       hint: ide.relativePath(s.path),
       action: () => {
-        ide.navIndex = s.idx;
-        void ide.openFile(s.path, { line: s.line, col: s.col, preview: false });
+        void navigateIdeHistoryIndex(s.idx);
       },
     }));
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'start' });

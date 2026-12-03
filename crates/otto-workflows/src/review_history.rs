@@ -148,16 +148,31 @@ pub async fn previous_for_launch(
     (run_id, node_id, in_loop, repo_id, target): (&Id, &str, bool, &Id, usize),
 ) -> Option<Id> {
     if params.get("chain_iterations").and_then(Value::as_bool) == Some(true) {
-        let checkpoints = WorkflowsRepo::new(pool.clone())
-            .checkpoints(run_id)
-            .await
-            .ok()?;
-        if let Some(id) = previous_iteration_review(&checkpoints, node_id, target) {
-            return Some(id);
+        if let Some(wanted) = previous_iteration_checkpoint_id(node_id, target) {
+            if let Ok(Some(cp)) = WorkflowsRepo::new(pool.clone())
+                .checkpoint(run_id, &wanted)
+                .await
+            {
+                if let Some(id) = cp
+                    .output
+                    .as_ref()
+                    .and_then(|o| o.get("review_id"))
+                    .and_then(Value::as_str)
+                {
+                    return Some(id.to_string());
+                }
+            }
         }
     }
     let prior = run_input.get(crate::rereview::PREVIOUS_RUN_KEY)?.as_str()?;
     previous_review_for_target(pool, run_id, prior, node_id, in_loop, repo_id).await
+}
+
+fn previous_iteration_checkpoint_id(node_id: &str, target: usize) -> Option<String> {
+    let (lp, at) = node_id.rsplit_once('#')?;
+    let (i, k) = at.split_once('.')?;
+    let i = i.parse::<u64>().ok().filter(|i| *i > 1)?;
+    Some(format!("{lp}#{}.{k}#review.{target}", i - 1))
 }
 
 /// `chain_iterations` (DR-103): the review that iteration i − 1 of the same
@@ -170,10 +185,7 @@ pub fn previous_iteration_review(
     node_id: &str,
     target: usize,
 ) -> Option<Id> {
-    let (lp, at) = node_id.rsplit_once('#')?;
-    let (i, k) = at.split_once('.')?;
-    let i = i.parse::<u64>().ok().filter(|i| *i > 1)?;
-    let wanted = format!("{lp}#{}.{k}#review.{target}", i - 1);
+    let wanted = previous_iteration_checkpoint_id(node_id, target)?;
     checkpoints
         .iter()
         .find(|c| c.node_id == wanted)?

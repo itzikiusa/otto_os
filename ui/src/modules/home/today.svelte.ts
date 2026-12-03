@@ -31,6 +31,7 @@ import { plural } from '../../lib/plural';
 import { runtimeWaiting } from '../../lib/stores/runtimeAttention.svelte';
 import { threadRoute, threadSessions, unlistedWaiting } from './homeThreads';
 import { livePoll, type Poller } from './boxes/poll';
+import type { LiveEvent } from '../../lib/live';
 
 const AGENT_REQUESTER_KINDS = ['mcp_server', 'gateway', 'agent'];
 const requesterMayDecide = (a: McpApproval): boolean => AGENT_REQUESTER_KINDS.includes(a.requested_by_kind ?? '');
@@ -90,14 +91,25 @@ class TodayStore {
   decideErrors: Record<string, string> = $state({});
 
   private users = 0;
-  private poller: Poller | null = null;
+  private pollers: Poller[] = [];
   private seq = 0;
+  private apprSeq = 0;
+  private designSeq = 0;
+  private schedSeq = 0;
+  private sourceFailed: Record<'approvals' | 'recent designs' | 'scheduled tasks', boolean> = {
+    approvals: false,
+    'recent designs': false,
+    'scheduled tasks': false,
+  };
   private workspace: string | null | undefined;
 
   private syncWorkspace(): void {
     if (this.workspace === ws.currentId) return;
     this.workspace = ws.currentId;
     this.seq++;
+    this.apprSeq++;
+    this.designSeq++;
+    this.schedSeq++;
     this.approvals = [];
     this.designs = [];
     this.scheduled = [];
@@ -107,8 +119,18 @@ class TodayStore {
     this.approvalsReady = false;
     this.designsReady = false;
     this.scheduledReady = false;
+    this.sourceFailed = { approvals: false, 'recent designs': false, 'scheduled tasks': false };
     this.failedSources = [];
     this.failed = false;
+  }
+
+  private syncFailed(): void {
+    const list = (Object.keys(this.sourceFailed) as Array<keyof typeof this.sourceFailed>).filter((k) => this.sourceFailed[k]);
+    this.failedSources = list;
+    this.failed = list.length > 0;
+    if (this.approvalsReady || this.designsReady || this.scheduledReady || list.length > 0) {
+      this.loaded = true;
+    }
   }
 
   canDecideApproval(a: McpApproval): boolean {
@@ -313,101 +335,147 @@ class TodayStore {
     return rows.sort((a, b) => Date.parse(b.at ?? '') - Date.parse(a.at ?? '')).slice(0, 5);
   });
 
-  private async load(signal?: AbortSignal): Promise<boolean> {
+  private async loadApprovals(signal?: AbortSignal): Promise<boolean> {
     this.syncWorkspace();
-    const mine = ++this.seq;
+    const mine = this.seq;
+    const myAppr = ++this.apprSeq;
     const wsId = ws.currentId;
-    const can = (f: Parameters<typeof auth.can>[0]) => auth.can(f, 'view');
-    const settle = <T>(p: Promise<T>, fallback: T): Promise<{ ok: boolean; v: T }> =>
-      p.then((v) => ({ ok: true, v })).catch(() => ({ ok: false, v: fallback }));
+    if (!auth.can('mcp', 'view')) {
+      this.approvalsReady = true;
+      this.sourceFailed.approvals = false;
+      this.syncFailed();
+      return true;
+    }
+    const bgGet = api.bg?.get?.bind(api.bg);
+    try {
+      const rows = await (mcpCpApi.cpPendingApprovals
+        ? mcpCpApi.cpPendingApprovals({ signal })
+        : (bgGet ?? api.get.bind(api))<McpApproval[]>('/mcp/approvals?status=pending', signal));
+      if (mine !== this.seq || myAppr !== this.apprSeq || ws.currentId !== wsId || signal?.aborted) return false;
+      this.approvals = rows.filter((a) => !a.workspace_id || !wsId || a.workspace_id === wsId);
+      this.approvalsReady = true;
+      this.sourceFailed.approvals = false;
+      this.syncFailed();
+      for (const a of this.approvals) {
+        if (a.server_id) void resourceAccess.load('mcp_server', a.server_id, a.tool ?? undefined);
+      }
+      return true;
+    } catch {
+      if (mine !== this.seq || myAppr !== this.apprSeq || ws.currentId !== wsId || signal?.aborted) return false;
+      this.sourceFailed.approvals = true;
+      this.syncFailed();
+      return false;
+    }
+  }
+
+  private async loadDesigns(signal?: AbortSignal): Promise<boolean> {
+    this.syncWorkspace();
+    const mine = this.seq;
+    const myDesign = ++this.designSeq;
+    const wsId = ws.currentId;
+    if (!auth.can('design', 'view')) {
+      this.designsReady = true;
+      this.sourceFailed['recent designs'] = false;
+      this.syncFailed();
+      return true;
+    }
     const designQs = new URLSearchParams({ limit: '4' });
     if (wsId) designQs.set('workspace_id', wsId);
     const bgGet = api.bg?.get?.bind(api.bg);
-    const [appr, designs, sched] = await Promise.all([
-      can('mcp')
-        ? settle(
-            mcpCpApi.cpPendingApprovals
-              ? mcpCpApi.cpPendingApprovals({ signal })
-              : (bgGet ?? api.get.bind(api))<McpApproval[]>('/mcp/approvals?status=pending', signal),
-            [] as McpApproval[],
-          )
-        : { ok: true, v: [] as McpApproval[] },
-      can('design')
-        ? settle(
-            bgGet ? bgGet<DesignArtifact[]>(`/design/artifacts?${designQs}`, signal) : listArtifacts({ workspace_id: wsId ?? undefined, limit: 4 }),
-            [] as DesignArtifact[],
-          )
-        : { ok: true, v: [] as DesignArtifact[] },
-      wsId && can('scheduled_tasks')
-        ? settle(
-            bgGet ? bgGet<ScheduledTask[]>(`/workspaces/${encodeURIComponent(wsId)}/scheduled-tasks`, signal) : scheduledTasksApi.list(wsId),
-            [] as ScheduledTask[],
-          )
-        : { ok: true, v: [] as ScheduledTask[] },
-    ]);
-    if (mine !== this.seq || ws.currentId !== wsId || signal?.aborted) return false;
-    // A source that failed this poll keeps what it showed (the card says a
-    // source failed); only a fresh answer replaces it.
-    if (appr.ok) {
-      this.approvals = appr.v.filter((a) => !a.workspace_id || !wsId || a.workspace_id === wsId);
-      this.approvalsReady = true;
-    }
-    for (const a of this.approvals) {
-      if (a.server_id) void resourceAccess.load('mcp_server', a.server_id, a.tool ?? undefined);
-    }
-    if (designs.ok) {
-      this.designs = designs.v;
+    try {
+      const rows = await (bgGet
+        ? bgGet<DesignArtifact[]>(`/design/artifacts?${designQs}`, signal)
+        : listArtifacts({ workspace_id: wsId ?? undefined, limit: 4 }));
+      if (mine !== this.seq || myDesign !== this.designSeq || ws.currentId !== wsId || signal?.aborted) return false;
+      this.designs = rows;
       this.designsReady = true;
+      this.sourceFailed['recent designs'] = false;
+      this.syncFailed();
+      return true;
+    } catch {
+      if (mine !== this.seq || myDesign !== this.designSeq || ws.currentId !== wsId || signal?.aborted) return false;
+      this.sourceFailed['recent designs'] = true;
+      this.syncFailed();
+      return false;
     }
-    if (sched.ok) {
-      this.scheduled = sched.v;
-      this.scheduledReady = true;
-    }
-    const failedList: string[] = [];
-    if (!appr.ok) failedList.push('approvals');
-    if (!designs.ok) failedList.push('recent designs');
-    if (!sched.ok) failedList.push('scheduled tasks');
-    this.failedSources = failedList;
-    this.loaded = true;
-    this.failed = failedList.length > 0;
-    return !this.failed;
   }
 
-  /** Home mounted: start polling. */
+  private async loadScheduled(signal?: AbortSignal): Promise<boolean> {
+    this.syncWorkspace();
+    const mine = this.seq;
+    const mySched = ++this.schedSeq;
+    const wsId = ws.currentId;
+    if (!wsId || !auth.can('scheduled_tasks', 'view')) {
+      this.scheduledReady = true;
+      this.sourceFailed['scheduled tasks'] = false;
+      this.syncFailed();
+      return true;
+    }
+    const bgGet = api.bg?.get?.bind(api.bg);
+    try {
+      const rows = await (bgGet
+        ? bgGet<ScheduledTask[]>(`/workspaces/${encodeURIComponent(wsId)}/scheduled-tasks`, signal)
+        : scheduledTasksApi.list(wsId));
+      if (mine !== this.seq || mySched !== this.schedSeq || ws.currentId !== wsId || signal?.aborted) return false;
+      this.scheduled = rows;
+      this.scheduledReady = true;
+      this.sourceFailed['scheduled tasks'] = false;
+      this.syncFailed();
+      return true;
+    } catch {
+      if (mine !== this.seq || mySched !== this.schedSeq || ws.currentId !== wsId || signal?.aborted) return false;
+      this.sourceFailed['scheduled tasks'] = true;
+      this.syncFailed();
+      return false;
+    }
+  }
+
+  private async load(signal?: AbortSignal): Promise<boolean> {
+    this.syncWorkspace();
+    const results = await Promise.all([
+      this.loadApprovals(signal),
+      this.loadDesigns(signal),
+      this.loadScheduled(signal),
+    ]);
+    return results.every(Boolean);
+  }
+
+  /** Home mounted: start polling (each event family invalidates independently). */
   start(): void {
     this.users += 1;
     if (this.users > 1) return;
-    // Event-fed: approvals, designs and scheduled runs each announce changes; a
-    // burst (an agent editing a design) is coalesced to at most one reload per
-    // ~15 s. POLL_MS only while the event socket is down.
-    this.poller = livePoll(
-      (signal) => this.load(signal),
-      POLL_MS,
-      ['mcp_approval_changed', 'design_artifact_updated', 'scheduled_task_run_updated'],
-      {
-        match: (ev) => typeof ev.workspace_id !== 'string' || !ws.currentId || ev.workspace_id === ws.currentId,
-        debounceMs: 3000,
-        maxWaitMs: 15_000,
-        minIntervalMs: 15_000,
-        // Cold boot: wait for the workspace list (HomeToday refreshes when it
-        // settles) — an unscoped first load was repeated scoped right after.
-        immediate: untrack(() => ws.listSettled),
+    const opts = {
+      match: (ev: LiveEvent) => {
+        const wid = 'workspace_id' in ev ? ev.workspace_id : undefined;
+        return typeof wid !== 'string' || !ws.currentId || wid === ws.currentId;
       },
-    );
+      debounceMs: 3000,
+      maxWaitMs: 15_000,
+      minIntervalMs: 15_000,
+      immediate: untrack(() => ws.listSettled),
+    };
+    this.pollers = [
+      livePoll((signal) => this.loadApprovals(signal), POLL_MS, ['mcp_approval_changed'], opts),
+      livePoll((signal) => this.loadDesigns(signal), POLL_MS, ['design_artifact_updated'], opts),
+      livePoll((signal) => this.loadScheduled(signal), POLL_MS, ['scheduled_task_run_updated'], opts),
+    ];
   }
 
   stop(): void {
     this.users = Math.max(0, this.users - 1);
     if (this.users > 0) return;
     this.seq++;
-    this.poller?.stop();
-    this.poller = null;
+    this.apprSeq++;
+    this.designSeq++;
+    this.schedSeq++;
+    for (const p of this.pollers) p.stop();
+    this.pollers = [];
   }
 
   /** Workspace switched / manual refresh. */
   refresh(): void {
     this.syncWorkspace();
-    this.poller?.now();
+    for (const p of this.pollers) p.now();
   }
 }
 

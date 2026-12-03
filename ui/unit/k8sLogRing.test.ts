@@ -48,3 +48,33 @@ test('pending buffer stays capped while the window is hidden (S16-12)', async ()
   pushPendingCapped(big, new Array(300_000).fill('x'), 5);
   assert.equal(big.length, 5);
 });
+
+test('BoundedLogRing caps unfinished carry, total retained bytes, and parses stream errors', async () => {
+  const { BoundedLogRing, STREAM_ERROR_PREFIX, lineText } = await import('../src/modules/kubernetes/logRing.ts');
+  const ring = new BoundedLogRing({ maxLines: 100, maxLineChars: 20, maxBufferChars: 90 });
+
+  // Unfinished line without newline stops growing at maxLineChars and marks truncation.
+  assert.equal(ring.ingest('a'.repeat(50), false), null);
+  assert.ok(ring.totalChars <= 20, `carry stayed bounded: ${ring.totalChars}`);
+  ring.ingest('b'.repeat(10) + '\n', false);
+  ring.flush();
+  assert.equal(ring.lines.length, 1);
+  assert.equal(ring.truncatedLines, 1);
+  assert.match(lineText(ring.lines[0]), /^a{20} … \[truncated 40 chars\]$/);
+
+  // Total char budget evicts oldest lines and tracks omissions.
+  for (let i = 0; i < 10; i++) ring.ingest(`line-${i}-${'x'.repeat(12)}\n`, false);
+  ring.flush();
+  assert.ok(ring.retainedChars <= 90, `retained chars bounded: ${ring.retainedChars}`);
+  assert.ok(ring.omittedLines > 0);
+  assert.ok(ring.omittedChars > 0);
+
+  // Structured follow-stream exit errors are separated from log lines.
+  const err = ring.ingest(
+    `ok-line\n${STREAM_ERROR_PREFIX}{"exit_code":1,"code":"forbidden","message":"cluster RBAC: pods/log forbidden"}\n`,
+    false,
+  );
+  assert.deepEqual(err, { exit_code: 1, code: 'forbidden', message: 'cluster RBAC: pods/log forbidden' });
+  ring.flush();
+  assert.ok(!ring.lines.some((l) => l.raw.includes('otto-k8s-stream-error')));
+});

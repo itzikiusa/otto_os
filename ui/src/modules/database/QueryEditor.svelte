@@ -204,7 +204,7 @@
   let varsBarEl = $state<HTMLElement | null>(null);
   // Run-time prompt for query variables without a value (VarsPrompt): the
   // base statement is kept so the run resumes once the values are filled in.
-  let varsPrompt = $state<{ names: string[]; base: string } | null>(null);
+  let varsPrompt = $state<{ names: string[]; base: string; connId: string | null; tabUid: string; activeDb: string | null } | null>(null);
   // Opening a saved query that references placeholders pre-opens the prompt
   // (`openSavedQuery` lives in the store, so this hooks the tab's savedQueryId).
   let prevSavedId: string | undefined;
@@ -213,7 +213,7 @@
     if (id && id !== prevSavedId) {
       const names = extractVars(tab.statement, splitMode).filter((n) => !tab.vars[n]?.skip);
       const missing = names.filter((n) => !(tab.vars[n]?.value ?? '').trim());
-      if (missing.length > 0) varsPrompt = { names: missing, base: tab.statement };
+      if (missing.length > 0) varsPrompt = { names: missing, base: tab.statement, connId: database.selectedConnId, tabUid: tab.uid, activeDb: database.activeDb };
     }
     prevSavedId = id;
   });
@@ -561,10 +561,21 @@
     if (!base.trim()) { runAndTrack(); return; }
     const names = extractVars(base, splitMode).filter((n) => !tab.vars[n]?.skip);
     const missing = names.filter((n) => !(tab.vars[n]?.value ?? '').trim());
-    if (missing.length > 0) { varsPrompt = { names: missing, base }; return; }
+    if (missing.length > 0) {
+      varsPrompt = { names: missing, base, connId: database.selectedConnId, tabUid: tab.uid, activeDb: database.activeDb };
+      return;
+    }
     const rendered = Object.fromEntries(names.map((n) => [n, renderVar(tab.vars[n] ?? defaultVarSpec(), splitMode)]));
     const finalSql = names.length > 0 ? substituteVars(base, rendered, splitMode) : base;
-    void confirmRun(finalSql).then((ok) => { if (ok) runAndTrack(finalSql, true); });
+    const target = { connId: database.selectedConnId, tabUid: tab.uid, activeDb: database.activeDb, conn: database.selectedConn ? { ...database.selectedConn } : null };
+    void confirmRun(finalSql, target.conn).then((ok) => {
+      if (!ok) return;
+      if (database.selectedConnId !== target.connId || tab.uid !== target.tabUid || database.activeDb !== target.activeDb) {
+        toasts.info('Target changed while confirming', 'Run canceled so it doesn’t execute against a different tab or database.');
+        return;
+      }
+      runAndTrack(finalSql, true);
+    });
   }
 
   const canQuery = $derived(!!database.selectedConnId && ['db_query','db_data','db_schema'].some(op=>resourceAccess.can('connection',database.selectedConnId!,op,'database','edit',databaseAccessChild(database.activeDb))));
@@ -634,13 +645,7 @@
     });
   });
 
-  // Draggable split between the editor and the results.
-  //
-  // The height is remembered PER TAB, not once for the whole view: a tab holding
-  // a 40-line query and a tab holding `SELECT 1` want very different splits, and
-  // one shared pixel value made every tab fight over it. Until a tab has
-  // produced a result there is nothing to show below, so the editor takes the
-  // pane and that large dead grey area simply doesn't exist.
+  // Draggable per-tab split between editor and results.
   const perTabH = new Map<number, number>();
   let editorH = $state(240);
   let resizing = $state(false);
@@ -698,9 +703,6 @@
       return defaultEditorH(true);
     }
   }
-  // Tallest the editor may grow to — viewport-relative so it can take most of the
-  // pane on big screens, while always reserving room for the results grid so it
-  // can never be squeezed off-screen. (≥180 keeps it sane on short windows.)
   function maxEditorH(): number {
     const vh = typeof window !== 'undefined' ? window.innerHeight : 1000;
     return Math.max(180, vh - 260);
@@ -1512,10 +1514,14 @@
       names: varsPrompt.names,
       vars: tab.vars,
       onsubmit: (vals: Record<string, VarSpec>) => {
-        for (const [n, spec] of Object.entries(vals)) database.setVar(n, spec);
-        const base = varsPrompt!.base;
+        const prompt = varsPrompt!;
         varsPrompt = null;
-        execBase(base);
+        if (database.selectedConnId !== prompt.connId || tab.uid !== prompt.tabUid || database.activeDb !== prompt.activeDb) {
+          toasts.info('Target changed', 'Run canceled so it doesn’t execute against a different tab or database.');
+          return;
+        }
+        for (const [n, spec] of Object.entries(vals)) database.setVar(n, spec);
+        execBase(prompt.base);
       },
       oncancel: () => (varsPrompt = null),
     }}

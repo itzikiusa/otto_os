@@ -16,7 +16,12 @@
   import { plural } from '../../lib/plural';
   import { rel } from '../../lib/stores/now.svelte';
   import type { VolumeSummary } from '../../lib/api/types/containers';
-  import { filterVolumes } from './containers-util';
+  import {
+    RESOURCE_PAGE_SIZE,
+    filterVolumes,
+    paginateItems,
+    volumeUsageState,
+  } from './containers-util';
 
   interface Props {
     volumes: readonly VolumeSummary[];
@@ -42,6 +47,7 @@
   let onlyUnused = $state(false);
   let sortKey = $state<VolumeSortKey>('name');
   let sortDir = $state<'asc' | 'desc'>('asc');
+  let page = $state(1);
   let busyName = $state<string | null>(null);
   let pruning = $state(false);
   let inspected = $state<VolumeSummary | null>(null);
@@ -49,6 +55,13 @@
   $effect(() => {
     void contextKey;
     inspected = null;
+    page = 1;
+  });
+
+  $effect(() => {
+    void query;
+    void onlyUnused;
+    page = 1;
   });
 
   function toggleSort(key: VolumeSortKey): void {
@@ -60,12 +73,19 @@
     }
   }
 
+  function usageRank(v: VolumeSummary): number {
+    const u = volumeUsageState(v);
+    if (u === 'in_use') return 0;
+    if (u === 'unknown') return 1;
+    return 2;
+  }
+
   const visible = $derived.by(() => {
     const list = filterVolumes(volumes, query, onlyUnused);
     const dir = sortDir === 'asc' ? 1 : -1;
     return [...list].sort((a, b) => {
       if (sortKey === 'driver') return a.driver.localeCompare(b.driver) * dir;
-      if (sortKey === 'status') return ((a.in_use ? 0 : 1) - (b.in_use ? 0 : 1)) * dir;
+      if (sortKey === 'status') return (usageRank(a) - usageRank(b)) * dir;
       if (sortKey === 'created') {
         const ta = a.created_at ? Date.parse(a.created_at) || 0 : 0;
         const tb = b.created_at ? Date.parse(b.created_at) || 0 : 0;
@@ -79,6 +99,7 @@
       return a.name.localeCompare(b.name) * dir;
     });
   });
+  const paged = $derived(paginateItems(visible, page, RESOURCE_PAGE_SIZE));
 
   const hasKnownSizes = $derived(volumes.some((v) => v.size_bytes != null && v.size_bytes >= 0));
   const totalBytes = $derived(
@@ -90,8 +111,11 @@
 
   async function removeVolume(vol: VolumeSummary): Promise<void> {
     const startContext = contextKey;
+    const unknownUsage = volumeUsageState(vol) === 'unknown';
     const ok = await confirmer.ask(
-      `Delete volume “${vol.name}” on ${contextLabel}? All data stored in this volume will be permanently lost.`,
+      unknownUsage
+        ? `Delete volume “${vol.name}” on ${contextLabel}? Container references for this volume couldn’t be verified, and all stored data will be permanently lost.`
+        : `Delete volume “${vol.name}” on ${contextLabel}? All data stored in this volume will be permanently lost.`,
       {
         title: 'Delete volume',
         confirmLabel: 'Delete volume',
@@ -259,13 +283,16 @@
             </tr>
           </thead>
           <tbody>
-            {#each visible as vol (vol.name)}
+            {#each paged.items as vol (vol.name)}
+              {@const usage = volumeUsageState(vol)}
               <tr>
                 <td class="ct-mono ct-strong" dir="ltr" title={vol.name}>{vol.name}</td>
                 <td>{vol.driver}</td>
                 <td>
-                  {#if vol.in_use}
+                  {#if usage === 'in_use'}
                     <Badge tone="ok" label="In use" />
+                  {:else if usage === 'unknown'}
+                    <Badge tone="warn" label="Usage unknown" />
                   {:else}
                     <Badge tone="neutral" label="Unused" />
                   {/if}
@@ -288,9 +315,13 @@
                     <button
                       type="button"
                       class="icon-btn ct-danger-icon"
-                      disabled={busyName === vol.name || vol.in_use}
+                      disabled={busyName === vol.name || usage === 'in_use'}
                       aria-label={`Delete volume ${vol.name}`}
-                      title={vol.in_use ? 'In use by a container' : `Delete volume ${vol.name}`}
+                      title={usage === 'in_use'
+                        ? 'In use by a container'
+                        : usage === 'unknown'
+                          ? `Delete volume ${vol.name} (usage unknown)`
+                          : `Delete volume ${vol.name}`}
                       onclick={() => void removeVolume(vol)}
                     >
                       <Icon name="trash" size={13} />
@@ -310,6 +341,17 @@
             {visible.length !== volumes.length
               ? `Showing ${formatBytes(visibleBytes)} of ${formatBytes(totalBytes)}`
               : `Total ${formatBytes(totalBytes)}`}
+          </span>
+        {/if}
+        {#if paged.pageCount > 1}
+          <span class="ct-pager">
+            <span>{paged.start}–{paged.end} of {paged.total}</span>
+            <button type="button" class="btn small ghost" disabled={paged.page <= 1} onclick={() => (page = paged.page - 1)}>
+              Previous
+            </button>
+            <button type="button" class="btn small ghost" disabled={paged.page >= paged.pageCount} onclick={() => (page = paged.page + 1)}>
+              Next
+            </button>
           </span>
         {/if}
       </div>
@@ -478,11 +520,18 @@
   }
   .ct-res-foot {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     font-size: var(--fs-xs);
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
+  }
+  .ct-pager {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
   .ct-inspect-dl {
     margin: 0;

@@ -385,15 +385,35 @@ impl NotebookManager {
     ) -> (Value, broadcast::Receiver<Value>) {
         let key = KernelKey::new(owner, project_key, notebook_path);
         let rx = self.events_for(&key).subscribe();
-        let initial = match self.kernel_status(owner, project_key, notebook_path) {
+        let initial = self.initial_status_event(owner, project_key, notebook_path);
+        (initial, rx)
+    }
+
+    pub fn initial_status_event(
+        &self,
+        owner: &str,
+        project_key: &str,
+        notebook_path: &str,
+    ) -> Value {
+        match self.kernel_status(owner, project_key, notebook_path) {
             Some(s) => {
                 let mut v = serde_json::to_value(s).unwrap_or_else(|_| json!({}));
                 v["kind"] = json!("status");
                 v
             }
             None => json!({ "kind": "status", "state": "none" }),
-        };
-        (initial, rx)
+        }
+    }
+
+    /// Snapshot events emitted if the SSE stream lags behind broadcast.
+    pub fn resync_events(&self, owner: &str, project_key: &str, notebook_path: &str) -> Vec<Value> {
+        let mut out = vec![self.initial_status_event(owner, project_key, notebook_path)];
+        if let Some(kernel) = self.current_jupyter(owner, project_key, notebook_path) {
+            if let Some(snap) = kernel.output_snapshot_event() {
+                out.push(snap);
+            }
+        }
+        out
     }
 
     fn current_jupyter(

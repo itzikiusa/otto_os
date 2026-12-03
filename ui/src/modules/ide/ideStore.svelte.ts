@@ -22,7 +22,7 @@ import {
   performAgentEdit, performCloseTab, performOpenFile, performSaveFile, saveWorkspaceOpenTabs, type IdeOpenFileOpts,
 } from './store/ideBufferPerf';
 import {
-  computeIdeProjectRoots, fetchIdeWorkspaceTree, loadIdeWorkspaceTree, relistIdeTreeDir, toggledExpansion, IdeCollabState, IdeDebugState, IdeTargetEnvState,
+  computeIdeProjectRoots, fetchIdeWorkspaceTree, loadIdeWorkspaceTree, persistIdeTreeExpansion, relistIdeTreeDir, toggledExpansion, withoutAutoExpandingNewRoots, IdeCollabState, IdeDebugState, IdeTargetEnvState,
   normalizePathDiagnostics, onIdeTargetReset, performCloseTabBatch, performCloseTabsToRight, resetTargetLifecycleState, syncAdditionalRootsFromEnvState,
   type IdeDebugLaunchMemo, type IdeRunLaunchMemo, type IncomingIdeDiagnostic,
 } from './store/ideStateSlices.svelte';
@@ -405,21 +405,21 @@ class IdeStore {
   relistDir(dirPath: string): Promise<void> { return relistIdeTreeDir(this, dirPath); }
   async toggleDir(dirPath: string): Promise<void> {
     const clean = normalizeRootPath(dirPath); const next = !this.expandedDirs[clean];
-    this.expandedDirs = toggledExpansion(this.expandedDirs, clean, next);
+    this.expandedDirs = toggledExpansion(this.expandedDirs, clean, next); persistIdeTreeExpansion(this);
     if (next) await this.loadTree(clean); // every expand rereads the disk (no fs watcher); the cached listing shows meanwhile
   }
   collapseAllDirs(): void {
-    const primary = normalizeRootPath(this.target.root);
-    this.expandedDirs = primary ? { [primary]: true } : {};
+    this.expandedDirs = Object.fromEntries(this.projectRoots.map((r) => [normalizeRootPath(r.path), false]));
+    persistIdeTreeExpansion(this);
   }
   async addProjectFolder(folderPath: string): Promise<boolean> {
-    const ok = await attachProjectFolder(this, folderPath);
-    if (ok) { this.syncWorkspacePort(); void loadProjMod().then((m) => m.syncCurrentProjectFolders(this)); }
+    const ok = await attachProjectFolder(withoutAutoExpandingNewRoots(this), folderPath);
+    if (ok) { persistIdeTreeExpansion(this); this.syncWorkspacePort(); void loadProjMod().then((m) => m.syncCurrentProjectFolders(this)); }
     return ok;
   }
   async attachProjectFolders(paths: string[], opts?: { quiet?: boolean }): Promise<number> {
-    const count = await (await loadProjMod()).attachProjectFoldersBatch(this, paths, opts);
-    if (count > 0) this.syncWorkspacePort();
+    const count = await (await loadProjMod()).attachProjectFoldersBatch(withoutAutoExpandingNewRoots(this), paths, opts);
+    if (count > 0) { persistIdeTreeExpansion(this); this.syncWorkspacePort(); }
     return count;
   }
   async removeProjectFolder(folderPath: string): Promise<boolean> {
@@ -434,7 +434,7 @@ class IdeStore {
   revealInProjectTree(rawPath?: string): Promise<void> {
     const target = rawPath ?? this._activePath;
     if (!target) return Promise.resolve();
-    this.revealSeq += 1; return revealPathInTree(this, target, this.revealSeq);
+    this.revealSeq += 1; return revealPathInTree(this, target, this.revealSeq).then(() => persistIdeTreeExpansion(this));
   }
 
   async mutateFs(op: 'mkdir' | 'create_file' | 'rename' | 'delete' | 'duplicate', path: string, destPath?: string): Promise<boolean> {
@@ -465,25 +465,21 @@ class IdeStore {
     const res = pushNavigationHistory(this.navHistory, this.navIndex, { path, line, col });
     this.navHistory = res.history; this.navIndex = res.index;
   }
-  async navigateBack(): Promise<void> {
-    if (!this.canNavigateBack) return;
-    const loc = this.navHistory[(this.navIndex -= 1)];
+  async navigateToHistoryIndex(idx: number): Promise<void> {
+    if (idx < 0 || idx >= this.navHistory.length) return;
+    const loc = this.navHistory[(this.navIndex = idx)];
     if (!loc) return;
     this.isNavigatingHistory = true;
     try { await this.openFile(loc.path, { line: loc.line, col: loc.col }); } finally { this.isNavigatingHistory = false; }
   }
-  async navigateForward(): Promise<void> {
-    if (!this.canNavigateForward) return;
-    const loc = this.navHistory[(this.navIndex += 1)];
-    if (!loc) return;
-    this.isNavigatingHistory = true;
-    try { await this.openFile(loc.path, { line: loc.line, col: loc.col }); } finally { this.isNavigatingHistory = false; }
-  }
+  navigateBack(): Promise<void> { return this.canNavigateBack ? this.navigateToHistoryIndex(this.navIndex - 1) : Promise.resolve(); }
+  navigateForward(): Promise<void> { return this.canNavigateForward ? this.navigateToHistoryIndex(this.navIndex + 1) : Promise.resolve(); }
   pinTab(path: string): void { const tab = this.tabs.find((t) => t.path === path); if (tab) { tab.preview = false; tab.pinned = true; saveWorkspaceOpenTabs(this); } }
   togglePinTab(path: string): void { const tab = this.tabs.find((t) => t.path === path); if (tab) { tab.preview = false; tab.pinned = !tab.pinned; saveWorkspaceOpenTabs(this); } }
   openInSplit(path: string, dir: 'right' | 'down' = 'right'): void {
     this.bufPerf.flushAll(this); const tab = this.tabs.find((t) => t.path === path);
     if (tab) tab.lastAccessedAt = nextTabAccessStamp();
+    if (!this._activePath || !this.tabs.some((t) => t.path === this._activePath)) { this._activePath = path; this.focusedPane = 'primary'; saveWorkspaceOpenTabs(this); return; }
     this.splitPath = path; this.splitDirection = dir; this.focusedPane = 'split'; saveWorkspaceOpenTabs(this); if (tab?.deferred && !this.collabIsGuest) void this.openFile(path, { background: true });
   }
   closeSplit(): void { this.bufPerf.flushAll(this); this.splitPath = null; this.splitDirection = null; this.focusedPane = 'primary'; saveWorkspaceOpenTabs(this); this.bufPerf.cancelHiddenLoads(this); }
@@ -517,7 +513,7 @@ class IdeStore {
   closeTabsToRight(anchorPath: string): void { performCloseTabsToRight(this, this.bufPerf, (closing) => this.forgetClosedTabs(closing), anchorPath); }
   closeUnmodifiedTabs(): void { performCloseTabBatch(this, this.bufPerf, (closing) => this.forgetClosedTabs(closing)); }
   async closeAllTabs(opts?: { force?: boolean }): Promise<void> {
-    await performCloseAllTabs(this, this.bufPerf, (paths) => this.forgetClosedTabs(paths), (p) => this.saveFile(p, false, { silent: true }), opts);
+    await performCloseAllTabs(this, this.bufPerf, (paths) => this.forgetClosedTabs(paths), (p) => this.saveFile(p), opts);
     saveWorkspaceOpenTabs(this); this.syncWorkspacePort();
   }
 
@@ -604,7 +600,7 @@ class IdeStore {
   previewRename(newName?: string): Promise<void> { return loadLspMod().then((m) => m.runPreviewRename(this, newName, this.bufPerf)); }
   applyRename(): Promise<boolean> { return loadLspMod().then((m) => m.runApplyRename(this, this.bufPerf)); }
   formatActiveFile(path?: string): Promise<void> { return this.bufPerf.enqueuePathOp((path ? this.resolvePath(path) : this._activePath) ?? '', () => loadLspMod().then((m) => m.runFormatActiveFile(this, this.bufPerf, path ? { path } : {}))); }
-  organizeImportsActiveFile(): Promise<void> { return this.bufPerf.enqueuePathOp(this._activePath ?? '', () => loadLspMod().then((m) => m.runFormatActiveFile(this, this.bufPerf, { organizeImports: true }))); }
+  organizeImportsActiveFile(path?: string): Promise<void> { return this.bufPerf.enqueuePathOp((path ? this.resolvePath(path) : this._activePath) ?? '', () => loadLspMod().then((m) => m.runFormatActiveFile(this, this.bufPerf, path ? { path, organizeImports: true } : { organizeImports: true }))); }
   switchHeaderSource(path?: string): Promise<boolean> { return import('./editor/ideHeaderSwitchAction').then((m) => m.runSwitchHeaderSource(this, path)); }
   fetchCodeActions(path: string, line: number, column: number): Promise<IdeCodeAction[]> { return loadLspMod().then((m) => m.runFetchCodeActions(this, this.bufPerf, path, line, column)); }
   applyCodeAction(path: string, action: IdeCodeAction | IdeQuickFix): Promise<boolean> { return loadLspMod().then((m) => m.runApplyCodeAction(this, this.bufPerf, path, action)); }
@@ -808,7 +804,7 @@ class IdeStore {
   removePlugin(slug: string): Promise<boolean> { return loadLspMod().then((m) => m.runRemovePlugin(this, slug)); }
 
   suspendOnPageLeave(): void {
-    if (idePreferences.current.autoSave) void this.flushAutoSave();
+    persistIdeTreeExpansion(this); if (idePreferences.current.autoSave) void this.flushAutoSave();
     this.bufPerf.flushAndSnapshotAll(this);
   }
   disposeStreams(): void {

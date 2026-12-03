@@ -10,8 +10,10 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import LoopDetail from './LoopDetail.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
+  const LoopDetailLazy = lazyComponent(() => import('./LoopDetail.svelte'));
   import { loopStatusOf } from './loopStatus';
   import RelTime from '../../lib/components/RelTime.svelte';
   import { untrack } from 'svelte';
@@ -81,7 +83,7 @@
 <div class="loops">
   {#if selectedId}
     {#key selectedId}
-      <LoopDetail id={selectedId} onback={back} />
+      <LazyMount lazy={LoopDetailLazy} what="the goal loop" variant="page" props={{ id: selectedId, onback: back }} />
     {/key}
   {:else}
     <PageHeader title="Older goal loops" subtitle="Goal Loops are now goals in Workflows. These are kept for reference." />

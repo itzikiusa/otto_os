@@ -423,7 +423,12 @@ pub(crate) async fn read_target_file_for_inline(
     const MAX_INLINE_FILE_BYTES: u64 = 512 * 1024;
     match target.kind {
         IdeTargetKind::Local => {
-            let canon = tokio::fs::canonicalize(path).await.ok()?;
+            let candidate = if std::path::Path::new(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                PathBuf::from(&target.root).join(path)
+            };
+            let canon = tokio::fs::canonicalize(&candidate).await.ok()?;
             if !caller_is_root {
                 if crate::target::enforce_non_root_path(&canon).is_err() {
                     return None;

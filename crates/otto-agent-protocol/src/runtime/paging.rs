@@ -758,25 +758,61 @@ impl AgentRuntime {
             drop(live);
             return res;
         }
-        let _ = poll_driver_sideband(&self.inner, &live, None).await;
-        let fast = {
+        enum Step {
+            PollSideband,
+            Reply(Option<RuntimeReplay>),
+        }
+        let step = {
             let mut st = live.lock();
-            flush_held(&self.inner, &live, &mut st);
-            let last_sequence = st.next_seq - 1;
-            if after_sequence >= last_sequence {
-                Some(RuntimeReplay::Events {
-                    events: Vec::new(),
-                    last_sequence,
-                })
-            } else if after_sequence > 0 {
-                st.ring
-                    .replayable(after_sequence, MAX_REPLAY_EVENTS, MAX_REPLAY_BYTES)
-                    .map(|events| RuntimeReplay::Events {
-                        events,
+            if st
+                .proc
+                .as_ref()
+                .is_some_and(|p| p.driver.sideband_poll().is_some())
+            {
+                Step::PollSideband
+            } else {
+                flush_held(&self.inner, &live, &mut st);
+                let last_sequence = st.next_seq - 1;
+                let replay = if after_sequence >= last_sequence {
+                    Some(RuntimeReplay::Events {
+                        events: Vec::new(),
                         last_sequence,
                     })
-            } else {
-                None
+                } else if after_sequence > 0 {
+                    st.ring
+                        .replayable(after_sequence, MAX_REPLAY_EVENTS, MAX_REPLAY_BYTES)
+                        .map(|events| RuntimeReplay::Events {
+                            events,
+                            last_sequence,
+                        })
+                } else {
+                    None
+                };
+                Step::Reply(replay)
+            }
+        };
+        let fast = match step {
+            Step::Reply(r) => r,
+            Step::PollSideband => {
+                let _ = poll_driver_sideband(&self.inner, &live, None).await;
+                let mut st = live.lock();
+                flush_held(&self.inner, &live, &mut st);
+                let last_sequence = st.next_seq - 1;
+                if after_sequence >= last_sequence {
+                    Some(RuntimeReplay::Events {
+                        events: Vec::new(),
+                        last_sequence,
+                    })
+                } else if after_sequence > 0 {
+                    st.ring
+                        .replayable(after_sequence, MAX_REPLAY_EVENTS, MAX_REPLAY_BYTES)
+                        .map(|events| RuntimeReplay::Events {
+                            events,
+                            last_sequence,
+                        })
+                } else {
+                    None
+                }
             }
         };
         if let Some(replay) = fast {

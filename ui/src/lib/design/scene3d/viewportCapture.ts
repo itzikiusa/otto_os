@@ -65,6 +65,15 @@ export async function renderSnapshotPng(
   return new Promise((res) => renderer.domElement.toBlob((b) => res(b), 'image/png'));
 }
 
+const MAX_TURNTABLE_SHEET_PIXELS = 4_194_304;
+
+function yieldTurnFrame(): Promise<void> {
+  if (typeof requestAnimationFrame === 'function') {
+    return new Promise((r) => requestAnimationFrame(() => r()));
+  }
+  return new Promise((r) => setTimeout(r, 0));
+}
+
 export async function renderTurntableSheet(
   THREE: Three,
   renderer: THREE_NS.WebGLRenderer,
@@ -77,32 +86,61 @@ export async function renderTurntableSheet(
   frames = 8,
   cell = 480,
 ): Promise<Blob | null> {
-  const cols = Math.min(4, frames);
-  const rows = Math.ceil(frames / cols);
+  const safeFrames = Math.max(1, Math.min(32, Math.floor(frames)));
+  const cols = Math.min(4, safeFrames);
+  const rows = Math.ceil(safeFrames / cols);
   const sheet = document.createElement('canvas');
   const src = renderer.domElement;
   const aspect = src.width / Math.max(1, src.height);
-  const cw = cell;
-  const ch = Math.round(cell / aspect);
+  let cw = Math.max(64, Math.round(cell));
+  let ch = Math.max(64, Math.round(cw / aspect));
+  const totalPixels = cw * cols * ch * rows;
+  if (totalPixels > MAX_TURNTABLE_SHEET_PIXELS) {
+    const scale = Math.sqrt(MAX_TURNTABLE_SHEET_PIXELS / totalPixels);
+    cw = Math.max(64, Math.floor(cw * scale));
+    ch = Math.max(64, Math.floor(ch * scale));
+  }
   sheet.width = cw * cols;
   sheet.height = ch * rows;
   const ctx = sheet.getContext('2d');
   if (!ctx) return null;
+
   const pos = camera.position.clone();
+  const prevPixelRatio = renderer.getPixelRatio();
+  const prevSize = new THREE.Vector2();
+  renderer.getSize(prevSize);
+  const prevAspect = camera.aspect;
+  const prevView = camera.view ? { ...camera.view } : null;
   const helpersWere = helpers.visible;
   const gizmoWas = gizmoHelper?.visible ?? false;
   helpers.visible = false;
   if (gizmoHelper) gizmoHelper.visible = false;
   const offset = pos.clone().sub(orbit.target);
+  const yAxis = new THREE.Vector3(0, 1, 0);
+
   try {
-    for (let i = 0; i < frames; i++) {
-      const o = offset.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), (i / frames) * Math.PI * 2);
+    renderer.setPixelRatio(1);
+    renderer.setSize(cw, ch, false);
+    if (camera.view?.enabled) camera.clearViewOffset();
+    camera.aspect = cw / Math.max(1, ch);
+    camera.updateProjectionMatrix();
+
+    for (let i = 0; i < safeFrames; i++) {
+      const o = offset.clone().applyAxisAngle(yAxis, (i / safeFrames) * Math.PI * 2);
       camera.position.copy(orbit.target).add(o);
       camera.lookAt(orbit.target);
       renderer.render(scene, camera);
       ctx.drawImage(src, (i % cols) * cw, Math.floor(i / cols) * ch, cw, ch);
+      if (i + 1 < safeFrames) await yieldTurnFrame();
     }
   } finally {
+    renderer.setPixelRatio(prevPixelRatio);
+    renderer.setSize(prevSize.x, prevSize.y, false);
+    camera.aspect = prevAspect;
+    if (prevView?.enabled) {
+      camera.setViewOffset(prevView.fullWidth, prevView.fullHeight, prevView.offsetX, prevView.offsetY, prevView.width, prevView.height);
+    }
+    camera.updateProjectionMatrix();
     camera.position.copy(pos);
     camera.lookAt(orbit.target);
     helpers.visible = helpersWere;

@@ -191,6 +191,11 @@ You can also press `?` anywhere outside a text field to open the shortcut sheet 
 - The system-wide chords only work while the desktop app is running. Change or turn off the snip chord in **Settings → Snipping**. If another app already holds a chord, only that chord stops working.
 - Backspace outside a text field does nothing, so a missed click never navigates away from the page.
 
+## Clipboard History (desktop app)
+
+- **Default global shortcut:** `⌘⌃⇧V` opens the floating Clipboard History panel over any app (customizable in **Settings → Clipboard history**).
+- **Keyboard-first flow:** type immediately to filter text, links, files, and images; use `↑` / `↓` to move selection, `↵` to paste into the active app (or copy if Accessibility isn’t granted), and `⌘K` for **Copy to Clipboard**, **Pin/Unpin**, **Delete Entry**, **Pause Capture**, or **Clear History**.
+
 ## Related
 
 - [Command bar](#/walkthroughs/command-bar)

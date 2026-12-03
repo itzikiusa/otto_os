@@ -420,9 +420,25 @@ pub async fn serve_attachment(
             "attachment path escapes the attachments root".into(),
         )));
     }
-    let bytes = tokio::fs::read(&full)
+    let file = tokio::fs::File::open(&full)
         .await
         .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?;
+    let len = file
+        .metadata()
+        .await
+        .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?
+        .len();
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            Ok::<Option<(bytes::Bytes, tokio::fs::File)>, std::io::Error>(None)
+        } else {
+            buf.truncate(n);
+            Ok(Some((bytes::Bytes::from(buf), f)))
+        }
+    });
 
     let disposition = format!(
         "inline; filename=\"{}\"",
@@ -431,6 +447,7 @@ pub async fn serve_attachment(
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, att.mime.as_str())
+        .header(header::CONTENT_LENGTH, len.to_string())
         .header(header::CONTENT_DISPOSITION, disposition)
         .header(header::ETAG, &etag)
         .header(header::CACHE_CONTROL, "private, no-cache")
@@ -442,7 +459,7 @@ pub async fn serve_attachment(
         resp = resp.header(header::CONTENT_SECURITY_POLICY, ATTACHMENT_CSP);
     }
     let resp = resp
-        .body(Body::from(bytes))
+        .body(Body::from_stream(stream))
         .map_err(|e| ApiError(Error::Internal(format!("build response: {e}"))))?;
     Ok(resp)
 }

@@ -264,7 +264,7 @@ async fn serve_lsp(
         tokio::select! {
             out = attached.rx.recv() => {
                 let Some(text) = out else { break };
-                if socket.send(Message::Text(text.into())).await.is_err() {
+                if socket.send(Message::Text(text)).await.is_err() {
                     break;
                 }
             }

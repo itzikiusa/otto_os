@@ -1,5 +1,6 @@
 <script lang="ts">
   import { toastError } from '../../lib/toastError';
+  import { loadErrorText } from '../../lib/loadError';
   import { announceShown } from '../../lib/announce.svelte';
   // "Refine with Otto" — the Refine view of the Vault's Detail pane.
   // One refine session per note (server-side): the first Send spawns it (the
@@ -14,6 +15,7 @@
   import { liveQuery } from '../../lib/live';
   import { now } from '../../lib/stores/now.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import DiffView from '../../lib/components/DiffView.svelte';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
@@ -34,8 +36,10 @@
   // Live elapsed timer tracked via $effect so `send()` stays unit-test pure.
   let startedAt = $state(0);
   $effect(() => {
-    if (sending) startedAt = Date.now();
-    else startedAt = 0;
+    if (sending) {
+      startedAt = Date.now();
+      resetError = '';
+    } else startedAt = 0;
   });
   const elapsedSec = $derived(sending && startedAt ? Math.max(0, Math.floor((now() - startedAt) / 1000)) : 0);
   const elapsedLabel = $derived(elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s` : `${elapsedSec}s`);
@@ -62,6 +66,8 @@
   let result = $state<RefineResult | null>(null);
   let showDiff = $state(false);
   let undoing = $state(false);
+  let resetting = $state(false);
+  let resetError = $state('');
   let queued = $state(false);
   let promptEl = $state<HTMLTextAreaElement | null>(null);
   function resizePrompt(): void {
@@ -207,7 +213,7 @@
   /** Detach the note's session: unblocks a stuck/exited agent — the next Send
    *  starts a FRESH session with whatever provider is selected. */
   async function reset(): Promise<void> {
-    if (!vault.current) return;
+    if (!vault.current || resetting) return;
     // Mid-edit the agent may have half-written the note — say so before
     // detaching its session (an idle session can be dropped without asking).
     if (sending) {
@@ -217,14 +223,19 @@
       );
       if (!ok) return;
     }
-    epoch += 1;
-    stopPolling();
+    resetting = true;
+    resetError = '';
     try {
       await resetRefineSession(vault.wsId, vault.current.id, path);
     } catch (e) {
+      resetError = loadErrorText(e);
       toastError('Couldn’t reset', e);
       return;
+    } finally {
+      resetting = false;
     }
+    epoch += 1;
+    stopPolling();
     sessionId = null;
     sending = false;
     result = null;
@@ -281,13 +292,20 @@
       <button
         type="button"
         class="btn small"
+        disabled={resetting}
         title="Detach this note’s agent session — unblocks a stuck or exited agent; the next Send starts a fresh one"
         onclick={() => void reset()}
       >
-        <Icon name="refresh" size={12} /> Stop and start over…
+        <Icon name="refresh" size={12} /> {resetting ? 'Stopping…' : 'Stop and start over…'}
       </button>
     {/if}
   </div>
+
+  {#if resetError}
+    <div class="notice-err">
+      <LoadState variant="compact" what="session" errorTitle="Couldn’t reset session" error={resetError} empty onretry={() => void reset()} />
+    </div>
+  {/if}
 
   {#if !sending && !prompt.trim()}
     <div class="quick-row" role="group" aria-label="Quick refine prompts">
@@ -431,6 +449,7 @@
     color: var(--text-dim);
     font-size: var(--fs-s);
   }
+  .notice-err { padding: 4px 12px; border-bottom: 1px solid var(--border); }
   .notice .delta {
     flex: 1;
     min-width: 0;

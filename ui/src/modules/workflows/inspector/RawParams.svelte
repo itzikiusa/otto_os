@@ -1,8 +1,66 @@
 <script lang="ts">
   // Fallback raw-JSON params editor for unrecognised or future node kinds.
+  import { announceShown } from '../../../lib/announce.svelte';
   import type { WorkflowNode } from '../../../lib/api/types';
 
-  let { node, setParams }: { node: WorkflowNode; setParams: (params: unknown) => void } = $props();
+  export interface RawParamsDraft {
+    text: string;
+    error: string;
+  }
+
+  let {
+    node,
+    setParams,
+    rawDraft = null,
+    onrawchange,
+  }: {
+    node: WorkflowNode;
+    setParams: (params: unknown) => void;
+    rawDraft?: RawParamsDraft | null;
+    onrawchange?: (draft: RawParamsDraft | null) => void;
+  } = $props();
+
+  const errId = $props.id();
+  let draftText = $state('');
+  let parseError = $state<string | null>(null);
+  let lastSyncedKey = '';
+
+  $effect.pre(() => {
+    const serialized = node.params != null ? JSON.stringify(node.params, null, 2) : '';
+    const key = `${node.id}:${serialized}`;
+    if (rawDraft) {
+      draftText = rawDraft.text;
+      parseError = rawDraft.error;
+      lastSyncedKey = key;
+    } else if (key !== lastSyncedKey) {
+      draftText = serialized;
+      parseError = null;
+      lastSyncedKey = key;
+    }
+  });
+
+  function onInput(next: string): void {
+    draftText = next;
+    const trimmed = next.trim();
+    if (!trimmed) {
+      parseError = null;
+      lastSyncedKey = `${node.id}:`;
+      onrawchange?.(null);
+      setParams(null);
+      return;
+    }
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      parseError = null;
+      lastSyncedKey = `${node.id}:${JSON.stringify(parsed, null, 2)}`;
+      onrawchange?.(null);
+      setParams(parsed);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Invalid JSON';
+      parseError = msg;
+      onrawchange?.({ text: next, error: msg });
+    }
+  }
 </script>
 
 <!-- Fallback raw-JSON editor for unrecognised or future node kinds -->
@@ -11,10 +69,21 @@
   id="np-raw"
   rows="5"
   placeholder="&#123;&#125;"
-  value={node.params != null ? JSON.stringify(node.params, null, 2) : ''}
-  oninput={(e) => {
-    try {
-      setParams(JSON.parse(e.currentTarget.value));
-    } catch { /* keep typing */ }
-  }}
+  aria-invalid={parseError ? 'true' : undefined}
+  aria-describedby={parseError ? `${errId}-err` : undefined}
+  value={draftText}
+  oninput={(e) => onInput(e.currentTarget.value)}
 ></textarea>
+{#if parseError}
+  <p class="rp-err" id="{errId}-err" data-testid="wf-raw-params-error" use:announceShown={{ text: parseError, assertive: true }}>
+    Invalid JSON: {parseError}
+  </p>
+{/if}
+
+<style>
+  .rp-err {
+    margin: 0;
+    font-size: var(--fs-xs);
+    color: var(--danger);
+  }
+</style>

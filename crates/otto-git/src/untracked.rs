@@ -9,8 +9,11 @@
 //!   symlink-swap races.
 //! - Binary detection mirrors Git's 8,000-byte NUL probe via SIMD `memchr`.
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use otto_core::api::{DiffLine, FileChangeStatus, FileDiff, Hunk, LineOrigin};
 use otto_core::{Error, Result};
@@ -89,6 +92,14 @@ fn read_capped(path: &Path, cap: usize) -> std::io::Result<(Vec<u8>, bool)> {
     Ok((buf, overflow))
 }
 
+type SummaryCacheVal = (bool, Option<u32>, Option<bool>);
+type SummaryCacheMap = HashMap<(PathBuf, u64, u128), SummaryCacheVal>;
+
+fn summary_stat_cache() -> &'static Mutex<SummaryCacheMap> {
+    static C: OnceLock<Mutex<SummaryCacheMap>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn summarize_one(root: &Path, f: &str) -> FileDiff {
     let (is_binary, lines, too_large) = if !is_safe_rel_path(f) {
         (false, Some(0), None)
@@ -99,46 +110,74 @@ fn summarize_one(root: &Path, f: &str) -> FileDiff {
             Ok(m) if m.file_type().is_symlink() => (false, Some(1), None),
             Ok(m) if m.is_file() => {
                 let len = m.len();
-                if len == 0 {
-                    (false, Some(0), None)
-                } else if len > SUMMARY_MAX_READ_BYTES {
-                    (false, None, Some(true))
+                let mtime_ns = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                let cached = (mtime_ns > 0)
+                    .then(|| {
+                        summary_stat_cache()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&(full.clone(), len, mtime_ns))
+                            .copied()
+                    })
+                    .flatten();
+                if let Some(hit) = cached {
+                    hit
                 } else {
-                    match open_regular_nofollow(&full) {
-                        Ok(mut fh) => {
-                            let buf_len = (len as usize).min(64 * 1024);
-                            let mut buf = vec![0u8; buf_len];
-                            let (mut n, mut last, mut first) = (0u32, b'\n', true);
-                            let mut binary = false;
-                            loop {
-                                let k = match fh.read(&mut buf) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(k) => k,
-                                };
-                                if first {
-                                    binary = is_binary_bytes(&buf[..k]);
-                                    first = false;
-                                    if binary {
-                                        break;
+                    let computed = if len == 0 {
+                        (false, Some(0), None)
+                    } else if len > SUMMARY_MAX_READ_BYTES {
+                        (false, None, Some(true))
+                    } else {
+                        match open_regular_nofollow(&full) {
+                            Ok(mut fh) => {
+                                let buf_len = (len as usize).min(64 * 1024);
+                                let mut buf = vec![0u8; buf_len];
+                                let (mut n, mut last, mut first) = (0u32, b'\n', true);
+                                let mut binary = false;
+                                loop {
+                                    let k = match fh.read(&mut buf) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(k) => k,
+                                    };
+                                    if first {
+                                        binary = is_binary_bytes(&buf[..k]);
+                                        first = false;
+                                        if binary {
+                                            break;
+                                        }
                                     }
+                                    n = n.saturating_add(
+                                        memchr::memchr_iter(b'\n', &buf[..k]).count() as u32,
+                                    );
+                                    last = buf[k - 1];
                                 }
-                                n = n.saturating_add(
-                                    memchr::memchr_iter(b'\n', &buf[..k]).count() as u32
-                                );
-                                last = buf[k - 1];
+                                if binary {
+                                    (true, None, None)
+                                } else {
+                                    (
+                                        false,
+                                        Some(n.saturating_add(u32::from(last != b'\n'))),
+                                        None,
+                                    )
+                                }
                             }
-                            if binary {
-                                (true, None, None)
-                            } else {
-                                (
-                                    false,
-                                    Some(n.saturating_add(u32::from(last != b'\n'))),
-                                    None,
-                                )
-                            }
+                            Err(_) => (false, Some(0), None),
                         }
-                        Err(_) => (false, Some(0), None),
+                    };
+                    if mtime_ns > 0 {
+                        let mut c = summary_stat_cache()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if c.len() >= 8192 {
+                            c.clear();
+                        }
+                        c.insert((full, len, mtime_ns), computed);
                     }
+                    computed
                 }
             }
             _ => (false, Some(0), None),

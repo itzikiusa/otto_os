@@ -214,37 +214,50 @@ pub(super) fn write_atomic_sync(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn prune_entries(idx: &mut RootIndex, now: u64, retention_days: Option<u32>) {
+pub(super) fn prune_entries(
+    idx: &mut RootIndex,
+    now: u64,
+    retention_days: Option<u32>,
+) -> Vec<String> {
     let days = retention_days
         .unwrap_or(DEFAULT_HISTORY_RETENTION_DAYS)
         .clamp(1, 365) as u64;
     let cutoff_ms = now.saturating_sub(days.saturating_mul(86_400_000));
-    idx.entries.retain(|s| s.entry.timestamp_ms >= cutoff_ms);
+    let mut removed_shas = Vec::new();
+    idx.entries.retain(|s| {
+        if s.entry.timestamp_ms >= cutoff_ms {
+            true
+        } else {
+            removed_shas.push(s.entry.sha256.clone());
+            false
+        }
+    });
     if idx.entries.len() > MAX_HISTORY_ENTRIES_PER_ROOT {
         let excess = idx.entries.len() - MAX_HISTORY_ENTRIES_PER_ROOT;
-        idx.entries.drain(0..excess);
+        for s in idx.entries.drain(0..excess) {
+            removed_shas.push(s.entry.sha256);
+        }
     }
+    removed_shas
 }
 
-#[allow(clippy::disallowed_methods)] // bounded blob directory GC (<= 251 files)
-pub(super) fn gc_unreferenced_blobs(blobs_dir: &Path, idx: &RootIndex) {
+pub(super) fn gc_unreferenced_blobs_for_shas(
+    blobs_dir: &Path,
+    idx: &RootIndex,
+    removed_shas: &[String],
+) {
+    if removed_shas.is_empty() {
+        return;
+    }
     let live_hashes: HashSet<&str> = idx
         .entries
         .iter()
         .map(|s| s.entry.sha256.as_str())
         .collect();
-    let Ok(rd) = std::fs::read_dir(blobs_dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Some(sha) = name.strip_suffix(".blob") {
-            if !live_hashes.contains(sha) {
-                let _ = std::fs::remove_file(&p);
-            }
+    let mut checked: HashSet<&str> = HashSet::with_capacity(removed_shas.len());
+    for sha in removed_shas {
+        if checked.insert(sha.as_str()) && !live_hashes.contains(sha.as_str()) {
+            let _ = std::fs::remove_file(blobs_dir.join(format!("{sha}.blob")));
         }
     }
 }

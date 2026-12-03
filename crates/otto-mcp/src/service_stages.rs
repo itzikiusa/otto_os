@@ -162,15 +162,17 @@ impl Stages for ServerStages<'_> {
                 Ok(Approval::Granted)
             }
             None => {
-                // Create a pending approval bound to the EXACT args.
+                // Atomically reuse an existing unexpired pending request (same
+                // workspace, server, tool, args_hash, requester and session) or
+                // create one card bound to the EXACT args.
                 let risk_label = self.risk_label;
                 let redacted = redact_json(self.args).value.to_string();
                 let expires =
                     (Utc::now() + ChronoDuration::minutes(APPROVAL_TTL_MINS)).to_rfc3339();
-                let appr = self
+                let (appr, created_new) = self
                     .svc
                     .approvals()
-                    .create(NewApproval {
+                    .create_or_reuse_pending(NewApproval {
                         workspace_id: ctx.workspace_id.clone(),
                         kind: "tool_call".into(),
                         server_id: Some(server.id.clone()),
@@ -190,19 +192,21 @@ impl Stages for ServerStages<'_> {
                         expires_at: Some(expires),
                     })
                     .await?;
-                self.svc
-                    .audit_terminal(
-                        server,
-                        tool_name,
-                        self.args,
-                        risk_label,
-                        self.injection_risk,
-                        ctx,
-                        "pending_approval",
-                        Some(&format!("awaiting approval for {risk_label} tool")),
-                        Some(&appr.id),
-                    )
-                    .await?;
+                if created_new {
+                    self.svc
+                        .audit_terminal(
+                            server,
+                            tool_name,
+                            self.args,
+                            risk_label,
+                            self.injection_risk,
+                            ctx,
+                            "pending_approval",
+                            Some(&format!("awaiting approval for {risk_label} tool")),
+                            Some(&appr.id),
+                        )
+                        .await?;
+                }
                 Ok(Approval::Stop(InvokeOutcome::Pending {
                     approval_id: appr.id,
                     title: format!("{} → {}", server.name, tool_name),

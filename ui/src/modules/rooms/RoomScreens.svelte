@@ -3,9 +3,11 @@
   import RoomAnnotations from './RoomAnnotations.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { reconcilePin } from './room-state';
-  let { room, streams, send, onSubscriptions }: {room: RoomSnapshot; streams: ReadonlyMap<string, MediaStream>; send: (action: RoomAction) => boolean; onSubscriptions: (subscriptions: {sourceId: string; generation: number; tier: RoomSubscriptionTier}[]) => void} = $props();
+  import { viewport } from '../../lib/stores/viewport.svelte';
+  let { room, streams, connected = true, send, onSubscriptions }: {room: RoomSnapshot; streams: ReadonlyMap<string, MediaStream>; connected?: boolean; send: (action: RoomAction) => boolean; onSubscriptions: (subscriptions: {sourceId: string; generation: number; tier: RoomSubscriptionTier}[]) => void} = $props();
   let pin = $state<string | null>(null), hidden = $state(document.hidden);
   const sources = $derived(room.presentations ?? []);
+  const narrowPinned = $derived(viewport.isPhone && !!pin);
   const membersById = $derived.by(() => {
     const map = new Map<string, string>();
     for (const m of room.members ?? []) map.set(m.id, m.name);
@@ -14,10 +16,12 @@
   $effect(() => { pin = reconcilePin(pin, sources.map(s => s.id)); });
   $effect(() => { const listener = () => hidden = document.hidden; document.addEventListener('visibilitychange', listener); return () => document.removeEventListener('visibilitychange', listener); });
   // Only push subscription updates when the effective subscription set changes
-  // (unrelated room snapshots like chat or annotations stay silent).
+  // (unrelated room snapshots like chat or annotations stay silent). Reset on
+  // disconnect so reconnecting replays subscription demand.
   let lastSubsKey = '';
   $effect(() => {
-    const next = sources.map(source => ({sourceId: source.id, generation: source.generation, tier: (hidden ? 'hidden' : pin ? source.id === pin ? 'full' : 'preview' : 'grid') as RoomSubscriptionTier}));
+    if (!connected) { lastSubsKey = ''; return; }
+    const next = sources.map(source => ({sourceId: source.id, generation: source.generation, tier: (hidden || (narrowPinned && source.id !== pin) ? 'hidden' : pin ? source.id === pin ? 'full' : 'preview' : 'grid') as RoomSubscriptionTier}));
     const key = next.map(s => `${s.sourceId}:${s.generation}:${s.tier}`).join('|');
     if (key === lastSubsKey) return;
     lastSubsKey = key;
@@ -37,7 +41,9 @@
         {#if room.member_id === room.host_member_id || room.member_id === source.member_id}<button class="btn small" onclick={() => send({type: 'stop_present', source_id: source.id})}>Stop</button>{/if}
       </div>
       <div class="source-body">
-        {#if streams.has(source.id)}
+        {#if narrowPinned && source.id !== pin}
+          <div class="video-stage"><p>Hidden while another screen is pinned.</p></div>
+        {:else if streams.has(source.id)}
           {#if !pin || pin === source.id}<RoomAnnotations {room} {source} {send}>
             <video use:streamVideo={streams.get(source.id)} muted autoplay playsinline aria-label={`${presenterName ?? 'Participant'}’s shared screen`}></video>
           </RoomAnnotations>

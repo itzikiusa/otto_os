@@ -68,6 +68,43 @@ export function pathProblem(path: string): string | null {
   return null;
 }
 
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+export interface ParsedHeaderLines {
+  headers: Record<string, string>;
+  error: string | null;
+  invalidLine: number | null;
+}
+
+/** Parse `Name: value` header lines strictly so malformed nonblank lines are
+ *  flagged inline instead of silently omitted from the outgoing request. */
+export function parseHeaderLines(text: string): ParsedHeaderLines {
+  const headers: Record<string, string> = {};
+  const lines = text.split('\n');
+  for (let idx = 0; idx < lines.length; idx++) {
+    const raw = lines[idx].replace(/\r$/, '');
+    if (!raw.trim()) continue;
+    const colon = raw.indexOf(':');
+    if (colon < 0) {
+      return {
+        headers: {},
+        error: `Header line ${idx + 1} is missing “:” (expected Name: value)`,
+        invalidLine: idx + 1,
+      };
+    }
+    const name = raw.slice(0, colon).trim();
+    if (!name || !HEADER_NAME_RE.test(name)) {
+      return {
+        headers: {},
+        error: `Header line ${idx + 1} has an invalid header name`,
+        invalidLine: idx + 1,
+      };
+    }
+    headers[name] = raw.slice(colon + 1).trim();
+  }
+  return { headers, error: null, invalidLine: null };
+}
+
 const WORKLOAD_KINDS: Partial<Record<K8sResourceKind, string>> = {
   deployments: 'deployment',
   statefulsets: 'statefulset',

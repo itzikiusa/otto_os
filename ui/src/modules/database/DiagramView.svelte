@@ -25,6 +25,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { database } from '../../lib/stores/database.svelte';
   import type { DbSchemaGraph, DbGraphTable } from '../../lib/api/types';
+  import { buildDiagramSvg } from './diagram-export';
 
   // ── Card geometry (shared with QueryBuilder so the look matches) ───────────
   const CARD_W = 234;
@@ -54,6 +55,7 @@
   // Per-table card positions in content coordinates, keyed by table id (`$state.raw` — replaced wholesale).
   let positions = $state.raw<Map<string, { x: number; y: number }>>(new Map());
   let hoveredTableId = $state<string | null>(null);
+  let activeTableId = $state<string | null>(null);
 
   // Pan/zoom of the whole canvas (a CSS transform on the content layer).
   let zoom = $state(1);
@@ -360,44 +362,42 @@
     panY = Math.round(viewportEl.clientHeight / 2 - cy * zoom);
     viewportEl.scrollTo({ left: 0, top: 0 });
     hoveredTableId = t.id;
+    activeTableId = t.id;
   }
-  const escXml = (s: string): string => escapeHtml(s);
+  const activeRels = $derived.by(() => {
+    const focus = hoveredTableId ?? activeTableId;
+    const matching = focus
+      ? resolvedEdges.filter((e) => e.from.id === focus || e.to.id === focus)
+      : resolvedEdges.filter((e) => shown.has(e.from.id) && shown.has(e.to.id));
+    return matching.slice(0, 40).map((e) => ({
+      edge: e,
+      jumpTo: focus && e.to.id === focus ? e.from : e.to,
+    }));
+  });
   function exportSvg(): void {
     if (!graph || shownTables.length === 0) return;
     const cs = getComputedStyle(document.documentElement);
-    const cBg = cs.getPropertyValue('--bg').trim() || 'white';
-    const cSurf = cs.getPropertyValue('--surface').trim() || 'white';
-    const cSurf2 = cs.getPropertyValue('--surface-2').trim() || 'lightgray';
-    const cBorder = cs.getPropertyValue('--border').trim() || 'gray';
-    const cText = cs.getPropertyValue('--text').trim() || 'black';
-    const cDim = cs.getPropertyValue('--text-dim').trim() || 'gray';
-    const cAccent = cs.getPropertyValue('--accent').trim() || 'blue';
-    const lines: string[] = [
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${contentSize.w}" height="${contentSize.h}" viewBox="0 0 ${contentSize.w} ${contentSize.h}">`,
-      `<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="${escXml(cAccent)}"/></marker></defs>`,
-      `<rect width="100%" height="100%" fill="${escXml(cBg)}"/>`,
-    ];
-    for (const p of edgePaths) {
-      lines.push(`<path d="${p.d}" fill="none" stroke="${escXml(cAccent)}" stroke-width="1.6" opacity="0.8" marker-end="url(#arr)"/>`);
-    }
-    for (const t of shownTables) {
-      const pos = positions.get(t.id);
-      if (!pos) continue;
-      const ch = cardHeight(t);
-      lines.push(`<g transform="translate(${pos.x},${pos.y})">`);
-      lines.push(`<rect width="${CARD_W}" height="${ch}" rx="8" fill="${escXml(cSurf)}" stroke="${escXml(cBorder)}"/>`);
-      lines.push(`<rect width="${CARD_W}" height="${HEADER_H}" rx="8" fill="${escXml(cSurf2)}" stroke="${escXml(cBorder)}"/>`);
-      lines.push(`<text x="10" y="19" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600" fill="${escXml(cText)}">${escXml(t.name)}</text>`);
-      t.columns.forEach((col, i) => {
-        const y = HEADER_H + BODY_PAD + i * ROW_H + 15;
-        const tag = col.primary_key ? 'PK ' : col.foreign_key ? 'FK ' : '';
-        lines.push(`<text x="10" y="${y}" font-family="ui-monospace, monospace" font-size="11" fill="${escXml(col.foreign_key ? cAccent : cText)}">${escXml(tag + col.name)}</text>`);
-        lines.push(`<text x="${CARD_W - 10}" y="${y}" text-anchor="end" font-family="ui-monospace, monospace" font-size="10" fill="${escXml(cDim)}">${escXml(col.data_type)}</text>`);
-      });
-      lines.push(`</g>`);
-    }
-    lines.push('</svg>');
-    const blob = new Blob([lines.join('\n')], { type: 'image/svg+xml' });
+    const svg = buildDiagramSvg({
+      tables: shownTables,
+      positions,
+      edges: edgePaths,
+      minCardW: CARD_W,
+      headerH: HEADER_H,
+      rowH: ROW_H,
+      bodyPad: BODY_PAD,
+      contentW: contentSize.w,
+      contentH: contentSize.h,
+      colors: {
+        bg: cs.getPropertyValue('--bg').trim() || 'white',
+        surface: cs.getPropertyValue('--surface').trim() || 'white',
+        surface2: cs.getPropertyValue('--surface-2').trim() || 'lightgray',
+        border: cs.getPropertyValue('--border').trim() || 'gray',
+        text: cs.getPropertyValue('--text').trim() || 'black',
+        dim: cs.getPropertyValue('--text-dim').trim() || 'gray',
+        accent: cs.getPropertyValue('--accent').trim() || 'blue',
+      },
+    });
+    const blob = new Blob([svg], { type: 'image/svg+xml' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -648,6 +648,19 @@
             <p class="muted small">No tables match.</p>
           {/if}
         </div>
+        {#if activeRels.length > 0}
+          <div class="rels-pane" aria-label="Table relationships">
+            <div class="rels-head">Relationships ({activeRels.length})</div>
+            <div class="rels-list">
+              {#each activeRels as item (item.edge.id)}
+                <button type="button" class="rel-btn" onclick={() => centerOnTable(item.jumpTo)} title="Jump to {item.jumpTo.name}">
+                  <span class="rel-lbl mono">{item.edge.label}</span>
+                  <Icon name="chevronRight" size={12} />
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
       {/if}
     </div>
   </DetailPane>
@@ -888,115 +901,30 @@
     cursor: pointer;
   }
 
-  .node {
-    position: absolute;
-    z-index: 2;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    box-shadow: var(--glass-shadow);
-    overflow: hidden;
-  }
-  .node-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 30px;
-    padding: 0 8px;
-    background: var(--surface-2);
-    border-bottom: 1px solid var(--border);
-    cursor: grab;
-    color: var(--accent-text);
-  }
-  .node-head:active {
-    cursor: grabbing;
-  }
-  .node-title {
-    flex: 1;
-    font-size: var(--fs-s);
-    font-weight: 600;
-    color: var(--text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .kind-tag {
-    font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    padding: 0 4px;
-  }
-  .node-body {
-    padding: 4px 0;
-  }
-  .col-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 0 8px;
-    font-size: var(--fs-s);
-  }
-  .col-row.empty {
-    height: auto;
-    padding: 4px 8px;
-    font-style: italic;
-  }
-  .col-marker {
-    width: 24px;
-    flex: 0 0 24px;
-    display: inline-flex;
-  }
-  /* PK / FK key marks on a diagram column: a glyph sized to the 24 px marker
-     column (not a status Badge — it never wraps or grows the row). */
-  .keymark {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    line-height: 1;
-    padding: 2px;
-    border-radius: var(--radius-s);
-  }
-  .keymark.pk {
-    background: var(--accent-soft-strong);
-    color: var(--accent-text);
-  }
-  .keymark.fk {
-    background: color-mix(in srgb, var(--text-dim) 20%, transparent);
-    color: var(--text-dim);
-  }
-  .col-name {
-    flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text);
-  }
-  .col-name.pk {
-    font-weight: 600;
-  }
-  .col-name.fk {
-    color: var(--accent-text);
-  }
-  .col-ty {
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    max-width: 80px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .col-ty.nul {
-    opacity: 0.75;
-  }
-  .muted {
-    color: var(--text-dim);
-  }
-  .small {
-    font-size: var(--fs-xs);
-  }
-  .mono {
-    font-family: var(--font-mono);
-  }
+  .node { position: absolute; z-index: 2; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); box-shadow: var(--glass-shadow); overflow: hidden; }
+  .node-head { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px; background: var(--surface-2); border-bottom: 1px solid var(--border); cursor: grab; color: var(--accent-text); }
+  .node-head:active { cursor: grabbing; }
+  .node-title { flex: 1; font-size: var(--fs-s); font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kind-tag { font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); border: 1px solid var(--border); border-radius: var(--radius-s); padding: 0 4px; }
+  .node-body { padding: 4px 0; }
+  .col-row { display: flex; align-items: center; gap: 6px; padding: 0 8px; font-size: var(--fs-s); }
+  .col-row.empty { height: auto; padding: 4px 8px; font-style: italic; }
+  .col-marker { width: 24px; flex: 0 0 24px; display: inline-flex; }
+  .keymark { font-size: var(--fs-xs); font-weight: 600; line-height: 1; padding: 2px; border-radius: var(--radius-s); }
+  .keymark.pk { background: var(--accent-soft-strong); color: var(--accent-text); }
+  .keymark.fk { background: color-mix(in srgb, var(--text-dim) 20%, transparent); color: var(--text-dim); }
+  .col-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  .col-name.pk { font-weight: 600; }
+  .col-name.fk { color: var(--accent-text); }
+  .col-ty { color: var(--text-dim); font-size: var(--fs-xs); max-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .col-ty.nul { opacity: 0.75; }
+  .muted { color: var(--text-dim); }
+  .small { font-size: var(--fs-xs); }
+  .mono { font-family: var(--font-mono); }
+  .rels-pane { border-top: 1px solid var(--border); padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; max-height: 180px; }
+  .rels-head { font-size: var(--fs-s); font-weight: 600; color: var(--text-dim); }
+  .rels-list { display: flex; flex-direction: column; gap: 2px; overflow: auto; }
+  .rel-btn { display: flex; align-items: center; gap: 4px; border: 0; background: transparent; color: var(--text); font-size: var(--fs-s); padding: 4px; border-radius: var(--radius-s); cursor: pointer; text-align: start; }
+  .rel-btn:hover { background: var(--hover); }
+  .rel-lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

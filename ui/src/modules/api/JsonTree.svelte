@@ -10,6 +10,7 @@
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { toasts } from '../../lib/toast.svelte';
   import { autoOpenPaths, childPath, preview, searchTree } from '../../lib/api/jsonTree';
+  import { flattenJsonTree, JSON_TREE_BRANCH_PAGE, JSON_TREE_ROW_BUDGET } from './jsonTreeRows';
 
   interface Props {
     value: unknown;
@@ -17,11 +18,21 @@
   }
   let { value, query = '' }: Props = $props();
 
-  const PAGE = 200;
+  const PAGE = JSON_TREE_BRANCH_PAGE;
+  const BUDGET_STEP = JSON_TREE_ROW_BUDGET;
   const found = $derived(searchTree(value, query));
   const autoOpen = $derived(autoOpenPaths(value, PAGE));
   let toggled = $state<Record<string, boolean>>({});
   let shown = $state<Record<string, number>>({});
+  let rowBudget = $state(BUDGET_STEP);
+
+  // Reset the shared row budget when the payload or search query changes so
+  // a previous expanded view doesn't carry an unbounded budget forward.
+  $effect(() => {
+    void value;
+    void query;
+    rowBudget = BUDGET_STEP;
+  });
 
   function isOpen(path: string, depth: number): boolean {
     if (path in toggled) return toggled[path];
@@ -31,29 +42,18 @@
   function toggle(path: string, depth: number): void {
     toggled[path] = !isOpen(path, depth);
   }
-  function entryCount(v: unknown): number {
-    return Array.isArray(v) ? v.length : Object.keys(v as Record<string, unknown>).length;
-  }
-  function sliceEntries(v: unknown, limit: number): [string | number, unknown][] {
-    if (Array.isArray(v)) {
-      const end = Math.min(v.length, limit);
-      const out = new Array<[number, unknown]>(end);
-      for (let i = 0; i < end; i++) out[i] = [i, v[i]];
-      return out;
-    }
-    const obj = v as Record<string, unknown>;
-    const keys = Object.keys(obj);
-    const end = Math.min(keys.length, limit);
-    const out = new Array<[string, unknown]>(end);
-    for (let i = 0; i < end; i++) {
-      const k = keys[i];
-      out[i] = [k, obj[k]];
-    }
-    return out;
-  }
-  function kind(v: unknown): string {
-    return v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v;
-  }
+  const flattened = $derived(
+    flattenJsonTree({
+      value,
+      isOpen,
+      hits: found.hits,
+      shown,
+      childPath,
+      preview,
+      rowBudget,
+      branchPage: PAGE,
+    }),
+  );
   async function copy(text: string, what: string): Promise<void> {
     try {
       await copyTextOrThrow(text);
@@ -71,42 +71,39 @@
 </script>
 
 <div class="jtree mono" dir="ltr">
-  {@render node(value, '$', null, 0)}
-</div>
-
-{#snippet node(v: unknown, path: string, key: string | number | null, depth: number)}
-  {@const container = v !== null && typeof v === 'object'}
-  {@const open = container && isOpen(path, depth)}
-  <div class="row" class:hit={found.hits.has(path)} style:padding-inline-start="{depth * 16}px">
-    {#if container}
-      <button use:rowMenu class="tog" onclick={() => toggle(path, depth)} oncontextmenu={(e) => menu(e, path, v)} aria-expanded={open} title={path}>
-        <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
-        {#if key !== null}<span class="k">{typeof key === 'number' ? key : `"${key}"`}</span><span class="p">:</span>{/if}
-        <span class="p">{Array.isArray(v) ? '[' : '{'}</span>
-        {#if !open}<span class="pv">{preview(v)}</span><span class="p">{Array.isArray(v) ? ']' : '}'}</span>{/if}
-      </button>
-    {:else}
-      <button use:rowMenu class="leaf" oncontextmenu={(e) => menu(e, path, v)} onkeydown={(e) => { if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) menu(e, path, v); }} title={path}>
-        {#if key !== null}<span class="k">{typeof key === 'number' ? key : `"${key}"`}</span><span class="p">:</span>{/if}
-        <span class="v {kind(v)}">{typeof v === 'string' ? JSON.stringify(v) : String(v)}</span>
-      </button>
-    {/if}
-  </div>
-  {#if open}
-    {@const total = entryCount(v)}
-    {@const limit = shown[path] ?? PAGE}
-    {@const visible = sliceEntries(v, limit)}
-    {#each visible as [k, child] (k)}
-      {@render node(child, childPath(path, k), k, depth + 1)}
-    {/each}
-    {#if total > limit}
-      <div class="row" style:padding-inline-start="{(depth + 1) * 16}px">
-        <button class="more" onclick={() => (shown[path] = limit + PAGE)}>Show {Math.min(PAGE, total - limit)} more of {total - limit}</button>
+  {#each flattened.rows as r (r.id)}
+    {#if r.kind === 'container'}
+      <div class="row" class:hit={r.hit} style:padding-inline-start="{r.depth * 16}px">
+        <button use:rowMenu class="tog" onclick={() => toggle(r.path, r.depth)} oncontextmenu={(e) => menu(e, r.path, r.value)} aria-expanded={r.open} title={r.path}>
+          <Icon name={r.open ? 'chevronDown' : 'chevronRight'} size={12} />
+          {#if r.key !== null}<span class="k">{typeof r.key === 'number' ? r.key : `"${r.key}"`}</span><span class="p">:</span>{/if}
+          <span class="p">{r.isArray ? '[' : '{'}</span>
+          {#if !r.open}<span class="pv">{r.previewText}</span><span class="p">{r.isArray ? ']' : '}'}</span>{/if}
+        </button>
       </div>
+    {:else if r.kind === 'leaf'}
+      <div class="row" class:hit={r.hit} style:padding-inline-start="{r.depth * 16}px">
+        <button use:rowMenu class="leaf" oncontextmenu={(e) => menu(e, r.path, r.value)} onkeydown={(e) => { if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) menu(e, r.path, r.value); }} title={r.path}>
+          {#if r.key !== null}<span class="k">{typeof r.key === 'number' ? r.key : `"${r.key}"`}</span><span class="p">:</span>{/if}
+          <span class="v {r.valueKind}">{r.displayValue}</span>
+        </button>
+      </div>
+    {:else if r.kind === 'more-branch'}
+      <div class="row" style:padding-inline-start="{r.depth * 16}px">
+        <button class="more" onclick={() => (shown[r.path] = (shown[r.path] ?? PAGE) + PAGE)}>Show {r.nextBatch} more of {r.remaining}</button>
+      </div>
+    {:else}
+      <div class="row close" style:padding-inline-start="{r.depth * 16 + 14}px"><span class="p">{r.isArray ? ']' : '}'}</span></div>
     {/if}
-    <div class="row close" style:padding-inline-start="{depth * 16 + 14}px"><span class="p">{Array.isArray(v) ? ']' : '}'}</span></div>
+  {/each}
+  {#if flattened.budgetCapped}
+    <div class="row">
+      <button class="more" onclick={() => (rowBudget += BUDGET_STEP)}>
+        Showing first {flattened.rows.length} tree rows — show {BUDGET_STEP} more
+      </button>
+    </div>
   {/if}
-{/snippet}
+</div>
 
 <style>
   .jtree {

@@ -5,12 +5,7 @@
   // synthesis, interactive waveform player, clip history, and 1-click export to workspace.
   import { onDestroy, untrack } from 'svelte';
   import { announceShown } from '../../../lib/announce.svelte';
-  import Badge from '../../../lib/components/Badge.svelte';
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
-  import ListPane from '../../../lib/components/side/ListPane.svelte';
-  import SideSection from '../../../lib/components/side/SideSection.svelte';
-  import SideRow from '../../../lib/components/side/SideRow.svelte';
-  import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
@@ -30,6 +25,8 @@
   import WorkspaceExportModal from '../studio3d/WorkspaceExportModal.svelte';
   import TtsProviderManagerModal from './TtsProviderManagerModal.svelte';
   import TtsFields from './TtsFields.svelte';
+  import TtsBatchFeedback from './TtsBatchFeedback.svelte';
+  import TtsVoicesSidebar from './TtsVoicesSidebar.svelte';
   import WaveformPlayer from './WaveformPlayer.svelte';
   import {
     formatAudioBytes,
@@ -78,6 +75,9 @@
   let batchMode = $state(false);
   let generating = $state(false);
   let batchProgress = $state<{ done: number; total: number } | null>(null);
+  let batchStopping = $state(false);
+  let batchStopRequested = false;
+  let stoppedBatchLines = $state<DialogueLine[]>([]);
 
   // Character voice presets
   let presets = $state<CharacterVoicePreset[]>([]);
@@ -99,6 +99,7 @@
   let failedBatchLines = $state<FailedBatchLine[]>([]);
   let batchSummary = $state<{ ok: number; failed: number } | null>(null);
   let audioSeq = 0;
+  let audioAbort: AbortController | null = null;
   // Bumped per load, so a late answer for a previous workspace/provider is dropped.
   let loadSeq = 0;
   let voiceSeq = 0;
@@ -177,10 +178,12 @@
     try {
       const list = await mapi.listTtsClips({ workspace_id: targetWsId, limit: nextLimit });
       if (my !== loadSeq || wsId !== targetWsId) return;
+      const prevIds = new Set(clips.map((c) => c.id));
+      const appended = list.filter((c) => !prevIds.has(c.id));
       const prevLen = clips.length;
-      clips = list;
+      if (appended.length > 0) clips = [...clips, ...appended];
       clipLimit = nextLimit;
-      hasMoreClips = list.length >= nextLimit && nextLimit < MAX_CLIPS && list.length > prevLen;
+      hasMoreClips = list.length >= nextLimit && nextLimit < MAX_CLIPS && clips.length > prevLen;
     } catch (e) {
       if (my === loadSeq) toastError('Couldn’t load older clips', e);
     } finally {
@@ -219,7 +222,12 @@
       failedBatchLines = [];
       batchSummary = null;
       audioSeq++;
+      audioAbort?.abort();
+      audioAbort = null;
       clearAudioCache();
+      stoppedBatchLines = [];
+      batchStopping = false;
+      batchStopRequested = false;
       presets = loadCharacterPresets(id);
       void loadAll(id);
     });
@@ -229,8 +237,9 @@
     void scriptText;
     void batchMode;
     untrack(() => {
-      if (failedBatchLines.length > 0 || batchSummary) {
+      if (failedBatchLines.length > 0 || stoppedBatchLines.length > 0 || batchSummary) {
         failedBatchLines = [];
+        stoppedBatchLines = [];
         batchSummary = null;
       }
     });
@@ -248,6 +257,8 @@
   async function selectClip(clip: TtsClip): Promise<void> {
     selectedClipId = clip.id;
     const my = ++audioSeq;
+    audioAbort?.abort();
+    audioAbort = null;
     audioError = null;
     const cached = audioCache.get(clip.id);
     if (cached) {
@@ -257,16 +268,18 @@
       loadingAudio = false;
       return;
     }
+    const ac = (audioAbort = new AbortController());
     loadingAudio = true;
     try {
-      const blob = await mapi.fetchTtsClipAudioBlob(clip.id);
-      if (my !== audioSeq || selectedClipId !== clip.id) return;
+      const blob = await mapi.fetchTtsClipAudioBlob(clip.id, ac.signal);
+      if (my !== audioSeq || selectedClipId !== clip.id || ac.signal.aborted) return;
       const entry = audioCache.put(clip.id, blob, selectedClipId);
       loadedClipId = clip.id;
       activeAudioBlob = entry.blob;
       activeAudioUrl = entry.url;
       audioError = null;
     } catch (e) {
+      if (ac.signal.aborted || (e instanceof Error && e.name === 'AbortError')) return;
       if (my === audioSeq && selectedClipId === clip.id) {
         loadedClipId = null;
         activeAudioBlob = null;
@@ -274,6 +287,7 @@
         audioError = loadErrorText(e);
       }
     } finally {
+      if (audioAbort === ac) audioAbort = null;
       if (my === audioSeq) loadingAudio = false;
     }
   }
@@ -327,8 +341,16 @@
     toasts.success('Saved character preset', name);
   }
 
+  function requestBatchStop(): void {
+    if (!generating || !batchProgress) return;
+    batchStopRequested = true;
+    batchStopping = true;
+  }
+
   async function runBatchLines(ws: string, lines: DialogueLine[]): Promise<void> {
-    const { okCount, failed, last } = await executeBatchSynthesis({
+    batchStopRequested = false;
+    batchStopping = false;
+    const { okCount, failed, remaining, stopped, last } = await executeBatchSynthesis({
       workspaceId: ws,
       lines,
       presets,
@@ -339,14 +361,19 @@
       characterName,
       providerById,
       isCurrentWorkspace: () => wsId === ws,
+      shouldStop: () => batchStopRequested,
       onClip: (clip) => (clips = [clip, ...clips]),
       onProgress: (done, total) => (batchProgress = { done, total }),
     });
+    batchStopping = false;
     if (wsId !== ws) return;
     failedBatchLines = failed;
+    stoppedBatchLines = stopped ? remaining : [];
     batchSummary = { ok: okCount, failed: failed.length };
     if (last) void selectClip(last);
-    if (failed.length === 0 && okCount > 0) {
+    if (stopped) {
+      toasts.info('Dialogue batch paused', `${plural(okCount, 'clip')} generated · ${plural(remaining.length, 'line')} remaining.`);
+    } else if (failed.length === 0 && okCount > 0) {
       toasts.success('Dialogue script generated', plural(okCount, 'voice clip'));
     } else if (okCount > 0 && failed.length > 0) {
       toasts.warn('Dialogue script partially generated', `${plural(okCount, 'clip')} succeeded, ${plural(failed.length, 'line')} failed — use Retry remaining.`);
@@ -362,6 +389,20 @@
     generating = true;
     try {
       await runBatchLines(ws, toRetry);
+    } finally {
+      generating = false;
+      batchProgress = null;
+    }
+  }
+
+  async function resumeStoppedBatchLines(): Promise<void> {
+    const ws = wsId;
+    if (!ws || generating || stoppedBatchLines.length === 0) return;
+    const toResume = [...stoppedBatchLines];
+    stoppedBatchLines = [];
+    generating = true;
+    try {
+      await runBatchLines(ws, toResume);
     } finally {
       generating = false;
       batchProgress = null;
@@ -386,6 +427,7 @@
     if (!text || generating) return;
     generating = true;
     failedBatchLines = [];
+    stoppedBatchLines = [];
     batchSummary = null;
     try {
       if (batchMode) {
@@ -452,6 +494,13 @@
     return () => clearTimeout(t);
   });
 
+  onDestroy(() => {
+    audioSeq++;
+    audioAbort?.abort();
+    audioAbort = null;
+    clearAudioCache();
+  });
+
   function downloadSelected(): void {
     if (!selectedClip || !resolvedAudioBlob) return;
     const stem = slugifyClipName(selectedClip.title);
@@ -475,42 +524,20 @@
     <LoadState what="Voice Studio" loading={loadingInit} error={initError} empty={providers.length === 0} onretry={() => void loadAll()}>
       <ListDetail module="design" pane="voice" name="Voices" open={phoneOpen} onback={() => (phoneOpen = false)} testid="tts-grid">
         {#snippet list()}
-          <!-- Character presets and generated clips: the studio's list pane. -->
-          <ListPane primary={{ icon: 'plus', label: 'Save current voice as character preset', onclick: () => void saveCurrentAsPreset() }} testid="tts-rail">
-            <SideSection title="Character presets" count={presets.length || null}>
-              {#each presets as p (p.id)}
-                <SideRow icon="user" title={p.name} meta="{p.voice_id} · {p.speed}×" selected={activePresetId === p.id} onclick={() => { applyPreset(p); phoneOpen = true; }} />
-              {:else}
-                <p class="tts-none">Save the current voice as a preset with ＋.</p>
-              {/each}
-            </SideSection>
-            <SideSection title="Generated clips" count={clips.length}>
-              {#if clips.length === 0}
-                <EmptyState variant="panel" icon="volume" title="No voice clips yet" body="Enter dialogue in the editor and click Generate Speech." />
-              {:else}
-                <div class="tts-clips" data-testid="tts-clip-history">
-                  {#each clips as clip (clip.id)}
-                    <SideRow
-                      icon="volume"
-                      title={clip.title}
-                      meta="{clip.character_name ? `${clip.character_name} · ` : ''}{clip.voice_id} · {clip.format.toUpperCase()} · {formatDurationMs(clip.duration_ms)} · {formatAudioBytes(clip.size_bytes)}{clip.visemes?.cues?.length ? ` · ${plural(clip.visemes.cues.length, 'viseme')}` : ''}"
-                      tip={clip.exported_path ? `Exported to ${clip.exported_path}` : undefined}
-                      selected={selectedClipId === clip.id}
-                      menu={canEdit ? () => [{ label: 'Delete clip…', icon: 'trash', danger: true, action: () => void deleteClip(clip) }] : undefined}
-                      onclick={() => { void selectClip(clip); phoneOpen = true; }}
-                    />
-                  {/each}
-                  {#if hasMoreClips}
-                    <div class="tts-more">
-                      <button type="button" class="btn small ghost" onclick={() => void loadOlderClips()} disabled={loadingMoreClips} data-testid="tts-load-older">
-                        {loadingMoreClips ? 'Loading older clips…' : 'Load older'}
-                      </button>
-                    </div>
-                  {/if}
-                </div>
-              {/if}
-            </SideSection>
-          </ListPane>
+          <TtsVoicesSidebar
+            {presets}
+            {activePresetId}
+            {clips}
+            {selectedClipId}
+            {canEdit}
+            {hasMoreClips}
+            {loadingMoreClips}
+            onSavePreset={() => void saveCurrentAsPreset()}
+            onSelectPreset={(p) => { applyPreset(p); phoneOpen = true; }}
+            onSelectClip={(clip) => { void selectClip(clip); phoneOpen = true; }}
+            onDeleteClip={(clip) => void deleteClip(clip)}
+            onLoadOlder={() => void loadOlderClips()}
+          />
         {/snippet}
 
         <section class="tts-main" aria-label="Voice synthesis editor">
@@ -568,6 +595,17 @@
                   {scriptText.length.toLocaleString()} / 10,000 chars
                 {/if}
               </span>
+              {#if batchProgress}
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={batchStopping}
+                  onclick={requestBatchStop}
+                  data-testid="tts-batch-stop"
+                >
+                  {batchStopping ? 'Stopping…' : 'Stop after current line'}
+                </button>
+              {/if}
               <button
                 type="button"
                 class="btn primary"
@@ -579,17 +617,14 @@
                 {generating ? 'Synthesizing…' : batchMode ? `Generate ${plural(parsedLines.length, 'line')}` : 'Generate speech'}
               </button>
             </div>
-            {#if failedBatchLines.length > 0}
-              <div class="tts-batch-err" use:announceShown={{ text: `${plural(failedBatchLines.length, 'line')} failed: ${failedBatchLines[0].error}`, assertive: true }} data-testid="tts-batch-failed">
-                <div class="tts-batch-err-head">
-                  <span>
-                    <Icon name="warning" size={12} />
-                    {batchSummary && batchSummary.ok > 0 ? `${plural(batchSummary.ok, 'line')} succeeded · ` : ''}{plural(failedBatchLines.length, 'line')} failed: {failedBatchLines[0].error}
-                  </span>
-                  <button type="button" class="btn small" onclick={() => void retryFailedBatchLines()} disabled={generating} data-testid="tts-retry-remaining"><!-- ui-guards: allow — retries failed synthesis lines, not a list load -->Retry remaining ({failedBatchLines.length})</button>
-                </div>
-              </div>
-            {/if}
+            <TtsBatchFeedback
+              stoppedLines={stoppedBatchLines}
+              failedLines={failedBatchLines}
+              {batchSummary}
+              {generating}
+              onResume={() => void resumeStoppedBatchLines()}
+              onRetryFailed={() => void retryFailedBatchLines()}
+            />
           </div>
 
           {#if selectedClip}
@@ -643,17 +678,7 @@
     min-block-size: 0;
     container-type: inline-size;
   }
-  /* Presets and clips are the list pane (ListDetail); the editor is the content. */
-  .tts-clips {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-  .tts-more {
-    display: flex;
-    justify-content: center;
-    padding-block: 6px;
-  }
+  /* Main TTS editor surface; sidebar styles live in TtsVoicesSidebar.svelte. */
   .tts-warn {
     display: flex;
     align-items: center;
@@ -664,27 +689,6 @@
     background: var(--warning-soft);
     color: var(--warning);
     font-size: var(--fs-s);
-  }
-  .tts-batch-err {
-    padding: 8px 10px;
-    border-radius: var(--radius-s);
-    background: var(--danger-soft);
-    color: var(--danger);
-    font-size: var(--fs-xs);
-  }
-  .tts-batch-err-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .tts-none {
-    margin: 0;
-    padding-block: 4px;
-    padding-inline: 8px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
   }
   .tts-main {
     container: tts-main / inline-size;

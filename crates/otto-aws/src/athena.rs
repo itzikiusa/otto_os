@@ -2,6 +2,10 @@
 //! (Edit) (§2.5). Results are converted to the DB Explorer `QueryResult`
 //! shape so `ResultsGrid` renders them unchanged.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use otto_core::{Error, Result};
 use otto_state::AwsAccountRow;
 use serde::{Deserialize, Serialize};
@@ -9,10 +13,86 @@ use serde_json::Value;
 
 use crate::accounts::AwsService;
 
-/// Fan-out cap for per-workgroup `get-work-group` calls.
-const WORKGROUP_DETAIL_CAP: usize = 20;
 /// `batch-get-query-execution` accepts at most 50 ids.
 const HISTORY_BATCH: usize = 50;
+/// Bounded TTL cache for individual workgroup details (output location).
+const WORKGROUP_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const WORKGROUP_CACHE_MAX: usize = 128;
+/// Bounded TTL cache for terminal execution stats so continuation pages skip
+/// repeating `GetQueryExecution`.
+const EXEC_STATS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const EXEC_STATS_CACHE_MAX: usize = 256;
+
+type WorkgroupCache = Mutex<HashMap<(String, String, String), (Instant, Workgroup)>>;
+type ExecStatsCache = Mutex<HashMap<(String, String, String), (Instant, ExecStats)>>;
+
+fn workgroup_cache() -> &'static WorkgroupCache {
+    static C: OnceLock<WorkgroupCache> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn exec_stats_cache() -> &'static ExecStatsCache {
+    static C: OnceLock<ExecStatsCache> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn wg_cache_key(a: &AwsAccountRow, region: Option<&str>, name: &str) -> (String, String, String) {
+    let rg = region
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or(&a.region);
+    (a.id.clone(), rg.to_string(), name.to_string())
+}
+
+fn cached_workgroup(a: &AwsAccountRow, region: Option<&str>, name: &str) -> Option<Workgroup> {
+    let key = wg_cache_key(a, region, name);
+    let mut map = workgroup_cache().lock().unwrap_or_else(|p| p.into_inner());
+    let expired = map
+        .get(&key)
+        .is_some_and(|(at, _)| at.elapsed() >= WORKGROUP_CACHE_TTL);
+    if expired {
+        map.remove(&key);
+        return None;
+    }
+    map.get(&key).map(|(_, wg)| wg.clone())
+}
+
+fn remember_workgroup(a: &AwsAccountRow, region: Option<&str>, wg: &Workgroup) {
+    let key = wg_cache_key(a, region, &wg.name);
+    let mut map = workgroup_cache().lock().unwrap_or_else(|p| p.into_inner());
+    if map.len() >= WORKGROUP_CACHE_MAX && !map.contains_key(&key) {
+        map.retain(|_, (at, _)| at.elapsed() < WORKGROUP_CACHE_TTL);
+        if map.len() >= WORKGROUP_CACHE_MAX {
+            map.clear();
+        }
+    }
+    map.insert(key, (Instant::now(), wg.clone()));
+}
+
+fn cached_exec_stats(a: &AwsAccountRow, region: Option<&str>, qid: &str) -> Option<ExecStats> {
+    let key = wg_cache_key(a, region, qid);
+    let mut map = exec_stats_cache().lock().unwrap_or_else(|p| p.into_inner());
+    let expired = map
+        .get(&key)
+        .is_some_and(|(at, _)| at.elapsed() >= EXEC_STATS_CACHE_TTL);
+    if expired {
+        map.remove(&key);
+        return None;
+    }
+    map.get(&key).map(|(_, st)| st.clone())
+}
+
+fn remember_exec_stats(a: &AwsAccountRow, region: Option<&str>, qid: &str, stats: &ExecStats) {
+    let key = wg_cache_key(a, region, qid);
+    let mut map = exec_stats_cache().lock().unwrap_or_else(|p| p.into_inner());
+    if map.len() >= EXEC_STATS_CACHE_MAX && !map.contains_key(&key) {
+        map.retain(|_, (at, _)| at.elapsed() < EXEC_STATS_CACHE_TTL);
+        if map.len() >= EXEC_STATS_CACHE_MAX {
+            map.clear();
+        }
+    }
+    map.insert(key, (Instant::now(), stats.clone()));
+}
 
 // ---------------------------------------------------------------------------
 // DB Explorer `QueryResult` (identical serde shape to
@@ -54,6 +134,10 @@ pub struct Workgroup {
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_location: Option<String>,
+    /// True when `GetWorkGroup` has been fetched so `output_location: None`
+    /// definitively means the workgroup has no configured output location.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub details_loaded: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,6 +300,7 @@ pub fn normalize_workgroups(v: &Value) -> Vec<Workgroup> {
                         name: s(w, "Name")?,
                         state: s(w, "State").unwrap_or_else(|| "ENABLED".into()),
                         output_location: None,
+                        details_loaded: false,
                     })
                 })
                 .collect()
@@ -454,35 +539,50 @@ pub async fn workgroups(
     )
     .await?;
     let mut wgs = normalize_workgroups(&v);
-    let names: Vec<String> = wgs
-        .iter()
-        .take(WORKGROUP_DETAIL_CAP)
-        .map(|wg| wg.name.clone())
-        .collect();
-    use futures_util::StreamExt as _;
-    let locations: Vec<Option<String>> = futures_util::stream::iter(names)
-        .map(|name| async move {
-            athena_read_call(
-                svc,
-                a,
-                region,
-                "GetWorkGroup",
-                &serde_json::json!({ "WorkGroup": name }),
-                &["athena", "get-work-group", "--work-group", &name],
-            )
-            .await
-            .ok()
-            .and_then(|d| workgroup_output_location(&d))
-        })
-        .buffered(6)
-        .collect()
-        .await;
-    for (wg, loc) in wgs.iter_mut().zip(locations) {
-        if loc.is_some() {
-            wg.output_location = loc;
+    // Return summaries immediately instead of waiting on up to 20 GetWorkGroup
+    // detail calls; hydrate any workgroups already in the short-lived cache for free.
+    for wg in &mut wgs {
+        if let Some(cached) = cached_workgroup(a, region, &wg.name) {
+            wg.output_location = cached.output_location;
+            wg.details_loaded = true;
         }
     }
     Ok(WorkgroupsResp { workgroups: wgs })
+}
+
+/// Fetch (and cache) a single workgroup's details, including its configured
+/// query result `output_location`.
+pub async fn workgroup_detail(
+    svc: &AwsService,
+    a: &AwsAccountRow,
+    name: &str,
+    region: Option<&str>,
+) -> Result<Workgroup> {
+    validate_ident("workgroup", name)?;
+    if let Some(cached) = cached_workgroup(a, region, name) {
+        return Ok(cached);
+    }
+    let d = athena_read_call(
+        svc,
+        a,
+        region,
+        "GetWorkGroup",
+        &serde_json::json!({ "WorkGroup": name }),
+        &["athena", "get-work-group", "--work-group", name],
+    )
+    .await?;
+    let state = d
+        .get("WorkGroup")
+        .and_then(|w| s(w, "State"))
+        .unwrap_or_else(|| "ENABLED".into());
+    let wg = Workgroup {
+        name: name.to_string(),
+        state,
+        output_location: workgroup_output_location(&d),
+        details_loaded: true,
+    };
+    remember_workgroup(a, region, &wg);
+    Ok(wg)
 }
 
 pub async fn databases(
@@ -658,19 +758,11 @@ pub async fn start_query(
             ));
         }
     } else {
-        // Athena refuses to start without a result location; give the hint
-        // up front instead of surfacing the raw InvalidRequestException.
+        // Athena refuses to start without a result location; reuse the cached
+        // workgroup detail so repeated queries don't pay GetWorkGroup every time.
         let wg = workgroup.unwrap_or("primary");
-        let d = athena_read_call(
-            svc,
-            a,
-            region,
-            "GetWorkGroup",
-            &serde_json::json!({ "WorkGroup": wg }),
-            &["athena", "get-work-group", "--work-group", wg],
-        )
-        .await?;
-        if workgroup_output_location(&d).is_none() {
+        let detail = workgroup_detail(svc, a, wg, region).await?;
+        if detail.output_location.is_none() {
             return Err(Error::Invalid(format!(
                 "workgroup '{wg}' has no query result location — pass output_location (s3://bucket/prefix/) or configure one on the workgroup"
             )));
@@ -722,6 +814,13 @@ pub async fn status(
     validate_qid(qid)?;
     let region = q.region.as_deref();
     let token = q.token.as_deref().filter(|t| !t.is_empty());
+    if let Some(t) = token {
+        crate::cli::reject_url_param_expansion("token", t)?;
+    }
+    // Continuation pages only exist for already-SUCCEEDED executions: skip
+    // repeating GetQueryExecution and fetch GetQueryResults directly, backed
+    // by cached terminal execution stats.
+    let cached_stats = token.and_then(|_| cached_exec_stats(a, region, qid));
     // F2d: the status poll ticks every 1–5 s while a query runs — sign it
     // in-process when static creds exist (CLI page tokens stay on the CLI).
     if token.is_none_or(|t| crate::native::native_token(t).is_some()) {
@@ -731,12 +830,26 @@ pub async fn status(
                 async move { crate::native::json_call(&t, "athena", "AmazonAthena", op, &input).await }
             };
             let native = async {
-                let v = athena(
-                    "GetQueryExecution",
-                    serde_json::json!({ "QueryExecutionId": qid }),
-                )
-                .await?;
-                let mut st = normalize_status(&v);
+                let mut st = if token.is_some() {
+                    AthenaQueryStatus {
+                        state: "SUCCEEDED".into(),
+                        reason: None,
+                        stats: cached_stats.clone().unwrap_or_default(),
+                        result: None,
+                        next_token: None,
+                    }
+                } else {
+                    let v = athena(
+                        "GetQueryExecution",
+                        serde_json::json!({ "QueryExecutionId": qid }),
+                    )
+                    .await?;
+                    let st = normalize_status(&v);
+                    if st.state == "SUCCEEDED" {
+                        remember_exec_stats(a, region, qid, &st.stats);
+                    }
+                    st
+                };
                 if st.state == "SUCCEEDED" {
                     let max = q.max.unwrap_or(1000).clamp(1, 1000);
                     let mut input =
@@ -768,16 +881,31 @@ pub async fn status(
     if token.is_some_and(|t| crate::native::native_token(t).is_some()) {
         return Err(crate::native::foreign_token_error());
     }
-    let v = svc
-        .run_json(
-            a,
-            region,
-            &["athena", "get-query-execution", "--query-execution-id", qid],
-        )
-        .await?;
-    let mut st = normalize_status(&v);
+    let mut st = if token.is_some() {
+        AthenaQueryStatus {
+            state: "SUCCEEDED".into(),
+            reason: None,
+            stats: cached_stats.unwrap_or_default(),
+            result: None,
+            next_token: None,
+        }
+    } else {
+        let v = svc
+            .run_json(
+                a,
+                region,
+                &["athena", "get-query-execution", "--query-execution-id", qid],
+            )
+            .await?;
+        let st = normalize_status(&v);
+        if st.state == "SUCCEEDED" {
+            remember_exec_stats(a, region, qid, &st.stats);
+        }
+        st
+    };
     if st.state == "SUCCEEDED" {
         let max = q.max.unwrap_or(1000).clamp(1, 1000).to_string();
+        let token_arg;
         let mut args = vec![
             "athena",
             "get-query-results",
@@ -787,7 +915,8 @@ pub async fn status(
             max.as_str(),
         ];
         if let Some(t) = token {
-            args.extend(["--starting-token", t]);
+            token_arg = format!("--starting-token={t}");
+            args.push(token_arg.as_str());
         }
         let r = svc.run_json(a, region, &args).await?;
         let (result, next) = results_to_query_result(

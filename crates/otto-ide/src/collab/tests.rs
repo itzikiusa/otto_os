@@ -59,6 +59,7 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
                 content: "hijacked\n".into(),
                 base_version: None,
                 save: false,
+                edits: Vec::new(),
             },
             false,
         ),
@@ -148,6 +149,7 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
         content: "package main\n".into(),
         base_version: None,
         save: false,
+        edits: Vec::new(),
     };
     assert!(matches!(
         hub.apply_edit(&created.room.id, &edit_req, false),
@@ -283,6 +285,10 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
         steps: vec![],
         current_step: None,
         targets: vec![],
+        state_version: 1,
+        output_seq: 0,
+        output_delta: false,
+        output_omitted: false,
     };
     hub.publish_debug_snapshot(
         Some(&IdeTargetSpec::local("/tmp/shared-repo")),
@@ -331,6 +337,10 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
         steps: vec![],
         current_step: None,
         targets: vec![],
+        state_version: 1,
+        output_seq: 0,
+        output_delta: false,
+        output_omitted: false,
     };
     hub.publish_debug_snapshot(
         Some(&IdeTargetSpec::local("/tmp/shared-repo")),
@@ -508,6 +518,7 @@ fn room_caps_idle_ttl_and_buffer_eviction_invariants_hold() {
                 content: five_mib.clone(),
                 base_version: None,
                 save,
+                edits: Vec::new(),
             },
             save,
         )
@@ -533,6 +544,7 @@ fn room_caps_idle_ttl_and_buffer_eviction_invariants_hold() {
                 content: "fn main() {}\n".into(),
                 base_version: None,
                 save: true,
+                edits: Vec::new(),
             },
             true,
         )
@@ -666,6 +678,7 @@ async fn a_stalled_reader_bounds_the_bytes_the_event_ring_pins() {
         content: big.clone(),
         base_version: None,
         save: false,
+        edits: Vec::new(),
     };
     let fits = MAX_ROOM_EVENT_BYTES / MAX_SHARED_BUFFER_BYTES;
     for n in 0..fits {

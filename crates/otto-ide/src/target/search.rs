@@ -616,12 +616,44 @@ fn is_ignored_path_component(path: &Path, owning_root: &Path) -> bool {
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn invalidate_file_index_cache(path: &Path) {
     invalidate_dir_listing_cache(path);
-    let canon = path.canonicalize().ok();
-    let sym_meta = std::fs::symlink_metadata(path).ok();
-    let is_dir = sym_meta.as_ref().is_some_and(|m| m.is_dir());
-    let is_file = sym_meta.as_ref().is_some_and(|m| m.is_file());
+    invalidate_file_index_cache_batch(std::slice::from_ref(&path.to_path_buf()));
+}
+
+/// Reconcile a debounced batch of changed paths against `file_index_cache` under
+/// one lock acquisition (`fs_watch` calls this after coalescing bursts).
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn invalidate_file_index_cache_batch(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    struct PreparedPath<'a> {
+        raw: &'a Path,
+        canon: Option<PathBuf>,
+        is_dir: bool,
+        is_file: bool,
+        is_symlink: bool,
+    }
+    let prepared: Vec<PreparedPath<'_>> = paths
+        .iter()
+        .map(|p| {
+            let canon = p.canonicalize().ok();
+            let sym_meta = std::fs::symlink_metadata(p).ok();
+            PreparedPath {
+                raw: p.as_path(),
+                canon,
+                is_dir: sym_meta.as_ref().is_some_and(|m| m.is_dir()),
+                is_file: sym_meta.as_ref().is_some_and(|m| m.is_file()),
+                is_symlink: sym_meta
+                    .as_ref()
+                    .is_some_and(|m| m.file_type().is_symlink()),
+            }
+        })
+        .collect();
 
     let mut cache = file_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.is_empty() {
+        return;
+    }
     cache.retain(|k, entry| {
         let covers_root = |p: &Path| {
             p == k.raw_root
@@ -629,78 +661,79 @@ pub(crate) fn invalidate_file_index_cache(path: &Path) {
                 || k.raw_root.starts_with(p)
                 || k.canon_root.starts_with(p)
         };
-        if covers_root(path) || canon.as_deref().is_some_and(covers_root) {
-            return false;
-        }
-
-        let inside_raw = path.starts_with(&k.raw_root) || path.starts_with(&k.canon_root);
-        let inside_canon = canon
-            .as_deref()
-            .is_some_and(|c| c.starts_with(&k.raw_root) || c.starts_with(&k.canon_root));
-        if !inside_raw && !inside_canon {
-            return true;
-        }
-
-        // Directory create/rename or symlink changes fall back to dropping the root.
-        if is_dir
-            || sym_meta
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_symlink())
-        {
-            return false;
-        }
-
-        let canon_file = if let Some(ref c) = canon {
-            c.clone()
-        } else if let Ok(rel) = path.strip_prefix(&k.raw_root) {
-            k.canon_root.join(rel)
-        } else if let Ok(rel) = path.strip_prefix(&k.canon_root) {
-            k.canon_root.join(rel)
-        } else {
-            path.to_path_buf()
-        };
-
-        let mut dirty = entry.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        if is_file {
-            if let Ok(idx) = entry
-                .files
-                .binary_search_by(|(c, _)| c.as_path().cmp(canon_file.as_path()))
-            {
-                dirty.removed_docs.remove(&(idx as u32));
-                dirty.dirty_docs.insert(idx as u32);
-            } else if !is_ignored_path_component(&canon_file, &k.canon_root)
-                && (!entry.restricted || enforce_non_root_path(&canon_file).is_ok())
-            {
-                let full_str = if entry.restricted {
-                    canon_file.to_string_lossy().into_owned()
-                } else {
-                    path.to_string_lossy().into_owned()
-                };
-                dirty.added_files.insert(canon_file, full_str);
+        let mut dirty_opt = None;
+        for item in &prepared {
+            if covers_root(item.raw) || item.canon.as_deref().is_some_and(covers_root) {
+                return false;
             }
-        } else {
-            // File or directory was removed / renamed away.
-            if let Ok(idx) = entry
+            let inside_raw =
+                item.raw.starts_with(&k.raw_root) || item.raw.starts_with(&k.canon_root);
+            let inside_canon = item
+                .canon
+                .as_deref()
+                .is_some_and(|c| c.starts_with(&k.raw_root) || c.starts_with(&k.canon_root));
+            if !inside_raw && !inside_canon {
+                continue;
+            }
+            if item.is_dir || item.is_symlink {
+                return false;
+            }
+            let canon_file = if let Some(ref c) = item.canon {
+                c.clone()
+            } else if let Ok(rel) = item.raw.strip_prefix(&k.raw_root) {
+                k.canon_root.join(rel)
+            } else if let Ok(rel) = item.raw.strip_prefix(&k.canon_root) {
+                k.canon_root.join(rel)
+            } else {
+                item.raw.to_path_buf()
+            };
+            let dirty = dirty_opt
+                .get_or_insert_with(|| entry.dirty.lock().unwrap_or_else(|e| e.into_inner()));
+            if item.is_file {
+                if let Ok(idx) = entry
+                    .files
+                    .binary_search_by(|(c, _)| c.as_path().cmp(canon_file.as_path()))
+                {
+                    dirty.removed_docs.remove(&(idx as u32));
+                    dirty.dirty_docs.insert(idx as u32);
+                } else if !is_ignored_path_component(&canon_file, &k.canon_root)
+                    && (!entry.restricted || enforce_non_root_path(&canon_file).is_ok())
+                {
+                    let full_str = if entry.restricted {
+                        canon_file.to_string_lossy().into_owned()
+                    } else {
+                        item.raw.to_string_lossy().into_owned()
+                    };
+                    dirty.added_files.insert(canon_file, full_str);
+                }
+            } else if let Ok(idx) = entry
                 .files
                 .binary_search_by(|(c, _)| c.as_path().cmp(canon_file.as_path()))
             {
                 dirty.dirty_docs.remove(&(idx as u32));
                 dirty.removed_docs.insert(idx as u32);
             } else if dirty.added_files.remove(&canon_file).is_none() {
-                // Check if `canon_file` was a directory prefix containing indexed files.
                 let range = entry.scope_range(&canon_file);
                 if !range.is_empty() {
                     return false;
                 }
             }
+            if dirty.mutation_count() > MAX_DIRTY_OVERLAY {
+                return false;
+            }
         }
-
-        dirty.mutation_count() <= MAX_DIRTY_OVERLAY
+        true
     });
 }
 
 #[allow(clippy::disallowed_methods)]
-fn cached_root_index(root: &Path, restricted: bool, cap: usize) -> Arc<RootIndex> {
+fn cached_root_index_cancellable(
+    root: &Path,
+    restricted: bool,
+    cap: usize,
+    min_walk_cap: usize,
+    cancel: Option<&AtomicBool>,
+) -> Option<Arc<RootIndex>> {
     let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let key = FileIndexKey {
         raw_root: root.to_path_buf(),
@@ -709,13 +742,16 @@ fn cached_root_index(root: &Path, restricted: bool, cap: usize) -> Arc<RootIndex
     };
 
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
         {
             let mut cache = file_index_cache().lock().unwrap_or_else(|e| e.into_inner());
             cache.retain(|_, v| v.built_at.elapsed() < FILE_INDEX_TTL);
             if let Some(entry) = cache.get(&key) {
                 let sufficient = entry.walked_cap >= cap || entry.files.len() < entry.walked_cap;
                 if sufficient {
-                    return Arc::clone(entry);
+                    return Some(Arc::clone(entry));
                 }
             }
         }
@@ -735,6 +771,9 @@ fn cached_root_index(root: &Path, restricted: bool, cap: usize) -> Arc<RootIndex
         if !is_owner {
             let mut g = slot.0.lock().unwrap_or_else(|e| e.into_inner());
             while g.is_none() {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return None;
+                }
                 let (ng, timed_out) = slot
                     .1
                     .wait_timeout(g, Duration::from_millis(25))
@@ -753,7 +792,7 @@ fn cached_root_index(root: &Path, restricted: bool, cap: usize) -> Arc<RootIndex
             if let Some(entry) = g.as_ref() {
                 let sufficient = entry.walked_cap >= cap || entry.files.len() < entry.walked_cap;
                 if sufficient {
-                    return Arc::clone(entry);
+                    return Some(Arc::clone(entry));
                 }
             }
             continue;
@@ -768,9 +807,12 @@ fn cached_root_index(root: &Path, restricted: bool, cap: usize) -> Arc<RootIndex
         #[cfg(test)]
         FILE_INDEX_WALKS.fetch_add(1, Ordering::Relaxed);
 
-        let walked_cap = cap.max(15_000);
+        let walked_cap = cap.max(min_walk_cap);
         let mut out = Vec::new();
-        walk_one_root(root, root, restricted, walked_cap, None, &mut out);
+        walk_one_root(root, root, restricted, walked_cap, None, cancel, &mut out);
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let entry = Arc::new(RootIndex {
             files: Arc::new(out),
@@ -803,7 +845,7 @@ fn cached_root_index(root: &Path, restricted: bool, cap: usize) -> Arc<RootIndex
         }
         drop(guard);
 
-        return entry;
+        return Some(entry);
     }
 }
 
@@ -1026,6 +1068,21 @@ pub(super) fn collect_local_files_multi(
     scope_path: Option<&str>,
     cap: usize,
 ) -> Result<Vec<String>> {
+    collect_local_files_multi_cancellable(root, additional_roots, restricted, scope_path, cap, None)
+}
+
+#[allow(clippy::disallowed_methods)] // runs inside spawn_blocking
+pub(super) fn collect_local_files_multi_cancellable(
+    root: &Path,
+    additional_roots: &[PathBuf],
+    restricted: bool,
+    scope_path: Option<&str>,
+    cap: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<String>> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Ok(Vec::new());
+    }
     if let Some(sp) = scope_path.map(str::trim).filter(|s| !s.is_empty()) {
         let (canon_scope, matched_root) =
             resolve_local_existing_in_roots(root, additional_roots, !restricted, sp)?;
@@ -1036,26 +1093,54 @@ pub(super) fn collect_local_files_multi(
             .canonicalize()
             .unwrap_or_else(|_| matched_root.clone());
         if canon_scope == canon_matched {
-            let entry = cached_root_index(&matched_root, restricted, cap);
+            let Some(entry) =
+                cached_root_index_cancellable(&matched_root, restricted, cap, 15_000, cancel)
+            else {
+                return Ok(Vec::new());
+            };
             return Ok(collect_root_paths(&entry, cap));
         }
         let mut out = Vec::new();
-        walk_one_root(&canon_scope, &matched_root, restricted, cap, None, &mut out);
+        walk_one_root(
+            &canon_scope,
+            &matched_root,
+            restricted,
+            cap,
+            None,
+            cancel,
+            &mut out,
+        );
         return Ok(out.into_iter().map(|(_, p)| p).collect());
     }
 
     if additional_roots.is_empty() {
-        let entry = cached_root_index(root, restricted, cap);
+        let Some(entry) = cached_root_index_cancellable(root, restricted, cap, 15_000, cancel)
+        else {
+            return Ok(Vec::new());
+        };
         return Ok(collect_root_paths(&entry, cap));
     }
 
     let mut out = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut cold_budget = cap;
     for r in std::iter::once(root).chain(additional_roots.iter().map(PathBuf::as_path)) {
-        if out.len() >= cap {
+        if out.len() >= cap || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
-        let entry = cached_root_index(r, restricted, cap);
+        let rem = cap.saturating_sub(out.len());
+        let entry = if let Some(warm) = try_cached_root_index(r, restricted, rem) {
+            warm
+        } else if cold_budget > 0 {
+            let Some(built) = cached_root_index_cancellable(r, restricted, cold_budget, 0, cancel)
+            else {
+                break;
+            };
+            cold_budget = cold_budget.saturating_sub(built.files.len());
+            built
+        } else {
+            break;
+        };
         let dirty = entry.dirty.lock().unwrap_or_else(|e| e.into_inner());
         for (idx, (canon, full)) in entry.files.iter().enumerate() {
             if out.len() >= cap {
@@ -1108,10 +1193,11 @@ fn walk_one_root(
     restricted: bool,
     cap: usize,
     seen: Option<&mut HashSet<PathBuf>>,
+    cancel: Option<&AtomicBool>,
     out: &mut Vec<(PathBuf, String)>,
 ) {
     let remaining = cap.saturating_sub(out.len());
-    if remaining == 0 {
+    if remaining == 0 || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return;
     }
     let root_buf = owning_root.to_path_buf();
@@ -1163,7 +1249,9 @@ fn walk_one_root(
             shared: collected_ref,
         };
         Box::new(move |entry_res| {
-            if count_ref.load(Ordering::Relaxed) >= remaining {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                || count_ref.load(Ordering::Relaxed) >= remaining
+            {
                 return WalkState::Quit;
             }
             let Ok(entry) = entry_res else {
@@ -2210,13 +2298,17 @@ impl CandidateFiles {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn resolve_local_candidates(
+fn resolve_local_candidates_cancellable(
     root: &Path,
     additional_roots: &[PathBuf],
     restricted: bool,
     scope_path: Option<&str>,
     cap: usize,
+    cancel: &AtomicBool,
 ) -> Result<CandidateFiles> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(CandidateFiles::Owned(Vec::new()));
+    }
     if let Some(sp) = scope_path.map(str::trim).filter(|s| !s.is_empty()) {
         let (canon_scope, matched_root) =
             resolve_local_existing_in_roots(root, additional_roots, !restricted, sp)?;
@@ -2229,7 +2321,11 @@ fn resolve_local_candidates(
             .canonicalize()
             .unwrap_or_else(|_| matched_root.clone());
         if canon_scope == canon_matched {
-            let index = cached_root_index(&matched_root, restricted, cap);
+            let Some(index) =
+                cached_root_index_cancellable(&matched_root, restricted, cap, 15_000, Some(cancel))
+            else {
+                return Ok(CandidateFiles::Owned(Vec::new()));
+            };
             let (removed, added) = snapshot_dirty_paths(&index, None);
             let range = 0..index.files.len();
             return Ok(CandidateFiles::SingleRoot {
@@ -2252,14 +2348,26 @@ fn resolve_local_candidates(
             });
         }
         let mut out = Vec::new();
-        walk_one_root(&canon_scope, &matched_root, restricted, cap, None, &mut out);
+        walk_one_root(
+            &canon_scope,
+            &matched_root,
+            restricted,
+            cap,
+            None,
+            Some(cancel),
+            &mut out,
+        );
         return Ok(CandidateFiles::Owned(
             out.into_iter().map(|(_, p)| p).collect(),
         ));
     }
 
     if additional_roots.is_empty() {
-        let index = cached_root_index(root, restricted, cap);
+        let Some(index) =
+            cached_root_index_cancellable(root, restricted, cap, 15_000, Some(cancel))
+        else {
+            return Ok(CandidateFiles::Owned(Vec::new()));
+        };
         let (removed, added) = snapshot_dirty_paths(&index, None);
         let range = 0..index.files.len();
         return Ok(CandidateFiles::SingleRoot {
@@ -2271,11 +2379,69 @@ fn resolve_local_candidates(
         });
     }
 
-    let roots: Vec<Arc<RootIndex>> = std::iter::once(root)
-        .chain(additional_roots.iter().map(PathBuf::as_path))
-        .map(|r| cached_root_index(r, restricted, cap))
-        .collect();
+    let mut roots: Vec<Arc<RootIndex>> = Vec::with_capacity(1 + additional_roots.len());
+    let mut cold_budget = cap;
+    for r in std::iter::once(root).chain(additional_roots.iter().map(PathBuf::as_path)) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(warm) = try_cached_root_index(r, restricted, cap) {
+            roots.push(warm);
+            continue;
+        }
+        if cold_budget == 0 {
+            continue;
+        }
+        if let Some(built) =
+            cached_root_index_cancellable(r, restricted, cold_budget, 0, Some(cancel))
+        {
+            cold_budget = cold_budget.saturating_sub(built.files.len());
+            roots.push(built);
+        } else {
+            break;
+        }
+    }
     Ok(CandidateFiles::MultiRoot { roots, cap })
+}
+
+fn snapshot_multi_root_dirty(roots: &[Arc<RootIndex>]) -> Vec<DirtySnapshot> {
+    let mut snapshots = Vec::with_capacity(roots.len());
+    for r in roots {
+        snapshots.push(snapshot_dirty_paths(r, None));
+    }
+    snapshots
+}
+
+fn collect_multi_root_paths<'a>(
+    roots: &'a [Arc<RootIndex>],
+    snapshots: &'a [DirtySnapshot],
+    cap: usize,
+    cancel: &AtomicBool,
+) -> Vec<&'a str> {
+    let mut flat: Vec<&'a str> = Vec::with_capacity(cap.min(15_000));
+    let mut seen: HashSet<&'a Path> = HashSet::new();
+    for (r, (removed, added)) in roots.iter().zip(snapshots.iter()) {
+        if flat.len() >= cap || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        for (idx, (canon, full)) in r.files.iter().enumerate() {
+            if flat.len() >= cap {
+                break;
+            }
+            if !removed.contains(&(idx as u32)) && seen.insert(canon.as_path()) {
+                flat.push(full.as_str());
+            }
+        }
+        for (canon, full) in added {
+            if flat.len() >= cap {
+                break;
+            }
+            if seen.insert(canon.as_path()) {
+                flat.push(full.as_str());
+            }
+        }
+    }
+    flat
 }
 
 type DirtySnapshot = (HashSet<u32>, Vec<(PathBuf, String)>);
@@ -2564,14 +2730,15 @@ fn search_local_text_parallel(
         });
     }
 
-    let candidates = resolve_local_candidates(
+    let candidates = resolve_local_candidates_cancellable(
         root,
         additional_roots,
         restricted,
         req.scope_path.as_deref(),
         15_000,
+        cancel,
     )?;
-    if candidates.total_upper_bound() == 0 {
+    if cancel.load(Ordering::Relaxed) || candidates.total_upper_bound() == 0 {
         return Ok(IdeSearchResp {
             items: Vec::new(),
             truncated: false,
@@ -2684,15 +2851,9 @@ fn search_local_text_parallel(
                 cancel,
             ))
         }
-        CandidateFiles::MultiRoot { .. } => {
-            let owned = collect_local_files_multi(
-                root,
-                additional_roots,
-                restricted,
-                req.scope_path.as_deref(),
-                15_000,
-            )?;
-            let borrowed: Vec<&str> = owned.iter().map(String::as_str).collect();
+        CandidateFiles::MultiRoot { roots, cap } => {
+            let snapshots = snapshot_multi_root_dirty(roots);
+            let borrowed = collect_multi_root_paths(roots, &snapshots, *cap, cancel);
             Ok(scan_text_paths_slice(
                 &borrowed,
                 root,
@@ -2798,13 +2959,20 @@ pub(super) fn search_local_sync_cancellable(
         );
     }
 
-    let candidates = resolve_local_candidates(
+    let candidates = resolve_local_candidates_cancellable(
         root,
         additional_roots,
         restricted,
         req.scope_path.as_deref(),
         15_000,
+        cancel,
     )?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(IdeSearchResp {
+            items: Vec::new(),
+            truncated: false,
+        });
+    }
     let total_upper = candidates.total_upper_bound();
     let use_fuzzy = !req.regex && !req.whole_word;
     let want_files = matches!(req.mode, IdeSearchMode::Files | IdeSearchMode::All);
@@ -2830,80 +2998,66 @@ pub(super) fn search_local_sync_cancellable(
 
     // Pre-filter files by compiled glob once using zero-alloc Cow relative paths.
     let has_glob = !compiled_glob.positives.is_empty() || !compiled_glob.negatives.is_empty();
-    let mut owned_eligible: Vec<String> = Vec::new();
-    let mut borrowed_eligible: Vec<(&str, std::borrow::Cow<'_, str>)> = Vec::new();
+    let multi_snapshots: Vec<DirtySnapshot> = match &candidates {
+        CandidateFiles::MultiRoot { roots, .. } => snapshot_multi_root_dirty(roots),
+        _ => Vec::new(),
+    };
+    let mut borrowed_eligible: Vec<(&str, std::borrow::Cow<'_, str>)> =
+        Vec::with_capacity(total_upper);
     match &candidates {
-        CandidateFiles::MultiRoot { .. } => {
-            owned_eligible = collect_local_files_multi(
-                root,
-                additional_roots,
-                restricted,
-                req.scope_path.as_deref(),
-                15_000,
-            )?;
+        CandidateFiles::SingleRoot {
+            index,
+            range,
+            removed,
+            added,
+            cap,
+        } => {
+            let mut seen_count = 0usize;
+            for idx in range.clone() {
+                if seen_count >= *cap {
+                    break;
+                }
+                if removed.contains(&(idx as u32)) {
+                    continue;
+                }
+                seen_count += 1;
+                let full = index.files[idx].1.as_str();
+                let rel = display_rel_path_cow(Path::new(full), root, additional_roots);
+                if !has_glob || compiled_glob.matches(&rel) {
+                    borrowed_eligible.push((full, rel));
+                }
+            }
+            for (_, p) in added {
+                if seen_count >= *cap {
+                    break;
+                }
+                seen_count += 1;
+                let full = p.as_str();
+                let rel = display_rel_path_cow(Path::new(full), root, additional_roots);
+                if !has_glob || compiled_glob.matches(&rel) {
+                    borrowed_eligible.push((full, rel));
+                }
+            }
         }
-        _ => {
-            borrowed_eligible.reserve(total_upper);
+        CandidateFiles::MultiRoot { roots, cap } => {
+            for full in collect_multi_root_paths(roots, &multi_snapshots, *cap, cancel) {
+                let rel = display_rel_path_cow(Path::new(full), root, additional_roots);
+                if !has_glob || compiled_glob.matches(&rel) {
+                    borrowed_eligible.push((full, rel));
+                }
+            }
+        }
+        CandidateFiles::Owned(v) => {
+            for p in v {
+                let full = p.as_str();
+                let rel = display_rel_path_cow(Path::new(full), root, additional_roots);
+                if !has_glob || compiled_glob.matches(&rel) {
+                    borrowed_eligible.push((full, rel));
+                }
+            }
         }
     }
-    let eligible: Vec<(&str, std::borrow::Cow<'_, str>)> = if !owned_eligible.is_empty() {
-        let mut out = Vec::with_capacity(owned_eligible.len());
-        for full in &owned_eligible {
-            let rel = display_rel_path_cow(Path::new(full.as_str()), root, additional_roots);
-            if !has_glob || compiled_glob.matches(&rel) {
-                out.push((full.as_str(), rel));
-            }
-        }
-        out
-    } else {
-        match &candidates {
-            CandidateFiles::SingleRoot {
-                index,
-                range,
-                removed,
-                added,
-                cap,
-            } => {
-                let mut seen_count = 0usize;
-                for idx in range.clone() {
-                    if seen_count >= *cap {
-                        break;
-                    }
-                    if removed.contains(&(idx as u32)) {
-                        continue;
-                    }
-                    seen_count += 1;
-                    let full = index.files[idx].1.as_str();
-                    let rel = display_rel_path_cow(Path::new(full), root, additional_roots);
-                    if !has_glob || compiled_glob.matches(&rel) {
-                        borrowed_eligible.push((full, rel));
-                    }
-                }
-                for (_, p) in added {
-                    if seen_count >= *cap {
-                        break;
-                    }
-                    seen_count += 1;
-                    let full = p.as_str();
-                    let rel = display_rel_path_cow(Path::new(full), root, additional_roots);
-                    if !has_glob || compiled_glob.matches(&rel) {
-                        borrowed_eligible.push((full, rel));
-                    }
-                }
-            }
-            CandidateFiles::Owned(v) => {
-                for p in v {
-                    let full = p.as_str();
-                    let rel = display_rel_path_cow(Path::new(full), root, additional_roots);
-                    if !has_glob || compiled_glob.matches(&rel) {
-                        borrowed_eligible.push((full, rel));
-                    }
-                }
-            }
-            CandidateFiles::MultiRoot { .. } => {}
-        }
-        borrowed_eligible
-    };
+    let eligible = borrowed_eligible;
 
     // Pass 1 (cheap, in-memory): rank borrowed candidates in a top-K min-heap (`I07`)
     // and materialize `IdeSearchItem` strings ONLY for the `<= files_quota` winners.

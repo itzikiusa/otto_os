@@ -7,6 +7,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { api } from '../../../lib/api/client';
   import { copyWithToast } from '../../../lib/clipboard';
+  import { confirmer } from '../../../lib/confirm.svelte';
   import { scrollBehavior } from '../../../lib/motion';
   import {
     ide,
@@ -46,6 +47,7 @@
     emptyText?: string;
     title?: string;
     clearLabel?: string;
+    cwd?: string | null;
     onclear?: () => void;
     footer?: Snippet;
   }
@@ -57,6 +59,7 @@
     emptyText = 'Program output appears here.',
     title,
     clearLabel = 'Clear console output',
+    cwd = null,
     onclear,
     footer,
   }: Props = $props();
@@ -340,38 +343,68 @@
     const cleanRel = raw.replace(/^\.\//, '').replace(/^\/+/, '');
     const suffix = `/${cleanRel}`;
     const base = ideBasename(cleanRel);
+    const normCwd = cwd ? cwd.replace(/\/+$/, '') : '';
+    const cwdExact = normCwd ? `${normCwd}/${cleanRel}` : '';
 
-    const openMatch = ide.tabs.find((t) => t.path.endsWith(suffix));
-    if (openMatch) {
-      await ide.openFile(openMatch.path, { line: link.line, col: link.col, preview: false });
-      return;
-    }
-    for (const entries of Object.values(ide.childrenByDir)) {
-      const hit = entries.find((e) => e.kind === 'file' && e.path.endsWith(suffix));
-      if (hit) {
-        await ide.openFile(hit.path, { line: link.line, col: link.col, preview: false });
-        return;
+    // 1. Prefer an exact match under the run/debug working directory before falling back.
+    if (cwdExact) {
+      const openCwd = ide.tabs.find((t) => t.path === cwdExact);
+      if (openCwd) { await ide.openFile(openCwd.path, { line: link.line, col: link.col, preview: false }); return; }
+      for (const entries of Object.values(ide.childrenByDir)) {
+        const hit = entries.find((e) => e.kind === 'file' && e.path === cwdExact);
+        if (hit) { await ide.openFile(hit.path, { line: link.line, col: link.col, preview: false }); return; }
       }
+      if (ide.target.root) {
+        try {
+          const res = await api.post<{ items: IdeSearchItem[] }>('/ide/search', {
+            target: ide.targetPayload, query: base, mode: 'files', scope_path: normCwd, limit: 25,
+          });
+          const items = res.items ?? [];
+          const cwdHit = items.find((it) => it.path === cwdExact) ?? items.find((it) => it.path.startsWith(`${normCwd}/`) && it.path.endsWith(suffix));
+          if (cwdHit) { await ide.openFile(cwdHit.path, { line: link.line, col: link.col, preview: false }); return; }
+        } catch { /* fall through */ }
+      }
+    }
+
+    // 2. Gather deduplicated candidate matches across open tabs, loaded folders, and workspace search.
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    const addCandidate = (p: string): void => {
+      const norm = ide.resolvePath(p);
+      if (norm && !seen.has(norm)) { seen.add(norm); candidates.push(norm); }
+    };
+    for (const t of ide.tabs) if (t.path.endsWith(suffix)) addCandidate(t.path);
+    for (const entries of Object.values(ide.childrenByDir)) {
+      for (const e of entries) if (e.kind === 'file' && e.path.endsWith(suffix)) addCandidate(e.path);
     }
     if (ide.target.root) {
       try {
         const res = await api.post<{ items: IdeSearchItem[] }>('/ide/search', {
-          target: ide.targetPayload,
-          query: base,
-          mode: 'files',
-          limit: 25,
+          target: ide.targetPayload, query: base, mode: 'files', limit: 25,
         });
         const items = res.items ?? [];
-        const exact = items.find((it) => it.path.endsWith(suffix)) ?? items.find((it) => ideBasename(it.path) === base);
-        if (exact) {
-          await ide.openFile(exact.path, { line: link.line, col: link.col, preview: false });
-          return;
-        }
-      } catch {
-        /* fall back to workspace root join */
-      }
+        for (const it of items) if (it.path.endsWith(suffix)) addCandidate(it.path);
+        if (candidates.length === 0) for (const it of items) if (ideBasename(it.path) === base) addCandidate(it.path);
+      } catch { /* fall back */ }
     }
-    await ide.openFile(ide.resolvePath(cleanRel), { line: link.line, col: link.col, preview: false });
+    if (candidates.length === 1) {
+      await ide.openFile(candidates[0], { line: link.line, col: link.col, preview: false });
+      return;
+    }
+    if (candidates.length > 1) {
+      const cwdScoped = normCwd ? candidates.filter((p) => p.startsWith(`${normCwd}/`)) : [];
+      if (cwdScoped.length === 1) {
+        await ide.openFile(cwdScoped[0], { line: link.line, col: link.col, preview: false });
+        return;
+      }
+      const { value } = await confirmer.choose(`Multiple files match “${cleanRel}”. Pick which file to open:`, {
+        title: 'Choose file',
+        options: candidates.slice(0, 8).map((p) => ({ label: ide.relativePath(p) || p, value: p, kind: 'normal' })),
+      });
+      if (value) await ide.openFile(value, { line: link.line, col: link.col, preview: false });
+      return;
+    }
+    await ide.openFile(cwdExact || ide.resolvePath(cleanRel), { line: link.line, col: link.col, preview: false });
   }
 </script>
 

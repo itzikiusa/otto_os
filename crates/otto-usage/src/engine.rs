@@ -288,9 +288,12 @@ pub struct UsageEngine {
     version_cache: std::sync::Mutex<Option<String>>,
     /// Multi-slot LRU of recent `session_totals(days, otto_only)` results for
     /// SESSION_TOTALS_TTL: one Usage page open runs it for the summary's top
-    /// sessions + feature breakdown and again for budgets a few ms later. An
-    /// async mutex held across the uncached query makes it SINGLE-FLIGHT (R5).
+    /// sessions + feature breakdown and again for budgets a few ms later.
+    /// Kept short-locked while [`Self::totals_inflight`] deduplicates misses
+    /// per `(days, otto_only)` key so a slow window never blocks unrelated hits.
     totals_cache: tokio::sync::Mutex<TotalsCache>,
+    /// Per-key single-flight locks for `session_totals` misses.
+    totals_inflight: otto_core::keyed_lock::KeyedLocks<(u32, bool)>,
     /// Generation-keyed 8-slot LRU for `summary_scoped` (30 s TTL, day-checked).
     summary_cache: std::sync::Mutex<SummaryCache>,
     /// `system_metrics` samples not yet inserted (see METRICS_FLUSH_EVERY).
@@ -400,6 +403,9 @@ struct FlushSync {
     requested: AtomicU64,
     wake_upto: AtomicU64,
     done: AtomicU64,
+    /// When true, closing the writer channel (`shutdown`) must not wake an
+    /// idle-stopped ClickHouse server just to flush buffered legacy rows.
+    skip_wake_on_close: AtomicBool,
     notify: tokio::sync::Notify,
     acked: tokio::sync::Notify,
 }
@@ -522,6 +528,7 @@ impl UsageEngine {
             disk_cache: std::sync::Mutex::new(None),
             version_cache: std::sync::Mutex::new(None),
             totals_cache: tokio::sync::Mutex::new(TotalsCache::default()),
+            totals_inflight: otto_core::keyed_lock::KeyedLocks::new(),
             summary_cache: std::sync::Mutex::new(SummaryCache::default()),
             metrics_buf: std::sync::Mutex::new(MetricsBuf::default()),
             last_metrics_read: AtomicU64::new(0),
@@ -646,7 +653,7 @@ impl UsageEngine {
 
         // Stop the previous server FIRST (outside the new-server start) so the
         // dir lock is released before we bind a new one.
-        if let Some(old) = self.stop_writer().await {
+        if let Some(old) = self.stop_writer(true).await {
             old.shutdown().await;
         }
 
@@ -699,6 +706,9 @@ impl UsageEngine {
                                     );
                                 }
                                 ch.set_wake_hook(Arc::clone(&self.ch_woke));
+                                self.flush_sync
+                                    .skip_wake_on_close
+                                    .store(false, Ordering::Release);
                                 let (tx, rx) = mpsc::unbounded_channel();
                                 let writer = spawn_writer(
                                     Arc::clone(&ch),
@@ -785,19 +795,34 @@ impl UsageEngine {
     /// Stop the ClickHouse server cleanly (SIGTERM → flush). Called from the
     /// daemon's graceful-shutdown path so the dir lock is released and the next
     /// daemon start doesn't have to reclaim an orphan.
+    ///
+    /// If ClickHouse is already idle-stopped (no running child), skip waking it
+    /// completely so daemon shutdown completes in ~0 ms: durable ingestion rows
+    /// remain safely in SQLite for the next startup, and ephemeral buffered
+    /// metrics / legacy events never pay a ~750 ms wake+SIGTERM penalty.
     pub async fn shutdown(&self) {
         // No background retry may start a server after this.
         self.recovery.shut_down.store(true, Ordering::SeqCst);
-        // Bounded shutdown never deletes pending rows; restart will replay them.
-        if let Ok(Err(e)) = tokio::time::timeout(WRITER_DRAIN, self.flush_ingestion()).await {
-            tracing::warn!("usage: shutdown journal retained: {e}");
+        let ch_opt = self.ch();
+        let ch_running = ch_opt.as_ref().is_some_and(|ch| !ch.is_parked());
+        if ch_running {
+            // Bounded shutdown never deletes pending rows; restart will replay them.
+            if let Ok(Err(e)) =
+                tokio::time::timeout(WRITER_DRAIN, self.flush_ingestion_with(false)).await
+            {
+                tracing::warn!("usage: shutdown journal retained: {e}");
+            }
+            // Flush buffered metric samples to the already-running server only;
+            // never wake an idle-stopped server for ephemeral metrics.
+            if let Err(e) = self.flush_metrics_with(false).await {
+                tracing::debug!("usage: final metrics flush failed: {e}");
+            }
+        } else if let Some(ch) = ch_opt {
+            // Already idle-stopped: mark permanently shut down before closing
+            // the writer channel so no teardown path can wake or spawn a child.
+            ch.shutdown().await;
         }
-        // Buffered metric samples go in before the server stops — even when
-        // it is idle-stopped (the one place a metrics write may wake it).
-        if let Err(e) = self.flush_metrics_with(true).await {
-            tracing::debug!("usage: final metrics flush failed: {e}");
-        }
-        if let Some(ch) = self.stop_writer().await {
+        if let Some(ch) = self.stop_writer(false).await {
             ch.shutdown().await;
         }
         self.clear_sidebar_totals_cache();
@@ -805,11 +830,14 @@ impl UsageEngine {
     }
 
     /// Detach the live handle and end its writer: dropping the sender makes
-    /// the writer do its final flush (which may wake a parked server), and
-    /// that flush is awaited — bounded — so up to FLUSH_INTERVAL of buffered
-    /// usage is not lost to the server stopping under it. Returns the handle
-    /// for the caller to shut down.
-    async fn stop_writer(&self) -> Option<Arc<ClickHouse>> {
+    /// the writer do its final flush (waking a parked server only when
+    /// `wake_parked` is true), and that flush is awaited — bounded — so up to
+    /// FLUSH_INTERVAL of buffered usage is not lost to a running server
+    /// stopping under it. Returns the handle for the caller to shut down.
+    async fn stop_writer(&self, wake_parked: bool) -> Option<Arc<ClickHouse>> {
+        self.flush_sync
+            .skip_wake_on_close
+            .store(!wake_parked, Ordering::Release);
         let (ch, writer) = {
             let mut inner = self.inner.write().expect("usage inner lock");
             inner.tx = None;
@@ -1052,12 +1080,20 @@ impl UsageEngine {
                 }
             }
         };
+        let mut dirty_dates = std::collections::BTreeSet::new();
         while remaining > 0 {
-            let Some((max_seq, count, payload)) = journal
+            let Some((max_seq, count, payload)) = (match journal
                 .pending_raw(remaining.min(FLUSH_BATCH as u64) as u32)
                 .await
-                .map_err(journal_error)?
-            else {
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if !dirty_dates.is_empty() {
+                        mark_dates_dirty(&self.dirty_rollup_dates, dirty_dates);
+                    }
+                    return Err(journal_error(e));
+                }
+            }) else {
                 break;
             };
             match ch
@@ -1065,26 +1101,37 @@ impl UsageEngine {
                 .await
             {
                 Ok(true) => {
-                    mark_dates_dirty(
-                        &self.dirty_rollup_dates,
-                        extract_dates_from_ndjson(&payload),
-                    );
+                    dirty_dates.extend(extract_dates_from_ndjson(&payload));
                 }
                 Ok(false) => {
+                    if !dirty_dates.is_empty() {
+                        mark_dates_dirty(&self.dirty_rollup_dates, dirty_dates);
+                    }
                     return Err(otto_core::Error::Upstream(
                         "usage parked during delivery".into(),
                     ));
                 }
                 Err(e) => {
+                    if !dirty_dates.is_empty() {
+                        mark_dates_dirty(&self.dirty_rollup_dates, dirty_dates);
+                    }
                     if !ch.server_alive() {
                         self.heal.store(true, Ordering::SeqCst);
                     }
                     return Err(e);
                 }
             }
-            journal.ack_upto(max_seq).await.map_err(journal_error)?;
+            if let Err(e) = journal.ack_upto(max_seq).await {
+                if !dirty_dates.is_empty() {
+                    mark_dates_dirty(&self.dirty_rollup_dates, dirty_dates);
+                }
+                return Err(journal_error(e));
+            }
             remaining = remaining.saturating_sub(count as u64);
             self.usage_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        if !dirty_dates.is_empty() {
+            mark_dates_dirty(&self.dirty_rollup_dates, dirty_dates);
         }
         self.ingestion_checked.store(true, Ordering::Release);
         let _ = self.ingestion_pending.compare_exchange(
@@ -1656,11 +1703,16 @@ impl UsageEngine {
         days: u32,
         otto_only: bool,
     ) -> Result<Arc<Vec<SessionTotals>>> {
-        let mut memo = self.totals_cache.lock().await;
+        let key = (days, otto_only);
+        let gen = self.usage_generation();
+        if let Some(rows) = self.totals_cache.lock().await.get(key, gen) {
+            return Ok(rows);
+        }
+        let _flight = self.totals_inflight.lock(&key).await;
         // Read BEFORE the scan: a flush landing mid-scan leaves the memo on
         // the older generation, so the next caller re-scans.
         let gen = self.usage_generation();
-        if let Some(rows) = memo.get((days, otto_only), gen) {
+        if let Some(rows) = self.totals_cache.lock().await.get(key, gen) {
             return Ok(rows);
         }
         let _rollup_guard = self.ensure_rollup_fresh(ch).await?;
@@ -1669,7 +1721,8 @@ impl UsageEngine {
                 .await?,
         );
         drop(_rollup_guard);
-        self.remember_totals(&mut memo, (days, otto_only), gen, &rows);
+        let mut memo = self.totals_cache.lock().await;
+        self.remember_totals(&mut memo, key, gen, &rows);
         Ok(rows)
     }
 
@@ -1752,9 +1805,13 @@ impl UsageEngine {
                 return Ok(rows);
             }
         }
-        let mut memo = self.totals_cache.lock().await;
         let gen = self.usage_generation();
-        if let Some(rows) = memo.get(key, gen) {
+        if let Some(rows) = self.totals_cache.lock().await.get(key, gen) {
+            return Ok(rows);
+        }
+        let _flight = self.totals_inflight.lock(&key).await;
+        let gen = self.usage_generation();
+        if let Some(rows) = self.totals_cache.lock().await.get(key, gen) {
             return Ok(rows);
         }
         if ch.is_parked() {
@@ -1795,6 +1852,7 @@ impl UsageEngine {
         };
         drop(_rollup_guard);
         let rows = Arc::new(decode_rows::<SessionTotals>(raw)?);
+        let mut memo = self.totals_cache.lock().await;
         self.remember_totals(&mut memo, key, gen, &rows);
         Ok(rows)
     }
@@ -1844,9 +1902,13 @@ impl UsageEngine {
         if self.pending_legacy.load(Ordering::SeqCst) > 0 {
             return None;
         }
-        let mut memo = self.totals_cache.lock().await;
         let gen = self.usage_generation();
-        if let Some(rows) = memo.get(key, gen) {
+        if let Some(rows) = self.totals_cache.lock().await.get(key, gen) {
+            return Some(rows);
+        }
+        let _flight = self.totals_inflight.lock(&key).await;
+        let gen = self.usage_generation();
+        if let Some(rows) = self.totals_cache.lock().await.get(key, gen) {
             return Some(rows);
         }
         let _rollup_guard = match self.ensure_rollup_fresh_background(&ch, false).await {
@@ -1857,25 +1919,28 @@ impl UsageEngine {
                 return None;
             }
         };
-        match ch
+        let raw = match ch
             .query_rows_background(&session_totals_sql(days, otto_only), false)
             .await
         {
-            Ok(Some(raw)) => match decode_rows::<SessionTotals>(raw) {
-                Ok(rows) => {
-                    let rows = Arc::new(rows);
-                    self.remember_totals(&mut memo, key, gen, &rows);
-                    Some(rows)
-                }
-                Err(e) => {
-                    tracing::debug!("usage: background totals decode failed: {e}");
-                    None
-                }
-            },
+            Ok(Some(raw)) => raw,
             // Parked between the check and the query.
-            Ok(None) => last(),
+            Ok(None) => return last(),
             Err(e) => {
                 tracing::debug!("usage: background totals scan failed: {e}");
+                return None;
+            }
+        };
+        drop(_rollup_guard);
+        match decode_rows::<SessionTotals>(raw) {
+            Ok(rows) => {
+                let rows = Arc::new(rows);
+                let mut memo = self.totals_cache.lock().await;
+                self.remember_totals(&mut memo, key, gen, &rows);
+                Some(rows)
+            }
+            Err(e) => {
+                tracing::debug!("usage: background totals decode failed: {e}");
                 None
             }
         }
@@ -2948,9 +3013,22 @@ fn spawn_writer(
                         flush_tracked(&ch, &mut w, &heal, &usage_gen, false, &pending, &dirty_rollup_dates).await
                     }
                     None => {
-                        // Final flush (reinit / shutdown): may wake a parked
-                        // server so nothing buffered is lost.
-                        flush_tracked(&ch, &mut w, &heal, &usage_gen, true, &pending, &dirty_rollup_dates).await;
+                        let wake = !sync.skip_wake_on_close.load(Ordering::Acquire);
+                        // Final flush (reinit / shutdown): never wake an
+                        // idle-stopped server during daemon shutdown just to
+                        // flush buffered legacy rows.
+                        if wake || (!ch.is_parked() && ch.server_alive()) {
+                            flush_tracked(
+                                &ch,
+                                &mut w,
+                                &heal,
+                                &usage_gen,
+                                wake,
+                                &pending,
+                                &dirty_rollup_dates,
+                            )
+                            .await;
+                        }
                         break;
                     }
                 },
@@ -4168,6 +4246,7 @@ mod writer_policy_tests {
             disk_cache: std::sync::Mutex::new(None),
             version_cache: std::sync::Mutex::new(None),
             totals_cache: tokio::sync::Mutex::new(TotalsCache::default()),
+            totals_inflight: otto_core::keyed_lock::KeyedLocks::new(),
             summary_cache: std::sync::Mutex::new(SummaryCache::default()),
             metrics_buf: std::sync::Mutex::new(MetricsBuf::default()),
             last_metrics_read: AtomicU64::new(0),
@@ -4296,6 +4375,118 @@ mod writer_policy_tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wake_idle_stopped_clickhouse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sentinel = tmp.path().join("clickhouse-was-spawned");
+        let fake_bin = tmp.path().join("fake-clickhouse.sh");
+        std::fs::write(
+            &fake_bin,
+            format!("#!/bin/sh\ntouch \"{}\"\nexit 1\n", sentinel.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).unwrap();
+        }
+
+        let ch = Arc::new(ClickHouse::for_tests_with_bin(
+            fake_bin,
+            "http://127.0.0.1:9",
+            true,
+        ));
+        let engine = test_engine_with_ch(tmp.path().to_path_buf(), Arc::clone(&ch));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let writer = spawn_writer(
+            Arc::clone(&ch),
+            rx,
+            Arc::clone(&engine.heal),
+            Arc::clone(&engine.usage_gen),
+            Arc::clone(&engine.flush_sync),
+            Arc::clone(&engine.pending_legacy),
+            Arc::clone(&engine.dirty_rollup_dates),
+        );
+        {
+            let mut inner = engine.inner.write().unwrap();
+            inner.tx = Some(tx);
+            inner.writer = Some(writer);
+        }
+
+        // Queue pending durable ingestion, buffered system metrics, and a
+        // legacy buffered event while ClickHouse is idle-stopped.
+        engine
+            .commit_ingestion(serde_json::json!({"offset": 9}), &[UsageEvent::default()])
+            .await
+            .unwrap();
+        engine
+            .store_metric(&Metric {
+                cpu_pct: 37.5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        engine.record(UsageEvent {
+            session_id: "legacy-s1".into(),
+            ..Default::default()
+        });
+
+        let started = std::time::Instant::now();
+        engine.shutdown().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            !sentinel.exists(),
+            "shutdown must never spawn/wake an idle-stopped ClickHouse binary"
+        );
+        assert_eq!(
+            ch.park_stats().1,
+            0,
+            "shutdown must record zero ClickHouse lazy restarts"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "shutdown on idle-stopped ClickHouse should complete in ~0 ms, took {elapsed:?}"
+        );
+        // Durable ingestion row remains safely in SQLite for replay on next boot.
+        let journal =
+            crate::ingestion::IngestionJournal::open(&tmp.path().join("usage-ingestion.sqlite3"))
+                .await
+                .unwrap();
+        assert_eq!(journal.pending_count().await.unwrap(), 1);
+        journal.close().await;
+    }
+
+    #[tokio::test]
+    async fn totals_cache_hit_is_not_blocked_by_other_window_flight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ch = Arc::new(ClickHouse::for_tests("http://127.0.0.1:9", true));
+        let engine = test_engine_with_ch(tmp.path().to_path_buf(), Arc::clone(&ch));
+        let cached = Arc::new(vec![SessionTotals {
+            session_id: "s-cached".into(),
+            cost_usd: 4.2,
+            ..Default::default()
+        }]);
+        {
+            let mut memo = engine.totals_cache.lock().await;
+            engine.remember_totals(&mut memo, (7, true), engine.usage_generation(), &cached);
+        }
+        // Hold the per-key flight lock for an unrelated 180-day window.
+        let _held_flight = engine.totals_inflight.lock(&(180, false)).await;
+
+        let hit = tokio::time::timeout(
+            Duration::from_millis(200),
+            engine.session_totals_shared_on(&ch, 7, true),
+        )
+        .await
+        .expect("cached 7-day read must not queue behind 180-day miss")
+        .unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].session_id, "s-cached");
     }
 }
 

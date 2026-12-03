@@ -384,6 +384,24 @@ impl EnvironmentManager {
         Ok((snap, rx))
     }
 
+    /// Subscribe to sequence-based delta SSE updates for `run_id`.
+    pub fn subscribe_run_deltas_for_user(
+        &self,
+        user: &User,
+        run_id: &str,
+    ) -> Result<(IdeRunState, broadcast::Receiver<Arc<IdeRunState>>)> {
+        let entry = self
+            .runs
+            .get(run_id)
+            .ok_or_else(|| Error::NotFound(format!("IDE run '{run_id}'")))?;
+        if !can_access_run(entry.value(), user) {
+            return Err(Error::Forbidden(
+                "cannot access an IDE run owned by another user".into(),
+            ));
+        }
+        Ok(entry.value().subscribe_deltas(Some(500)))
+    }
+
     fn accessible_run(&self, user: &User, run_id: &str) -> Result<Arc<ActiveRunHandle>> {
         let entry = self
             .runs
@@ -430,6 +448,40 @@ impl EnvironmentManager {
         Ok(IdeTestHistoryResp {
             sessions: self.test_history.sessions_for(user, run_id)?,
         })
+    }
+
+    pub fn test_history_filtered_for_user(
+        &self,
+        user: &User,
+        run_id: &str,
+        summary_only: bool,
+        session_id: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<IdeTestHistoryResp> {
+        let sessions = if let Some(target_id) = session_id {
+            self.test_history
+                .session_detail_for(user, run_id, target_id, max_bytes)?
+                .into_iter()
+                .collect()
+        } else if summary_only {
+            self.test_history.sessions_summary_for(user, run_id)?
+        } else {
+            self.test_history
+                .sessions_for_bounded(user, run_id, max_bytes)?
+        };
+        Ok(IdeTestHistoryResp { sessions })
+    }
+
+    pub fn test_history_detail_for_user(
+        &self,
+        user: &User,
+        run_id: &str,
+        session_id: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<crate::types::IdeTestSession> {
+        self.test_history
+            .session_detail_for(user, run_id, session_id, max_bytes)?
+            .ok_or_else(|| Error::NotFound(format!("IDE test history session '{session_id}'")))
     }
 
     pub async fn stop_run_for_user(&self, user: &User, run_id: &str) -> Result<IdeRunState> {

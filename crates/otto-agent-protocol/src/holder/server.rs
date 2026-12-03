@@ -30,6 +30,9 @@ use crate::holder::protocol::{
 use crate::process::signal_group;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound the holder's live outbound client queue so a stalled daemon socket
+/// disconnects cleanly instead of pinning unbounded lines in RAM.
+const HOLDER_OUT_QUEUE_DEPTH: usize = 1024;
 
 enum ClientIn {
     Ready {
@@ -48,14 +51,14 @@ enum ClientIn {
 
 struct ActiveClient {
     id: u64,
-    out_tx: mpsc::UnboundedSender<HolderFrame>,
+    out_tx: mpsc::Sender<HolderFrame>,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
 }
 
 impl ActiveClient {
     fn send(&self, frame: HolderFrame) -> bool {
-        self.out_tx.send(frame).is_ok()
+        self.out_tx.try_send(frame).is_ok()
     }
 
     fn close(self) {
@@ -293,13 +296,23 @@ async fn serve_holder(socket_path: &Path, spec: HolderSpawnSpec) -> Result<(), S
                     ChildPipeEvent::Line { stream, text } => {
                         let entry = ring.push_line(stream, text);
                         if let Some(client) = &active_client {
-                            let _ = client.send(HolderFrame::Line { entry });
+                            if !client.send(HolderFrame::Line { entry }) {
+                                if let Some(prev) = active_client.take() {
+                                    prev.close();
+                                }
+                                orphan_deadline = Some(Instant::now() + orphan_dur);
+                            }
                         }
                     }
                     ChildPipeEvent::Overlong { stream, bytes } => {
                         let entry = ring.push_overlong(stream, bytes);
                         if let Some(client) = &active_client {
-                            let _ = client.send(HolderFrame::Line { entry });
+                            if !client.send(HolderFrame::Line { entry }) {
+                                if let Some(prev) = active_client.take() {
+                                    prev.close();
+                                }
+                                orphan_deadline = Some(Instant::now() + orphan_dur);
+                            }
                         }
                     }
                     ChildPipeEvent::Exited { code } => {
@@ -312,7 +325,12 @@ async fn serve_holder(socket_path: &Path, spec: HolderSpawnSpec) -> Result<(), S
                         stdin_tx = None;
                         orphan_deadline = None;
                         if let Some(client) = &active_client {
-                            let _ = client.send(HolderFrame::Exit { status });
+                            if !client.send(HolderFrame::Exit { status }) {
+                                if let Some(prev) = active_client.take() {
+                                    prev.close();
+                                }
+                                linger_deadline = Some(Instant::now() + linger_dur);
+                            }
                         } else {
                             linger_deadline = Some(Instant::now() + linger_dur);
                         }
@@ -328,20 +346,36 @@ async fn serve_holder(socket_path: &Path, spec: HolderSpawnSpec) -> Result<(), S
                         }
                         linger_deadline = None;
                         orphan_deadline = None;
-                        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<HolderFrame>();
-                        let _ = out_tx.send(HolderFrame::Hello {
+                        let (out_tx, mut out_rx) =
+                            mpsc::channel::<HolderFrame>(HOLDER_OUT_QUEUE_DEPTH);
+                        let hello = HolderFrame::Hello {
                             proto_version: PROTO_VERSION,
                             holder_pid: std::process::id(),
                             child_pid,
                             checkpoint: checkpoint.clone(),
                             exited: exited.clone(),
-                        });
-                        for entry in ring.replay_after(checkpoint_acked_seq(&checkpoint)) {
-                            let _ = out_tx.send(HolderFrame::ReplayLine { entry });
-                        }
-                        let _ = out_tx.send(HolderFrame::ReplayDone);
+                        };
+                        let initial_replay =
+                            ring.replay_after(checkpoint_acked_seq(&checkpoint));
 
                         let writer_task = tokio::spawn(async move {
+                            if write_frame(&mut writer, &hello).await.is_err() {
+                                return;
+                            }
+                            for entry in initial_replay {
+                                if write_frame(&mut writer, &HolderFrame::ReplayLine { entry })
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            if write_frame(&mut writer, &HolderFrame::ReplayDone)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                             while let Some(frame) = out_rx.recv().await {
                                 if write_frame(&mut writer, &frame).await.is_err() {
                                     break;

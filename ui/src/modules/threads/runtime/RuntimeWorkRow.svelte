@@ -147,15 +147,26 @@
   const hasFilePatch = $derived(
     item.type === 'file_change' && Boolean(item.detail_omitted || item.diff_str || item.old_str != null || item.new_str != null),
   );
-  const patch = $derived.by(() => {
-    if (!open || item.type !== 'file_change') return null;
-    if (item.diff_str) return item.diff_str;
-    if (item.old_str == null && item.new_str == null) return null;
-    const oldL = (item.old_str ?? '').split('\n');
-    const newL = (item.new_str ?? '').split('\n');
-    const p = item.file_name;
-    return [`--- a/${p}`, `+++ b/${p}`, `@@ -1,${oldL.length} +1,${newL.length} @@`, ...oldL.map((l) => `-${l}`), ...newL.map((l) => `+${l}`)].join('\n');
-  });
+  const MAX_INLINE_DIFF_LINES = 4000;
+  function buildBeforeAfterDiff(oldStr: string | null | undefined, newStr: string | null | undefined, filePath: string): import('../../../lib/api/types').DiffResp {
+    const oldLines = oldStr != null ? oldStr.replace(/\r\n/g, '\n').split('\n') : [];
+    const newLines = newStr != null ? newStr.replace(/\r\n/g, '\n').split('\n') : [];
+    const lines: import('../../../lib/api/types').DiffLine[] = [];
+    const oldTake = Math.min(oldLines.length, MAX_INLINE_DIFF_LINES);
+    const newTake = Math.min(newLines.length, Math.max(0, MAX_INLINE_DIFF_LINES - oldTake));
+    for (let i = 0; i < oldTake; i++) lines.push({ origin: 'del', content: oldLines[i], old_line: i + 1, new_line: null });
+    for (let i = 0; i < newTake; i++) lines.push({ origin: 'add', content: newLines[i], old_line: null, new_line: i + 1 });
+    return {
+      files: [{
+        path: filePath,
+        old_path: null,
+        is_binary: false,
+        added: newTake,
+        deleted: oldTake,
+        hunks: [{ header: `@@ -1,${oldLines.length} +1,${newLines.length} @@`, lines }],
+      }],
+    };
+  }
   const hasDetail = $derived(
     error
       ? true
@@ -173,7 +184,13 @@
   );
 
   // Gated behind `open` so closed rows never allocate DiffResp or stringify inputs.
-  const fileDiff = $derived(open && patch && item.type === 'file_change' ? patchToDiff(patch, item.file_name) : null);
+  // Before/after edits build DiffResp directly without synthesizing & reparsing a patch string.
+  const fileDiff = $derived.by(() => {
+    if (!open || item.type !== 'file_change') return null;
+    if (item.diff_str) return patchToDiff(item.diff_str, item.file_name);
+    if (item.old_str == null && item.new_str == null) return null;
+    return buildBeforeAfterDiff(item.old_str, item.new_str, item.file_name);
+  });
   const toolInputJson = $derived.by(() => {
     if (!open || item.type !== 'dynamic_tool') return '';
     return typeof item.input === 'string' ? item.input : JSON.stringify(item.input, null, 2);

@@ -78,15 +78,16 @@
   async function send(): Promise<void> {
     const p = draft.trim();
     if (!p || mockupAssist.busy) return;
-    draft = '';
     try {
       const att = await mockupAssist.ask(p, provider);
+      if (draft.trim() === p) draft = '';
       oncommit?.(att);
     } catch (e) {
       toastError('Couldn’t run the design agent', e);
     }
   }
   function onKey(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void send();

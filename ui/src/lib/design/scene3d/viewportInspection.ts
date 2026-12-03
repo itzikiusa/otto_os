@@ -2,7 +2,7 @@
 // face highlight overlays, scale reference, and 3D pin screen-space projection.
 // Keeps Scene3DViewport.svelte lean and strictly below its LOC ratchet.
 import type * as THREE_NS from 'three';
-import type { Three } from './build';
+import { USERDATA_ID, USERDATA_KIND, type Three } from './build';
 import {
   buildScaleReference,
   createShadingController,
@@ -52,6 +52,10 @@ export class ViewportInspection {
 
   shadingMode: ShadingMode = 'shaded';
   wireframeOverlay = false;
+  private lastHoverKey: string | null = null;
+  private lastHoverAnchor: Pin3dAnchor | null = null;
+  private pendingHover: { x: number; y: number } | null = null;
+  private hoverRaf = 0;
 
   constructor(THREE: Three, helpers: THREE_NS.Group) {
     this.THREE = THREE;
@@ -99,21 +103,86 @@ export class ViewportInspection {
   ): Pin3dAnchor | null {
     const hit = raycastPolygon(this.THREE, renderer, camera, orbitTarget, content, clientX, clientY, kind);
     if (!hit) {
-      this.hoverHighlight.setTriangles(null);
+      if (this.lastHoverKey !== null) {
+        this.lastHoverKey = null;
+        this.hoverHighlight.setTriangles(null);
+      }
       return null;
     }
-    if (hit.anchor.selection_kind === 'mesh') {
-      this.hoverHighlight.setMeshHighlight(hit.mesh);
-    } else if (hit.triangles.length >= 9) {
-      this.hoverHighlight.setTriangles(hit.triangles);
-    } else {
-      this.hoverHighlight.setTriangles(null);
+    const hoverKey =
+      hit.anchor.selection_kind === 'mesh'
+        ? `mesh:${hit.mesh.uuid}`
+        : `${hit.anchor.selection_kind}:${hit.mesh.uuid}:${hit.anchor.face_index ?? ''}:${hit.anchor.position.join(',')}`;
+    if (hoverKey !== this.lastHoverKey) {
+      this.lastHoverKey = hoverKey;
+      this.lastHoverAnchor = hit.anchor;
+      if (hit.anchor.selection_kind === 'mesh') {
+        this.hoverHighlight.setMeshHighlight(hit.mesh);
+      } else if (hit.triangles.length >= 9) {
+        this.hoverHighlight.setTriangles(hit.triangles);
+      } else {
+        this.hoverHighlight.setTriangles(null);
+      }
+      return hit.anchor;
     }
-    return hit.anchor;
+    return this.lastHoverAnchor;
+  }
+
+  scheduleHover(
+    x: number,
+    y: number,
+    run: (clientX: number, clientY: number) => void,
+  ): void {
+    this.pendingHover = { x, y };
+    if (this.hoverRaf || typeof requestAnimationFrame !== 'function') return;
+    this.hoverRaf = requestAnimationFrame(() => {
+      this.hoverRaf = 0;
+      const pt = this.pendingHover;
+      this.pendingHover = null;
+      if (pt) run(pt.x, pt.y);
+    });
+  }
+
+  cancelHover(): void {
+    this.pendingHover = null;
+    if (this.hoverRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.hoverRaf);
+    }
+    this.hoverRaf = 0;
   }
 
   clearHover(): void {
+    this.cancelHover();
+    if (this.lastHoverKey === null) return;
+    this.lastHoverKey = null;
+    this.lastHoverAnchor = null;
     this.hoverHighlight.setTriangles(null);
+  }
+
+  pickObject(
+    renderer: THREE_NS.WebGLRenderer,
+    camera: THREE_NS.PerspectiveCamera,
+    content: THREE_NS.Object3D,
+    markers: Iterable<THREE_NS.Object3D>,
+    clientX: number,
+    clientY: number,
+  ): string | null {
+    const rect = renderer.domElement.getBoundingClientRect();
+    const ndc = new this.THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+    const ray = new this.THREE.Raycaster();
+    ray.setFromCamera(ndc, camera);
+    const hits = ray.intersectObjects([content, ...markers], true);
+    for (const h of hits) {
+      let cur: THREE_NS.Object3D | null = h.object;
+      while (cur) {
+        const id = cur.userData?.[USERDATA_ID] as string | undefined;
+        const kind = cur.userData?.[USERDATA_KIND] as string | undefined;
+        if (id && (kind === 'object' || kind === 'light-marker')) return id;
+        if (kind === 'group') break;
+        cur = cur.parent;
+      }
+    }
+    return null;
   }
 
   highlightAnchor(content: THREE_NS.Object3D, anchor: Pin3dAnchor | null): void {
@@ -229,6 +298,7 @@ export class ViewportInspection {
   }
 
   dispose(): void {
+    this.cancelHover();
     this.rig.dispose();
     this.hoverHighlight.dispose();
     this.activeHighlight.dispose();

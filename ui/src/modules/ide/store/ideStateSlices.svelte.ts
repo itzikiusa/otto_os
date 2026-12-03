@@ -33,6 +33,7 @@ export interface IdeRunLaunchMemo {
   adhoc?: Partial<IdeRunConfig>;
   keepTestcontainers?: boolean;
   coverage?: boolean;
+  cwd?: string | null;
 }
 
 export interface IdeDebugLaunchMemo {
@@ -238,7 +239,7 @@ import { saveWorkspaceOpenTabs, type IdeBufferPerfController } from './ideBuffer
 import { leaveDebugSessionOnSwitch } from './ideDebugLaunch.svelte';
 import { disambiguateLabels } from '../shell/ideProjectRecents.svelte';
 import { ideProjectHealth } from './ideProjectHealth.svelte';
-import { enterIdeTarget, leaveIdeTarget } from './ideProjectSwitch';
+import { enterIdeTarget, leaveIdeTarget, saveIdeTreeMemory, type ProjectSwitchHost } from './ideProjectSwitch';
 import { ideTreeDirErrors } from './ideTreeDirErrors.svelte';
 import { noteIdeTreeDirListed } from './ideTreeLive';
 import {
@@ -328,12 +329,12 @@ export function resetTargetLifecycleState(
   const bps = next.root ? normalizeBreakpointsMap(loadSavedBreakpoints(next), (p) => host.resolvePath(p)) : {};
   host.debugState.reset(bps);
   host.envState.reset(next.root);
+  // All project roots (primary and attached) start collapsed by default so newly created or
+  // newly opened single- and multi-repo projects stay clean and scannable; `enterIdeTarget`
+  // restores any roots/folders the user previously left expanded for this project.
   const initialExpanded: Record<string, boolean> = {};
-  if (next.root) initialExpanded[normalizeRootPath(next.root)] = true;
-  // Scale discipline: keep 30+ secondary repo roots collapsed on cold open.
-  if (savedRoots.length <= 2) {
-    for (let i = 0; i < savedRoots.length; i++) initialExpanded[savedRoots[i]] = true;
-  }
+  if (next.root) initialExpanded[normalizeRootPath(next.root)] = false;
+  for (let i = 0; i < savedRoots.length; i++) initialExpanded[savedRoots[i]] = false;
   host.treeRootEntries = [];
   host.childrenByDir = {};
   host.expandedDirs = initialExpanded;
@@ -385,14 +386,17 @@ export function syncAdditionalRootsFromEnvState(
   if (!changed) return;
   host.additionalRoots = merged;
   saveAdditionalRootsLocal(host.target, merged);
-  if (merged.length <= 2) {
-    const nextExp = { ...host.expandedDirs };
-    for (let i = 0; i < merged.length; i++) {
-      if (nextExp[merged[i]] === undefined) nextExp[merged[i]] = true;
-      if (nextExp[merged[i]] && !host.childrenByDir[merged[i]]) void loadAttachedRootEntries(host, merged[i]);
+  // Newly discovered additional roots start collapsed; only load listings for ones already open.
+  const nextExp = { ...host.expandedDirs };
+  let expChanged = false;
+  for (let i = 0; i < merged.length; i++) {
+    if (nextExp[merged[i]] === undefined) {
+      nextExp[merged[i]] = false;
+      expChanged = true;
     }
-    host.expandedDirs = nextExp;
+    if (nextExp[merged[i]] && !host.childrenByDir[merged[i]]) void loadAttachedRootEntries(host, merged[i]);
   }
+  if (expChanged) host.expandedDirs = nextExp;
   host.syncWorkspacePort();
   onChanged();
 }
@@ -471,8 +475,9 @@ export async function fetchIdeWorkspaceTree(
     if (resp.target_arch) host.targetArch = resp.target_arch;
     if (isRoot) {
       if (resp.root && host.target.root === '~') {
+        const wasOpen = Boolean(host.expandedDirs['~']);
         host.target = { ...host.target, root: resp.root };
-        host.expandedDirs = { ...host.expandedDirs, [normalizeRootPath(resp.root)]: true };
+        host.expandedDirs = { ...host.expandedDirs, [normalizeRootPath(resp.root)]: wasOpen };
       }
       const entries = canon(resp.entries);
       const rootKey = normalizeRootPath(host.target.root);
@@ -573,6 +578,40 @@ export function toggledExpansion(expanded: Record<string, boolean>, dir: string,
   const next = { ...expanded, [dir]: open };
   if (!open) for (const d of Object.keys(next)) if (d.startsWith(`${dir}/`)) delete next[d];
   return next;
+}
+
+/** Persist the active project's tree expansion (roots + subfolders) to durable memory. */
+export function persistIdeTreeExpansion(host: ProjectSwitchHost): void {
+  saveIdeTreeMemory(host);
+}
+
+/** Wrap a store host for folder-attach calls so newly attached roots start collapsed
+ *  instead of auto-expanding, while preserving any already-expanded folders untouched. */
+export function withoutAutoExpandingNewRoots<
+  T extends { expandedDirs: Record<string, boolean>; additionalRoots: string[] },
+>(host: T): T {
+  const existingRoots = new Set(host.additionalRoots.map((r) => normalizeRootPath(r)));
+  return new Proxy(host, {
+    get(target, prop) {
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+    set(target, prop, value) {
+      if (prop === 'expandedDirs' && value && typeof value === 'object') {
+        const incoming = value as Record<string, boolean>;
+        const current = target.expandedDirs;
+        const next: Record<string, boolean> = { ...incoming };
+        for (let i = 0; i < target.additionalRoots.length; i++) {
+          const clean = normalizeRootPath(target.additionalRoots[i]);
+          if (clean && !existingRoots.has(clean) && current[clean] !== true) {
+            next[clean] = false;
+          }
+        }
+        return Reflect.set(target, prop, next, target);
+      }
+      return Reflect.set(target, prop, value, target);
+    },
+  });
 }
 
 export function performCloseTabsToRight(

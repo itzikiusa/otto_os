@@ -22,6 +22,7 @@
   import { ui } from '../lib/stores/ui.svelte';
   import { ctxMenu } from '../lib/contextmenu.svelte';
   import { confirmer } from '../lib/confirm.svelte';
+  import { toasts } from '../lib/toast.svelte';
   import { copyWithToast } from '../lib/clipboard';
   import type { Notice } from '../lib/api/types';
   import { rel } from '../lib/stores/now.svelte';
@@ -43,6 +44,10 @@
   let expanded = $state<Set<string>>(new Set());
   /** Grouped row keys whose older notices are disclosed. */
   let expandedGroups = $state<Set<string>>(new Set());
+  /** Notice ids whose body is visually clamped at current panel width. */
+  let clipped = $state<Set<string>>(new Set());
+  /** Last failed notification mutation (dismiss/read/clear) with inline Retry. */
+  let actionError = $state<{ message: string; retry: () => void } | null>(null);
 
   const PANEL_W = 360;
   const EDGE = 8;
@@ -188,6 +193,7 @@
   $effect(() => {
     if (!open || !listEl || typeof IntersectionObserver === 'undefined') return;
     void notifications.rows;
+    void expandedGroups;
     const dwellTimers = new Map<Element, ReturnType<typeof setTimeout>>();
     const cancelDwell = (target: Element): void => {
       const timer = dwellTimers.get(target);
@@ -234,6 +240,8 @@
     else {
       expanded = new Set();
       expandedGroups = new Set();
+      clipped = new Set();
+      actionError = null;
       viewedIds.clear();
       open = true;
     }
@@ -251,6 +259,72 @@
       void notifications.markManyRead(ids);
     }
     if (restoreFocus) btnEl?.focus();
+  }
+
+  function detectClamp(node: HTMLElement, id: string): { update(next: string): void; destroy(): void } {
+    let cur = id;
+    const check = (): void => {
+      const isClamped = node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1;
+      if (isClamped === clipped.has(cur)) return;
+      const next = new Set(clipped);
+      if (isClamped) next.add(cur);
+      else next.delete(cur);
+      clipped = next;
+    };
+    const raf = requestAnimationFrame(check);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(check) : null;
+    ro?.observe(node);
+    return { update(nextId: string) { cur = nextId; check(); }, destroy() { cancelAnimationFrame(raf); ro?.disconnect(); } };
+  }
+
+  function focusAfterDismiss(triggerEl: HTMLElement | null): void {
+    if (!panelEl) return;
+    const subItem = triggerEl?.closest<HTMLElement>('.nb-sub-item');
+    const curEl = subItem ?? triggerEl?.closest<HTMLElement>('.nb-item');
+    const scope = Array.from(panelEl.querySelectorAll<HTMLElement>(subItem ? '.nb-sub-item' : '.nb-item'));
+    const idx = curEl ? scope.indexOf(curEl) : -1;
+    const nextNeighbor = idx >= 0 ? (scope[idx + 1] ?? scope[idx - 1] ?? null) : null;
+    void tick().then(() => {
+      if (!open || !panelEl) return;
+      const target =
+        nextNeighbor?.querySelector<HTMLElement>('.nb-row, .nb-sub-act, .nb-sub-dismiss') ??
+        panelEl.querySelector<HTMLElement>('.nb-row, .panel-head button:not([disabled])') ??
+        panelEl;
+      target?.focus();
+    });
+  }
+
+  async function runDismiss(ids: string[], triggerEl: HTMLElement | null): Promise<void> {
+    actionError = null;
+    focusAfterDismiss(triggerEl);
+    if (ids.length > 1) await notifications.dismissMany(ids);
+    else if (ids.length === 1) await notifications.dismiss(ids[0]);
+    if (ids.some((id) => notifications.notices.some((x) => x.id === id))) {
+      actionError = {
+        message: ids.length > 1 ? 'Couldn’t dismiss notifications — they were restored.' : 'Couldn’t dismiss notification — it was restored.',
+        retry: () => void runDismiss(ids, null),
+      };
+    }
+  }
+
+  async function runMarkRead(ids: string[], label: string): Promise<void> {
+    actionError = null;
+    if (ids.length === 0) return;
+    await notifications.markManyRead(ids);
+    if (ids.some((id) => notifications.notices.some((x) => x.id === id && !x.read))) {
+      actionError = { message: `Couldn’t mark ${label} read — unread state was restored.`, retry: () => void runMarkRead(ids, label) };
+    }
+  }
+
+  async function runMarkAllRead(): Promise<void> {
+    actionError = null;
+    viewedIds.clear();
+    const hadUnread = notifications.notices.filter((n) => !n.read).map((n) => n.id);
+    if (hadUnread.length === 0) return;
+    await notifications.markAllRead();
+    if (hadUnread.some((id) => notifications.notices.some((x) => x.id === id && !x.read))) {
+      actionError = { message: 'Couldn’t mark all notifications read — unread state was restored.', retry: () => void runMarkAllRead() };
+    }
   }
 
   function actionLabel(notice: Notice): string | null {
@@ -298,15 +372,16 @@
 
   function activate(row: NoticeRow): void {
     const n = row.latest;
+    const isExpandable = row.sessionId === null && (isLong(n) || clipped.has(n.id));
     if (n.action) {
-      void notifications.markManyRead(row.notices.map((x) => x.id));
+      void notifications.markRead(n.id);
       close(false);
       void notifications.runAction(n);
-    } else if (row.sessionId === null && isLong(n)) {
+    } else if (isExpandable) {
       toggleDetails(n.id);
       void notifications.markRead(n.id);
     } else {
-      void notifications.markManyRead(row.notices.map((x) => x.id));
+      void notifications.markRead(n.id);
     }
   }
 
@@ -346,7 +421,11 @@
       `Delete all ${plural(n, 'notification')}? This can’t be undone.`,
       { title: 'Clear all notifications', confirmLabel: 'Clear all', danger: true },
     );
-    if (ok) await notifications.clear();
+    if (!ok) return;
+    await notifications.clear();
+    if (notifications.notices.length > 0) {
+      toasts.error('Couldn’t clear notifications', 'Your notifications were restored. Open the bell to try again.');
+    }
   }
 
   const SECTION: Record<NoticeRow['bucket'], string> = { 0: 'Needs you', 1: 'Alerts', 2: 'Recent' };
@@ -413,10 +492,7 @@
             <span class="grow"></span>
             <button
               class="btn ghost small"
-              onclick={() => {
-                viewedIds.clear();
-                void notifications.markAllRead();
-              }}
+              onclick={() => void runMarkAllRead()}
               disabled={allRead}
             >
               Mark all read
@@ -430,6 +506,19 @@
               <Icon name="more" size={13} />
             </button>
           </header>
+
+          {#if actionError}
+            <div class="nb-action-err">
+              <LoadState
+                what="notification update"
+                variant="compact"
+                errorTitle="Action didn’t complete"
+                error={actionError.message}
+                empty
+                onretry={() => actionError?.retry()}
+              />
+            </div>
+          {/if}
 
           <div class="panel-list" bind:this={listEl}>
             {#if notifications.error && notifications.notices.length === 0}
@@ -466,12 +555,13 @@
                 {/if}
                 {#each sec.rows as row (row.key)}
                   {@const n = row.latest}
-                  {@const long = row.sessionId === null && isLong(n)}
+                  {@const long = row.sessionId === null && (isLong(n) || clipped.has(n.id))}
                   {@const act = actionLabel(n)}
+                  {@const unreadGroupIds = row.notices.filter((x) => !x.read).map((x) => x.id)}
                   <div
                     class="nb-item"
                     class:unread={row.unread}
-                    data-unread-ids={row.unread ? row.notices.filter((x) => !x.read).map((x) => x.id).join(',') : undefined}
+                    data-unread-ids={!n.read ? n.id : undefined}
                   >
                     <button
                       class="nb-row"
@@ -507,7 +597,7 @@
                           <time class="nb-time" datetime={n.created_at} title={new Date(n.created_at).toLocaleString()}>{rel(n.created_at, { compact: true })}</time>
                         </span>
                         {#if row.text}
-                          <span class="nb-text" class:one={row.sessionId !== null} title={row.sessionId ? row.text : undefined}>
+                          <span class="nb-text" class:one={row.sessionId !== null} title={row.sessionId ? row.text : undefined} use:detectClamp={n.id}>
                             {row.text}
                           </span>
                         {/if}
@@ -516,20 +606,27 @@
                     {#if row.notices.length > 1}
                       {@const older = row.notices.slice(1)}
                       {@const groupOpen = expandedGroups.has(row.key)}
-                      <button
-                        type="button"
-                        class="nb-disclose nb-group-toggle"
-                        aria-expanded={groupOpen}
-                        onclick={() => toggleGroup(row.key)}
-                      >
-                        <Icon name={groupOpen ? 'chevronUp' : 'chevronDown'} size={12} />
-                        {groupOpen ? 'Hide earlier notices' : `Show ${plural(older.length, 'earlier notice')}`}
-                      </button>
+                      <div class="nb-group-controls">
+                        <button
+                          type="button"
+                          class="nb-disclose nb-group-toggle"
+                          aria-expanded={groupOpen}
+                          onclick={() => toggleGroup(row.key)}
+                        >
+                          <Icon name={groupOpen ? 'chevronUp' : 'chevronDown'} size={12} />
+                          {groupOpen ? 'Hide earlier notices' : `Show ${plural(older.length, 'earlier notice')}`}
+                        </button>
+                        {#if unreadGroupIds.length > 0}
+                          <button type="button" class="nb-disclose nb-group-read" onclick={() => void runMarkRead(unreadGroupIds, 'group')}>
+                            Mark group read
+                          </button>
+                        {/if}
+                      </div>
                       {#if groupOpen}
                         <div class="nb-group-list" role="region" aria-label={`Earlier notices for ${row.title}`}>
                           {#each older as item (item.id)}
                             {@const itemAct = actionLabel(item)}
-                            <div class="nb-sub-item" class:unread={!item.read}>
+                            <div class="nb-sub-item" class:unread={!item.read} data-unread-ids={!item.read ? item.id : undefined}>
                               <span class="nb-sub-dot" aria-hidden="true"></span>
                               <div class="nb-sub-main">
                                 <div class="nb-sub-head">
@@ -550,7 +647,7 @@
                               <button
                                 type="button"
                                 class="nb-sub-dismiss"
-                                onclick={() => void notifications.dismiss(item.id)}
+                                onclick={(e) => void runDismiss([item.id], e.currentTarget)}
                                 aria-label={`Dismiss ${item.title}`}
                                 title={`Dismiss ${item.title}`}
                               >
@@ -583,10 +680,7 @@
                     <button
                       type="button"
                       class="nb-dismiss"
-                      onclick={() =>
-                        row.notices.length > 1
-                          ? notifications.dismissMany(row.notices.map((x) => x.id))
-                          : notifications.dismiss(n.id)}
+                      onclick={(e) => void runDismiss(row.notices.length > 1 ? row.notices.map((x) => x.id) : [n.id], e.currentTarget)}
                       aria-label={row.notices.length > 1 ? `Dismiss all ${row.notices.length} notifications for ${row.title}` : `Dismiss ${row.title}`}
                       title={row.notices.length > 1 ? `Dismiss all ${row.notices.length} notifications for ${row.title}` : `Dismiss ${row.title}`}
                     >
@@ -636,6 +730,9 @@
 
   @media (prefers-reduced-motion: no-preference) { .nb-pop { animation: otto-fade-in var(--dur-fast) var(--ease-out); } }
   .panel-head { display: flex; align-items: center; gap: 2px; padding-block: 8px; padding-inline: 14px 8px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .nb-action-err { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; font-size: var(--fs-xs); color: var(--danger); background: var(--danger-soft); border-block-end: 1px solid var(--border); flex-shrink: 0; }
+  .nb-group-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -4px 0 6px; margin-inline-start: 40px; }
+  .nb-group-controls .nb-disclose { margin: 0; }
   .panel-title { font-size: var(--fs-m); font-weight: 600; color: var(--text); }
   .nb-more-btn { padding: 0 6px; }
   .panel-list { overflow-y: auto; flex: 1; min-height: 0; padding-block: 4px; }

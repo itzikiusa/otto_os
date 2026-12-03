@@ -157,11 +157,31 @@ async fn eks_get(t: &Target, path: &str, query: &[(String, String)], op: &str) -
 }
 
 pub async fn eks_list_clusters(t: &Target, max_results: Option<u32>) -> Result<Value> {
+    eks_list_clusters_paged(t, max_results, None).await
+}
+
+pub async fn eks_list_clusters_paged(
+    t: &Target,
+    max_results: Option<u32>,
+    next_token: Option<&str>,
+) -> Result<Value> {
     let mut query = Vec::new();
     if let Some(m) = max_results {
-        query.push(("maxResults".into(), m.to_string()));
+        query.push(("maxResults".into(), m.clamp(1, 100).to_string()));
     }
-    eks_get(t, "/clusters", &query, "ListClusters").await
+    if let Some(tok) = next_token.filter(|s| !s.is_empty()) {
+        query.push(("nextToken".into(), tok.to_string()));
+    }
+    let mut v = eks_get(t, "/clusters", &query, "ListClusters").await?;
+    if let Some(next) = v
+        .get("nextToken")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        v["nextToken"] = Value::String(format!("{TOKEN_PREFIX}{next}"));
+    }
+    Ok(v)
 }
 
 pub async fn eks_describe_cluster(t: &Target, name: &str) -> Result<Value> {
@@ -258,10 +278,21 @@ async fn s3_bucket_request(
 }
 
 pub async fn s3_list_buckets(t: &Target, max_buckets: Option<u32>) -> Result<Value> {
+    s3_list_buckets_paged(t, max_buckets, None).await
+}
+
+pub async fn s3_list_buckets_paged(
+    t: &Target,
+    max_buckets: Option<u32>,
+    continuation_token: Option<&str>,
+) -> Result<Value> {
     let host = host_for("s3", &t.region);
     let mut query = Vec::new();
     if let Some(m) = max_buckets {
-        query.push(("max-buckets".into(), m.to_string()));
+        query.push(("max-buckets".into(), m.clamp(1, 10_000).to_string()));
+    }
+    if let Some(tok) = continuation_token.filter(|s| !s.is_empty()) {
+        query.push(("continuation-token".into(), tok.to_string()));
     }
     let (status, _headers, bytes, backoff_key) = signed_request(
         t,
@@ -284,8 +315,9 @@ pub async fn s3_list_buckets(t: &Target, max_buckets: Option<u32>) -> Result<Val
         let (code, msg) = parse_xml_error(&text);
         return Err(api_error(status, &code, &msg, "ListBuckets"));
     }
+    let root = doc.root_element();
     let mut buckets = Vec::new();
-    if let Some(bs) = child(doc.root_element(), "Buckets") {
+    if let Some(bs) = child(root, "Buckets") {
         for b in bs.children().filter(|c| c.has_tag_name("Bucket")) {
             let mut o = serde_json::Map::new();
             if let Some(n) = text_of(b, "Name") {
@@ -300,7 +332,11 @@ pub async fn s3_list_buckets(t: &Target, max_buckets: Option<u32>) -> Result<Val
             buckets.push(Value::Object(o));
         }
     }
-    Ok(json!({ "Buckets": buckets }))
+    let mut out = json!({ "Buckets": buckets });
+    if let Some(tok) = text_of(root, "ContinuationToken").filter(|s| !s.is_empty()) {
+        out["NextToken"] = Value::String(format!("{TOKEN_PREFIX}{tok}"));
+    }
+    Ok(out)
 }
 
 pub async fn s3_list_objects_v2(

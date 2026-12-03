@@ -280,6 +280,18 @@ pub struct IdeDebugSessionSnapshot {
     /// worker, a Karma Chrome page). Empty for every other adapter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<IdeDebugTarget>,
+    /// Bumped only when debugger state (lifecycle, stop, frames, scopes, breakpoints, steps, targets) changes.
+    #[serde(default)]
+    pub state_version: u64,
+    /// Highest `seq` in the session's output stream.
+    #[serde(default)]
+    pub output_seq: u64,
+    /// When true in a delta SSE frame, `output` holds only entries appended since the previous frame.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_delta: bool,
+    /// When true in a delta SSE frame, `output` was omitted because `output_seq` is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_omitted: bool,
 }
 
 /// One process of a js-debug session ([`IdeDebugSessionSnapshot::targets`]).
@@ -631,16 +643,30 @@ pub struct IdeCollabCursorReq {
     pub active_line: u32,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeCollabTextPatch {
+    /// Inclusive start offset (UTF-16 code units).
+    pub from: usize,
+    /// Exclusive end offset (UTF-16 code units).
+    pub to: usize,
+    /// Replacement text inserted at `[from, to)`.
+    pub insert: String,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeCollabEditReq {
     pub peer_id: String,
     pub peer_secret: String,
     pub path: String,
+    #[serde(default)]
     pub content: String,
     #[serde(default)]
     pub base_version: Option<u64>,
     #[serde(default)]
     pub save: bool,
+    /// Optional incremental UTF-16 patches applied against `base_version` when non-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<IdeCollabTextPatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -695,6 +721,16 @@ pub enum IdeCollabEvent {
         path: String,
         content: String,
         version: u64,
+        saved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
+    BufferPatched {
+        peer_id: String,
+        path: String,
+        base_version: u64,
+        version: u64,
+        edits: Vec<IdeCollabTextPatch>,
         saved: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,

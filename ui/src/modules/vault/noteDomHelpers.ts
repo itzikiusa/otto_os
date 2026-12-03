@@ -13,13 +13,28 @@ import { vaultConflictKind } from './vault.svelte';
 // -- Byte- & count-capped blob URL cache (32 MiB / 40 entries) ----------------
 const ASSET_CACHE_MAX = 40;
 const ASSET_BYTE_CAP = 32 * 1024 * 1024;
+const MAX_INFLIGHT_ASSETS = 4;
+const MAX_INFLIGHT_BYTES = 24 * 1024 * 1024;
+const MAX_SINGLE_ASSET_BYTES = 16 * 1024 * 1024;
 interface AssetEntry {
   promise: Promise<{ url: string; bytes: number }>;
   bytes: number;
   url: string | null;
+  consumers: number;
+  controller: AbortController | null;
 }
 const assetUrls = new Map<string, AssetEntry>();
 let totalAssetBytes = 0;
+let inFlightAssetBytes = 0;
+let activeAssetFetches = 0;
+const assetWaiters: Array<() => void> = [];
+
+function pumpAssetQueue(): void {
+  while (activeAssetFetches < MAX_INFLIGHT_ASSETS && inFlightAssetBytes < MAX_INFLIGHT_BYTES && assetWaiters.length > 0) {
+    const next = assetWaiters.shift();
+    next?.();
+  }
+}
 
 function evictAssetEntries(): void {
   while (assetUrls.size > ASSET_CACHE_MAX || (totalAssetBytes > ASSET_BYTE_CAP && assetUrls.size > 1)) {
@@ -29,36 +44,88 @@ function evictAssetEntries(): void {
     assetUrls.delete(k);
     totalAssetBytes = Math.max(0, totalAssetBytes - old.bytes);
     if (old.url) URL.revokeObjectURL(old.url);
-    else void old.promise.then((r) => URL.revokeObjectURL(r.url), () => {});
+    else {
+      old.controller?.abort();
+      void old.promise.then((r) => URL.revokeObjectURL(r.url), () => {});
+    }
   }
 }
 
-export function assetBlobUrl(wsId: string, vaultId: number, path: string): Promise<string> {
+export function assetBlobUrl(wsId: string, vaultId: number, path: string, signal?: AbortSignal): Promise<string> {
   const key = `${wsId}:${vaultId}:${path}`;
   const hit = assetUrls.get(key);
   if (hit) {
     assetUrls.delete(key);
     assetUrls.set(key, hit);
+    hit.consumers += 1;
     return hit.promise.then((r) => r.url);
   }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let declaredBytes = 0;
+  let acquired = false;
   const entry: AssetEntry = {
     bytes: 0,
     url: null,
-    promise: authedResponse(vaultAssetPath(wsId, vaultId, path)).then(async (resp) => {
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const bytes = blob.size || 0;
-      if (assetUrls.get(key) === entry) {
-        entry.bytes = bytes;
-        entry.url = url;
-        totalAssetBytes += bytes;
-        evictAssetEntries();
-      } else {
-        URL.revokeObjectURL(url);
-      }
-      return { url, bytes };
-    }),
+    consumers: 1,
+    controller,
+    promise: Promise.resolve({ url: '', bytes: 0 }),
   };
+  entry.promise = (async () => {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (activeAssetFetches >= MAX_INFLIGHT_ASSETS || inFlightAssetBytes >= MAX_INFLIGHT_BYTES) {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+          signal?.addEventListener('abort', onAbort, { once: true });
+          controller?.signal.addEventListener('abort', onAbort, { once: true });
+          assetWaiters.push(() => {
+            signal?.removeEventListener('abort', onAbort);
+            controller?.signal.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+      }
+      activeAssetFetches += 1;
+      acquired = true;
+      try {
+        const resp = await authedResponse(vaultAssetPath(wsId, vaultId, path), { signal: controller?.signal });
+        const len = Number(resp.headers.get('content-length') ?? 0);
+        if (Number.isFinite(len) && len > 0) {
+          if (len > MAX_SINGLE_ASSET_BYTES) {
+            void resp.body?.cancel();
+            throw new Error(`Image exceeds ${MAX_SINGLE_ASSET_BYTES / (1024 * 1024)} MiB preview limit`);
+          }
+          declaredBytes = len;
+          inFlightAssetBytes += declaredBytes;
+        }
+        const blob = await resp.blob();
+        const bytes = blob.size || 0;
+        if (bytes > MAX_SINGLE_ASSET_BYTES) throw new Error('Image exceeds preview size limit');
+        const url = URL.createObjectURL(blob);
+        if (assetUrls.get(key) === entry) {
+          entry.bytes = bytes;
+          entry.url = url;
+          totalAssetBytes += bytes;
+          evictAssetEntries();
+        } else {
+          URL.revokeObjectURL(url);
+        }
+        return { url, bytes };
+      } finally {
+        if (acquired) {
+          activeAssetFetches = Math.max(0, activeAssetFetches - 1);
+          inFlightAssetBytes = Math.max(0, inFlightAssetBytes - declaredBytes);
+          pumpAssetQueue();
+        }
+      }
+    })();
+  const onCallerAbort = () => {
+    entry.consumers = Math.max(0, entry.consumers - 1);
+    if (entry.consumers === 0 && !entry.url) {
+      entry.controller?.abort();
+      if (assetUrls.get(key) === entry) assetUrls.delete(key);
+    }
+  };
+  signal?.addEventListener('abort', onCallerAbort, { once: true });
   entry.promise.catch(() => {
     if (assetUrls.get(key) === entry) {
       assetUrls.delete(key);
@@ -74,10 +141,14 @@ export function assetBlobUrl(wsId: string, vaultId: number, path: string): Promi
 export function clearVaultAssetCache(): void {
   for (const [, entry] of assetUrls) {
     if (entry.url) URL.revokeObjectURL(entry.url);
-    else void entry.promise.then((r) => URL.revokeObjectURL(r.url), () => {});
+    else {
+      entry.controller?.abort();
+      void entry.promise.then((r) => URL.revokeObjectURL(r.url), () => {});
+    }
   }
   assetUrls.clear();
   totalAssetBytes = 0;
+  inFlightAssetBytes = 0;
 }
 
 // -- Live word count & reading time -------------------------------------------
@@ -216,9 +287,14 @@ export function enhanceRenderedNoteDom(host: HTMLElement, notePath: string): voi
     input.setAttribute('aria-label', 'Toggle task');
   }
 
-  // 2. Heading anchor copy `[[Note#Heading]]` button on hover/focus.
+  // 2. Deduplicate repeated heading IDs (`h-foo`, `h-foo--2`, …) and add copy button.
+  const seenHeadingIds = new Map<string, number>();
   for (const heading of Array.from(host.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'))) {
     if (heading.closest('div.note-embed') || heading.querySelector('.h-copy-btn')) continue;
+    const baseId = heading.id;
+    const occ = seenHeadingIds.get(baseId) ?? 0;
+    seenHeadingIds.set(baseId, occ + 1);
+    if (occ > 0) heading.id = `${baseId}--${occ + 1}`;
     const headingText = (heading.textContent ?? '').trim();
     if (!headingText) continue;
     const btn = document.createElement('button');
@@ -234,6 +310,19 @@ export function enhanceRenderedNoteDom(host: HTMLElement, notePath: string): voi
       void copyWithToast(ref, 'heading link');
     });
     heading.appendChild(btn);
+  }
+
+  // 3. Make non-linked images keyboard-zoomable via a real labeled button.
+  for (const img of Array.from(host.querySelectorAll<HTMLImageElement>('img'))) {
+    if (img.closest('a, button.img-zoom-btn, div.note-embed, div.diagram-block')) continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'img-zoom-btn';
+    const alt = img.alt?.trim();
+    btn.setAttribute('aria-label', alt ? `Zoom image: ${alt}` : 'Zoom image');
+    btn.title = 'Zoom image';
+    img.parentNode?.insertBefore(btn, img);
+    btn.appendChild(img);
   }
 
   // 3. Code-block Copy button on hover/focus.
@@ -320,14 +409,36 @@ export function attachDiagramToolbar(
   el.classList.add('diagram-ok');
 }
 
-/** Find the 1-based line number of a markdown heading matching `headingText`. */
-export function findHeadingLine(raw: string, headingText: string): number | null {
+/** Find the 1-based line number of the `occurrence`-th markdown heading matching `headingText`. */
+export function findHeadingLine(raw: string, headingText: string, occurrence = 0): number | null {
   const target = headingText.trim().toLowerCase();
   if (!target) return null;
   const lines = raw.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^#{1,6}\s+(.+?)\s*#*$/.exec(lines[i]);
-    if (m && m[1].trim().toLowerCase() === target) return i + 1;
+  let i = 0;
+  if (lines[0]?.trim() === '---') {
+    i = 1;
+    while (i < lines.length && lines[i].trim() !== '---' && lines[i].trim() !== '...') i++;
+    if (i < lines.length) i++;
+  }
+  let inFence: { char: '`' | '~'; len: number } | null = null;
+  let seen = 0;
+  for (; i < lines.length; i++) {
+    const line = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
+    if (inFence) {
+      const close = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
+      if (close && close[1][0] === inFence.char && close[1].length >= inFence.len) inFence = null;
+      continue;
+    }
+    const open = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
+      inFence = { char: open[1][0] as '`' | '~', len: open[1].length };
+      continue;
+    }
+    const m = /^#{1,6}\s+(.+?)\s*#*$/.exec(line);
+    if (m && m[1].trim().toLowerCase() === target) {
+      if (seen === occurrence) return i + 1;
+      seen++;
+    }
   }
   return null;
 }
@@ -374,15 +485,57 @@ export function bindSplitScrollSync(editorHost: HTMLElement, readPane: HTMLEleme
   };
 }
 
-/** Hydrate `img[data-asset]` elements in-place using the byte-capped blob cache. */
-export function hydrateNoteImages(root: ParentNode, wsId: string, vaultId: number): void {
-  for (const el of Array.from(root.querySelectorAll<HTMLImageElement>('img[data-asset]:not([src])'))) {
-    const path = el.getAttribute('data-asset')!;
-    void assetBlobUrl(wsId, vaultId, path).then(
-      (u) => { el.src = u; },
-      () => el.classList.add('asset-error'),
+/** Hydrate `img[data-asset]` elements near the viewport and abort pending loads on cleanup. */
+export function hydrateNoteImages(root: ParentNode, wsId: string, vaultId: number): () => void {
+  const imgs = Array.from(root.querySelectorAll<HTMLImageElement>('img[data-asset]:not([src])'));
+  if (imgs.length === 0) return () => {};
+  const controllers = new Map<HTMLImageElement, AbortController>();
+  let disposed = false;
+
+  const loadOne = (el: HTMLImageElement) => {
+    if (disposed || el.src || el.dataset.assetLoading === '1' || !el.isConnected) return;
+    const path = el.getAttribute('data-asset');
+    if (!path) return;
+    el.dataset.assetLoading = '1';
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (ac) controllers.set(el, ac);
+    void assetBlobUrl(wsId, vaultId, path, ac?.signal).then(
+      (u) => {
+        controllers.delete(el);
+        if (!disposed && el.isConnected) el.src = u;
+      },
+      () => {
+        controllers.delete(el);
+        if (!disposed && el.isConnected) el.classList.add('asset-error');
+      },
     );
+  };
+
+  let io: IntersectionObserver | null = null;
+  if (typeof IntersectionObserver !== 'undefined') {
+    const scrollRoot = root instanceof Element ? root.closest('.read') : null;
+    io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const img = entry.target as HTMLImageElement;
+          io?.unobserve(img);
+          loadOne(img);
+        }
+      },
+      { root: scrollRoot, rootMargin: '400px 0px' },
+    );
+    for (const img of imgs) io.observe(img);
+  } else {
+    for (const img of imgs) loadOne(img);
   }
+
+  return () => {
+    disposed = true;
+    io?.disconnect();
+    for (const [, ac] of controllers) ac.abort();
+    controllers.clear();
+  };
 }
 
 /** Observe scroll in the reading pane and report the currently active heading ID. */
@@ -467,45 +620,93 @@ async function readEmbedWithRetry(wsId: string, vaultId: number, path: string) {
   }
 }
 
-/** Hydrate depth-1 note embeds inside `host` with bounded concurrency. */
+/** Hydrate depth-1 note embeds inside `host`, coalescing duplicate targets and prioritizing visible ones. */
 export function hydrateNoteEmbeds(
   host: HTMLElement,
   wsId: string,
   vaultId: number,
   currentNotePath: string,
 ): () => void {
-  const seen = new Set<string>([currentNotePath]);
-  const queue: [Element, string][] = [];
+  const byPath = new Map<string, Element[]>();
   for (const el of Array.from(host.querySelectorAll('div.note-embed[data-embed-path]'))) {
     const p = el.getAttribute('data-embed-path')!;
-    if (el.getAttribute('data-hydrated') || seen.has(p)) continue;
+    if (el.getAttribute('data-hydrated') || p === currentNotePath) continue;
     el.setAttribute('data-hydrated', '1');
-    queue.push([el, p]);
+    const list = byPath.get(p);
+    if (list) list.push(el);
+    else byPath.set(p, [el]);
   }
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
+  const isNearViewport = (el: Element): boolean => {
+    const r = el.getBoundingClientRect?.();
+    return r ? r.bottom >= -200 && r.top <= vh + 300 : true;
+  };
+  const paths = Array.from(byPath.keys()).sort((a, b) => {
+    const aVis = byPath.get(a)!.some(isNearViewport) ? 0 : 1;
+    const bVis = byPath.get(b)!.some(isNearViewport) ? 0 : 1;
+    return aVis - bVis;
+  });
   let stopped = false;
-  const worker = async (): Promise<void> => {
-    for (let next = queue.shift(); next; next = queue.shift()) {
-      const [el, p] = next;
-      if (stopped || !el.isConnected) continue;
-      try {
-        const n = await readEmbedWithRetry(wsId, vaultId, p);
-        if (stopped || !el.isConnected) continue;
-        const html = renderNote(stripFrontmatter(n.raw), {
-          resolve: resolverFrom(n.outgoing),
-          assetUrl: () => null,
-          lazyAssets: true,
-        });
-        const body = document.createElement('div');
-        body.className = 'embed-body md-body';
-        body.innerHTML = html;
-        body.querySelectorAll('div.note-embed').forEach((x) => x.removeAttribute('data-embed-path'));
+  const imgDisposers: Array<() => void> = [];
+
+  const hydratePath = async (p: string): Promise<void> => {
+    const targets = byPath.get(p) ?? [];
+    if (stopped || targets.every((el) => !el.isConnected)) return;
+    for (const el of targets) {
+      el.classList.remove('embed-error');
+      el.querySelector('.embed-error-row')?.remove();
+    }
+    try {
+      const n = await readEmbedWithRetry(wsId, vaultId, p);
+      if (stopped) return;
+      const html = renderNote(stripFrontmatter(n.raw), {
+        resolve: resolverFrom(n.outgoing),
+        assetUrl: () => null,
+        lazyAssets: true,
+      });
+      const template = document.createElement('div');
+      template.className = 'embed-body md-body';
+      template.innerHTML = html;
+      template.querySelectorAll('div.note-embed').forEach((x) => x.removeAttribute('data-embed-path'));
+      for (const el of targets) {
+        if (!el.isConnected) continue;
+        el.querySelector('.embed-body')?.remove();
+        const body = template.cloneNode(true) as HTMLElement;
         el.appendChild(body);
-        hydrateNoteImages(body, wsId, vaultId);
-      } catch {
-        if (!stopped && el.isConnected) el.classList.add('embed-error');
+        imgDisposers.push(hydrateNoteImages(body, wsId, vaultId));
+      }
+    } catch {
+      if (stopped) return;
+      for (const el of targets) {
+        if (!el.isConnected) continue;
+        el.classList.add('embed-error');
+        const row = document.createElement('div');
+        row.className = 'embed-error-row';
+        const msgEl = document.createElement('span');
+        msgEl.textContent = 'Couldn’t load embed';
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'embed-retry';
+        retry.textContent = 'Retry';
+        retry.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void hydratePath(p);
+        });
+        row.append(msgEl, retry);
+        el.appendChild(row);
       }
     }
   };
-  for (let i = 0; i < Math.min(EMBED_WORKERS, queue.length); i++) void worker();
-  return () => { stopped = true; };
+
+  const worker = async (): Promise<void> => {
+    for (let p = paths.shift(); p !== undefined; p = paths.shift()) {
+      await hydratePath(p);
+    }
+  };
+  for (let i = 0; i < Math.min(EMBED_WORKERS, paths.length); i++) void worker();
+  return () => {
+    stopped = true;
+    for (const dispose of imgDisposers) dispose();
+  };
 }

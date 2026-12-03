@@ -185,16 +185,14 @@ class RuntimeThreads {
   private setRow(r: RuntimeSession): void {
     const prev = this.allById[r.id];
     this.allById = { ...this.allById, [r.id]: r };
-    if (prev?.parent_id && (prev.parent_id !== r.parent_id || r.status === 'closed')) {
-      this.removeFromParentIndex(prev.parent_id, r.id);
-    }
+    if (prev?.parent_id && prev.parent_id !== r.parent_id) this.removeFromParentIndex(prev.parent_id, r.id);
+    if (r.parent_id) this.upsertParentIndex(r);
     if (r.status === 'closed') {
       if (r.id in this.liveById) { const { [r.id]: _, ...rest } = this.liveById; this.liveById = rest; }
       this.closedById = { ...this.closedById, [r.id]: r };
     } else {
       if (r.id in this.closedById) { const { [r.id]: _, ...rest } = this.closedById; this.closedById = rest; }
       this.liveById = { ...this.liveById, [r.id]: r };
-      if (r.parent_id) this.upsertParentIndex(r);
     }
   }
   private deleteRow(id: string): void {
@@ -205,29 +203,19 @@ class RuntimeThreads {
     if (id in this.closedById) { const { [id]: _, ...rest } = this.closedById; this.closedById = rest; }
   }
   private commitPartitioned(all: Record<string, RuntimeSession>): void {
-    const nextLive: Record<string, RuntimeSession> = {};
-    const nextClosed: Record<string, RuntimeSession> = {};
-    const nextChildren: Record<string, RuntimeSession[]> = {};
+    const nextLive: Record<string, RuntimeSession> = {}, nextClosed: Record<string, RuntimeSession> = {}, nextChildren: Record<string, RuntimeSession[]> = {};
     for (const id of Object.keys(all)) {
       const row = all[id];
-      if (row.status === 'closed') nextClosed[id] = row;
-      else {
-        nextLive[id] = row;
-        if (row.parent_id) (nextChildren[row.parent_id] ??= []).push(row);
-      }
+      if (row.parent_id) (nextChildren[row.parent_id] ??= []).push(row);
+      if (row.status === 'closed') nextClosed[id] = row; else nextLive[id] = row;
     }
-    for (const pid of Object.keys(nextChildren)) {
-      nextChildren[pid].sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
-    }
-    this.allById = all;
-    this.liveById = nextLive;
-    this.closedById = nextClosed;
-    this.childrenByParentId = nextChildren;
+    for (const pid of Object.keys(nextChildren)) nextChildren[pid].sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
+    this.allById = all; this.liveById = nextLive; this.closedById = nextClosed; this.childrenByParentId = nextChildren;
   }
-  /** Live child threads of `parentId` (oldest first), O(1) indexed lookup. */
-  childrenOf(parentId: string | null | undefined): RuntimeSession[] {
-    return parentId ? (this.childrenByParentId[parentId] ?? []) : [];
-  }
+  /** All child threads (live + closed) of `parentId` (oldest first), O(1) indexed lookup. */
+  allChildrenOf(parentId: string | null | undefined): RuntimeSession[] { return parentId ? (this.childrenByParentId[parentId] ?? []) : []; }
+  /** Live child threads of `parentId` (oldest first), indexed lookup. */
+  childrenOf(parentId: string | null | undefined): RuntimeSession[] { return parentId ? (this.childrenByParentId[parentId] ?? []).filter((s) => s.status !== 'closed') : []; }
   patchUiControl(id: string, grant: RuntimeSession['ui_control']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, ui_control: grant }); }
   constructor() { if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('otto:auth-changed', () => this.unreadable.clear()); }
   markGone(id: string): void { this.gone.add(id); this.unreadable.delete(id); this.releaseQueued(id, null); this.markRead(id); noteRuntimeWaiting(id, false); delete this.seen[id]; this.deleteRow(id); }

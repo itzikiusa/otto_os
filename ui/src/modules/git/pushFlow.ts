@@ -50,20 +50,22 @@ export async function runPush(
   onstatus: (s: RepoStatusResp) => void,
   opts?: { forceWithLease?: boolean; target?: PushTarget; skipPreflight?: boolean },
 ): Promise<boolean> {
+  const resolvedTarget =
+    opts?.target ?? (await gitApi.pushTarget(repoId).catch(() => null)) ?? undefined;
   const body: PushReq = {};
   if (opts?.forceWithLease) {
     body.force_with_lease = true;
-    body.expected_target = opts.target;
+    body.expected_target = resolvedTarget;
   }
-  const resolvedDestBranch = opts?.target?.destination_ref
-    ? opts.target.destination_ref.replace(/^refs\/heads\//, '')
+  const resolvedDestBranch = resolvedTarget?.destination_ref
+    ? resolvedTarget.destination_ref.replace(/^refs\/heads\//, '')
     : status.branch;
-  const resolvedDestLabel = opts?.target
-    ? `${opts.target.remote}/${resolvedDestBranch}`
+  const resolvedDestLabel = resolvedTarget
+    ? `${resolvedTarget.remote}/${resolvedDestBranch}`
     : (status.upstream ?? null);
   try {
     if (!opts?.skipPreflight && typeof runPushPreflight === 'function') {
-      const remote = opts?.target?.remote ?? (status.upstream?.includes('/') ? status.upstream.split('/')[0] : undefined);
+      const remote = resolvedTarget?.remote ?? (status.upstream?.includes('/') ? status.upstream.split('/')[0] : undefined);
       const gate = await runPushPreflight(repoId, {
         remote,
         branch: resolvedDestBranch,
@@ -88,8 +90,7 @@ export async function runPush(
       return false;
     }
     if (refusal === 'rejected' && !opts?.forceWithLease) {
-      // Fetch push target lazily only when force-with-lease fallback is needed.
-      const target = opts?.target ?? await gitApi.pushTarget(repoId).catch(() => null);
+      const target = resolvedTarget ?? null;
       const canForce = target !== null && target.branch === status.branch;
       const destination = target ? `${target.remote}/${target.destination_ref.replace(/^refs\/heads\//, '')}` : status.upstream;
       const choice = await askRejectedPush(status.branch, destination, canForce, target?.source_sha);
@@ -105,4 +106,15 @@ export async function runPush(
     toasts.error('Couldn’t push', loadErrorText(e));
     return false;
   }
+}
+
+export function formatPushTargetLabel(
+  pt: PushTarget | null,
+  branch: string | null | undefined,
+  upstream: string | null | undefined,
+  hasRemote: boolean,
+): string | null {
+  if (pt) return `${pt.remote}/${pt.destination_ref.replace(/^refs\/heads\//, '')}`;
+  if (!branch || branch === '(detached)') return null;
+  return upstream ?? (hasRemote ? `origin/${branch}` : null);
 }

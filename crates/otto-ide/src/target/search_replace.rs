@@ -5,8 +5,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use otto_core::Result;
+use otto_core::{Error, Result};
 use regex::Regex;
+
+/// Maximum generated output bytes for a single file replacement on Apply (`16 MiB`).
+const MAX_REPLACE_FILE_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative generated output bytes across one Apply request (`64 MiB`).
+const MAX_REPLACE_BATCH_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum remote stdout bytes buffered for a single SSH text search (`1 MiB`).
+const MAX_SSH_SEARCH_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_SSH_SEARCH_STDERR_BYTES: usize = 64 * 1024;
 
 use crate::lsp_host::pool::LspPool;
 use crate::types::{
@@ -52,6 +60,7 @@ pub(super) fn replace_local_sync(
     let compiled_glob = CompiledFileGlob::compile(req.file_glob.as_deref());
     let mut files_changed = 0usize;
     let mut total_replacements = 0usize;
+    let mut total_generated_bytes = 0usize;
     let mut previews = Vec::new();
     let mut scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
 
@@ -85,13 +94,21 @@ pub(super) fn replace_local_sync(
             continue;
         };
 
-        let Some((replaced_text, count, sample_before, sample_after)) =
-            compute_replacement(text, matcher, &req.replacement, req.regex)
-        else {
-            continue;
-        };
-
-        if !req.dry_run {
+        let (count, sample_before, sample_after) = if req.dry_run {
+            let Some(preview) = preview_replacement(text, matcher, &req.replacement, req.regex)
+            else {
+                continue;
+            };
+            preview
+        } else {
+            let rem_batch = MAX_REPLACE_BATCH_OUTPUT_BYTES.saturating_sub(total_generated_bytes);
+            let file_cap = MAX_REPLACE_FILE_OUTPUT_BYTES.min(rem_batch);
+            let Some((replaced_text, count, sample_before, sample_after)) =
+                apply_replacement(text, matcher, &req.replacement, req.regex, file_cap)?
+            else {
+                continue;
+            };
+            total_generated_bytes = total_generated_bytes.saturating_add(replaced_text.len());
             use std::io::Write;
             let Ok(canon_p) = p.canonicalize() else {
                 continue;
@@ -121,7 +138,8 @@ pub(super) fn replace_local_sync(
             if let Some(pool) = lsp_pool {
                 pool.notify_watched_file(&canon_p, 2);
             }
-        }
+            (count, sample_before, sample_after)
+        };
 
         files_changed += 1;
         total_replacements += count;
@@ -179,6 +197,7 @@ pub(super) async fn replace_remote_ssh(
 
     let mut files_changed = 0usize;
     let mut total_replacements = 0usize;
+    let mut total_generated_bytes = 0usize;
     let mut previews = Vec::new();
 
     for remote_path in candidates {
@@ -188,12 +207,27 @@ pub(super) async fn replace_remote_ssh(
         if file.truncated {
             continue;
         }
-        let Some((replaced_text, count, sample_before, sample_after)) =
-            compute_replacement(&file.content, matcher, &req.replacement, req.regex)
-        else {
-            continue;
-        };
-        if !req.dry_run {
+        let (count, sample_before, sample_after) = if req.dry_run {
+            let Some(preview) =
+                preview_replacement(&file.content, matcher, &req.replacement, req.regex)
+            else {
+                continue;
+            };
+            preview
+        } else {
+            let rem_batch = MAX_REPLACE_BATCH_OUTPUT_BYTES.saturating_sub(total_generated_bytes);
+            let file_cap = MAX_REPLACE_FILE_OUTPUT_BYTES.min(rem_batch);
+            let Some((replaced_text, count, sample_before, sample_after)) = apply_replacement(
+                &file.content,
+                matcher,
+                &req.replacement,
+                req.regex,
+                file_cap,
+            )?
+            else {
+                continue;
+            };
+            total_generated_bytes = total_generated_bytes.saturating_add(replaced_text.len());
             mgr.write_file(
                 target,
                 &remote_path,
@@ -202,7 +236,8 @@ pub(super) async fn replace_remote_ssh(
                 false,
             )
             .await?;
-        }
+            (count, sample_before, sample_after)
+        };
         files_changed += 1;
         total_replacements += count;
         previews.push(IdeReplacePreview {
@@ -220,7 +255,7 @@ pub(super) async fn replace_remote_ssh(
     })
 }
 
-fn line_preview_at(text: &str, bytes: &[u8], pos: usize) -> (usize, String) {
+fn line_bounds_at(text: &str, bytes: &[u8], pos: usize) -> (usize, usize) {
     let ls = bytes[..pos]
         .iter()
         .rposition(|&b| b == b'\n')
@@ -234,15 +269,91 @@ fn line_preview_at(text: &str, bytes: &[u8], pos: usize) -> (usize, String) {
     } else {
         le_raw
     };
-    (ls, text[ls..le].trim().chars().take(180).collect())
+    (ls, le)
 }
 
-fn compute_replacement(
+/// Count matches and build a bounded single-line before/after sample without
+/// materializing the full replaced document (`dry_run: true`).
+fn preview_replacement(
     text: &str,
     matcher: &Regex,
     replacement: &str,
     is_regex: bool,
-) -> Option<(String, usize, String, String)> {
+) -> Option<(usize, String, String)> {
+    let braced;
+    let repl = if is_regex {
+        braced = brace_numbered_groups(replacement);
+        braced.as_str()
+    } else {
+        replacement
+    };
+
+    let bytes = text.as_bytes();
+    let mut first_line_span: Option<(usize, usize)> = None;
+    let mut count = 0usize;
+    for m in matcher.find_iter(text) {
+        count += 1;
+        if first_line_span.is_none() {
+            first_line_span = Some(line_bounds_at(text, bytes, m.start()));
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let (ls, le) = first_line_span.unwrap_or((0, 0));
+    let first_line = &text[ls..le];
+    let sample_before: String = first_line.trim().chars().take(180).collect();
+
+    // Format ONLY the first matched line (stopping early if expansion crosses `le`
+    // for multiline matches, capping preview buffer to 2 KiB).
+    let mut after_line = String::with_capacity(first_line.len().min(512));
+    let mut cursor = ls;
+    if is_regex {
+        for caps in matcher.captures_iter(&text[ls..]) {
+            let m = caps.get(0).unwrap();
+            let abs_start = ls + m.start();
+            let abs_end = ls + m.end();
+            if abs_start > le {
+                break;
+            }
+            after_line.push_str(&text[cursor..abs_start]);
+            caps.expand(repl, &mut after_line);
+            cursor = abs_end;
+            if after_line.len() >= 1024 || cursor >= le {
+                break;
+            }
+        }
+    } else {
+        for m in matcher.find_iter(&text[ls..]) {
+            let abs_start = ls + m.start();
+            let abs_end = ls + m.end();
+            if abs_start > le {
+                break;
+            }
+            after_line.push_str(&text[cursor..abs_start]);
+            after_line.push_str(repl);
+            cursor = abs_end;
+            if after_line.len() >= 1024 || cursor >= le {
+                break;
+            }
+        }
+    }
+    if cursor < le && after_line.len() < 1024 {
+        after_line.push_str(&text[cursor..le]);
+    }
+    let after_first_line = after_line.split(['\n', '\r']).next().unwrap_or("");
+    let sample_after: String = after_first_line.trim().chars().take(180).collect();
+    Some((count, sample_before, sample_after))
+}
+
+/// Apply replacement with an explicit cap on generated output bytes.
+fn apply_replacement(
+    text: &str,
+    matcher: &Regex,
+    replacement: &str,
+    is_regex: bool,
+    max_output_bytes: usize,
+) -> Result<Option<(String, usize, String, String)>> {
     // `$1_v2` is the named group `1_v2` to the regex crate (empty), not
     // group 1 then `_v2` as in every editor: brace numbered groups first.
     let braced;
@@ -260,42 +371,61 @@ fn compute_replacement(
     let mut first_line_start: Option<usize> = None;
     let mut sample_before = String::new();
 
+    let check_budget = |current_len: usize, extra: usize| -> Result<()> {
+        if current_len.saturating_add(extra) > max_output_bytes {
+            return Err(Error::PayloadTooLarge(
+                "replacement output exceeds generated byte budget".into(),
+            ));
+        }
+        Ok(())
+    };
+
     if is_regex {
         let mut iter = matcher.captures_iter(text);
-        let first_caps = iter.next()?;
-        out.reserve(text.len());
+        let Some(first_caps) = iter.next() else {
+            return Ok(None);
+        };
+        out.reserve(text.len().min(max_output_bytes));
         for caps in std::iter::once(first_caps).chain(iter) {
             let m = caps.get(0).unwrap();
             count += 1;
             if first_line_start.is_none() {
-                let (ls, before) = line_preview_at(text, bytes, m.start());
+                let (ls, le) = line_bounds_at(text, bytes, m.start());
                 first_line_start = Some(ls);
-                sample_before = before;
+                sample_before = text[ls..le].trim().chars().take(180).collect();
             }
+            check_budget(out.len(), m.start() - last_end)?;
             out.push_str(&text[last_end..m.start()]);
             caps.expand(repl, &mut out);
+            if out.len() > max_output_bytes {
+                return Err(Error::PayloadTooLarge(
+                    "replacement output exceeds generated byte budget".into(),
+                ));
+            }
             last_end = m.end();
         }
     } else {
         let mut iter = matcher.find_iter(text);
-        let first_m = iter.next()?;
-        out.reserve(text.len());
+        let Some(first_m) = iter.next() else {
+            return Ok(None);
+        };
+        out.reserve(text.len().min(max_output_bytes));
         for m in std::iter::once(first_m).chain(iter) {
             count += 1;
             if first_line_start.is_none() {
-                let (ls, before) = line_preview_at(text, bytes, m.start());
+                let (ls, le) = line_bounds_at(text, bytes, m.start());
                 first_line_start = Some(ls);
-                sample_before = before;
+                sample_before = text[ls..le].trim().chars().take(180).collect();
             }
+            check_budget(out.len(), (m.start() - last_end) + repl.len())?;
             out.push_str(&text[last_end..m.start()]);
             out.push_str(repl);
             last_end = m.end();
         }
     }
 
+    check_budget(out.len(), text.len() - last_end)?;
     out.push_str(&text[last_end..]);
-    // `text[..ls]` precedes the first match so it was copied verbatim into
-    // `out[..ls]`, making `ls` a guaranteed valid char & line boundary in `out`.
     let ls = first_line_start.unwrap_or(0);
     let out_bytes = out.as_bytes();
     let out_le_raw = out_bytes[ls..]
@@ -308,7 +438,19 @@ fn compute_replacement(
         out_le_raw
     };
     let sample_after = out[ls..out_le].trim().chars().take(180).collect();
-    Some((out, count, sample_before, sample_after))
+    Ok(Some((out, count, sample_before, sample_after)))
+}
+
+#[cfg(test)]
+fn compute_replacement(
+    text: &str,
+    matcher: &Regex,
+    replacement: &str,
+    is_regex: bool,
+) -> Option<(String, usize, String, String)> {
+    apply_replacement(text, matcher, replacement, is_regex, usize::MAX)
+        .ok()
+        .flatten()
 }
 
 /// `$12` → `${12}`; `$$` (a literal `$`) and `${…}`/`$name` stay as they are.
@@ -419,24 +561,40 @@ pub(super) async fn search_remote_ssh(
             let fixed_flag = if req.regex { "" } else { "-F" };
             let word_flag = if req.whole_word { "-w" } else { "" };
             let q_escaped = shell_words::quote(&req.query);
+            let mut rg_globs =
+                String::from("-g '!.git' -g '!node_modules' -g '!/target' -g '!/dist' -g '!.venv'");
+            let mut grep_globs = String::from(
+                "--exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=.venv",
+            );
+            if let Some(raw_glob) = req.file_glob.as_deref() {
+                for tok in raw_glob.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let quoted = shell_words::quote(tok);
+                    rg_globs.push_str(&format!(" -g {quoted}"));
+                    if !tok.starts_with('!') && !tok.contains('/') {
+                        grep_globs.push_str(&format!(" --include={quoted}"));
+                    }
+                }
+            }
+            let grep_case = if req.case_sensitive { "" } else { "-i" };
+            let grep_word = if req.whole_word { "-w" } else { "" };
             let script = format!(
                 "if command -v rg >/dev/null 2>&1; then \
-                   rg --null --line-number --column --no-heading --color=never {case_flag} {fixed_flag} {word_flag} -- {q_escaped} . | head -n {cap}; \
+                   rg --null --line-number --column --no-heading --color=never {case_flag} {fixed_flag} {word_flag} {rg_globs} -- {q_escaped} . | head -n {cap}; \
                  else \
-                   grep -rnIZ {} {} -- {q_escaped} . 2>/dev/null || grep -rnI {} {} -- {q_escaped} . | head -n {cap}; \
+                   {{ grep -rnIZ {grep_case} {grep_word} {grep_globs} -- {q_escaped} . 2>/dev/null || grep -rnI {grep_case} {grep_word} {grep_globs} -- {q_escaped} . 2>/dev/null; }} | head -n {cap}; \
                  fi",
-                if req.case_sensitive { "" } else { "-i" },
-                if req.whole_word { "-w" } else { "" },
-                if req.case_sensitive { "" } else { "-i" },
-                if req.whole_word { "-w" } else { "" }
             );
             if let Ok(out) = mgr
-                .exec_shell(
+                .exec_shell_capped(
                     target,
                     &script,
                     Some(search_root),
                     &BTreeMap::new(),
-                    Duration::from_secs(15),
+                    crate::target::ssh_exec::ExecLimits {
+                        timeout: Duration::from_secs(15),
+                        stdout_cap: MAX_SSH_SEARCH_STDOUT_BYTES,
+                        stderr_cap: MAX_SSH_SEARCH_STDERR_BYTES,
+                    },
                 )
                 .await
             {

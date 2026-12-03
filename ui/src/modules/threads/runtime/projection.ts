@@ -106,11 +106,28 @@ function mergeById<T extends { id: string }>(older: readonly T[], newer: readonl
   return prefix.length === 0 ? [...newer] : [...prefix, ...newer];
 }
 
+function isSortedByOrdinal<T extends { ordinal: number }>(list: readonly T[]): boolean {
+  for (let i = 1; i < list.length; i++) if (list[i].ordinal < list[i - 1].ordinal) return false;
+  return true;
+}
+
+function mergeOrderedById<T extends { id: string; ordinal: number }>(older: readonly T[], newer: readonly T[]): T[] {
+  if (older.length === 0) return [...newer];
+  const seen = new Set(newer.map((x) => x.id));
+  const prefix = older.filter((x) => !seen.has(x.id));
+  if (prefix.length === 0) return [...newer];
+  if (!isSortedByOrdinal(prefix)) prefix.sort((a, b) => a.ordinal - b.ordinal);
+  if (newer.length === 0 || prefix[prefix.length - 1].ordinal <= newer[0].ordinal) {
+    return [...prefix, ...newer];
+  }
+  return [...prefix, ...newer].sort((a, b) => a.ordinal - b.ordinal);
+}
+
 /** Prepend an older history page (`GET …/events?before_turn_ordinal=…`) onto
  *  the live projection without losing newer turns/items or mutating `lastSequence`. */
 export function mergeHistoryPage(p: RuntimeProjection, page: RuntimeSnapshot): RuntimeProjection {
-  const turns = mergeById(page.turns, p.turns).sort((a, b) => a.ordinal - b.ordinal);
-  const items = mergeById(page.turn_items, p.items).sort((a, b) => a.ordinal - b.ordinal);
+  const turns = mergeOrderedById(page.turns, p.turns);
+  const items = mergeOrderedById(page.turn_items, p.items);
   const requests = mergeById(page.runtime_requests, p.requests);
   const plans = mergeById(page.plans, p.plans);
   return {
@@ -122,6 +139,29 @@ export function mergeHistoryPage(p: RuntimeProjection, page: RuntimeSnapshot): R
     hasOlder: !!page.has_older,
     oldestTurnOrdinal: page.oldest_turn_ordinal ?? minTurnOrdinal(turns),
     olderTurns: page.older_turns ?? 0,
+  };
+}
+
+/** Trim older history turns from a live projection when returning to the live tail
+ *  or exceeding the active-view byte ceiling, preserving `hasOlder` and cursor. */
+export function trimProjectionToTail(p: RuntimeProjection, keepTurns: number): RuntimeProjection {
+  if (p.turns.length <= keepTurns) return p;
+  const dropCount = p.turns.length - keepTurns;
+  const keptTurns = p.turns.slice(dropCount);
+  const keptTurnIds = new Set(keptTurns.map((t) => t.id));
+  const minOrd = minTurnOrdinal(keptTurns);
+  const keptItems = p.items.filter((it) => !it.turn_id || keptTurnIds.has(it.turn_id));
+  const keptRequests = p.requests.filter((r) => r.status === 'pending' || !r.turn_id || keptTurnIds.has(r.turn_id));
+  const keptPlans = p.plans.filter((pl) => !pl.turn_id || keptTurnIds.has(pl.turn_id));
+  return {
+    ...p,
+    turns: keptTurns,
+    items: keptItems,
+    requests: keptRequests,
+    plans: keptPlans,
+    hasOlder: true,
+    oldestTurnOrdinal: minOrd,
+    olderTurns: p.olderTurns + dropCount,
   };
 }
 
@@ -166,6 +206,7 @@ let nextItemsRev = 1;
 const itemsRevCache = new WeakMap<readonly TurnItem[], number>();
 const itemsTaskRevCache = new WeakMap<readonly TurnItem[], number>();
 const itemsSubagentRevCache = new WeakMap<readonly TurnItem[], number>();
+const itemsFileChangeRevCache = new WeakMap<readonly TurnItem[], number>();
 
 /** Monotonic numeric revision for an `items` array. Uses primitives instead of
  *  strong predecessor references so superseded projections remain GC-eligible. */
@@ -188,6 +229,11 @@ export function getItemsSubagentRev(items: readonly TurnItem[]): number {
   return itemsSubagentRevCache.get(items) ?? getItemsRev(items);
 }
 
+/** Revision that stays stable while no top-level `file_change` item changes. */
+export function getItemsFileChangeRev(items: readonly TurnItem[]): number {
+  return itemsFileChangeRevCache.get(items) ?? getItemsRev(items);
+}
+
 /** Incremental change hint attached to a freshly folded `items` array so
  *  downstream views (`timeline.ts`, `agentTasks.ts`) can skip unchanged
  *  settled prefixes in O(1) without retaining prior array versions. */
@@ -204,12 +250,14 @@ function recordItemsDelta(
   structural: boolean,
   proseOnly: boolean,
   subagentTouched: boolean,
+  fileChangeTouched: boolean,
 ): void {
   const prevRev = getItemsRev(prevItems);
   const rev = nextItemsRev++;
   itemsRevCache.set(nextItems, rev);
   itemsTaskRevCache.set(nextItems, proseOnly && !structural ? getItemsTaskRev(prevItems) : rev);
   itemsSubagentRevCache.set(nextItems, !subagentTouched ? getItemsSubagentRev(prevItems) : rev);
+  itemsFileChangeRevCache.set(nextItems, !fileChangeTouched ? getItemsFileChangeRev(prevItems) : rev);
   itemsDeltaCache.set(nextItems, {
     prevRev,
     rev,
@@ -257,15 +305,16 @@ export function replaceHydratedItem(p: RuntimeProjection, item: TurnItem): Runti
   const items = p.items.slice();
   if (prevIdx !== undefined && items[prevIdx]?.id === mergedItem.id) {
     const subagentTouched = Boolean(p.items[prevIdx]?.parent_item_id || mergedItem.parent_item_id);
+    const fileChangeTouched = p.items[prevIdx]?.type === 'file_change' || mergedItem.type === 'file_change';
     items[prevIdx] = mergedItem;
     itemIndexCache.set(items, baseIndex);
-    recordItemsDelta(p.items, items, prevIdx, false, false, subagentTouched);
+    recordItemsDelta(p.items, items, prevIdx, false, false, subagentTouched, fileChangeTouched);
     return { ...p, items };
   }
   const nextIndex = new Map(baseIndex);
   const at = upsertItemMut(items, mergedItem, nextIndex);
   itemIndexCache.set(items, nextIndex);
-  recordItemsDelta(p.items, items, at, true, false, Boolean(mergedItem.parent_item_id));
+  recordItemsDelta(p.items, items, at, true, false, Boolean(mergedItem.parent_item_id), mergedItem.type === 'file_change');
   return { ...p, items };
 }
 
@@ -352,6 +401,7 @@ function foldEventBatch(
   let itemsStructural = false;
   let itemsProseOnly = true;
   let itemsSubagentTouched = false;
+  let itemsFileChangeTouched = false;
   let requests = p.requests;
   let requestsCloned = false;
   let plans = p.plans;
@@ -429,6 +479,9 @@ function foldEventBatch(
           if (!itemsSubagentTouched && (prevItem.parent_item_id || nextItem.parent_item_id)) {
             itemsSubagentTouched = true;
           }
+          if (!itemsFileChangeTouched && (prevItem.type === 'file_change' || nextItem.type === 'file_change')) {
+            itemsFileChangeTouched = true;
+          }
           items[existing] = nextItem;
           at = existing;
         } else {
@@ -439,6 +492,7 @@ function foldEventBatch(
           itemsStructural = true;
           itemsProseOnly = false;
           if (!itemsSubagentTouched && ev.turn_item.parent_item_id) itemsSubagentTouched = true;
+          if (!itemsFileChangeTouched && ev.turn_item.type === 'file_change') itemsFileChangeTouched = true;
           at = upsertItemMut(items, ev.turn_item, itemIndex!);
         }
         if (at < firstMutatedIdx) firstMutatedIdx = at;
@@ -516,6 +570,7 @@ function foldEventBatch(
         itemsStructural,
         itemsProseOnly,
         itemsSubagentTouched,
+        itemsFileChangeTouched,
       );
     }
   }
@@ -536,6 +591,47 @@ function foldEventBatch(
     },
     gap,
   };
+}
+
+/** Fast approximate heap byte estimate for projection eviction decisions. */
+export function estimateProjectionBytes(p: RuntimeProjection): number {
+  let bytes = 512 + (p.turns?.length ?? 0) * 128 + (p.requests?.length ?? 0) * 192 + (p.plans?.length ?? 0) * 256;
+  const items = p.items ?? [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i] as unknown as Record<string, unknown>;
+    if (!it) continue;
+    bytes += 160;
+    if (typeof it.text === 'string') bytes += it.text.length * 2;
+    if (typeof it.output === 'string') bytes += it.output.length * 2;
+    if (typeof it.diff_str === 'string') bytes += it.diff_str.length * 2;
+    if (typeof it.input === 'string') bytes += it.input.length * 2;
+    if (typeof it.error === 'string') bytes += it.error.length * 2;
+    if (typeof it.prompt === 'string') bytes += it.prompt.length * 2;
+  }
+  if (p.output) for (const out of Object.values(p.output)) if (typeof out === 'string') bytes += out.length * 2;
+  return bytes;
+}
+
+export function isCoalesceableStreamEvent(ev: RuntimeEvent): boolean {
+  if (ev.type === 'command_output.delta') return true;
+  if (ev.type === 'turn_item.updated') {
+    const it = ev.turn_item;
+    return Boolean(('streaming' in it && it.streaming) || it.status === 'running');
+  }
+  return false;
+}
+
+/** True when `ev` is a contiguous in-place streaming update to an existing
+ *  top-level assistant message already in `p.items`, so the view can route it
+ *  through a keyed live overlay without copying `p.items` on every delta. */
+export function isStreamingMessageOverlay(p: RuntimeProjection | undefined, ev: RuntimeEvent, seqFloor: number): boolean {
+  if (!p || ev.sequence !== seqFloor + 1 || ev.type !== 'turn_item.updated') return false;
+  const next = ev.turn_item;
+  if (next.type !== 'assistant_message' || !next.streaming || next.status !== 'running' || next.parent_item_id) return false;
+  const idx = getItemIndex(p.items).get(next.id);
+  if (idx === undefined) return false;
+  const prev = p.items[idx];
+  return prev?.id === next.id && prev.type === 'assistant_message' && !!prev.streaming && prev.started_at === next.started_at;
 }
 
 /** Fold sequenced events in a single batched pass. Events at or below

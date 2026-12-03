@@ -361,16 +361,8 @@ impl VaultEngine {
                 cache.upsert(crate::index::IndexRecord::file(rel.clone()));
             }
         }
-        if !style.folder.is_empty()
-            && state
-                .disk_dirs_scanned
-                .load(std::sync::atomic::Ordering::Acquire)
-        {
-            let mut indexed_dirs = state.disk_dirs.lock().unwrap();
-            for (i, _) in style.folder.match_indices('/') {
-                indexed_dirs.insert(style.folder[..i].to_string());
-            }
-            indexed_dirs.insert(style.folder.clone());
+        if !style.folder.is_empty() {
+            state.record_disk_dir(&style.folder);
         }
         if need_reconcile {
             self.reconcile_links(id, &state).await?;

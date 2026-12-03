@@ -14,6 +14,7 @@
   import RedisKeyFilter from './RedisKeyFilter.svelte';
   import { database } from '../../lib/stores/database.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import { api } from '../../lib/api/client';
   import type { DbNodeKind, ObjectHit, SchemaNode } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -146,7 +147,9 @@
   // Track failed child-loads inline; clear when switching connections so an
   // error for `public`/`db0` never bleeds onto another connection's schema.
   let failedNodes = $state<Set<string>>(new Set());
-  $effect(() => { void database.selectedConnId; failedNodes = new Set(); });
+  let lazyCounts = $state<Record<string, string>>({});
+  $effect(() => { void database.selectedConnId; failedNodes = new Set(); lazyCounts = {}; });
+  $effect(() => { if (!database.showCounts) lazyCounts = {}; });
   async function expandNode(node: SchemaNode): Promise<void> {
     const wasOpen = database.isExpanded(node.id);
     await database.expand(node);
@@ -648,6 +651,45 @@
   });
   $effect(() => { if (database.schemaLoading || database.activeConnStatus?.phase === 'connecting') announce('Loading schema…'); });
   $effect(() => { if (database.objectSearching) announce('Searching…'); });
+
+  // Lazily fetch MongoDB collection counts ONLY for visible windowed rows.
+  let countAc: AbortController | null = null;
+  $effect(() => {
+    const connId = database.selectedConnId;
+    if (!connId || !database.showCounts || database.queryLanguage !== 'mongo') return;
+    const byDb = new Map<string, string[]>();
+    for (const row of visibleFlat) {
+      if (row.t !== 'node' || row.node.kind !== 'collection') continue;
+      if (row.node.detail || row.node.id in lazyCounts) continue;
+      const slash = row.node.id.indexOf('/coll:');
+      if (slash <= 0) continue;
+      const dbPath = row.node.id.slice(0, slash);
+      const list = byDb.get(dbPath) ?? [];
+      list.push(row.node.label);
+      byDb.set(dbPath, list);
+    }
+    if (byDb.size === 0) return;
+    const t = setTimeout(() => {
+      countAc?.abort();
+      const ac = (countAc = new AbortController());
+      for (const [dbPath, labels] of byDb) {
+        void api
+          .post<{ counts: { label: string; detail: string }[] }>(
+            `/connections/${connId}/db/schema/counts`,
+            { path: dbPath, labels: labels.slice(0, 64) },
+            ac.signal,
+          )
+          .then((res) => {
+            if (ac.signal.aborted || !res?.counts?.length) return;
+            const patch: Record<string, string> = {};
+            for (const c of res.counts) patch[`${dbPath}/coll:${c.label}`] = c.detail;
+            lazyCounts = { ...lazyCounts, ...patch };
+          })
+          .catch(() => {});
+      }
+    }, 80);
+    return () => { clearTimeout(t); countAc?.abort(); };
+  });
 </script>
 
 <!-- The search / scope / counts controls and the search-hit list sit OUTSIDE
@@ -791,6 +833,7 @@
 {#snippet nodeRow(node: SchemaNode, depth: number, pos: number, size: number)}
   {@const open = database.isExpanded(node.id)}
   {@const selected = database.selectedObjectPath === node.id}
+  {@const detail = node.detail ?? lazyCounts[node.id]}
   <div use:rowMenu
     class="node"
     class:selected
@@ -825,13 +868,13 @@
       class="node-label"
       tabindex="-1"
       onclick={() => onClick(node)}
-      title={node.detail ? `${node.label} — ${node.detail}` : node.label}
+      title={detail ? `${node.label} — ${detail}` : node.label}
     >
       <span class="nl-text ellipsis">{node.label}</span>
-      {#if node.detail && node.kind === 'key'}
-        <span class="redis-type-chip {redisTypeTone(node.detail)}">{node.detail}</span>
-      {:else if node.detail}
-        <span class="nl-detail ellipsis">{node.detail}</span>
+      {#if detail && node.kind === 'key'}
+        <span class="redis-type-chip {redisTypeTone(detail)}">{detail}</span>
+      {:else if detail}
+        <span class="nl-detail ellipsis">{detail}</span>
       {/if}
     </button>
   </div>

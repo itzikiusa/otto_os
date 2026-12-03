@@ -42,8 +42,10 @@ use crate::scan::MAX_FTS_BYTES;
 use crate::store::{fts_put_conn, Store};
 use crate::types::{SearchHit, SearchIndexStatus, SwitchHit};
 
-/// Notes per backfill transaction: one short write-lock hold each.
+/// Notes per backfill query batch (metadata only).
 pub(crate) const BACKFILL_BATCH: i64 = 100;
+/// Byte ceiling per backfill read+write transaction so large notes don't buffer ~400 MiB.
+const BACKFILL_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// A backfill that wrote at least this many rows ends with a merge pass.
 const MERGE_AFTER_ROWS: i64 = 500;
 /// Pages per `('merge', -N)` step (negative: every segment is eligible) and
@@ -53,27 +55,35 @@ const MERGE_MAX_STEPS: usize = 400;
 /// Bounded cache for FTS5 snippets keyed by `(root, path, expr)` and validated
 /// against `(mtime_ns, size)` so repeated searches skip reopening & tokenizing.
 const SNIPPET_CACHE_CAP: usize = 512;
+const SNIPPET_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Only materialize disk snippets for the leading visible page rows so a
 /// 200-row query does not open and tokenize 200 note bodies synchronously.
 const SNIPPET_MAX_ROWS: usize = 50;
+/// Read + tokenize snippet misses in small byte-bounded batches (~8 MiB) so
+/// concurrent cold searches never buffer ~200 MiB waiting on the scratch DB.
+const SNIPPET_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const SNIPPET_BATCH_MAX_DOCS: usize = 8;
 
 type FileRev = (i64, u64);
 type SnippetCacheKey = (String, String, String);
-type SwitcherCacheKey = (i64, i64, usize, usize);
-type SwitcherCacheEntry = (SwitcherCacheKey, Arc<Vec<SwitchCand>>);
+type SwitcherCacheKey = (i64, usize, usize);
+type SwitcherCacheEntry = (SwitcherCacheKey, i64, Arc<Vec<SwitchCand>>);
+
+pub(crate) struct SwitchStrings {
+    pub path: String,
+    pub title: String,
+    pub aliases: Vec<String>,
+    pub search_lc: Vec<String>,
+}
 
 /// Compact, lock-free snapshot of one note's switcher metadata so fuzzy
 /// matching runs off-lock on a blocking worker without pinning the index lock.
 pub(crate) struct SwitchCand {
-    pub path: String,
-    pub title: String,
-    pub aliases: Vec<String>,
+    pub strings: Arc<SwitchStrings>,
     pub mtime_ns: i64,
-    pub search_lc: Vec<String>,
 }
 
 /// Engine-side state of the full-text index.
-#[derive(Default)]
 pub(crate) struct SearchIndexes {
     /// Vaults this process found complete (nothing missing): no further
     /// counting per read.
@@ -85,14 +95,15 @@ pub(crate) struct SearchIndexes {
     /// (its path cursor may be past notes the clear just emptied). Read and
     /// written only under the `running` lock, so no request is lost.
     rerun: Mutex<HashSet<i64>>,
+    /// Bound concurrent FTS backfills across vaults so RAM and writer lock stay bounded.
+    backfill_permits: Arc<tokio::sync::Semaphore>,
     /// The snippet scratch: a private in-memory SQLite connection, never the
     /// state database (no writer contention, no read-only reader issue).
     snip: tokio::sync::Mutex<Option<sqlx::SqliteConnection>>,
     /// Revision-validated snippet cache `(root, path, expr) -> (rev, snippet)`.
     snippet_cache: Mutex<HashMap<SnippetCacheKey, (FileRev, String)>>,
     /// Per-vault immutable snapshot of switcher note candidates, keyed by
-    /// `(generation, epoch, index_ptr, record_count)` so keystrokes never hold
-    /// the vault index read lock across full fuzzy scoring.
+    /// `(graph_gen, index_ptr, record_count)` so body-only edits reuse strings.
     switcher_cache: Mutex<HashMap<i64, SwitcherCacheEntry>>,
     /// Tests that drive the backfill by hand turn the read-path kick off.
     #[cfg(test)]
@@ -101,6 +112,24 @@ pub(crate) struct SearchIndexes {
     /// clearing its rows (where a finishing backfill can re-mark it).
     #[cfg(test)]
     rebuild_race: Mutex<Option<RebuildRaceHook>>,
+}
+
+impl Default for SearchIndexes {
+    fn default() -> Self {
+        Self {
+            verified: Mutex::default(),
+            running: Mutex::default(),
+            rerun: Mutex::default(),
+            backfill_permits: Arc::new(tokio::sync::Semaphore::new(2)),
+            snip: tokio::sync::Mutex::default(),
+            snippet_cache: Mutex::default(),
+            switcher_cache: Mutex::default(),
+            #[cfg(test)]
+            no_auto_backfill: std::sync::atomic::AtomicBool::default(),
+            #[cfg(test)]
+            rebuild_race: Mutex::default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -188,12 +217,33 @@ impl SearchIndexes {
     pub(crate) fn switcher_snapshot(
         &self,
         vault_id: i64,
-        key: SwitcherCacheKey,
+        gen: i64,
+        graph_gen: i64,
         ix: &crate::index::VaultIndexes,
     ) -> Arc<Vec<SwitchCand>> {
-        if let Some((cached_key, snap)) = self.switcher_cache.lock().unwrap().get(&vault_id) {
-            if *cached_key == key {
-                return Arc::clone(snap);
+        let key = (graph_gen, ix as *const _ as usize, ix.records.len());
+        {
+            let mut cache = self.switcher_cache.lock().unwrap();
+            if let Some((cached_key, cached_gen, snap)) = cache.get(&vault_id) {
+                if *cached_key == key {
+                    if *cached_gen == gen {
+                        return Arc::clone(snap);
+                    }
+                    // Body-only edit: reuse all immutable strings via Arc, refresh mtime_ns only.
+                    let updated: Vec<SwitchCand> = snap
+                        .iter()
+                        .map(|c| SwitchCand {
+                            strings: Arc::clone(&c.strings),
+                            mtime_ns: ix
+                                .records
+                                .get(&c.strings.path)
+                                .map_or(c.mtime_ns, |r| r.mtime_ns),
+                        })
+                        .collect();
+                    let next = Arc::new(updated);
+                    cache.insert(vault_id, (key, gen, Arc::clone(&next)));
+                    return next;
+                }
             }
         }
         let cands: Vec<SwitchCand> = ix
@@ -201,18 +251,20 @@ impl SearchIndexes {
             .values()
             .filter(|r| r.kind == "note" && !r.reserved)
             .map(|r| SwitchCand {
-                path: r.path.clone(),
-                title: r.title.clone().unwrap_or_default(),
-                aliases: r.aliases.clone(),
+                strings: Arc::new(SwitchStrings {
+                    path: r.path.clone(),
+                    title: r.title.clone().unwrap_or_default(),
+                    aliases: r.aliases.clone(),
+                    search_lc: r.search_lc.clone(),
+                }),
                 mtime_ns: r.mtime_ns,
-                search_lc: r.search_lc.clone(),
             })
             .collect();
         let snap = Arc::new(cands);
         self.switcher_cache
             .lock()
             .unwrap()
-            .insert(vault_id, (key, Arc::clone(&snap)));
+            .insert(vault_id, (key, gen, Arc::clone(&snap)));
         snap
     }
 
@@ -225,7 +277,8 @@ impl SearchIndexes {
             impl Eq for RecentItem<'_> {}
             impl PartialEq for RecentItem<'_> {
                 fn eq(&self, other: &Self) -> bool {
-                    self.0.mtime_ns == other.0.mtime_ns && self.0.path == other.0.path
+                    self.0.mtime_ns == other.0.mtime_ns
+                        && self.0.strings.path == other.0.strings.path
                 }
             }
             impl Ord for RecentItem<'_> {
@@ -234,7 +287,7 @@ impl SearchIndexes {
                         .0
                         .mtime_ns
                         .cmp(&self.0.mtime_ns)
-                        .then_with(|| self.0.path.cmp(&other.0.path))
+                        .then_with(|| self.0.strings.path.cmp(&other.0.strings.path))
                 }
             }
             impl PartialOrd for RecentItem<'_> {
@@ -256,8 +309,8 @@ impl SearchIndexes {
                 .into_sorted_vec()
                 .into_iter()
                 .map(|RecentItem(c)| SwitchHit {
-                    path: c.path.clone(),
-                    title: c.title.clone(),
+                    path: c.strings.path.clone(),
+                    title: c.strings.title.clone(),
                     alias: None,
                     score: 0.0,
                 })
@@ -271,7 +324,8 @@ impl SearchIndexes {
         impl Eq for ScoredItem<'_> {}
         impl PartialEq for ScoredItem<'_> {
             fn eq(&self, other: &Self) -> bool {
-                self.score.to_bits() == other.score.to_bits() && self.cand.path == other.cand.path
+                self.score.to_bits() == other.score.to_bits()
+                    && self.cand.strings.path == other.cand.strings.path
             }
         }
         impl Ord for ScoredItem<'_> {
@@ -279,7 +333,7 @@ impl SearchIndexes {
                 other
                     .score
                     .total_cmp(&self.score)
-                    .then_with(|| self.cand.path.cmp(&other.cand.path))
+                    .then_with(|| self.cand.strings.path.cmp(&other.cand.strings.path))
             }
         }
         impl PartialOrd for ScoredItem<'_> {
@@ -290,7 +344,7 @@ impl SearchIndexes {
         let mut heap = BinaryHeap::with_capacity(LIMIT + 1);
         for c in cands {
             let mut best: Option<(f32, usize)> = None;
-            for (i, cand_lc) in c.search_lc.iter().enumerate() {
+            for (i, cand_lc) in c.strings.search_lc.iter().enumerate() {
                 if let Some(s) = fuzzy_score(&ql, cand_lc) {
                     if best.is_none_or(|(b, _)| s > b) {
                         best = Some((s, i));
@@ -314,12 +368,12 @@ impl SearchIndexes {
         heap.into_sorted_vec()
             .into_iter()
             .map(|item| SwitchHit {
-                path: item.cand.path.clone(),
-                title: item.cand.title.clone(),
+                path: item.cand.strings.path.clone(),
+                title: item.cand.strings.title.clone(),
                 alias: item
                     .cand_idx
                     .checked_sub(2)
-                    .and_then(|k| item.cand.aliases.get(k))
+                    .and_then(|k| item.cand.strings.aliases.get(k))
                     .cloned(),
                 score: item.score,
             })
@@ -638,6 +692,13 @@ impl VaultEngine {
             total,
             "vault search index: backfilling notes missing from the full-text index"
         );
+        let _permit = self
+            .search_index
+            .backfill_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Internal("vault search backfill closed".into()))?;
         let started = std::time::Instant::now();
         let mut after = String::new();
         loop {
@@ -650,40 +711,49 @@ impl VaultEngine {
                 break;
             };
             after = last.clone();
-            let root = v.root_path.clone();
-            let read = tokio::task::spawn_blocking(move || {
-                batch
-                    .into_iter()
-                    .map(|(path, title)| {
+            let mut offset = 0usize;
+            while offset < batch.len() {
+                let root = v.root_path.clone();
+                let slice: Vec<(String, String)> = batch[offset..].to_vec();
+                let (docs, unreadable, consumed) = tokio::task::spawn_blocking(move || {
+                    let mut docs = Vec::new();
+                    let mut unreadable = Vec::new();
+                    let mut bytes = 0usize;
+                    let mut consumed = 0usize;
+                    for (path, title) in slice {
                         let body = read_body(&root, &path);
-                        (path, title, body)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .map_err(|e| Error::Internal(format!("vault search index read: {e}")))?;
-            let mut docs = Vec::with_capacity(read.len());
-            let mut unreadable = Vec::new();
-            for (path, title, body) in read {
-                match body {
-                    Some(body) => docs.push((path, title, body)),
-                    None => unreadable.push(path),
-                }
+                        consumed += 1;
+                        match body {
+                            Some(b) => {
+                                bytes += b.len();
+                                docs.push((path, title, b));
+                            }
+                            None => unreadable.push(path),
+                        }
+                        if bytes >= BACKFILL_BATCH_BYTES {
+                            break;
+                        }
+                    }
+                    (docs, unreadable, consumed)
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("vault search index read: {e}")))?;
+                offset += consumed;
+                let filled = self
+                    .store()
+                    .fts_fill(id, &docs)
+                    .await
+                    .map_err(dberr("vault.search_index.fill"))?;
+                self.store()
+                    .fts_mark_rescan(id, &unreadable)
+                    .await
+                    .map_err(dberr("vault.search_index.mark"))?;
+                report.filled += filled;
+                report.skipped += unreadable.len() as i64;
+                report.batches += 1;
+                progress.indexed.fetch_add(filled, Ordering::Relaxed);
+                tokio::task::yield_now().await;
             }
-            let filled = self
-                .store()
-                .fts_fill(id, &docs)
-                .await
-                .map_err(dberr("vault.search_index.fill"))?;
-            self.store()
-                .fts_mark_rescan(id, &unreadable)
-                .await
-                .map_err(dberr("vault.search_index.mark"))?;
-            report.filled += filled;
-            report.skipped += unreadable.len() as i64;
-            report.batches += 1;
-            progress.indexed.fetch_add(filled, Ordering::Relaxed);
-            tokio::task::yield_now().await;
         }
         let merge_steps = if report.filled >= MERGE_AFTER_ROWS {
             self.store()
@@ -787,6 +857,8 @@ impl VaultEngine {
 
     /// Snippets for one page of FTS hits, from the note files (capped to the
     /// leading visible rows and cached by `(root, path, expr)` + `(mtime_ns, len)`).
+    /// Misses are read and tokenized in byte-bounded batches so concurrent searches
+    /// do not buffer hundreds of MiB waiting on the scratch connection.
     pub(crate) async fn fill_snippets(&self, root: &str, expr: &str, hits: &mut [SearchHit]) {
         let count = hits.len().min(SNIPPET_MAX_ROWS);
         if count == 0 {
@@ -805,23 +877,16 @@ impl VaultEngine {
                 .collect()
         };
         let root_owned = root.to_string();
-        enum RowFetch {
-            Cached(String),
-            Fresh(Option<FileRev>, String),
-        }
-        let Ok(fetched) = tokio::task::spawn_blocking(move || {
+        let Ok(checked) = tokio::task::spawn_blocking(move || {
             cached_entries
                 .into_iter()
                 .map(|(path, cached)| {
                     if let Some((cached_rev, snip)) = cached {
                         if stat_file_rev(&root_owned, &path) == Some(cached_rev) {
-                            return RowFetch::Cached(snip);
+                            return Some(snip);
                         }
                     }
-                    match read_body_with_rev(&root_owned, &path) {
-                        Some((rev, body)) => RowFetch::Fresh(Some(rev), body),
-                        None => RowFetch::Fresh(None, String::new()),
-                    }
+                    None
                 })
                 .collect::<Vec<_>>()
         })
@@ -829,45 +894,75 @@ impl VaultEngine {
         else {
             return;
         };
-        let mut miss_indices = Vec::new();
-        let mut miss_revs: Vec<Option<FileRev>> = Vec::new();
-        let mut miss_bodies: Vec<String> = Vec::new();
-        for (i, row) in fetched.into_iter().enumerate() {
-            match row {
-                RowFetch::Cached(snip) => hits[i].snippet = snip,
-                RowFetch::Fresh(rev, body) => {
-                    miss_indices.push(i);
-                    miss_revs.push(rev);
-                    miss_bodies.push(body);
-                }
+        let mut misses: Vec<(usize, String)> = Vec::new();
+        for (i, hit_snip) in checked.into_iter().enumerate() {
+            match hit_snip {
+                Some(snip) => hits[i].snippet = snip,
+                None => misses.push((i, hits[i].path.clone())),
             }
         }
-        if miss_indices.is_empty() {
-            return;
-        }
-        let docs: Vec<(&str, &str)> = miss_indices
-            .iter()
-            .zip(&miss_bodies)
-            .map(|(&idx, body)| (hits[idx].title.as_str(), body.as_str()))
-            .collect();
-        match self.search_index.snippets(expr, &docs).await {
-            Ok(snips) => {
-                let mut cache = self.search_index.snippet_cache.lock().unwrap();
-                if cache.len().saturating_add(snips.len()) > SNIPPET_CACHE_CAP {
-                    cache.clear();
-                }
-                for ((&idx, rev), snip) in miss_indices.iter().zip(miss_revs).zip(snips) {
-                    let s = snip.unwrap_or_default();
-                    hits[idx].snippet = s.clone();
-                    if let Some(rev) = rev {
-                        cache.insert(
-                            (root.to_string(), hits[idx].path.clone(), expr.to_string()),
-                            (rev, s),
-                        );
+        let mut offset = 0usize;
+        while offset < misses.len() {
+            let root_owned = root.to_string();
+            let batch_paths: Vec<(usize, String)> =
+                misses[offset..(offset + SNIPPET_BATCH_MAX_DOCS).min(misses.len())].to_vec();
+            let Ok(chunk) = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                let mut bytes = 0usize;
+                for (idx, path) in batch_paths {
+                    let (rev, body) = match read_body_with_rev(&root_owned, &path) {
+                        Some((rev, body)) => (Some(rev), body),
+                        None => (None, String::new()),
+                    };
+                    bytes += body.len();
+                    out.push((idx, rev, body));
+                    if bytes >= SNIPPET_BATCH_BYTES {
+                        break;
                     }
                 }
+                out
+            })
+            .await
+            else {
+                return;
+            };
+            if chunk.is_empty() {
+                break;
             }
-            Err(e) => tracing::warn!(error = %e, "vault search snippets failed"),
+            offset += chunk.len();
+            let docs: Vec<(&str, &str)> = chunk
+                .iter()
+                .map(|(idx, _, body)| (hits[*idx].title.as_str(), body.as_str()))
+                .collect();
+            match self.search_index.snippets(expr, &docs).await {
+                Ok(snips) => {
+                    let mut cache = self.search_index.snippet_cache.lock().unwrap();
+                    let total_bytes: usize = cache.values().map(|(_, s)| s.len() + 64).sum();
+                    if cache.len().saturating_add(snips.len()) > SNIPPET_CACHE_CAP
+                        || total_bytes > SNIPPET_CACHE_MAX_BYTES
+                    {
+                        let drop_keys: Vec<_> = cache
+                            .keys()
+                            .take((cache.len() / 2).max(1))
+                            .cloned()
+                            .collect();
+                        for k in drop_keys {
+                            cache.remove(&k);
+                        }
+                    }
+                    for ((idx, rev, _), snip) in chunk.into_iter().zip(snips) {
+                        let s = snip.unwrap_or_default();
+                        hits[idx].snippet = s.clone();
+                        if let Some(rev) = rev {
+                            cache.insert(
+                                (root.to_string(), hits[idx].path.clone(), expr.to_string()),
+                                (rev, s),
+                            );
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "vault search snippets failed"),
+            }
         }
     }
 }

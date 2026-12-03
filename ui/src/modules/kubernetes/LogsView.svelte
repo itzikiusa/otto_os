@@ -7,6 +7,7 @@
   import { untrack, tick } from 'svelte';
   import { announce, announceShown } from '../../lib/announce.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
+  import WrappedLogList from './WrappedLogList.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { providerErrorText } from '../../lib/loadError';
@@ -20,6 +21,13 @@
   import { clusterLabel, safeName } from './k8s-util';
   import { buildK8sLogsPacket } from './podHttp';
   import { clusterContext, kubectlLogsCmd } from './cliSnippet';
+  import {
+    BoundedLogRing,
+    DEFAULT_LOG_BUDGET,
+    lineMatches,
+    lineText,
+    type LogLine,
+  } from './logRing';
 
   interface Props {
     clusterId: string;
@@ -38,21 +46,6 @@
   let { clusterId, ns, pod = '', selector = '', title = '', containers, onopenpod }: Props = $props();
 
   const multi = $derived(!pod && !!selector);
-  /** `[pod/<pod>/<container>] rest` → parts (parsed ONCE on ingest). */
-  const PREFIX = /^\[pod\/([^/\]]+)\/([^\]]+)\] ?(.*)$/;
-  interface LogLine {
-    raw: string;
-    pod: string;
-    ctr: string;
-    text: string;
-    lower: string;
-  }
-  function parseLine(raw: string, isMulti: boolean): LogLine {
-    const m = isMulti ? PREFIX.exec(raw) : null;
-    return m
-      ? { raw, pod: m[1], ctr: m[2], text: m[3], lower: raw.toLowerCase() }
-      : { raw, pod: '', ctr: '', text: raw, lower: raw.toLowerCase() };
-  }
   /** Stable color per pod so interleaved lines are scannable. */
   const HUES = [205, 150, 30, 280, 350, 90, 240, 60];
   const podColors = new Map<string, number>();
@@ -66,7 +59,7 @@
   }
   let podFilter = $state('');
 
-  const MAX_LINES = 20_000;
+  const MAX_LINES = DEFAULT_LOG_BUDGET.maxLines;
   const LINE_H = 18;
   const TAILS = [100, 500, 1000, 5000];
   const SINCES: { v: string; l: string }[] = [
@@ -86,15 +79,17 @@
   let timestamps = $state(false);
   let wrapLines = $state(false);
   let search = $state('');
-  // Raw ring buffers of pre-parsed LogLine objects: zero regex/toLowerCase
-  // work during VirtualList render or incremental filtering.
-  let lines = $state.raw<LogLine[]>([]);
+  // Unified byte/line-budgeted log ring across unfinished carry, pending, and retained lines.
+  const ring = new BoundedLogRing(DEFAULT_LOG_BUDGET);
+  let lines = $state.raw<LogLine[]>(ring.lines);
   let ver = $state(0);
   const lineCount = $derived((void ver, lines.length));
+  const omittedLines = $derived((void ver, ring.omittedLines));
+  const truncatedLines = $derived((void ver, ring.truncatedLines));
   /** `lines` narrowed by the pod filter + search — maintained incrementally
    *  per flush (only the new lines are tested); recomputed in full only when
    *  the filter itself changes. */
-  let shown = $state.raw<LogLine[]>([]);
+  let shown = $state.raw<LogLine[]>(ring.lines);
   /** Pods seen since the stream started (workload mode) — grown per flush. */
   let pods = $state.raw<string[]>([]);
   const podSet = new Set<string>();
@@ -107,28 +102,20 @@
   let searchEl = $state<HTMLInputElement | null>(null);
 
   let abort: AbortController | null = null;
-  let carry = '';
-  /** Batch incoming chunks into one state write per animation frame. */
-  let pending: LogLine[] = [];
   let flushRaf: number | null = null;
 
   function matches(l: LogLine, qq: string, pf: string): boolean {
-    if (multi && pf && l.pod !== pf) return false;
-    return !qq || l.lower.includes(qq);
+    return lineMatches(l, qq, multi, pf);
   }
 
   function flush(): void {
     flushRaf = null;
-    if (!pending.length) return;
-    const add = pending;
-    pending = [];
+    const { added, trimmed } = ring.flush();
+    if (!added.length && !trimmed.length) return;
     const filtered = shown !== lines;
-    for (const l of add) lines.push(l);
-    const overflow = lines.length - MAX_LINES;
-    const trimmed = overflow > 0 ? lines.splice(0, overflow) : [];
     if (multi) {
       let grew = false;
-      for (const l of add) {
+      for (const l of added) {
         if (l.pod && !podSet.has(l.pod)) {
           podSet.add(l.pod);
           grew = true;
@@ -139,7 +126,7 @@
     if (filtered) {
       const qq = q;
       const pf = podFilter;
-      for (const l of add) if (matches(l, qq, pf)) shown.push(l);
+      for (const l of added) if (matches(l, qq, pf)) shown.push(l);
       let drop = 0;
       for (const l of trimmed) if (matches(l, qq, pf)) drop++;
       if (drop) shown.splice(0, drop);
@@ -148,13 +135,10 @@
   }
 
   function ingest(text: string): void {
-    const parts = (carry + text).split('\n');
-    carry = parts.pop() ?? '';
-    if (parts.length) {
-      const isMulti = multi;
-      for (const raw of parts) pending.push(parseLine(raw, isMulti));
-      const overflow = pending.length - MAX_LINES;
-      if (overflow > 0) pending.splice(0, overflow);
+    const streamErr = ring.ingest(text, multi);
+    if (streamErr) {
+      error = streamErr.message;
+      announce(`Log stream failed: ${streamErr.message}`, { assertive: true });
     }
     scheduleFlush();
   }
@@ -178,14 +162,13 @@
     abort?.abort();
     const ac = new AbortController();
     abort = ac;
-    lines = [];
+    ring.reset();
+    lines = ring.lines;
     // Unfiltered, the view IS the ring (one array); filtered, its own.
     shown = q || (multi && podFilter) ? [] : lines;
     ver++;
     podSet.clear();
     pods = [];
-    pending = [];
-    carry = '';
     error = '';
     streamDisconnected = false;
     streaming = true;
@@ -199,15 +182,15 @@
         ingest,
         ac.signal,
       );
-      // Superseded while awaiting: `carry` / `pending` now belong to the new
-      // stream — leave them alone.
+      // Superseded while awaiting: `ring` now belongs to the new stream.
       if (ac.signal.aborted) return;
-      if (carry) {
-        pending.push(parseLine(carry, multi));
-        carry = '';
+      const tailErr = ring.finish(multi);
+      if (tailErr) {
+        error = tailErr.message;
+        announce(`Log stream failed: ${tailErr.message}`, { assertive: true });
       }
       flush();
-      if (wasFollow) {
+      if (wasFollow && !error) {
         streamDisconnected = true;
         announce('Log stream disconnected. Select Reconnect to resume.');
       }
@@ -413,22 +396,39 @@
     <div class="err-wrap"><LoadState variant="compact" what="logs" {error} empty={false} onretry={() => void start()} /></div>
   {/if}
 
+  {#if omittedLines > 0 || truncatedLines > 0}
+    <div class="omit-bar" data-testid="k8s-logs-omitted">
+      {#if omittedLines > 0}{omittedLines.toLocaleString()} older {omittedLines === 1 ? 'line' : 'lines'} omitted to stay within the log memory budget.{/if}
+      {#if truncatedLines > 0} {truncatedLines.toLocaleString()} oversized {truncatedLines === 1 ? 'line' : 'lines'} truncated.{/if}
+    </div>
+  {/if}
+
+  {#snippet logRow(pl: LogLine, i: number)}
+    <div class="ln" class:wrap={wrapLines} style={wrapLines ? undefined : `height:${LINE_H}px`} data-i={i}>{#if pl.pod}<button class="podtag" data-find-skip style="--h:{hue(pl.pod)}" title={`${pl.pod} · ${pl.ctr}\nClick: only this pod · ⌥-click: open pod`} onclick={(e) => { if (e.altKey) onopenpod?.(pl.pod); else podFilter = podFilter === pl.pod ? '' : pl.pod; }}>{pl.pod.length > 22 ? '…' + pl.pod.slice(-21) : pl.pod}{#if !container}<span class="ctr">/{pl.ctr}</span>{/if}</button>{/if}{#each segments(lineText(pl)) as s, k (k)}{#if s.m}<mark>{s.t}</mark>{:else}{s.t}{/if}{/each}</div>
+  {/snippet}
+
   <div class="logs-body" dir="ltr" bind:this={wrapEl} onscrollcapture={onScroll}>
     {#if !lineCount && !error}
       <div class="dim pad">{streaming ? 'Waiting for output…' : 'No log lines.'}</div>
+    {:else if wrapLines}
+      <WrappedLogList
+        items={shown}
+        version={ver}
+        lineHeight={LINE_H}
+        class="logs-vlist"
+        findText={(line) => lineText(line)}
+        extraChars={(line) => (line.pod ? Math.min(line.pod.length, 22) + (container ? 2 : line.ctr.length + 3) : 0)}
+        row={logRow}
+      />
     {:else}
-      <VirtualList items={shown} version={ver} estimateHeight={LINE_H} class="logs-vlist" findText={(line) => line.text}>
-        {#snippet row(pl, i)}
-          <div class="ln" class:wrap={wrapLines} style={wrapLines ? undefined : `height:${LINE_H}px`} data-i={i}>{#if pl.pod}<button class="podtag" data-find-skip style="--h:{hue(pl.pod)}" title={`${pl.pod} · ${pl.ctr}\nClick: only this pod · ⌥-click: open pod`} onclick={(e) => { if (e.altKey) onopenpod?.(pl.pod); else podFilter = podFilter === pl.pod ? '' : pl.pod; }}>{pl.pod.length > 22 ? '…' + pl.pod.slice(-21) : pl.pod}{#if !container}<span class="ctr">/{pl.ctr}</span>{/if}</button>{/if}{#each segments(pl.text) as s, k (k)}{#if s.m}<mark>{s.t}</mark>{:else}{s.t}{/if}{/each}</div>
-        {/snippet}
-      </VirtualList>
+      <VirtualList items={shown} version={ver} estimateHeight={LINE_H} class="logs-vlist" findText={(line) => lineText(line)} row={logRow} />
     {/if}
   </div>
 
   <div class="logs-foot">
-    <span class="dim">{lineCount}{lineCount >= MAX_LINES ? '+' : ''} lines{multi && pods.length ? ` · ${pods.length} pods` : ''}{podFilter ? ` · ${(void ver, shown.length)} from ${podFilter}` : ''}{q ? ` · ${matchCount} match` : ''}</span>
+    <span class="dim">{lineCount}{lineCount >= MAX_LINES || omittedLines > 0 ? '+' : ''} lines{multi && pods.length ? ` · ${pods.length} pods` : ''}{podFilter ? ` · ${(void ver, shown.length)} from ${podFilter}` : ''}{q ? ` · ${matchCount} match` : ''}</span>
     {#if streaming && follow}<span class="live"><span class="live-dot"></span> live</span>{/if}
-    {#if streamDisconnected && follow && !streaming}
+    {#if streamDisconnected && follow && !streaming && !error}
       <span class="disc" use:announceShown={'Log stream disconnected'}>Stream disconnected</span>
       <button type="button" class="btn small" onclick={() => void start()}>Reconnect</button>
     {/if}
@@ -574,6 +574,13 @@
   }
   .err-wrap {
     padding: 6px 10px;
+  }
+  .omit-bar {
+    padding: 4px 10px;
+    font-size: var(--fs-xs);
+    color: var(--warning);
+    background: var(--warning-soft);
+    border-bottom: 1px solid var(--border);
   }
   .dim {
     color: var(--text-dim);
