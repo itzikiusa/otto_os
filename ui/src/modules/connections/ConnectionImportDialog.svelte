@@ -16,6 +16,7 @@
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
+  import { sectionPath, orderedSections } from './connectionRows';
   import { importSources, importScan, importCreate } from '../../lib/api/client';
   import type {
     Connection,
@@ -67,9 +68,24 @@
   let existing = $state<Connection[]>([]);
   let actions = $state<('create' | 'update' | 'skip')[]>([]);
   let targets = $state<string[]>([]);
+  let filterQuery = $state('');
+  let targetSectionId = $state('');
 
   // Step 3 — create in flight.
   let creating = $state(false);
+
+  const orderedSectionList = $derived(orderedSections(connectionList.sections));
+  const filteredRows = $derived.by(() => {
+    const q = filterQuery.trim().toLowerCase();
+    const out: { row: ParsedConnection; index: number }[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!q || r.name.toLowerCase().includes(q) || (r.kind ?? '').toLowerCase().includes(q) || summarize(r).toLowerCase().includes(q)) {
+        out.push({ row: r, index: i });
+      }
+    }
+    return out;
+  });
 
   const activeLabel = $derived(
     sources.find((s) => s.source === activeSource)?.label ?? activeSource ?? '',
@@ -150,6 +166,7 @@
     keep = [];
     warnings = [];
     scanPath = null;
+    filterQuery = '';
   }
 
   function toggleRow(i: number): void {
@@ -158,7 +175,8 @@
   }
 
   function selectAll(on: boolean): void {
-    keep = rows.map((c, i) => (c.supported ? on : (keep[i] ?? false)));
+    const visibleIdx = new Set(filteredRows.map((x) => x.index));
+    keep = rows.map((c, i) => (c.supported && visibleIdx.has(i) ? on : (keep[i] ?? false)));
   }
 
   // Best-effort one-line summary of a parsed connection's params (host / db),
@@ -187,7 +205,7 @@
     }
     creating = true;
     try {
-      const res = await importCreate(wsId, { connections: picked, section_id: null });
+      const res = await importCreate(wsId, { connections: picked, section_id: targetSectionId || null });
       const made = res.created.length + res.updated.length;
       const failed = res.failed.length;
       if (made > 0) {
@@ -308,9 +326,32 @@
         {#if rows.length === 0}
           <p class="imp-empty">No connections were found in {activeLabel}.</p>
         {:else}
+          <div class="prev-filters">
+            <input
+              type="search"
+              class="input prev-filter-input"
+              bind:value={filterQuery}
+              placeholder="Filter connections…"
+              aria-label="Filter scanned connections"
+              spellcheck="false"
+              dir="auto"
+            />
+            {#if orderedSectionList.length > 0}
+              <label class="prev-section">
+                <span>Import into</span>
+                <select aria-label="Target section for imported connections" bind:value={targetSectionId} disabled={creating}>
+                  <option value="">Ungrouped</option>
+                  {#each orderedSectionList as sec (sec.id)}
+                    <option value={sec.id}>{sectionPath(connectionList.sections, sec.id)}</option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
+          </div>
+
           <div class="prev-toolbar">
             <span class="prev-count">
-              {selectedCount} of {selectableCount} selected
+              {selectedCount} of {selectableCount} selected{#if filterQuery.trim()} · {filteredRows.length} shown{/if}
             </span>
             <span class="grow"></span>
             <button
@@ -331,7 +372,10 @@
           </div>
 
           <div class="rows" role="list">
-            {#each rows as c, i (c.name + i)}
+            {#if filteredRows.length === 0}
+              <p class="imp-empty rows-empty">No scanned connections match “{filterQuery.trim()}”.</p>
+            {:else}
+            {#each filteredRows as { row: c, index: i } (c.name + i)}
               <div class="import-row" class:disabled={!c.supported} role="listitem">
                 <input
                   type="checkbox"
@@ -371,6 +415,7 @@
                 {/if}
               </div>
             {/each}
+            {/if}
           </div>
 
           <p class="imp-note">
@@ -529,6 +574,29 @@
     font-size: var(--fs-s);
     color: var(--warning);
     line-height: 1.4;
+  }
+  .prev-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+  .prev-filter-input {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+  .prev-section {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .prev-section select {
+    max-width: 190px;
+  }
+  .rows-empty {
+    padding: var(--sp-4);
   }
   .prev-toolbar {
     display: flex;

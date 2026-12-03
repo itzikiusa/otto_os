@@ -48,6 +48,38 @@ fn repo(ctx: &ServerCtx) -> McpAutoApproveRepo {
     McpAutoApproveRepo::new(ctx.pool.clone())
 }
 
+type RulesCache =
+    std::collections::HashMap<u64, (std::time::Instant, std::sync::Arc<Vec<McpAutoApproveRule>>)>;
+static RULES_CACHE: std::sync::OnceLock<std::sync::RwLock<RulesCache>> = std::sync::OnceLock::new();
+
+pub(crate) async fn cached_rules(
+    ctx: &ServerCtx,
+) -> otto_core::Result<std::sync::Arc<Vec<McpAutoApproveRule>>> {
+    let key = ctx.pool.id();
+    let cache = RULES_CACHE.get_or_init(Default::default);
+    if let Some((at, rules)) = cache.read().ok().and_then(|g| g.get(&key).cloned()) {
+        if at.elapsed() < std::time::Duration::from_secs(5) {
+            return Ok(rules);
+        }
+    }
+    let rules = std::sync::Arc::new(repo(ctx).list().await?);
+    if let Ok(mut g) = cache.write() {
+        g.insert(
+            key,
+            (std::time::Instant::now(), std::sync::Arc::clone(&rules)),
+        );
+    }
+    Ok(rules)
+}
+
+pub(crate) fn invalidate_rules_cache(ctx: &ServerCtx) {
+    if let Some(cache) = RULES_CACHE.get() {
+        if let Ok(mut g) = cache.write() {
+            g.remove(&ctx.pool.id());
+        }
+    }
+}
+
 /// Rule writes loosen the approval posture, so they need a PERSON's own Otto
 /// credential: an agent session's managed token (which authorizes as its
 /// owner, often root) or any MCP credential must never auto-approve its own
@@ -150,7 +182,7 @@ pub(crate) async fn resolve_for_call(
             None => crate::agent_refs::caller_session_ws(ctx, auth).await,
         }
     };
-    let rules = match repo(ctx).list_applicable(ws.as_deref(), session).await {
+    let rules = match cached_rules(ctx).await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(
@@ -228,6 +260,7 @@ pub(crate) async fn sync_catalog_toggles(
             }
         }
     }
+    invalidate_rules_cache(ctx);
     Ok(())
 }
 
@@ -425,6 +458,7 @@ pub async fn create_rule(
         })
         .await
         .map_err(ApiError)?;
+    invalidate_rules_cache(&ctx);
     audit_change(&ctx, &user, "create", &rule).await;
     Ok((StatusCode::CREATED, Json(rule_view(&ctx, &rule).await)))
 }
@@ -468,6 +502,7 @@ pub async fn update_rule(
         )
         .await
         .map_err(ApiError)?;
+    invalidate_rules_cache(&ctx);
     if rule != cur {
         audit_change(&ctx, &user, "update", &rule).await;
     }
@@ -484,6 +519,7 @@ pub async fn delete_rule(
     require_human(&auth).map_err(ApiError)?;
     let cur = repo(&ctx).get(&id).await.map_err(ApiError)?;
     repo(&ctx).delete(&id).await.map_err(ApiError)?;
+    invalidate_rules_cache(&ctx);
     audit_change(&ctx, &user, "delete", &cur).await;
     Ok(StatusCode::NO_CONTENT)
 }

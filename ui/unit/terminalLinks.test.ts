@@ -157,3 +157,97 @@ test('folders printed with a trailing slash are links; version tags and fraction
   const hits2 = terminalLinksForRow(buffer([{ text: first, color: 6 }, { text: '  folder/report.md', color: 6 }], first.length), 2, true);
   assert.ok(hits2.some(h => h.path === '/tmp/incomplete/folder/report.md'));
 });
+
+test('24-case path-linkification matrix: rejects prose OR-slashes, parses locations, preserves dot-dirs', () => {
+  // 1. Intermediate file-ext slash list is NEVER emitted as one bogus path.
+  const listHits = scanTerminalLinks('Updated Icon.svelte/VirtualList/Modal/ContextMenu/Toasts/CommandPalette/keys.ts today');
+  assert.ok(listHits.every((h) => !h.path?.includes('/')), 'never combine slash-list into one path');
+  assert.deepEqual(listHits.map((h) => h.path), ['Icon.svelte', 'keys.ts']);
+
+  // 2-5. Prose OR-slashes, ratios, acronyms, dates are rejected outright.
+  for (const prose of [
+    'PRAGMA/WAL/statement-cache',
+    'EventBus/ws_events',
+    'router/pages',
+    '4-5/10',
+    '0/10',
+    'UI/UX',
+    'GET/POST',
+    '2026/12/03',
+  ]) {
+    assert.deepEqual(scanTerminalLinks(`See ${prose} here`), [], `must reject ${prose}`);
+  }
+
+  // 6-9. Line, col, range, and parenthesized locations.
+  const locHits = scanTerminalLinks(
+    'crates/otto-server/src/routes/fs.rs:42 ui/src/lib/components/Terminal.svelte:10:5 crates/otto-ide/src/http.rs#L12-L34 src/main.rs(88,12)',
+  );
+  assert.deepEqual(
+    locHits.map((h) => [h.path, h.line, h.endLine, h.col]),
+    [
+      ['crates/otto-server/src/routes/fs.rs', 42, undefined, undefined],
+      ['ui/src/lib/components/Terminal.svelte', 10, undefined, 5],
+      ['crates/otto-ide/src/http.rs', 12, 34, undefined],
+      ['src/main.rs', 88, undefined, 12],
+    ],
+  );
+
+  // 10. Git diff a/ and b/ prefixes recognized cleanly.
+  const diffHits = scanTerminalLinks('--- a/crates/otto-git/src/local.rs +++ b/crates/otto-git/src/local.rs');
+  assert.deepEqual(diffHits.map((h) => h.path), ['a/crates/otto-git/src/local.rs', 'b/crates/otto-git/src/local.rs']);
+
+  // 11. Spaces in rooted path.
+  const spaced = '/Users/itziklavon/Library/Application Support/Otto/snips/img.png';
+  assert.deepEqual(scanTerminalLinks(`Saved ${spaced} && echo ok`).map((h) => h.path), [spaced]);
+
+  // 12-13. Balanced outer parens and trailing prose punctuation stripped.
+  const parenHit = scanTerminalLinks('See (crates/otto-pty/src/lib.rs:15) and crates/otto-pty/src/lib.rs., crates/otto-pty/src/lib.rs; crates/otto-pty/src/lib.rs:');
+  assert.deepEqual(parenHit.map((h) => [h.path, h.line]), [
+    ['crates/otto-pty/src/lib.rs', 15],
+    ['crates/otto-pty/src/lib.rs', undefined],
+    ['crates/otto-pty/src/lib.rs', undefined],
+    ['crates/otto-pty/src/lib.rs', undefined],
+  ]);
+
+  // 14. foo.ts/bar.ts splits into separate file candidates, never one combined path.
+  const pair = scanTerminalLinks('Check foo.ts/bar.ts');
+  assert.deepEqual(pair.map((h) => h.path), ['foo.ts', 'bar.ts']);
+
+  // 15. Dot-directory exceptions preserved.
+  const dotDirs = scanTerminalLinks('Edit .github/workflows/ci.yml and My.app/Contents/Info.plist');
+  assert.deepEqual(dotDirs.map((h) => h.path), ['.github/workflows/ci.yml', 'My.app/Contents/Info.plist']);
+});
+
+test('style-boundary slash splitting separates adjacent styled tokens in terminal buffer', () => {
+  // Simulate Claude/Codex rendering `Icon.svelte` (color 6) + `/` (default) + `keys.ts` (color 6).
+  const styledBuffer = {
+    length: 1,
+    getLine(y: number) {
+      if (y !== 0) return undefined;
+      const runs: { text: string; color: number }[] = [
+        { text: 'Check ', color: 0 },
+        { text: 'Icon.svelte', color: 6 },
+        { text: '/', color: 0 },
+        { text: 'VirtualList', color: 6 },
+        { text: '/', color: 0 },
+        { text: 'keys.ts', color: 6 },
+      ];
+      const cells: { getChars(): string; getWidth(): number; getFgColorMode(): number; getFgColor(): number }[] = [];
+      for (const r of runs) {
+        for (const ch of r.text) {
+          cells.push({
+            getChars: () => ch,
+            getWidth: () => 1,
+            getFgColorMode: () => (r.color ? 1 : 0),
+            getFgColor: () => r.color,
+          });
+        }
+      }
+      return { isWrapped: false, length: cells.length, getCell: (x: number) => cells[x] };
+    },
+  };
+  const hits = terminalLinksForRow(styledBuffer, 1, true);
+  assert.deepEqual(hits.map((h) => h.path), ['Icon.svelte', 'keys.ts']);
+  assert.deepEqual(hits[0].range, { start: { x: 7, y: 1 }, end: { x: 17, y: 1 } });
+  assert.deepEqual(hits[1].range, { start: { x: 31, y: 1 }, end: { x: 37, y: 1 } });
+});

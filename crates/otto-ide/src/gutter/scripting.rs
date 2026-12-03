@@ -1,6 +1,7 @@
 //! Gutter Run & Debug detectors for scripting languages, JSON task maps, and plugins.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use regex::Regex;
 
@@ -191,6 +192,9 @@ pub(super) fn detect_js_ts(
     // Enclosing suites by indentation: Jasmine names a spec by its suites' titles
     // and its own, joined by spaces (Karma's `debug.html?spec=`).
     let mut suites: Vec<(usize, String)> = Vec::new();
+    // Resolve `package.json` / runner / Angular workspace at most once per file
+    // (lazily on the first matching test or suite line) instead of per line.
+    let mut resolved_pkg: Option<ResolvedJsPackage> = None;
     for (idx, line) in content.lines().enumerate() {
         let line_no = (idx + 1) as u32;
         let (kind, title) =
@@ -209,19 +213,50 @@ pub(super) fn detect_js_ts(
             .chain(std::iter::once(title.as_str()))
             .collect::<Vec<_>>()
             .join(" ");
+        let pkg_info = resolved_pkg.get_or_insert_with(|| resolve_js_package_once(path, dir));
         out.push(build_js_test_item(
             path,
-            dir,
             lang,
             line_no,
             kind,
             (&title, &full_name),
             uses_node_test,
             uses_playwright,
+            pkg_info,
         ));
         if kind == IdeGutterKind::Suite {
             suites.push((indent, title));
         }
+    }
+}
+
+struct ResolvedJsPackage {
+    package: Option<JsTestPackage>,
+    cwd: String,
+    file: String,
+    angular: bool,
+}
+
+fn resolve_js_package_once(path: &str, dir: &str) -> ResolvedJsPackage {
+    let package = js_test_package(path);
+    // Run from the package root so its config (`include`, environment) applies.
+    let (cwd, file) = match &package {
+        Some(pkg) => (
+            pkg.dir.to_string_lossy().into_owned(),
+            std::path::Path::new(path)
+                .strip_prefix(&pkg.dir)
+                .map_or_else(|_| path.to_string(), |r| r.to_string_lossy().into_owned()),
+        ),
+        None => (dir.to_string(), path.to_string()),
+    };
+    let angular = package
+        .as_ref()
+        .is_some_and(|p| p.dir.ancestors().any(|d| d.join("angular.json").is_file()));
+    ResolvedJsPackage {
+        package,
+        cwd,
+        file,
+        angular,
     }
 }
 
@@ -301,27 +336,19 @@ pub(crate) fn js_test_package(file: &str) -> Option<JsTestPackage> {
 #[allow(clippy::too_many_arguments)]
 fn build_js_test_item(
     path: &str,
-    dir: &str,
     lang: &str,
     line_no: u32,
     kind: IdeGutterKind,
     (title, full_name): (&str, &str),
     uses_node_test: bool,
     uses_playwright: bool,
+    pkg_info: &ResolvedJsPackage,
 ) -> IdeGutterItem {
     // Runners take the name as a regex: "returns 5xx (retry)" must match literally.
     let pattern = regex::escape(title);
-    let package = js_test_package(path);
-    // Run from the package root so its config (`include`, environment) applies.
-    let (cwd, file) = match &package {
-        Some(pkg) => (
-            pkg.dir.to_string_lossy().into_owned(),
-            std::path::Path::new(path)
-                .strip_prefix(&pkg.dir)
-                .map_or_else(|_| path.to_string(), |r| r.to_string_lossy().into_owned()),
-        ),
-        None => (dir.to_string(), path.to_string()),
-    };
+    let package = &pkg_info.package;
+    let cwd = pkg_info.cwd.clone();
+    let file = pkg_info.file.clone();
     // `--no-install`: a missing runner fails instead of downloading one from the registry.
     let (runner, command, args) = if uses_node_test {
         (
@@ -402,10 +429,7 @@ fn build_js_test_item(
         )
     };
     // Playwright and Angular Karma debug through js-debug; plain Karma stays Run-only.
-    let angular = package
-        .as_ref()
-        .is_some_and(|p| p.dir.ancestors().any(|d| d.join("angular.json").is_file()));
-    let supports_debug = runner != IdeRunnerKind::Karma || angular;
+    let supports_debug = runner != IdeRunnerKind::Karma || pkg_info.angular;
     // Karma (Jasmine) selects a spec by its full name; the others by its own title.
     let debug_name = if runner == IdeRunnerKind::Karma {
         full_name
@@ -736,6 +760,24 @@ fn infer_shell_interpreter(base_name: &str, content: &str) -> &'static str {
 // 7. Runtime Plugin Gutter Detectors
 // ---------------------------------------------------------------------------
 
+fn cached_plugin_regex(pattern: &str) -> Option<Regex> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(pattern) {
+            return hit.clone();
+        }
+    }
+    let compiled = Regex::new(pattern).ok();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(pattern.to_string(), compiled.clone());
+    }
+    compiled
+}
+
 pub(super) fn apply_plugin_detectors(
     path: &str,
     dir: &str,
@@ -762,7 +804,7 @@ pub(super) fn apply_plugin_detectors(
         if !lang_matches && !ext_matches {
             continue;
         }
-        let Ok(re) = Regex::new(&det.pattern) else {
+        let Some(re) = cached_plugin_regex(&det.pattern) else {
             continue;
         };
 

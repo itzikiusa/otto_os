@@ -51,13 +51,30 @@ export async function reexpandOpenPaths(
     .map((s) => ({ path: s.name, ref: s.variables_reference }));
   while (level.length > 0) {
     const next: { path: string; ref: number }[] = [];
+    const byRef = new Map<number, readonly VarLike[]>();
+    const toLoad: { path: string; ref: number }[] = [];
+    let capHit = false;
     for (const node of level) {
-      let children = known(node.ref);
-      if (!children) {
-        if (requests >= cap) return requests;
+      const cached = known(node.ref);
+      if (cached) {
+        byRef.set(node.ref, cached);
+      } else {
+        if (requests >= cap) {
+          capHit = true;
+          break;
+        }
         requests++;
-        children = await load(node.ref);
+        toLoad.push(node);
       }
+    }
+    if (toLoad.length > 0) {
+      const loaded = await Promise.all(toLoad.map((n) => load(n.ref)));
+      for (let i = 0; i < toLoad.length; i++) byRef.set(toLoad[i].ref, loaded[i]);
+    }
+    if (capHit) return requests;
+    for (const node of level) {
+      const children = byRef.get(node.ref);
+      if (!children) continue;
       for (const v of children) {
         const p = varPath(node.path, v.name);
         if (v.variables_reference > 0 && openPaths[p]) next.push({ path: p, ref: v.variables_reference });
@@ -105,7 +122,7 @@ export class VarChangeTracker {
       this.#key = stopKey;
       this.#seen = {};
     }
-    this.#seen = { ...this.#seen, ...values };
+    Object.assign(this.#seen, values);
   }
 
   isChanged(path: string, value: string): boolean {

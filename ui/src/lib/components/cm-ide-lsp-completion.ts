@@ -3,6 +3,7 @@
 // `additionalTextEdits` auto-imports, and `textDocument/semanticTokens/full` decoding.
 
 import { autocompletion, startCompletion, type Completion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete';
+import { syntaxTree } from '@codemirror/language';
 import { filterLspCompletionItems, lspFirstCompletionSource } from './cm-ide-lsp-complete-source.ts';
 import { EditorSelection, EditorState, type ChangeSpec, type Extension } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
@@ -550,12 +551,27 @@ export function buildLspCompletionChangeSpec(
   };
 }
 
-function isDocPosInCommentOrString(doc: EditorState['doc'], pos: number): boolean {
-  const target = Math.max(0, Math.min(doc.length, pos));
+const COMMENT_OR_STRING_NODE_RE = /comment|string|template|regexp|char|rawstring/i;
+
+function isStatePosInCommentOrString(state: EditorState, pos: number): boolean {
+  const target = Math.max(0, Math.min(state.doc.length, pos));
   if (target === 0) return false;
-  const windowStart = Math.max(0, target - 16_384);
-  const alignedStart = windowStart > 0 ? doc.lineAt(windowStart).from : 0;
-  return isPosInCommentOrString(doc.sliceString(alignedStart, target), target - alignedStart);
+  const tree = syntaxTree(state);
+  if (tree.length > 0) {
+    let node: ReturnType<typeof tree.resolveInner> | null = tree.resolveInner(target, -1);
+    let depth = 0;
+    while (node && depth < 6) {
+      if (COMMENT_OR_STRING_NODE_RE.test(node.name)) {
+        // Cursor right after closing quote/delimiter is outside the literal.
+        if (target < node.to || /comment/i.test(node.name)) return true;
+      }
+      node = node.parent;
+      depth++;
+    }
+    return false;
+  }
+  const ln = state.doc.lineAt(target);
+  return isPosInCommentOrString(ln.text.slice(0, target - ln.from), target - ln.from);
 }
 
 export function createIdeLspCompletionExtension(opts: {
@@ -566,21 +582,25 @@ export function createIdeLspCompletionExtension(opts: {
     textDocument: { uri: string };
     position: LspPos;
     context: { triggerKind: 1 | 2; triggerCharacter?: string };
-  }) => Promise<RawLspCompletionItem[] | { items?: RawLspCompletionItem[]; isIncomplete?: boolean } | null>;
+  }, signal?: AbortSignal) => Promise<RawLspCompletionItem[] | { items?: RawLspCompletionItem[]; isIncomplete?: boolean } | null>;
   resolveItem?: (item: RawLspCompletionItem) => Promise<RawLspCompletionItem | null>;
 }): Extension {
   const source = async (ctx: CompletionContext): Promise<CompletionResult | null> => {
     if (!opts.isReady()) return null;
     const trig = detectLspCompletionTrigger(ctx.state.doc, ctx.pos, ctx.explicit, opts.languageId);
     if (!trig) return null;
-    if (!ctx.explicit && isDocPosInCommentOrString(ctx.state.doc, ctx.pos)) return null;
+    if (!ctx.explicit && isStatePosInCommentOrString(ctx.state, ctx.pos)) return null;
+
+    const ac = new AbortController();
+    ctx.addEventListener?.('abort', () => ac.abort());
 
     try {
       const res = await opts.requestCompletion({
         textDocument: { uri: opts.documentUri },
         position: posToLsp(ctx.state.doc, ctx.pos),
         context: trig.context,
-      });
+      }, ac.signal);
+      if (ctx.aborted || ac.signal.aborted) return null;
       const all = Array.isArray(res) ? res : (res?.items ?? []);
       const { items, truncated } = filterLspCompletionItems(all, ctx.state.sliceDoc(trig.from, ctx.pos));
       if (items.length === 0) return null;
@@ -596,52 +616,54 @@ export function createIdeLspCompletionExtension(opts: {
           type: mapLspCompletionKind(it.kind),
           boost: it.sortText ? Math.max(-90, 50 - idx) : undefined,
           apply: (view, _comp, from, to) => {
-            const docAtTrigger = view.state.doc;
-            const selAtTrigger = view.state.selection.main;
-            const runApply = (resolved: RawLspCompletionItem) => {
-              if (view.dom?.isConnected === false) return;
-              if (view.state.doc !== docAtTrigger) return;
-              const curSel = view.state.selection.main;
-              if (curSel.anchor !== selAtTrigger.anchor || curSel.head !== selAtTrigger.head) return;
-              const finalRaw = resolved.textEdit?.newText ?? resolved.insertText ?? cleanInsert;
-              const finalInsert = resolved.insertTextFormat === 2 ? stripLspSnippetPlaceholders(finalRaw) : finalRaw;
-              const finalRange = resolved.textEdit?.replace ?? resolved.textEdit?.range ?? resolved.textEdit?.insert ?? editRange;
-              const spec = buildLspCompletionChangeSpec(
-                view.state.doc,
-                from,
-                to,
-                finalInsert,
-                finalRange,
-                resolved.additionalTextEdits ?? it.additionalTextEdits,
-              );
-              view.dispatch({
-                changes: spec.changes,
-                selection: EditorSelection.cursor(spec.cursorPos),
-                userEvent: 'input.complete',
-              });
-            };
+            if (view.dom?.isConnected === false) return;
+            const docBefore = view.state.doc;
+            // Insert completion text SYNCHRONOUSLY in 0ms for zero-lag typing feel.
+            const primarySpec = buildLspCompletionChangeSpec(
+              docBefore,
+              from,
+              to,
+              cleanInsert,
+              editRange,
+              it.additionalTextEdits,
+            );
+            const mainFrom = editRange ? lspToPos(docBefore, editRange.start) : Math.max(0, Math.min(docBefore.length, from));
+            const mainTo = editRange ? Math.max(mainFrom, lspToPos(docBefore, editRange.end)) : Math.max(mainFrom, Math.min(docBefore.length, to));
+            const mainDelta = cleanInsert.length - (mainTo - mainFrom);
+
+            view.dispatch({
+              changes: primarySpec.changes,
+              selection: EditorSelection.cursor(primarySpec.cursorPos),
+              userEvent: 'input.complete',
+            });
+            const docAfterPrimary = view.state.doc;
+
+            // If `additionalTextEdits` (e.g. auto-imports) require `completionItem/resolve`,
+            // resolve in the background and apply ONLY the additional edits without blocking accept.
             if (!it.additionalTextEdits?.length && it.data !== undefined && opts.resolveItem) {
-              let settled = false;
-              const fallbackTimer = setTimeout(() => {
-                if (!settled) {
-                  settled = true;
-                  runApply(it);
-                }
-              }, 350);
               void opts.resolveItem(it).then((resolved) => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(fallbackTimer);
-                runApply(resolved ?? it);
-              }).catch(() => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(fallbackTimer);
-                runApply(it);
-              });
-              return;
+                const addEdits = resolved?.additionalTextEdits;
+                if (!addEdits?.length || view.dom?.isConnected === false) return;
+                if (view.state.doc !== docAfterPrimary || view.state.selection.main.head !== primarySpec.cursorPos) return;
+                const mapped: Array<{ from: number; to: number; insert: string }> = [];
+                for (let i = 0; i < addEdits.length; i++) {
+                  const ed = addEdits[i];
+                  const origF = lspToPos(docBefore, ed.range.start);
+                  const origT = Math.max(origF, lspToPos(docBefore, ed.range.end));
+                  if (origT > mainFrom && origF < mainTo) continue;
+                  const shift = origF >= mainTo ? mainDelta : 0;
+                  const f = Math.max(0, Math.min(docAfterPrimary.length, origF + shift));
+                  const t = Math.max(f, Math.min(docAfterPrimary.length, origT + shift));
+                  mapped.push({ from: f, to: t, insert: ed.newText });
+                }
+                if (!mapped.length) return;
+                mapped.sort((a, b) => (a.from !== b.from ? a.from - b.from : a.to - b.to));
+                view.dispatch({
+                  changes: mapped,
+                  userEvent: 'input.complete',
+                });
+              }).catch(() => {});
             }
-            runApply(it);
           },
         };
       });
@@ -673,7 +695,7 @@ export function createIdeLspCompletionExtension(opts: {
     }
     if (!shouldOpen) return;
     const head = u.state.selection.main.head;
-    if (isDocPosInCommentOrString(u.state.doc, head)) return;
+    if (isStatePosInCommentOrString(u.state, head)) return;
     const targetView = u.view;
     queueMicrotask(() => {
       if (targetView.dom.isConnected && targetView.hasFocus) startCompletion(targetView);

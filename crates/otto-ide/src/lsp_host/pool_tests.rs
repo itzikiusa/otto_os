@@ -215,7 +215,7 @@ fn remote_script_escapes_paths_and_applies_memory_budgets() {
     };
     let script = build_remote_lsp_script("/srv/my 'app'", &launch);
     assert!(script.contains("cd '/srv/my '\\''app'\\'''"));
-    assert!(script.contains("GOMEMLIMIT=\"${GOMEMLIMIT:-512MiB}\""));
+    assert!(script.contains("GOMEMLIMIT=\"${GOMEMLIMIT:-900MiB}\""));
     assert!(script.contains("--max-old-space-size=384"));
     assert!(script.contains("exec 'pyright-langserver' '--stdio'"));
     assert!(
@@ -478,11 +478,11 @@ fn language_memory_caps_set_go_java_rust_and_node_flags() {
             .get(std::ffi::OsStr::new("GOMEMLIMIT"))
             .copied()
             .flatten(),
-        Some(std::ffi::OsStr::new("512MiB"))
+        Some(std::ffi::OsStr::new("900MiB"))
     );
     assert_eq!(
         go_envs.get(std::ffi::OsStr::new("GOGC")).copied().flatten(),
-        Some(std::ffi::OsStr::new("75"))
+        Some(std::ffi::OsStr::new("150"))
     );
 
     let mut java_cmd = tokio::process::Command::new("jdtls");

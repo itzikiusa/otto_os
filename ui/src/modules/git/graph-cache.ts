@@ -34,11 +34,12 @@ export interface GraphSnapshot extends GraphUiState {
   skipCursor: number;
 }
 
-/** Repos kept. Each snapshot holds at most what the graph had paged in
- *  (10k commits ≈ a few MB), so a handful of open tabs stays cheap. */
-const MAX_REPOS = 4;
-/** Commits kept per snapshot (~4 MB). */
+/** Repos kept in LRU memory (background repos trimmed to BACKGROUND_MAX_COMMITS). */
+const MAX_REPOS = 2;
+/** Commits kept per active snapshot (~4 MB). */
 export const MAX_COMMITS = 20_000;
+/** Commits kept for inactive/background repo snapshots (pages back in on focus). */
+const BACKGROUND_MAX_COMMITS = 500;
 const snapshots = new Map<string, GraphSnapshot>();
 
 export const graphCache = {
@@ -71,6 +72,18 @@ export const graphCache = {
     };
     snapshots.delete(repoId);
     snapshots.set(repoId, merged);
+    // Trim background repo snapshots to BACKGROUND_MAX_COMMITS so switching tabs
+    // doesn't pin 20k-commit arrays for repos off-screen.
+    for (const [id, s] of snapshots) {
+      if (id !== repoId && s.commits.length > BACKGROUND_MAX_COMMITS) {
+        snapshots.set(id, {
+          ...s,
+          commits: s.commits.slice(0, BACKGROUND_MAX_COMMITS),
+          hasMore: true,
+          skipCursor: Math.min(s.skipCursor, BACKGROUND_MAX_COMMITS),
+        });
+      }
+    }
     while (snapshots.size > MAX_REPOS) {
       const oldest = snapshots.keys().next().value!;
       snapshots.delete(oldest);

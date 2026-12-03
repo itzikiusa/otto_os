@@ -386,8 +386,23 @@ impl Row {
                                 < self.cols() - u16::from(cell.is_wide())
                             || pos.col != 0
                         {
-                            crate::term::MoveFromTo::new(prev_pos, pos)
-                                .write_buf(contents);
+                            // OTTO PATCH: on default attrs, emit 1-4 raw spaces
+                            // instead of a 4-5 byte CSI n C cursor-forward escape.
+                            let gap = if prev_pos.row == pos.row
+                                && pos.col > prev_pos.col
+                            {
+                                pos.col - prev_pos.col
+                            } else {
+                                0
+                            };
+                            if (1..=4).contains(&gap)
+                                && prev_attrs == crate::attrs::Attrs::default()
+                            {
+                                contents.push_str(&"    "[..usize::from(gap)]);
+                            } else {
+                                crate::term::MoveFromTo::new(prev_pos, pos)
+                                    .write_buf(contents);
+                            }
                         }
                         prev_pos = pos;
                     }

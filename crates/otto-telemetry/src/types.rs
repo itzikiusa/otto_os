@@ -311,6 +311,8 @@ pub struct OperationSummary {
     pub errors: u64,
     pub p50_ms: f64,
     pub p95_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99_ms: Option<f64>,
     pub max_ms: f64,
     pub total_ms: f64,
     pub trace_id: String,
@@ -347,6 +349,8 @@ pub struct Suggestion {
     pub count: u64,
     pub p50_ms: f64,
     pub p95_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99_ms: Option<f64>,
     pub max_ms: f64,
     pub total_ms: f64,
     /// Exclusive time (inclusive minus direct children) over the window; the

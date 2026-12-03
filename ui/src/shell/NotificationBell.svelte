@@ -31,7 +31,10 @@
   let open = $state(false);
   let btnEl = $state<HTMLButtonElement | null>(null);
   let panelEl = $state<HTMLElement | null>(null);
+  let listEl = $state<HTMLDivElement | null>(null);
   let panelH = $state(0);
+  /** Notice IDs actually viewed in the visible viewport while the panel was open. */
+  const viewedIds = new Set<string>();
   /** `anchor` = the bell's centre along the caret edge, in panel coordinates. */
   let pos = $state({ top: 0, left: 0, width: 360, maxHeight: 400, anchor: 20 });
   /** Which panel edge carries the caret (physical, so RTL just flips it). */
@@ -176,22 +179,49 @@
     void notifications.ensureLoaded();
   });
 
+  // Track which unread rows actually entered the panel viewport so closing
+  // marks only viewed rows read while leaving off-screen notices unread until
+  // scrolled into view or cleared with explicit "Mark all read".
+  $effect(() => {
+    if (!open || !listEl || typeof IntersectionObserver === 'undefined') return;
+    void notifications.rows;
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const raw = (entry.target as HTMLElement).dataset.unreadIds;
+          if (!raw) continue;
+          for (const id of raw.split(',')) if (id) viewedIds.add(id);
+        }
+      },
+      { root: listEl, threshold: 0.5 },
+    );
+    for (const el of listEl.querySelectorAll<HTMLElement>('[data-unread-ids]')) {
+      io.observe(el);
+    }
+    return () => io.disconnect();
+  });
+
   function toggle(): void {
     if (open) close();
     else {
       expanded = new Set();
+      viewedIds.clear();
       open = true;
     }
   }
 
-  /** Close the panel; what was on screen is now seen → mark it read. Only
-   *  the notices this client holds are marked (not the server-wide read-all),
-   *  so one the daemon created but hasn't pushed yet stays unread. Focus
-   *  returns to the bell unless the close was a row action that moved on. */
+  /** Close the panel; only rows actually viewed in the panel viewport are marked
+   *  read, keeping the explicit "Mark all read" action meaningful for off-screen
+   *  rows. Focus returns to the bell unless a row action navigated away. */
   function close(restoreFocus = true): void {
     if (!open) return;
     open = false;
-    void notifications.markSeenRead();
+    if (viewedIds.size > 0) {
+      const ids = [...viewedIds];
+      viewedIds.clear();
+      void notifications.markManyRead(ids);
+    }
     if (restoreFocus) btnEl?.focus();
   }
 
@@ -322,7 +352,7 @@
         style="top:{pos.top}px;left:{pos.left}px;width:{pos.width}px;max-height:{pos.maxHeight}px"
       >
         <span
-          class="nb-caret at-{caretSide} glass-raised"
+          class="nb-caret at-{caretSide}"
           style="--caret:{caretAt}px"
           aria-hidden="true"
         ></span>
@@ -338,7 +368,10 @@
             <span class="grow"></span>
             <button
               class="btn ghost small"
-              onclick={() => notifications.markAllRead()}
+              onclick={() => {
+                viewedIds.clear();
+                void notifications.markAllRead();
+              }}
               disabled={allRead}
             >
               Mark all read
@@ -353,7 +386,7 @@
             </button>
           </header>
 
-          <div class="panel-list">
+          <div class="panel-list" bind:this={listEl}>
             {#if notifications.error && notifications.notices.length === 0}
               <LoadState
                 what="notifications"
@@ -390,7 +423,11 @@
                   {@const n = row.latest}
                   {@const long = row.sessionId === null && isLong(n)}
                   {@const act = actionLabel(n)}
-                  <div class="nb-item" class:unread={row.unread}>
+                  <div
+                    class="nb-item"
+                    class:unread={row.unread}
+                    data-unread-ids={row.unread ? row.notices.filter((x) => !x.read).map((x) => x.id).join(',') : undefined}
+                  >
                     <button
                       class="nb-row"
                       onclick={() => activate(row)}
@@ -536,14 +573,15 @@
     overflow: hidden;
   }
 
-  /* The caret: a rotated glass square clipped to the half outside the panel,
-     its diagonal laid 1px over the panel's edge so the hairline breaks under
-     it. Only the two outer sides carry the border. */
+  /* The caret: a rotated square matched to the panel's surface/border without
+     a second backdrop-filter so the popover renders as one single blur layer. */
   .nb-caret {
     position: absolute;
     width: 14px;
     height: 14px;
     z-index: 1;
+    background: var(--glass-tint-raised);
+    border: 1px solid var(--glass-border);
     box-shadow: none;
     transform: rotate(45deg);
   }
@@ -711,104 +749,19 @@
     font-size: var(--fs-xs);
     line-height: 16px;
   }
-  .nb-time {
-    margin-inline-start: auto;
-    flex-shrink: 0;
-    padding-inline-start: 6px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .nb-text {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    line-height: 1.4;
-    word-break: break-word;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    overflow: hidden;
-  }
-  .nb-text.one {
-    -webkit-line-clamp: 1;
-    line-clamp: 1;
-  }
-
-  .nb-disclose {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    margin: -4px 0 6px;
-    margin-inline-start: 40px;
-    padding: 1px 4px;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--accent-text);
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .nb-disclose:hover {
-    background: var(--hover);
-  }
-  .nb-detail {
-    position: relative;
-    margin: 0 8px 8px;
-    margin-inline-start: 40px;
-  }
-  .nb-detail pre {
-    margin: 0;
-    max-height: 160px;
-    overflow: auto;
-    padding: 8px 10px;
-    padding-inline-end: 64px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text);
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    line-height: 1.45;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .nb-copy {
-    position: absolute;
-    top: 4px;
-    inset-inline-end: 4px;
-  }
-
-  .nb-dismiss {
-    position: absolute;
-    top: 8px;
-    inset-inline-end: 6px;
-    display: grid;
-    place-items: center;
-    width: 20px;
-    height: 20px;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    opacity: 0;
-  }
+  .nb-time { margin-inline-start: auto; flex-shrink: 0; padding-inline-start: 6px; font-size: var(--fs-xs); color: var(--text-dim); }
+  .nb-text { font-size: var(--fs-s); color: var(--text-dim); line-height: 1.4; word-break: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+  .nb-text.one { -webkit-line-clamp: 1; line-clamp: 1; }
+  .nb-disclose { display: inline-flex; align-items: center; gap: 4px; margin: -4px 0 6px; margin-inline-start: 40px; padding: 2px 4px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--accent-text); font-size: var(--fs-xs); cursor: pointer; }
+  .nb-disclose:hover { background: var(--hover); }
+  .nb-detail { position: relative; margin: 0 8px 8px; margin-inline-start: 40px; }
+  .nb-detail pre { margin: 0; max-height: 160px; overflow: auto; padding: 8px 10px; padding-inline-end: 64px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+  .nb-copy { position: absolute; top: 4px; inset-inline-end: 4px; }
+  .nb-dismiss { position: absolute; top: 8px; inset-inline-end: 6px; display: grid; place-items: center; width: 20px; height: 20px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {
-    .nb-dismiss {
-      transition: opacity var(--dur-fast) ease-out, background var(--dur-fast) ease-out;
-    }
+    .nb-dismiss { transition: opacity var(--dur-fast) ease-out, background var(--dur-fast) ease-out; }
   }
-  .nb-item:hover .nb-dismiss,
-  .nb-item:focus-within .nb-dismiss {
-    opacity: 1;
-  }
-  .nb-dismiss:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
-  .nb-dismiss:focus-visible {
-    opacity: 1;
-    outline: 2px solid var(--accent-text);
-    outline-offset: -1px;
-  }
+  .nb-item:hover .nb-dismiss, .nb-item:focus-within .nb-dismiss { opacity: 1; }
+  .nb-dismiss:hover { background: var(--hover); color: var(--text); }
+  .nb-dismiss:focus-visible { opacity: 1; outline: 2px solid var(--accent-text); outline-offset: -1px; }
 </style>

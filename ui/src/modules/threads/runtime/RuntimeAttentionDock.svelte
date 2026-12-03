@@ -230,6 +230,20 @@
     font-size: var(--fs-s);
     overflow: hidden;
   }
+  .ad[data-kind='question'] {
+    border-color: color-mix(in srgb, var(--accent-solid) 45%, var(--border));
+    background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
+  }
+  .ad[data-kind='question'] .ad-head {
+    color: var(--accent-text);
+  }
+  .ad[data-kind='secret'] {
+    border-color: color-mix(in srgb, var(--info) 45%, var(--border));
+    background: color-mix(in srgb, var(--info-soft) 55%, var(--surface));
+  }
+  .ad[data-kind='secret'] .ad-head {
+    color: var(--info);
+  }
   .ad:focus-within {
     outline: 2px solid var(--accent-line);
     outline-offset: 1px;

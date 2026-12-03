@@ -1,33 +1,23 @@
 <script lang="ts">
   // FilesPanel: multi-section file tree container (up to 4 sections).
-  // Each section is an independent FileTree rooted at its own folder, with
-  // folder navigation; it starts at the Side panel's folder (the session's
-  // cwd, or the workspace folder picked in the panel).
+  // When showing a single section (the common case), the redundant toolbar
+  // stays hidden — "Add file section" lives in the FileTree's single header
+  // menu so every vertical pixel goes to the tree.
   import { rightPanel } from '../../lib/stores/rightPanel.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { sessionFs } from '../../lib/api/fs';
   import FileTree from './FileTree.svelte';
   import Icon from '../../lib/components/Icon.svelte';
 
-  // ── section state ─────────────────────────────────────────────────────────
-
   interface Section {
     id: number;
-    /** undefined → the Side panel's folder */
     root: string | undefined;
   }
 
   let nextId = $state(1);
-
   let sections: Section[] = $state([{ id: nextId++, root: undefined }]);
-
   const MAX = 4;
 
-  // Inside an agent session the tree is the session's cwd. Engine-made cwds
-  // (workflow worktrees, persona folders, goal-loop / scheduled / swarm work
-  // dirs) live in Otto's data dir, which `/fs/*` refuses non-root callers, so
-  // the session-scoped routes back it up (PC-1, access-control-4-03). One
-  // adapter per session, so the tree doesn't reload on every render.
   const sessionSource = $derived.by(() => {
     const s = ws.activeSession;
     return rightPanel.session && s?.cwd ? sessionFs(s.id, s.cwd) : null;
@@ -45,22 +35,23 @@
 </script>
 
 <div class="fp-wrap">
-  <!-- Toolbar -->
-  <div class="fp-toolbar">
-    <span class="fp-count dim">{sections.length} / {MAX}</span>
-    <button
-      class="btn small ghost fp-add-btn"
-      disabled={sections.length >= MAX}
-      title={sections.length >= MAX ? `Up to ${MAX} file sections` : 'Add file section'}
-      aria-label="Add file section"
-      onclick={addSection}
-    >
-      <Icon name="plus" size={13} />
-      <span class="fp-add-label">Add section</span>
-    </button>
-  </div>
+  {#if sections.length > 1}
+    <div class="fp-toolbar">
+      <span class="fp-count dim">{sections.length} / {MAX} sections</span>
+      <button
+        type="button"
+        class="btn small ghost fp-add-btn"
+        disabled={sections.length >= MAX}
+        title={sections.length >= MAX ? `Up to ${MAX} file sections` : 'Add file section'}
+        aria-label="Add file section"
+        onclick={addSection}
+      >
+        <Icon name="plus" size={13} />
+        <span class="fp-add-label">Add section</span>
+      </button>
+    </div>
+  {/if}
 
-  <!-- Sections -->
   <div class="fp-sections">
     {#each sections as section, i (section.id)}
       {#if i > 0}
@@ -73,6 +64,7 @@
           navigation
           lister={sessionSource?.lister}
           reader={sessionSource?.reader}
+          onAddSection={sections.length < MAX ? addSection : undefined}
           onClose={sections.length > 1 ? () => removeSection(section.id) : undefined}
         />
       </div>
@@ -87,24 +79,20 @@
     height: 100%;
     overflow: hidden;
   }
-
-  /* ── toolbar ──────────────────────────── */
   .fp-toolbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 4px 8px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-2);
+    padding-block: 4px;
+    padding-inline: 8px;
+    border-block-end: 1px solid var(--separator);
+    background: var(--surface);
     flex-shrink: 0;
   }
-
   .fp-count {
     font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
-    letter-spacing: .06em;
   }
-
   .fp-add-btn {
     padding-inline: 6px;
     font-size: var(--fs-xs);
@@ -112,8 +100,6 @@
   .fp-add-label {
     white-space: nowrap;
   }
-
-  /* ── sections container ───────────────── */
   .fp-sections {
     flex: 1;
     display: flex;
@@ -121,19 +107,16 @@
     overflow: hidden;
     min-height: 0;
   }
-
   .fp-section {
-    /* Each section gets an equal share of the available height */
     flex: 1 1 0;
     min-height: 80px;
     overflow: hidden;
     display: flex;
     flex-direction: column;
   }
-
   .fp-divider {
     flex-shrink: 0;
-    height: 3px;
-    background: var(--border);
+    block-size: 2px;
+    background: var(--separator);
   }
 </style>

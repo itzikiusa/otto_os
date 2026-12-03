@@ -34,6 +34,7 @@ export interface GraphDataHost {
   readonly repoId: string;
   onstatus(s: RepoStatusResp): void;
   graphVisible(): boolean;
+  onresolveconflicts?: () => void;
 }
 
 // ── History paging ──────────────────────────────────────────────────────────
@@ -676,13 +677,16 @@ export function createGraphData(h: GraphDataHost) {
     try {
       const s = await api.post<RepoStatusResp>(`/repos/${h.repoId}${path}`, body);
       await refreshAfter(s);
-      // A 200 that left an operation mid-flight (a conflicting cherry-pick /
-      // revert) is NOT a success — say what happened and where to finish it.
-      if (s.op_in_progress) {
-        toasts.warn(
-          `${okTitle} — conflicts`,
-          'Unresolved conflicts remain. Open "Resolve conflicts" to finish or abort.',
-        );
+      // A 200 that left an operation mid-flight (cherry-pick / revert) or
+      // unmerged paths (stash apply/pop) is NOT a clean success — open the
+      // Conflict Resolver and report a durable warning.
+      const conflicts = (s.changes ?? []).filter((c) => c.kind === 'conflicted').length;
+      if (s.op_in_progress || conflicts > 0) {
+        const detail = conflicts > 0
+          ? `${conflicts === 1 ? '1 file needs' : `${conflicts} files need`} resolution — opening Conflict Resolver.${path === '/stash' ? ' The stash entry was kept.' : ''}`
+          : 'Unresolved conflicts remain. Open "Resolve conflicts" to finish or abort.';
+        toasts.warn(`${okTitle} — conflicts`, detail);
+        if (conflicts > 0) h.onresolveconflicts?.();
       } else {
         toasts.success(okTitle, okDetail);
       }

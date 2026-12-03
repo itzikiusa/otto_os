@@ -8,6 +8,8 @@
   import { guardUnsaved } from '../../lib/leaveGuard';
   import { renderPrMarkdown } from './prMarkdown';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { focusFirstField } from '../../lib/inlineEdit';
   import { loadErrorText } from '../../lib/loadError';
   import { rel } from '../../lib/stores/now.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -23,11 +25,13 @@
     /** Resolve/reopen the thread on the provider. Only offered on thread heads
      *  that carry a provider thread_id. */
     onresolve?: (threadId: string, resolved: boolean) => Promise<void>;
+    /** Jump to the comment's file/line in the Files tab. */
+    onjump?: () => void;
     depth?: number;
     /** The thread head (set on replies): names who a reply-to-a-reply answers. */
     root?: PrComment;
   }
-  let { comment, onreply, onresolve, depth = 0, root }: Props = $props();
+  let { comment, onreply, onresolve, onjump, depth = 0, root }: Props = $props();
 
   const actions = prCommentActions();
   const summary = $derived(isReviewSummary(comment));
@@ -79,15 +83,32 @@
   const indent = $derived(Math.min(depth, 4) * (viewport.isMobile ? 9 : 18));
 
   function onEditKey(e: KeyboardEvent): void {
-    if (isComposerSubmitKey(e)) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!editBusy) editing = false;
+    } else if (isComposerSubmitKey(e)) {
       e.preventDefault();
       void saveEdit();
     }
   }
   function onReplyKey(e: KeyboardEvent): void {
-    if (isComposerSubmitKey(e)) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!busy) replying = false;
+    } else if (isComposerSubmitKey(e)) {
       e.preventDefault();
       void submitReply();
+    }
+  }
+  function onLocClick(e: MouseEvent): void {
+    if (!comment.path) return;
+    const locStr = comment.line !== null ? `${comment.path}:${comment.line}` : comment.path;
+    if (onjump && !e.shiftKey) {
+      onjump();
+    } else {
+      void copyWithToast(locStr, 'Location');
     }
   }
 
@@ -122,7 +143,12 @@
     <span class="cmt-avatar">{comment.author.slice(0, 1).toUpperCase()}</span>
     <span class="cmt-author">{comment.author}</span>
     {#if comment.path && comment.line !== null && depth === 0}
-      <span class="chip mono cmt-loc">{comment.path}:{comment.line}</span>
+      <button
+        type="button"
+        class="chip mono cmt-loc cmt-loc-btn"
+        title={onjump ? `Jump to ${comment.path}:${comment.line} (Shift-click to copy)` : `Copy ${comment.path}:${comment.line}`}
+        onclick={onLocClick}
+      >{comment.path}:{comment.line}</button>
     {/if}
     {#if isHead && comment.resolved}
       <span class="chip ok cmt-status" title="This thread is resolved on the provider">Resolved</span>
@@ -138,7 +164,7 @@
   {#if answers}<div class="cmt-answers dim" dir="auto">↪ replying to {answers}</div>{/if}
   {#if editing}
     <div class="cmt-actions">
-      <textarea dir="auto" class="input" rows="3" bind:value={editText} disabled={editBusy} aria-label="Edit comment" onkeydown={onEditKey}></textarea>
+      <textarea dir="auto" class="input" rows="3" bind:value={editText} disabled={editBusy} aria-label="Edit comment" onkeydown={onEditKey} use:focusFirstField></textarea>
       {#if editError}<p class="reply-error" use:announceShown={{ text: `Couldn’t save the comment. ${editError}`, assertive: true }}>Couldn’t save the comment. {editError}</p>{/if}
       <div class="cmt-compose-foot">
         <span class="cmt-compose-hint dim">{prCommentPostHint(actions?.postTarget?.(), 'edit')}</span>
@@ -156,7 +182,7 @@
   {#if onreply || canResolve}
     <div class="cmt-actions">
       {#if replying}
-        <textarea dir="auto" class="input" rows="2" bind:value={replyText} disabled={busy} aria-label="Reply" placeholder="Reply…" onkeydown={onReplyKey}></textarea>
+        <textarea dir="auto" class="input" rows="2" bind:value={replyText} disabled={busy} aria-label="Reply" placeholder="Reply…" onkeydown={onReplyKey} use:focusFirstField></textarea>
         {#if replyError}<p class="reply-error" use:announceShown={{ text: `Couldn’t post reply. ${replyError}`, assertive: true }}>Couldn’t post reply. {replyError} Try Reply again.</p>{/if}
         <div class="cmt-compose-foot">
           <span class="cmt-compose-hint dim">{prCommentPostHint(actions?.postTarget?.(), 'reply')}</span>
@@ -216,6 +242,13 @@
   }
   .cmt-date {
     font-size: var(--fs-xs);
+  }
+  .cmt-loc-btn {
+    cursor: pointer;
+    color: var(--accent-text);
+  }
+  .cmt-loc-btn:hover {
+    background: var(--accent-soft);
   }
   .cmt-more { margin-inline-start: auto; padding-inline: 6px; }
   .cmt-review {

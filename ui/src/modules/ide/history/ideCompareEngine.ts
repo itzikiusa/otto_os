@@ -176,8 +176,9 @@ export function applyLeftHunkToRight(
   leftText: string,
   rightText: string,
   hunkIndex: number,
+  precomputed?: SideBySideComparison,
 ): string {
-  const cmp = computeSideBySideComparison(leftText, rightText);
+  const cmp = precomputed ?? computeSideBySideComparison(leftText, rightText);
   const hunk = cmp.hunks[hunkIndex];
   if (!hunk) return rightText;
   if (cmp.hunks.length === 1 && hunk.leftCount === cmp.leftLineCount && hunk.rightCount === cmp.rightLineCount) {

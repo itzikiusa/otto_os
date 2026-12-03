@@ -6,7 +6,11 @@
   // approvals and questions are answered in it), never copied. Its own chunk:
   // a canvas of terminals only never loads it. No pop-out (terminals only), no
   // Terminal ⇄ Chat switch (a thread is only a chat).
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import { rowMenu } from '../../lib/rowMenu';
+  import { focusOnMount } from '../../lib/focusOnMount';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { toastError } from '../../lib/toastError';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -63,7 +67,36 @@
   });
   let paneW = $state(0);
   let headEl = $state<HTMLElement | null>(null);
+  let titleBtnEl = $state<HTMLButtonElement | null>(null);
+  let renaming = $state(false);
+  let draftTitle = $state('');
   const gripOn = $derived(showGrip && dragKey != null && !viewport.isPhone);
+  function startRename(): void {
+    if (ws.myRole === 'viewer') return;
+    draftTitle = s?.title ?? '';
+    renaming = true;
+  }
+  function cancelRename(): void {
+    renaming = false;
+    void tick().then(() => titleBtnEl?.focus());
+  }
+  async function commitRename(): Promise<void> {
+    if (!renaming) return;
+    renaming = false;
+    const next = draftTitle.trim();
+    if (!next || next === (s?.title ?? '')) {
+      void tick().then(() => titleBtnEl?.focus());
+      return;
+    }
+    try {
+      await runtimeThreads.rename(threadId, next);
+      void tick().then(() => titleBtnEl?.focus());
+    } catch (e) {
+      toastError('Couldn’t rename thread', e);
+      draftTitle = next;
+      renaming = true;
+    }
+  }
 
   // A thread that is gone (or belongs to another workspace, e.g. persisted in
   // tabs before cross-workspace clicks switched workspaces) leaves the canvas.
@@ -130,27 +163,50 @@
   <header class="tpane-head" class:touch={!viewport.isDesktop} bind:this={headEl}>
     <PanePhoneRow part="lead" />
     <span class="tpane-word {word.tone}" data-testid="pane-status" data-state={st.key} title={st.hint ?? st.label}>{word.word}</span>
-    <button
-      type="button"
-      class="tpane-title"
-      class:draggable={gripOn}
-      draggable={gripOn ? 'true' : undefined}
-      dir="auto"
-      title="{s?.title ?? 'Thread'} — right-click for options"
-      ondragstart={gripOn ? onDragStart : undefined}
-      ondragend={gripOn ? () => ondragpane?.('end') : undefined}
-      oncontextmenu={(e) => { e.preventDefault(); openMenu(e); }}
-    >{s?.title ?? 'Thread'}</button>
-    {#if where}<span class="tpane-where mono" dir="ltr" title={s?.cwd ?? where}>{where}</span>{/if}
+    {#if renaming}
+      <input
+        dir="auto"
+        class="tpane-rename"
+        aria-label="Thread name"
+        bind:value={draftTitle}
+        use:focusOnMount
+        onblur={() => void commitRename()}
+        onkeydown={(e) => {
+          if (e.key === 'Enter') void commitRename();
+          else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
+        }}
+        onmousedown={(e) => e.stopPropagation()}
+      />
+    {:else}
+      <button
+        use:rowMenu
+        bind:this={titleBtnEl}
+        type="button"
+        class="tpane-title"
+        class:draggable={gripOn}
+        draggable={gripOn ? 'true' : undefined}
+        dir="auto"
+        title="{s?.title ?? 'Thread'} — double-click to rename, right-click for options"
+        ondblclick={startRename}
+        ondragstart={gripOn ? onDragStart : undefined}
+        ondragend={gripOn ? () => ondragpane?.('end') : undefined}
+        oncontextmenu={(e) => { e.preventDefault(); openMenu(e); }}
+        onkeydown={(e) => {
+          if (e.key === 'F2') { e.preventDefault(); startRename(); }
+        }}
+      >{s?.title ?? 'Thread'}</button>
+    {/if}
+    {#if where}<button type="button" class="tpane-where mono" dir="ltr" title="Copy {s?.cwd ?? where}" onclick={() => void copyWithToast(s?.cwd ?? where, 'folder path')}>{where}</button>{/if}
     <span class="grow"></span>
     {#if showZoom}
       <button
         type="button"
         class="icon-btn tpane-zoom"
+        aria-pressed={maximized}
         onmousedown={(e) => e.stopPropagation()}
         onclick={() => ws.toggleMaximize(threadId)}
-        title={maximized ? 'Restore tiled view' : 'Zoom in on this thread'}
-        aria-label={maximized ? 'Restore tiled view' : 'Zoom in on this thread'}
+        title={maximized ? 'Restore layout' : 'Zoom in on this thread'}
+        aria-label={maximized ? 'Restore layout' : 'Zoom in on this thread'}
       ><Icon name={maximized ? 'minimize' : 'maximize'} size={13} /></button>
     {/if}
     <button type="button" class="icon-btn tpane-more" title="More…" aria-label="More… — {s?.title ?? 'thread'}" aria-haspopup="menu" onclick={openMenu}><Icon name="more" size={13} /></button>
@@ -246,14 +302,35 @@
     color: color-mix(in srgb, var(--text) 82%, transparent);
     font-weight: 500;
   }
+  .tpane-rename {
+    flex: 0 1 180px;
+    min-width: 80px;
+    height: 22px;
+    padding: 0 6px;
+    border: 1px solid var(--accent-line-strong);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
+  }
   .tpane-where {
     flex: 0 1000 auto;
     min-width: 0;
+    padding: 2px 4px;
+    border: 0;
+    border-radius: var(--radius-s);
+    background: transparent;
     font-size: var(--fs-xs);
     color: var(--text-dim);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  .tpane-where:hover {
+    background: var(--hover);
+    color: var(--text);
   }
   .grow {
     flex: 1 1 0;

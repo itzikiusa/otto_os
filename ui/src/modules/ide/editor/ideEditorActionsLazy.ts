@@ -64,6 +64,13 @@ export function openIdeTabContextMenu(
     { label: 'Close to the right', disabled: !hasTabsToRight, action: () => ide.closeTabsToRight(tab.path) },
     { label: 'Close unmodified', action: () => void closeUnmodifiedIdeTabs() },
     { label: 'Close all', action: () => void closeAllIdeTabs() },
+    {
+      label: 'Reopen closed tab',
+      icon: 'undo',
+      hint: '⌘⇧T',
+      disabled: ide.closedTabPaths.length === 0,
+      action: () => void ide.reopenClosedTab(),
+    },
     { separator: true },
     {
       label: 'Local History: Show History…',
@@ -99,14 +106,19 @@ export function openIdeTabContextMenu(
 export function openIdeOverflowTabsMenu(anchor: HTMLElement | null): void {
   const items: MenuItem[] = ide.tabs.map((t) => {
     const dirty = t.dirty ?? (t.content !== t.savedContent);
+    const pinned = isIdeTabPinned(t);
+    const rel = ide.relativePath(t.path);
+    const dirHint = ideParentFolderHint(rel);
+    const stateTag = [pinned ? 'pinned' : '', dirty ? 'modified' : ''].filter(Boolean).join(', ');
     return {
       label: `${formatIdeTabDisplayName(t, ide.tabs, 34)}${dirty ? ' •' : ''}`,
-      icon: t.path === ide.activePath ? 'check' : isIdeTabPinned(t) ? 'pin' : t.readOnly ? 'lock' : 'file',
-      // The parent folder, not the whole relative path (which squeezed the name to a stub).
-      hint: ideParentFolderHint(ide.relativePath(t.path)),
+      icon: t.path === ide.activePath ? 'check' : pinned ? 'pin' : t.readOnly ? 'lock' : 'file',
+      hint: [dirHint, stateTag].filter(Boolean).join(' · ') || undefined,
+      title: rel,
       action: () => {
         if (ide.activePath && ide.activePath !== t.path) flushAutoLocalHistorySnapshot(ide.activePath);
         ide.activePath = t.path;
+        queueMicrotask(() => ide.editorHandleForPath(t.path)?.focus());
       },
     };
   });
@@ -117,27 +129,48 @@ export function openIdeOverflowTabsMenu(anchor: HTMLElement | null): void {
   const pvLabel = { source: 'Editor', split: 'Editor and preview', preview: 'Preview' } as const;
   const pvIcon = { source: 'editorLines', split: 'editorSplit', preview: 'image' } as const;
   if (pvModes.length) {
-    items.push({ separator: true }, ...pvModes.map((m) => ({ label: pvLabel[m], icon: pvIcon[m], checked: pvCur === m, action: () => idePreviewMode.set(ide.activePath, m) })));
+    items.push(
+      { separator: true, pinned: true },
+      ...pvModes.map((m) => ({
+        label: pvLabel[m],
+        icon: pvIcon[m],
+        checked: pvCur === m,
+        pinned: true,
+        action: () => idePreviewMode.set(ide.activePath, m),
+      })),
+    );
   }
   // Stacked layout: no status strip, so its Jenkins menu (the project's controller) lives here.
   const jenkinsPath = ide.activePath;
   if (ideLayout.stack && anchor && jenkinsPath && isJenkinsProjectFile(jenkinsPath)) {
-    items.push({ separator: true }, {
-      label: 'Jenkins controller…',
-      icon: 'pipeline',
-      action: () => void import('../jenkins/ideJenkins.svelte').then((m) => m.ideJenkins.openMenu(anchor, jenkinsPath)),
-    });
+    items.push(
+      { separator: true, pinned: true },
+      {
+        label: 'Jenkins controller…',
+        icon: 'pipeline',
+        pinned: true,
+        action: () => void import('../jenkins/ideJenkins.svelte').then((m) => m.ideJenkins.openMenu(anchor, jenkinsPath)),
+      },
+    );
   }
   items.push(
-    { separator: true },
+    { separator: true, pinned: true },
     // Stacked layout: the editor toolbar row is hidden to give the code that row.
     ...(ideLayout.stack
-      ? [{ label: 'Show editor toolbar', icon: 'panel' as const, checked: ideEditorChrome.subbarShown, action: () => (ideEditorChrome.subbarShown = !ideEditorChrome.subbarShown) }]
+      ? [{ label: 'Show editor toolbar', icon: 'panel' as const, checked: ideEditorChrome.subbarShown, pinned: true, action: () => (ideEditorChrome.subbarShown = !ideEditorChrome.subbarShown) }]
       : []),
-    { label: 'Close unmodified tabs', action: () => void closeUnmodifiedIdeTabs() },
-    { label: 'Close all tabs', icon: 'x', action: () => void closeAllIdeTabs() },
+    {
+      label: 'Reopen closed tab',
+      icon: 'undo',
+      hint: '⌘⇧T',
+      pinned: true,
+      disabled: ide.closedTabPaths.length === 0,
+      action: () => void ide.reopenClosedTab(),
+    },
+    { label: 'Close unmodified tabs', pinned: true, action: () => void closeUnmodifiedIdeTabs() },
+    { label: 'Close all tabs', icon: 'x', pinned: true, action: () => void closeAllIdeTabs() },
   );
-  ctxMenu.showAt(anchor, items, { align: 'end' });
+  ctxMenu.showAt(anchor, items, { align: 'end', filter: ide.tabs.length > 5, filterPlaceholder: 'Filter open tabs…' });
 }
 
 function isImportBindingLine(lineText: string): boolean {

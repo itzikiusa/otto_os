@@ -1326,7 +1326,7 @@ async fn run_loop_inner(ctx: &dyn K8sCtx, cluster_id: Id, cancel: Arc<AtomicBool
             .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
             .map(|t| t.with_timezone(&Utc));
 
-        let out = run_cycle_with(
+        let out = crate::cli::background(run_cycle_with(
             ctx,
             &cluster,
             &cfg,
@@ -1334,7 +1334,7 @@ async fn run_loop_inner(ctx: &dyn K8sCtx, cluster_id: Id, cancel: Arc<AtomicBool
             prev_at,
             sink.as_ref(),
             &mut state,
-        )
+        ))
         .await;
         let ok = out.status.last_ok_at.is_some();
         let cur: Option<Arc<Snapshot>> = out.snapshot.map(Arc::new);

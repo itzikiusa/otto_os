@@ -283,13 +283,12 @@
         }}
       >
       {#if home.active}
-        {#each home.views as v, vi (v.id)}
-          {@const on = v.id === home.active.id}
+        {@const v = home.active}
+        {@const vi = home.activeIndex}
+        {#key v.id}
           <div
             class="view read-col"
             class:phone={viewport.isPhone}
-            hidden={!on}
-            inert={!on}
             style:--row="{ROW_PX}px"
             style:--gap="{GAP_PX}px"
             style:--slide-from="{48 * home.slideDir}px"
@@ -308,10 +307,10 @@
               </div>
             {:else}
               {#each v.boxes as b, i (b.id)}
-                {@const z = on && zoomId === b.id}
+                {@const z = zoomId === b.id}
                 {#if HomeBoxView.component}
                   {@const Box = HomeBoxView.component}
-                  <Box box={b} viewId={v.id} index={i} count={v.boxes.length} zoomed={z} covered={on && !!zoomId && !z} active={on && (!zoomId || z)} ondragbox={(id) => (dragId = id)} ondropon={dropOn} />
+                  <Box box={b} viewId={v.id} index={i} count={v.boxes.length} zoomed={z} covered={!!zoomId && !z} active={!zoomId || z} ondragbox={(id) => (dragId = id)} ondropon={dropOn} />
                 {:else}
                   <div class="box-ph" style:grid-column={viewport.isPhone ? null : `span ${b.w}`} style:grid-row="span {b.h}">
                     {#if HomeBoxView.error}
@@ -322,7 +321,7 @@
               {/each}
             {/if}
           </div>
-        {/each}
+        {/key}
       {:else}
         <div class="empty">
           <EmptyState variant="page" icon="grid" title="No spaces yet" body="Create a space, then pin widgets to it." actionLabel="Add space" actionIcon="plus" onaction={addView} />
@@ -513,25 +512,15 @@
     grid-auto-flow: dense;
     gap: var(--gap);
     align-content: start;
-  }
-  .view.phone {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  /* `hidden` must win over the grid/flex display above. */
-  .view[hidden] {
-    display: none;
-  }
-  /* The slide-in plays each time a space is shown: a CSS animation restarts
-     when its element leaves display:none (no remount needed). The shared
-     edge slide (--slide-from is set per direction on the element) plus the
-     entrance fade. */
-  .view:not([hidden]) {
     animation:
       otto-slide-in var(--dur-enter) var(--ease-out),
       otto-fade-in var(--dur-enter) var(--ease-out);
   }
+  .view.phone {
+    grid-template-columns: minmax(0, 1fr);
+  }
   @media (prefers-reduced-motion: reduce) {
-    .view:not([hidden]) {
+    .view {
       animation: none;
     }
   }

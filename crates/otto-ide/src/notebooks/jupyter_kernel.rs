@@ -269,14 +269,21 @@ impl Outputs {
             .unwrap_or("stdout");
         let text = content.get("text").and_then(Value::as_str).unwrap_or("");
         // Consecutive chunks of one stream merge into one output, as Jupyter does.
+        // Mutate the existing JSON string in-place so repeated stream chunks stay
+        // amortized O(1) instead of O(N^2) format!-reallocation.
         if let Some(last) = self.items.last_mut() {
-            if last["output_type"] == "stream" && last["name"] == name {
-                let merged = format!("{}{text}", last["text"].as_str().unwrap_or(""));
-                if merged.len() <= MAX_OUTPUT_BYTES && self.bytes + text.len() <= MAX_CELL_BYTES {
-                    self.bytes += text.len();
-                    last["text"] = Value::String(merged);
-                    self.emit_set(self.items.len() - 1);
-                    return;
+            if last.get("output_type").and_then(Value::as_str) == Some("stream")
+                && last.get("name").and_then(Value::as_str) == Some(name)
+            {
+                if let Some(Value::String(existing)) = last.get_mut("text") {
+                    if existing.len().saturating_add(text.len()) <= MAX_OUTPUT_BYTES
+                        && self.bytes.saturating_add(text.len()) <= MAX_CELL_BYTES
+                    {
+                        existing.push_str(text);
+                        self.bytes += text.len();
+                        self.emit_set(self.items.len() - 1);
+                        return;
+                    }
                 }
             }
         }

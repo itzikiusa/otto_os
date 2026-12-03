@@ -211,15 +211,19 @@ export class WriteQueue {
   private write: (bytes: Uint8Array, done: () => void) => void;
   private readonly flow: TermFlow;
   private canSend: () => boolean;
+  private readonly schedulePump?: (run: () => void) => void;
+  private pumpScheduled = false;
 
   constructor(
     write: (bytes: Uint8Array, done: () => void) => void,
     flow: TermFlow,
     canSend: () => boolean = () => true,
+    schedulePump?: (run: () => void) => void,
   ) {
     this.write = write;
     this.flow = flow;
     this.canSend = canSend;
+    this.schedulePump = schedulePump;
   }
 
   /** Re-point the emulator/socket callbacks (park → adopt, see
@@ -247,16 +251,63 @@ export class WriteQueue {
     this.flow.add(n, this.canSend());
     this.q.push({ bytes, onParsed, stream });
     this.queued += n;
-    this.pump();
+    const schedule = this.schedulePump;
+    if (schedule) {
+      if (!this.pumpScheduled) {
+        this.pumpScheduled = true;
+        schedule(() => {
+          this.pumpScheduled = false;
+          this.pump();
+        });
+      }
+    } else {
+      this.pump();
+    }
   }
 
-  /** Hand slices to xterm while there is room inside it. */
+  /** Hand slices to xterm while there is room inside it, coalescing
+   *  consecutive queued chunks of the same stream up to WRITE_SLICE into one
+   *  `term.write()` call instead of scheduling dozens of separate callbacks. */
   private pump(): void {
     while (this.q.length && this.inflight < WRITE_INFLIGHT) {
       const head = this.q[0];
+      const stream = head.stream;
       let slice: Uint8Array;
       let hook: (() => void) | undefined;
-      if (head.bytes.byteLength <= WRITE_SLICE) {
+      if (head.bytes.byteLength < WRITE_SLICE && this.q.length > 1 && this.q[1].stream === stream) {
+        let total = head.bytes.byteLength;
+        let count = 1;
+        while (
+          count < this.q.length &&
+          this.q[count].stream === stream &&
+          total + this.q[count].bytes.byteLength <= WRITE_SLICE
+        ) {
+          total += this.q[count].bytes.byteLength;
+          count++;
+        }
+        if (count > 1) {
+          const merged = new Uint8Array(total);
+          const hooks: (() => void)[] = [];
+          let off = 0;
+          for (let i = 0; i < count; i++) {
+            const item = this.q.shift()!;
+            merged.set(item.bytes, off);
+            off += item.bytes.byteLength;
+            if (item.onParsed) hooks.push(item.onParsed);
+          }
+          slice = merged;
+          if (hooks.length === 1) hook = hooks[0];
+          else if (hooks.length > 1) {
+            hook = () => {
+              for (const fn of hooks) fn();
+            };
+          }
+        } else {
+          this.q.shift();
+          slice = head.bytes;
+          hook = head.onParsed;
+        }
+      } else if (head.bytes.byteLength <= WRITE_SLICE) {
         this.q.shift();
         slice = head.bytes;
         hook = head.onParsed;
@@ -265,7 +316,6 @@ export class WriteQueue {
         head.bytes = head.bytes.subarray(WRITE_SLICE);
       }
       const n = slice.byteLength;
-      const stream = head.stream;
       this.queued -= n;
       this.inflight += n;
       let settled = false;
@@ -433,37 +483,57 @@ export class QuietRepaint {
  * SENT, or on a forced (attach / focus / adopt) sync, which the daemon drops
  * for free when the PTY already has that size.
  *
- * `compact`: ask for a fresh server snapshot (agent TUI panes only) when the
- * PTY grid changed OR the LOCAL xterm reflowed since the last decision. The
- * second case is the garbled-pane-after-a-tab-switch bug (review 01 G1): a
- * pane that goes A→B→A locally (a layout settling on leave/return, the font
- * auto-fit, a parked engine at a stray size) reflowed its own buffer twice,
- * yet the final grid equals the last one sent — no SIGWINCH, so the TUI
- * never repaints, and without the snapshot the reflowed (cursor-addressed,
- * now wrong) screen stayed until a reset.
+ * `compact`: NEVER request a 4,000-line full scrollback re-dump on mere
+ * container resizes (sidebar toggle / window widen) — sending `resize` lets
+ * the live PTY reflow cleanly without resetting xterm or flashing scrollback.
+ * Only an A→B→A local reflow where the PTY grid did NOT change (`!sentChanged
+ * && localReflowed`) requests a compact (no SIGWINCH will fire to repaint).
  */
 export function resizeDecision(o: {
   sentChanged: boolean;
   localReflowed: boolean;
   force: boolean;
   preferDom: boolean;
-  /** The grid last sent / the grid about to be sent (perf F1). When given, a
-   *  CHANGED grid compacts only when it is a meaningful change for a
-   *  bottom-anchored TUI: wider (the widen-leaves-a-void case), or more than
-   *  `COMPACT_ROW_DELTA` rows taller/shorter. A narrower grid is repainted by
-   *  the TUI's own SIGWINCH redraw. An unknown previous grid (0) compacts. */
   prev?: { cols: number; rows: number };
   next?: { cols: number; rows: number };
 }): { send: boolean; compact: boolean } {
-  let significant = true;
-  if (o.sentChanged && o.prev && o.next && o.prev.cols > 0 && o.prev.rows > 0) {
-    significant = o.next.cols > o.prev.cols || Math.abs(o.next.rows - o.prev.rows) > COMPACT_ROW_DELTA;
-  }
   return {
     send: o.sentChanged || o.force,
-    compact: o.preferDom && (o.sentChanged ? significant : o.localReflowed),
+    compact: o.preferDom && !o.sentChanged && o.localReflowed,
   };
 }
 
 /** Row change (either way) below which a confirmed resize does not compact. */
 export const COMPACT_ROW_DELTA = 2;
+
+/** Grace window before tearing down a WebGL2 context after hiding/switching
+ *  tabs, so brief Cmd+Tab / tab switches never wipe the glyph atlas. */
+export const WEBGL_HIDE_GRACE_MS = 30_000;
+
+const DANGEROUS_PASTE_RE =
+  /(?:^|[\n;&|]\s*)(?:sudo\b|rm\s+[^\n]*-[a-zA-Z]*r[a-zA-Z]*f|rm\s+[^\n]*-[a-zA-Z]*f[a-zA-Z]*r|mkfs\b|dd\s+if=|chmod\s+-R\s+777|:\(\)\s*\{)|(?:curl|wget)\b[^|\n]*\|\s*(?:ba|z)?sh\b/i;
+
+/** Detect multi-line pastes that warrant confirmation before writing to a PTY.
+ *  Single-line pastes never prompt. */
+export function inspectPasteSafety(text: string): {
+  needsConfirm: boolean;
+  dangerous: boolean;
+  lineCount: number;
+  preview: string;
+} {
+  const normalized = text.replace(/\r\n?/g, '\n');
+  if (!normalized.includes('\n')) {
+    return { needsConfirm: false, dangerous: false, lineCount: 1, preview: '' };
+  }
+  const lines = normalized.split('\n');
+  const trimmedLines = lines.length > 0 && lines[lines.length - 1] === '' ? lines.slice(0, -1) : lines;
+  const lineCount = trimmedLines.length;
+  const dangerous = DANGEROUS_PASTE_RE.test(normalized);
+  const needsConfirm = lineCount >= 3 || (lineCount >= 2 && dangerous);
+  const preview = trimmedLines
+    .slice(0, 4)
+    .map((l) => (l.length > 80 ? `${l.slice(0, 77)}…` : l))
+    .join('\n')
+    .concat(lineCount > 4 ? `\n… (${lineCount - 4} more lines)` : '');
+  return { needsConfirm, dangerous, lineCount, preview };
+}

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '../../../lib/api/client';
+  import { copyWithToast } from '../../../lib/clipboard';
   import { loadErrorText } from '../../../lib/loadError';
   import type { DiscoveredEndpoint, RouteDiscoveryReport } from '../../../lib/api/types';
   import Badge from '../../../lib/components/Badge.svelte';
@@ -17,14 +18,40 @@
     onClose: () => void;
   }
 
+  type AuthPostureFilter = 'all' | 'public' | 'unannotated' | 'auth';
+  const METHOD_PILLS = ['ALL', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
+
   let { base, projectName, onOpenEndpoint, onClose }: Props = $props();
 
-  let report = $state<RouteDiscoveryReport | null>(null);
+  let report = $state.raw<RouteDiscoveryReport | null>(null);
   let loading = $state(true);
   let error = $state('');
   let search = $state('');
+  let debouncedSearch = $state('');
   let repoFilter = $state('all');
+  let methodFilter = $state<string>('ALL');
+  let authFilter = $state<AuthPostureFilter>('all');
   let alive = true;
+
+  $effect(() => {
+    const q = search;
+    if (!q.trim()) {
+      debouncedSearch = '';
+      return;
+    }
+    const timer = setTimeout(() => {
+      debouncedSearch = q;
+    }, 80);
+    return () => clearTimeout(timer);
+  });
+
+  const indexedEndpoints = $derived.by(() =>
+    (report?.endpoints ?? []).map((ep) => ({
+      ep,
+      methodUpper: ep.method.toUpperCase(),
+      haystack: `${ep.method} ${ep.path} ${ep.repo} ${ep.file} ${ep.framework} ${ep.auth_hint ?? ''}`.toLowerCase(),
+    })),
+  );
 
   const uniqueRepos = $derived.by(() => {
     const names = new Set<string>();
@@ -32,16 +59,34 @@
     return [...names].sort((a, b) => a.localeCompare(b));
   });
 
+  const hasActiveRouteFilters = $derived(
+    Boolean(search.trim()) || repoFilter !== 'all' || methodFilter !== 'ALL' || authFilter !== 'all',
+  );
+
   const filteredEndpoints = $derived.by(() => {
-    const query = search.trim().toLowerCase();
-    return (report?.endpoints ?? []).filter((ep) => {
-      if (repoFilter !== 'all' && ep.repo !== repoFilter) return false;
-      if (!query) return true;
-      return `${ep.method} ${ep.path} ${ep.repo} ${ep.file} ${ep.framework} ${ep.auth_hint ?? ''}`
-        .toLowerCase()
-        .includes(query);
-    });
+    const query = debouncedSearch.trim().toLowerCase();
+    const out: DiscoveredEndpoint[] = [];
+    for (let i = 0; i < indexedEndpoints.length; i += 1) {
+      const row = indexedEndpoints[i];
+      const ep = row.ep;
+      if (repoFilter !== 'all' && ep.repo !== repoFilter) continue;
+      if (methodFilter !== 'ALL' && row.methodUpper !== methodFilter) continue;
+      if (authFilter === 'public' && ep.auth_hint !== 'explicitly_public') continue;
+      if (authFilter === 'unannotated' && Boolean(ep.auth_hint)) continue;
+      if (authFilter === 'auth' && (!ep.auth_hint || ep.auth_hint === 'explicitly_public')) continue;
+      if (query && !row.haystack.includes(query)) continue;
+      out.push(ep);
+    }
+    return out;
   });
+
+  function clearRouteFilters(): void {
+    search = '';
+    debouncedSearch = '';
+    repoFilter = 'all';
+    methodFilter = 'ALL';
+    authFilter = 'all';
+  }
 
   async function discover(refresh = false) {
     loading = true;
@@ -143,58 +188,102 @@
           {/each}
         </select>
       {/if}
-    </div>
-
-    <div class="sec-routes-list-wrap">
-      <table class="sec-routes-table">
-        <thead>
-          <tr>
-            <th>Method</th>
-            <th>Path</th>
-            <th>Framework</th>
-            <th>Source</th>
-            <th>Auth hint</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each filteredEndpoints.slice(0, 200) as ep (`${ep.root}:${ep.method}:${ep.path}`)}
-            <tr>
-              <td><Badge tone={methodTone(ep.method)} label={ep.method} /></td>
-              <td class="sec-route-path"><code>{ep.path}</code></td>
-              <td><span class="sec-muted">{ep.framework}</span></td>
-              <td>
-                {#if onOpenEndpoint}
-                  <button
-                    type="button"
-                    class="sec-route-link"
-                    onclick={() => onOpenEndpoint?.(ep)}
-                    title={`${ep.repo}/${ep.file}${ep.line ? `:${ep.line}` : ''}`}
-                  >
-                    {ep.repo}/{ep.file}{ep.line ? `:${ep.line}` : ''}
-                  </button>
-                {:else}
-                  <span class="sec-muted">{ep.repo}/{ep.file}{ep.line ? `:${ep.line}` : ''}</span>
-                {/if}
-              </td>
-              <td>
-                {#if ep.auth_hint === 'explicitly_public'}
-                  <Badge tone="warn" label="Public" />
-                {:else if ep.auth_hint === 'optional_auth'}
-                  <Badge tone="info" label="Optional auth" />
-                {:else if ep.auth_hint}
-                  <Badge tone="ok" label="Auth detected" />
-                {:else}
-                  <span class="sec-muted">Unannotated</span>
-                {/if}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-      {#if filteredEndpoints.length > 200}
-        <p class="sec-muted">Showing first 200 of {filteredEndpoints.length} routes. Download OpenAPI JSON for the complete list.</p>
+      <select aria-label="Filter routes by auth posture" bind:value={authFilter}>
+        <option value="all">All auth</option>
+        <option value="public">Public</option>
+        <option value="unannotated">Unannotated</option>
+        <option value="auth">Auth detected</option>
+      </select>
+      {#if hasActiveRouteFilters}
+        <button type="button" class="btn small ghost" onclick={clearRouteFilters}>Clear filters</button>
       {/if}
     </div>
+
+    <div class="sec-route-methods" role="group" aria-label="Filter routes by HTTP method">
+      {#each METHOD_PILLS as method (method)}
+        <button
+          type="button"
+          class="chip"
+          aria-pressed={methodFilter === method}
+          onclick={() => { methodFilter = methodFilter === method && method !== 'ALL' ? 'ALL' : method; }}
+        >
+          {method === 'ALL' ? 'All methods' : method}
+        </button>
+      {/each}
+    </div>
+
+    {#if filteredEndpoints.length === 0}
+      <EmptyState
+        icon="globe"
+        title="No routes match the current filters"
+        body="Try clearing the method, auth posture, repository, or search filter."
+        actionLabel="Clear filters"
+        onaction={clearRouteFilters}
+      />
+    {:else}
+      <div class="sec-routes-list-wrap">
+        <table class="sec-routes-table">
+          <thead>
+            <tr>
+              <th>Method</th>
+              <th>Path</th>
+              <th>Framework</th>
+              <th>Source</th>
+              <th>Auth hint</th>
+              <th aria-label="Copy route"></th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each filteredEndpoints.slice(0, 200) as ep (`${ep.root}:${ep.method}:${ep.path}`)}
+              <tr>
+                <td><Badge tone={methodTone(ep.method)} label={ep.method} /></td>
+                <td class="sec-route-path"><code>{ep.path}</code></td>
+                <td><span class="sec-muted">{ep.framework}</span></td>
+                <td>
+                  {#if onOpenEndpoint}
+                    <button
+                      type="button"
+                      class="sec-route-link"
+                      onclick={() => onOpenEndpoint?.(ep)}
+                      title={`${ep.repo}/${ep.file}${ep.line ? `:${ep.line}` : ''}`}
+                    >
+                      {ep.repo}/{ep.file}{ep.line ? `:${ep.line}` : ''}
+                    </button>
+                  {:else}
+                    <span class="sec-muted">{ep.repo}/{ep.file}{ep.line ? `:${ep.line}` : ''}</span>
+                  {/if}
+                </td>
+                <td>
+                  {#if ep.auth_hint === 'explicitly_public'}
+                    <Badge tone="warn" label="Public" />
+                  {:else if ep.auth_hint === 'optional_auth'}
+                    <Badge tone="info" label="Optional auth" />
+                  {:else if ep.auth_hint}
+                    <Badge tone="ok" label="Auth detected" />
+                  {:else}
+                    <span class="sec-muted">Unannotated</span>
+                  {/if}
+                </td>
+                <td>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label={`Copy ${ep.method} ${ep.path}`}
+                    title={`Copy ${ep.method} ${ep.path}`}
+                    onclick={() => void copyWithToast(`${ep.method} ${ep.path}`, 'Route')}
+                  >
+                    <Icon name="copy" size={12} />
+                  </button>
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+        {#if filteredEndpoints.length > 200}
+          <p class="sec-muted">Showing first 200 of {filteredEndpoints.length} routes. Download OpenAPI JSON for the complete list.</p>
+        {/if}
+      </div>
+    {/if}
   {/if}
 </section>
 
@@ -209,7 +298,8 @@
   }
   .sec-routes-head,
   .sec-routes-actions,
-  .sec-routes-filters {
+  .sec-routes-filters,
+  .sec-route-methods {
     display: flex;
     flex-wrap: wrap;
     align-items: center;

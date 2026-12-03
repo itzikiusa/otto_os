@@ -12,8 +12,11 @@
   import { extractSearchMatchText } from './vaultNavigation';
   import { escapeHtml } from '../../lib/html';
   import Icon from '../../lib/components/Icon.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import { lsGet, lsSet } from '../../lib/storage';
+  import { plural } from '../../lib/plural';
   import { searchIndexNotice } from './searchIndex';
   import {
     AUDIT_PREDICATES,
@@ -67,10 +70,30 @@
     searchCtl?.abort();
   });
 
+  const RECENT_KEY = 'otto.vault.recentSearches';
+  function loadRecentSearches(): string[] {
+    try {
+      const parsed = JSON.parse(lsGet(RECENT_KEY) ?? '[]');
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string').slice(0, 8) : [];
+    } catch { return []; }
+  }
+  let recentSearches = $state<string[]>(loadRecentSearches());
+  function recordRecentSearch(q: string): void {
+    const trimmed = q.trim();
+    if (!trimmed) return;
+    recentSearches = [trimmed, ...recentSearches.filter((x) => x !== trimmed)].slice(0, 8);
+    lsSet(RECENT_KEY, JSON.stringify(recentSearches));
+  }
+  function clearRecentSearches(): void {
+    recentSearches = [];
+    lsSet(RECENT_KEY, '[]');
+  }
+
   function runSearchNow(): void {
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     searchCtl?.abort();
     searchCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (vault.searchQuery.trim()) recordRecentSearch(vault.searchQuery);
     void vault.runSearch(searchCtl?.signal);
   }
 
@@ -99,6 +122,10 @@
       e.preventDefault();
       selIdx = selIdx <= 0 ? count - 1 : selIdx - 1;
       document.getElementById(`vsearch-hit-${selIdx}`)?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Escape' && vault.searchQuery) {
+      e.preventDefault();
+      vault.searchQuery = '';
+      runSearchNow();
     } else if (e.key === 'Enter') {
       e.preventDefault();
       const trimmed = vault.searchQuery.trim();
@@ -127,6 +154,25 @@
   function onClearPredicates(): void {
     vault.searchQuery = clearPredicates(vault.searchQuery);
     runSearchNow();
+  }
+
+  function onInsertExactPhrase(): void {
+    const q = vault.searchQuery.trim();
+    if (q && !q.startsWith('"')) {
+      vault.searchQuery = `"${q}"`;
+      runSearchNow();
+    } else {
+      vault.searchQuery = q ? `${q} ""` : '""';
+      input?.focus();
+      const pos = vault.searchQuery.length - 1;
+      input?.setSelectionRange?.(pos, pos);
+    }
+  }
+
+  function snippetMatchCount(snippet: string | null | undefined): number {
+    if (!snippet) return 1;
+    const m = snippet.match(/‹[^‹›]*›/g);
+    return m ? m.length : 1;
   }
 
   function renderSnippet(s: string): string {
@@ -174,6 +220,12 @@
           onclick={() => onInsertPrefix(op.prefix)}
         >{op.label}</button>
       {/each}
+      <button
+        type="button"
+        class="pred-chip op"
+        title="Wrap in quotes for exact phrase search"
+        onclick={onInsertExactPhrase}
+      >"Exact phrase"</button>
       {#if activeCount > 0}
         <button
           type="button"
@@ -194,11 +246,27 @@
   {#if partial && vault.searchedQuery && !vault.searchError}
     <div class="partial" use:announceShown={searchIndexNotice(partial)}><Icon name="info" size={12} /> {searchIndexNotice(partial)}</div>
   {/if}
+  {#if !vault.searchQuery.trim() && recentSearches.length > 0}
+    <div class="recent-wrap">
+      <div class="recent-head">
+        <span>Recent searches</span>
+        <button type="button" class="recent-clear" onclick={clearRecentSearches}>Clear</button>
+      </div>
+      <div class="recent-list">
+        {#each recentSearches as rq (rq)}
+          <button type="button" class="pred-chip" onclick={() => { vault.searchQuery = rq; runSearchNow(); }}>{rq}</button>
+        {/each}
+      </div>
+    </div>
+  {/if}
   {#if !vault.searchError && vault.searchHits.length > 0 && vault.searchQuery.trim()}
+    <div class="match-summary">
+      {vault.searchHits.length >= 50 ? '50+ matching notes' : plural(vault.searchHits.length, 'matching note')}
+    </div>
     <div class="hits-wrap" class:refreshing={vault.searching}>
     {#each vault.searchHits as h, idx (h.path)}
       {@const open = vault.centerMode === 'note' && vault.notePath === h.path}
-      <!-- The shared row look with a third line: the matched snippet. -->
+      {@const hitsInFile = snippetMatchCount(h.snippet)}
       <div class="side-row two-line" class:selected={open} class:kbd-sel={idx === selIdx}>
         <button
           id="vsearch-hit-{idx}"
@@ -214,10 +282,12 @@
           }}
         >
           <span class="side-row-text">
-            <span class="side-row-title t" dir="auto">{h.title}</span>
+            <span class="hit-head">
+              <span class="side-row-title t" dir="auto">{h.title}</span>
+              <Badge tone="neutral" label={String(hitsInFile)} title={plural(hitsInFile, 'match')} />
+            </span>
             <span class="side-row-meta" title={h.path}>{h.path}</span>
             {#if h.snippet}
-              <!-- Escaped above; only <mark> tags are injected. -->
               <span class="s">{@html renderSnippet(h.snippet)}</span>
             {/if}
           </span>
@@ -287,6 +357,13 @@
     padding-block: 4px;
     padding-inline: 8px;
   }
+  .recent-wrap { padding: 6px 8px; }
+  .recent-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--fs-xs); color: var(--text-dim); margin-bottom: 6px; }
+  .recent-clear { border: none; background: none; color: var(--accent-text); font: inherit; font-size: var(--fs-xs); cursor: pointer; padding: 0; }
+  .recent-list { display: flex; flex-wrap: wrap; gap: 4px; }
+  .match-summary { font-size: var(--fs-xs); color: var(--text-dim); padding: 2px 8px 4px; }
+  .hit-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .hit-head .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cap-note {
     font-size: var(--fs-xs);
     padding: 6px 8px;

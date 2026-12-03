@@ -33,12 +33,14 @@ export function openVaultTabMenu(
   e.preventDefault();
   const hasOthers = host.tabs.length > 1;
   const hasRight = index >= 0 && index < host.tabs.length - 1;
+  const wikilink = tab.kind === 'note' ? `[[${tab.path.replace(/\.md$/i, '')}]]` : `![[${tab.path}]]`;
   const items: MenuItem[] = [
     { label: 'Close', icon: 'x', hint: '⌘W', action: () => void host.closeTab(index) },
     { label: 'Close others', disabled: !hasOthers, action: () => void host.closeOtherTabs(index) },
     { label: 'Close to the right', disabled: !hasRight, action: () => void host.closeTabsToRight(index) },
     { label: 'Close all', action: () => void host.closeAllTabs() },
     { separator: true },
+    { label: 'Copy wikilink', icon: 'link', action: () => void copyWithToast(wikilink, 'wikilink') },
     { label: 'Copy path', icon: 'copy', action: () => void copyWithToast(tab.path, 'path') },
     { label: 'Reveal in files', icon: 'folder', action: () => void host.revealInTree(tab.path) },
   ];
@@ -46,7 +48,7 @@ export function openVaultTabMenu(
 }
 
 /** Claim Vault's ⌘ chords through `keyContext.pageChords` before global shell/Agents
- *  bindings (`⌘[` / `⌘]` back/forward, `⌘W` close tab, `⌘⇧F` search, `⌘O` switcher, `⌘N` new note). */
+ *  bindings (`⌘[` / `⌘]` back/forward, `⌘W` close tab, `⌘⇧F` search, `⌘O`/`⌘P` switcher, `⌘N` new note). */
 export function handleVaultChord(
   e: KeyboardEvent,
   host: VaultPageChordHost,
@@ -78,7 +80,7 @@ export function handleVaultChord(
     host.searchFocusSeq += 1;
     return true;
   }
-  if (!e.shiftKey && key === 'o' && host.current) {
+  if (!e.shiftKey && (key === 'o' || key === 'p') && host.current) {
     e.preventDefault();
     host.switcherOpen = true;
     return true;

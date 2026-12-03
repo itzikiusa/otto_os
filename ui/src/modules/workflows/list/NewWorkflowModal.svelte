@@ -5,10 +5,12 @@
   // workflowsUi.prompt), so a half-written description is never lost.
   import { untrack } from 'svelte';
   import { focusOnMount } from '../../../lib/focusOnMount';
+  import Badge from '../../../lib/components/Badge.svelte';
   import Icon, { asIcon } from '../../../lib/components/Icon.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import { api } from '../../../lib/api/client';
   import type { Workflow, WorkflowTemplate } from '../../../lib/api/types';
+  import { plural } from '../../../lib/plural';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
   import { workflowsUi } from '../workflowsUiState.svelte';
@@ -22,9 +24,38 @@
   let { workspaceId, oncreated, onclose }: Props = $props();
 
   let templates = $state<WorkflowTemplate[]>([]);
+  let tplQuery = $state('');
+  let tplCat = $state('All');
   let busy = $state(false);
   $effect(() => {
     untrack(() => void api.get<WorkflowTemplate[]>('/workflows/templates').then((t) => (templates = t), () => {}));
+  });
+
+  function templateCategory(t: WorkflowTemplate): string {
+    const kinds = new Set((t.graph?.nodes ?? []).map((n) => n.kind));
+    const hay = `${t.name} ${t.description}`.toLowerCase();
+    if (kinds.has('review_run') || kinds.has('post_review_comments') || hay.includes('review')) return 'Review';
+    if (kinds.has('git_pr') || kinds.has('git_checkout') || hay.includes('pr') || hay.includes('git')) return 'Git & PR';
+    if (kinds.has('agent_prompt')) return 'Agent';
+    return 'Automation';
+  }
+  function stepCount(t: WorkflowTemplate): number {
+    const nodes = t.graph?.nodes ?? [];
+    const nonTrigger = nodes.filter((n) => !n.kind.endsWith('_trigger'));
+    return nonTrigger.length || nodes.length;
+  }
+  const categories = $derived.by(() => {
+    const set = new Set<string>(['All']);
+    for (const t of templates) set.add(templateCategory(t));
+    return [...set];
+  });
+  const filteredTemplates = $derived.by(() => {
+    const q = tplQuery.trim().toLowerCase();
+    return templates.filter((t) => {
+      if (tplCat !== 'All' && templateCategory(t) !== tplCat) return false;
+      if (!q) return true;
+      return `${t.name} ${t.description}`.toLowerCase().includes(q);
+    });
   });
 
   async function done(p: Promise<Workflow | null>): Promise<void> {
@@ -53,15 +84,45 @@
       placeholder="e.g. Ask an agent to summarize the repo, then POST the summary to our webhook."
       onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) generate(); }}></textarea>
     {#if templates.length}
-      <h3>Or start from a template</h3>
-      <div class="tpls">
-        {#each templates as t (t.id)}
-          <button type="button" class="tpl" disabled={busy} title={t.description} onclick={() => fromTemplate(t)}>
-            <span class="ic"><Icon name={asIcon(t.icon, 'box')} size={14} /></span>
-            <span class="tb"><span class="tn">{t.name}</span>{#if t.description}<span class="ts">{t.description}</span>{/if}</span>
-          </button>
-        {/each}
+      <div class="tpl-head">
+        <h3>Or start from a template</h3>
+        {#if templates.length > 2}
+          <input
+            type="search"
+            dir="auto"
+            class="tpl-search"
+            placeholder="Filter templates…"
+            aria-label="Filter templates"
+            bind:value={tplQuery}
+            onkeydown={(e) => { if (e.key === 'Escape' && tplQuery) { e.stopPropagation(); tplQuery = ''; } }}
+          />
+        {/if}
       </div>
+      {#if categories.length > 2}
+        <div class="tpl-cats" role="group" aria-label="Template categories">
+          {#each categories as cat (cat)}
+            <button type="button" class="tpl-cat" class:on={tplCat === cat} aria-pressed={tplCat === cat} onclick={() => (tplCat = cat)}>{cat}</button>
+          {/each}
+        </div>
+      {/if}
+      {#if filteredTemplates.length}
+        <div class="tpls">
+          {#each filteredTemplates as t (t.id)}
+            <button type="button" class="tpl" disabled={busy} title={t.description} onclick={() => fromTemplate(t)}>
+              <span class="ic"><Icon name={asIcon(t.icon, 'box')} size={14} /></span>
+              <span class="tb">
+                <span class="tn-row">
+                  <span class="tn">{t.name}</span>
+                  <Badge label={plural(stepCount(t), 'step')} />
+                </span>
+                {#if t.description}<span class="ts">{t.description}</span>{/if}
+              </span>
+            </button>
+          {/each}
+        </div>
+      {:else}
+        <p class="ts">No templates match “{tplQuery}”.</p>
+      {/if}
     {/if}
   </div>
   {#snippet footer()}
@@ -127,10 +188,54 @@
     flex: none;
     color: var(--text-dim);
   }
+  .tpl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    margin-block-start: var(--sp-4);
+  }
+  .tpl-head h3 {
+    margin: 0;
+  }
+  .tpl-search {
+    inline-size: 180px;
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
+  }
+  .tpl-cats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-1);
+  }
+  .tpl-cat {
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .tpl-cat:hover { color: var(--text); background: var(--hover); }
+  .tpl-cat.on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+  .tn-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+  }
   .tb {
     display: flex;
     flex-direction: column;
     gap: 2px;
+    flex: 1;
     min-inline-size: 0;
   }
   .tn {

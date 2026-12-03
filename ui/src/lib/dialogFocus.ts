@@ -14,18 +14,24 @@ if (typeof document !== 'undefined') {
     const control = event.target instanceof Element
       ? event.target.closest<HTMLElement>('button, a[href], input, select, textarea, [tabindex]')
       : null;
-    // A visible button may call hiddenFileInput.click(). Keep the real trigger.
-    if (control && control.getClientRects().length > 0 && !control.matches(':disabled') && !control.closest('[inert]')) {
+    // Defer visibility/disabled checks to dialogReturnTarget() to avoid forced
+    // layout reflow on every click. Keep an earlier trusted trigger if it
+    // programmatically triggers a hidden input click (isTrusted === false).
+    if (control && (event.isTrusted || !activatingControl)) {
       activatingControl = control;
     }
   }, true);
 }
 
+function isUsableControl(el: HTMLElement): boolean {
+  return el.isConnected && !el.closest('[inert]') && !el.matches(':disabled') && el.getClientRects().length > 0;
+}
+
 export function dialogReturnTarget(): HTMLElement | null {
-  const target = activatingControl?.isConnected ? activatingControl
-    : document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const candidate = activatingControl;
   activatingControl = null;
-  return target;
+  if (candidate && isUsableControl(candidate)) return candidate;
+  return document.activeElement instanceof HTMLElement ? document.activeElement : null;
 }
 
 /** Capture a return scope as well as the trigger: asynchronous updates may
@@ -33,17 +39,15 @@ export function dialogReturnTarget(): HTMLElement | null {
 export function dialogFocusReturn(): () => void {
   const previous = dialogReturnTarget();
   const scope = previous?.closest<HTMLElement>('[role="dialog"][aria-modal="true"]');
-  const usable = (el: HTMLElement) => el.isConnected && !el.closest('[inert]') &&
-    !el.matches(':disabled') && el.getClientRects().length > 0;
   return () => queueMicrotask(() => {
-    if (previous && usable(previous)) {
+    if (previous && isUsableControl(previous)) {
       previous.focus({ preventScroll: true });
       if (document.activeElement === previous) return;
     }
     const container = scope?.isConnected ? scope : document.querySelector<HTMLElement>('main');
     const fallback = Array.from(container?.querySelectorAll<HTMLElement>(
       'a[href], button, input, select, textarea, [tabindex]',
-    ) ?? []).find((el) => el.tabIndex >= 0 && usable(el));
+    ) ?? []).find((el) => el.tabIndex >= 0 && isUsableControl(el));
     fallback?.focus({ preventScroll: true });
   });
 }
@@ -62,6 +66,7 @@ export function dialogFocus(node: HTMLElement, onEscape: () => void) {
     if (topmost() && !node.contains(document.activeElement)) controls()[0]?.focus({ preventScroll: true });
   });
   function onKey(event: KeyboardEvent): void {
+    if (event.key !== 'Escape' && event.key !== 'Tab') return;
     if (event.defaultPrevented || !topmost()) return;
     if (event.key === 'Escape') {
       event.preventDefault();

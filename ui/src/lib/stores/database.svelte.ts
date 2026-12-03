@@ -32,7 +32,11 @@ import {
 } from '../database/sql-util';
 import type { FilterCond } from '../database/filter-chips';
 import { forgetEditorStates } from '../editor-history';
-import { resultBudget } from './db-result-budget';
+import {
+  cancelInactiveGridCacheEvict,
+  resultBudget,
+  scheduleInactiveGridCacheEvict,
+} from './db-result-budget';
 import { clipHistory } from './clipHistory.svelte';
 import { announceModule } from '../lazyModule';
 import { toastError } from '../toastError';
@@ -207,9 +211,9 @@ export class DatabaseStore {
   );
 
   // ── Schema tree ──────────────────────────────────────────────────────────
-  schemaRoot: SchemaNode[] = $state([]);
+  schemaRoot: SchemaNode[] = $state.raw([]);
   /** Lazy children cache keyed by node id. */
-  childrenCache: Map<string, SchemaNode[]> = $state(new Map());
+  childrenCache: Map<string, SchemaNode[]> = $state.raw(new Map());
   /** Expanded node ids. */
   expanded: Set<string> = $state(new Set());
   /** Per-node prefix filter (Redis keyspaces with many keys). Keyed by node id. */
@@ -234,14 +238,14 @@ export class DatabaseStore {
    * results with no visible way back.
    */
   objectSearchQuery = $state('');
-  objectSearchHits: ObjectHit[] | null = $state(null);
+  objectSearchHits: ObjectHit[] | null = $state.raw(null);
   objectSearching = $state(false);
   objectSearchTruncated = $state(false);
   objectSearchScanned = $state(0);
 
   // ── Selected object (Structure view) ────────────────────────────────────
   selectedObjectPath: string | null = $state(null);
-  objectDetail: ObjectDetail | null = $state(null);
+  objectDetail: ObjectDetail | null = $state.raw(null);
   objectLoading = $state(false);
   /** Why the selected object failed to load (null = no failure). Rendered by the
    *  Structure view so a failed open doesn't decay into the neutral empty state
@@ -258,7 +262,7 @@ export class DatabaseStore {
   // ── Builder catalog cache (palette table lists, keyed by db path) ─────────
   // The schema tree is lazy/partial; the visual builder needs the full catalog
   // on demand. Cached so re-opening the palette is instant.
-  builderTablesCache: Map<string, { label: string; path: string; kind: string }[]> = $state(
+  builderTablesCache: Map<string, { label: string; path: string; kind: string }[]> = $state.raw(
     new Map(),
   );
 
@@ -525,7 +529,14 @@ export class DatabaseStore {
   }
   switchTab(i: number): void {
     if (i >= 0 && i < this.tabs.length) {
+      const prev = this.tabs[this.activeTab];
+      const next = this.tabs[i];
+      if (prev && prev !== next) scheduleInactiveGridCacheEvict(prev.result?.rows);
       this.activeTab = i;
+      if (next) {
+        resultBudget.touch(next.uid);
+        cancelInactiveGridCacheEvict(next.result?.rows);
+      }
       this.persist.persistTabs();
     }
   }
@@ -892,6 +903,7 @@ export class DatabaseStore {
         signal,
       );
       this.completionBackoff.delete(id);
+      this.conn.touchActivity(id);
       return { items: res.items ?? [], truncated: res.truncated === true };
     } catch (e) {
       // Completion failures must never break typing — degrade silently, and

@@ -48,6 +48,24 @@
   import { handoffSummary, handoffTitle } from './providerSwitch';
   import { tapMeta } from './tapMeta';
 
+  // Memoized per-item/per-items helpers so 200-turn timelines avoid redundant scans per delta.
+  const parsedUserCache = new WeakMap<TurnItem, ReturnType<typeof parseUserMessageItemWithBadges>>();
+  const attrCache = new WeakMap<TurnItem, ReturnType<typeof messageAttribution>>();
+  function memoParseUser(item: Extract<TurnItem, { type: 'user_message' }>): ReturnType<typeof parseUserMessageItemWithBadges> {
+    let hit = parsedUserCache.get(item);
+    if (!hit) {
+      hit = parseUserMessageItemWithBadges(item);
+      parsedUserCache.set(item, hit);
+    }
+    return hit;
+  }
+  function memoAttr(item: Extract<TurnItem, { type: 'user_message' }>): ReturnType<typeof messageAttribution> {
+    if (attrCache.has(item)) return attrCache.get(item) ?? null;
+    const res = messageAttribution(item.text);
+    attrCache.set(item, res);
+    return res;
+  }
+
   // A sent review is rare: its block loads with the first one shown.
   const ReviewBlock = lazyComponent(() => import('./RuntimeReviewBlock.svelte'));
 
@@ -127,6 +145,9 @@
 
   /** A finished turn that changed files gets its changes card after its last row. */
   let prevChanges: Map<string, FileDelta[]> | undefined;
+  let lastChangesItems: TurnItem[] | null = null;
+  let lastChangesCwd: string | null | undefined = undefined;
+  let lastChangesMap: Map<string, FileDelta[]> = new Map();
   const changesByRow = $derived.by(() => {
     const last = new Map<string, string>();
     for (const r of rows) {
@@ -134,11 +155,15 @@
       if (tid) last.set(tid, r.kind === 'message' ? r.item.id : r.id);
     }
     const out = new Map<string, FileDelta[]>();
-    const all = turnChangesByTurn(projection.items, cwd);
+    if (lastChangesItems !== projection.items || lastChangesCwd !== cwd) {
+      lastChangesItems = projection.items;
+      lastChangesCwd = cwd;
+      lastChangesMap = turnChangesByTurn(projection.items, cwd);
+    }
     for (const [tid, key] of last) {
       const t = turnById.get(tid);
       if (!t || t.status === 'running' || t.status === 'pending') continue;
-      const files = all.get(tid);
+      const files = lastChangesMap.get(tid);
       if (files?.length) out.set(key, files);
     }
     return (prevChanges = keepIfSame(prevChanges, out));
@@ -174,7 +199,15 @@
   });
   const pendingIds = $derived(approvals.size === 0 ? EMPTY_PENDING_IDS : new Set(approvals.keys()));
   const requests = $derived(rawRequests.length === 0 ? EMPTY_REQUESTS : new Map(rawRequests.map((r) => [r.id, r] as const)));
-  const children = $derived(subagentChildren(projection.items));
+  let lastSubChildrenItems: TurnItem[] | null = null;
+  let lastSubChildrenMap: Map<string, TurnItem[]> = new Map();
+  const children = $derived.by(() => {
+    if (lastSubChildrenItems !== projection.items) {
+      lastSubChildrenItems = projection.items;
+      lastSubChildrenMap = subagentChildren(projection.items);
+    }
+    return lastSubChildrenMap;
+  });
   /** Each turn's subagents as one row, at its first one (childThreads.ts);
    *  recomputed only when a subagent item changed, not per stream event. */
   const subagentsMemo = memoTurnSubagents();
@@ -217,6 +250,7 @@
       {onrespond}
       agentId={agentChatId ?? undefined}
       cwd={cwd ?? undefined}
+      {onopendiff}
     />
   {/if}
 {/snippet}
@@ -252,8 +286,8 @@
     </div>
   {:else if row.kind === 'message' && row.item.type === 'user_message' && isRunHandoff(row.item.text)}
     <!-- A routine's report handed to the agent: its result card and the agent's reply show it. -->
-  {:else if row.kind === 'message' && row.item.type === 'user_message' && messageAttribution(row.item.text)}
-    {@const a = messageAttribution(row.item.text)!}
+  {:else if row.kind === 'message' && row.item.type === 'user_message' && memoAttr(row.item)}
+    {@const a = memoAttr(row.item)!}
     {@const peerIso = row.item.started_at ?? row.item.updated_at}
     {@const peerClock = formatMessageClock(peerIso)}
     {@const foldable = longBody(a.body)}
@@ -271,10 +305,11 @@
       {/if}
     </div>
   {:else if row.kind === 'message' && row.item.type === 'user_message'}
-    {@const parsed = parseUserMessageItemWithBadges(row.item)}
+    {@const parsed = memoParseUser(row.item)}
     {@const userIso = row.item.started_at ?? row.item.updated_at}
     {@const userClock = formatMessageClock(userIso)}
     {@const review = row.item.text.includes(REVIEW_HEADER) ? sentReview(row.item.text) : null}
+    {@const userCopy = (parsed.badges.length > 0 ? parsed.prose : row.item.text).trim()}
     <div class="rt-user" data-rt-msg={row.item.id} use:tapMeta>
       {#if row.item.attachments?.length}<RuntimeAttachments {sessionId} attachments={row.item.attachments} />{/if}
       {#if parsed.badges.length > 0}
@@ -307,10 +342,16 @@
         <div class="rt-bubble" dir="auto">{parsed.badges.length > 0 ? parsed.prose : row.item.text}</div>
       {/if}
       <div class="rt-msg-foot">
-        {#if onedituser && row.item.id === lastUserId && (row.item.text || row.item.attachments?.length)}
+        {#if userCopy}
+          <button type="button" class="rt-msg-act" aria-label="Copy message" title="Copy message" onclick={() => void copyWithToast(userCopy, 'message')}>
+            <Icon name="copy" size={12} /><span>Copy</span>
+          </button>
+        {/if}
+        {#if onedituser && (row.item.text || row.item.attachments?.length)}
           {@const userItem = row.item}
-          <button type="button" class="rt-msg-act" title="Put this message back in the composer — sending it starts a new message; the conversation above stays as it is" data-testid="runtime-user-edit" onclick={() => onedituser?.(userItem)}>
-            <Icon name="edit" size={12} /><span>Edit as new message</span>
+          {@const isLatest = row.item.id === lastUserId}
+          <button type="button" class="rt-msg-act" title={isLatest ? 'Put this message back in the composer — sending it starts a new message; the conversation above stays as it is' : 'Put this earlier message back in the composer'} data-testid={isLatest ? 'runtime-user-edit' : 'runtime-user-reuse'} onclick={() => onedituser?.(userItem)}>
+            <Icon name="edit" size={12} /><span>{isLatest ? 'Edit as new message' : 'Reuse prompt'}</span>
           </button>
         {/if}
         {#if userClock && userIso}
@@ -356,14 +397,16 @@
     {@const earlier = fold ? 0 : earlierSteps(row.parts, pendingIds, !stretchDone(flat, turns, turnById), keptOpen)}
     <div class="rt-work">
       <RuntimeWorkFold id={row.id} entries={flat} {fold} keepOpen={row.parts.some(keptOpen)} tokens={tokensByRow.get(row.id) ?? ''}>
-        {#if earlier}
+        {#if earlier > 0}
           <!-- A running turn: the steps before the live one fold to one line. -->
           <details class="rt-earlier" data-testid="runtime-earlier-steps">
             <summary>{earlier} earlier steps <Icon name="chevronRight" size={12} /></summary>
-            {#each row.parts.slice(0, earlier) as part (part.kind === 'group' ? part.id : part.entry.item.id)}{@render workPart(part)}{/each}
+            {#each row.parts as part, pi (part.kind === 'group' ? part.id : part.entry.item.id)}{#if pi < earlier}{@render workPart(part)}{/if}{/each}
           </details>
+          {#each row.parts as part, pi (part.kind === 'group' ? part.id : part.entry.item.id)}{#if pi >= earlier}{@render workPart(part)}{/if}{/each}
+        {:else}
+          {#each row.parts as part (part.kind === 'group' ? part.id : part.entry.item.id)}{@render workPart(part)}{/each}
         {/if}
-        {#each row.parts.slice(earlier) as part (part.kind === 'group' ? part.id : part.entry.item.id)}{@render workPart(part)}{/each}
       </RuntimeWorkFold>
     </div>
   {/if}
@@ -687,5 +730,16 @@
     gap: 2px;
     min-inline-size: 0;
     padding-block-end: var(--sp-4);
+  }
+  /* Skip off-screen layout & paint on long 200-turn histories; keep the tail 4
+     rows and any streaming assistant row eagerly laid out for jitter-free follow. */
+  :is(.rt-user, .rt-assistant, .rt-work, .rt-from) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 120px;
+    contain: layout style;
+  }
+  :is(.rt-user, .rt-assistant, .rt-work, .rt-from):nth-last-child(-n+4),
+  .rt-assistant.streaming {
+    content-visibility: visible;
   }
 </style>

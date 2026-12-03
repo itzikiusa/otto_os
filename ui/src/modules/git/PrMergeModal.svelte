@@ -168,6 +168,18 @@
     unknown: 'Unknown (branch not checked out locally)',
   };
 
+  const strategyOptions = $derived(mergeStrategies(provider));
+  const selectedStrategyHint = $derived(strategyOptions.find((o) => o.value === strategy)?.hint ?? '');
+  function checkRank(state: string): number {
+    if (state === 'failure') return 0;
+    if (state === 'pending') return 1;
+    if (state === 'success') return 2;
+    return 3;
+  }
+  const sortedChecks = $derived.by(() =>
+    checks ? [...checks.checks].sort((a, b) => checkRank(a.state) - checkRank(b.state)) : [],
+  );
+
   function checkIcon(state: string): { icon: IconName; cls: string } {
     if (state === 'success') return { icon: 'check', cls: 'ok' };
     if (state === 'failure') return { icon: 'x', cls: 'bad' };
@@ -256,7 +268,7 @@
             <span class="dim">No checks reported</span>
           {:else}
             <span class="checks">
-              {#each checks.checks as c, i (i)}
+              {#each sortedChecks as c, i (i)}
                 {@const ic = checkIcon(c.state)}
                 {#if c.url}
                   <button
@@ -331,12 +343,17 @@
 
     <!-- merge options -->
     <div class="opts">
-      <label class="opt">
-        <span class="rlabel">Strategy</span>
-        <select class="input" bind:value={strategy} style="width: 140px">
-          {#each mergeStrategies(provider) as o (o.value)}<option value={o.value} title={o.hint}>{o.label}</option>{/each}
-        </select>
-      </label>
+      <div class="opt-group">
+        <label class="opt">
+          <span class="rlabel">Strategy</span>
+          <select class="input" bind:value={strategy} style="width: 140px">
+            {#each strategyOptions as o (o.value)}<option value={o.value} title={o.hint}>{o.label}</option>{/each}
+          </select>
+        </label>
+        {#if selectedStrategyHint}
+          <p class="dim strategy-hint">{selectedStrategyHint}</p>
+        {/if}
+      </div>
       <label class="check-opt">
         <input type="checkbox" bind:checked={deleteSource} />
         <span>Delete source branch after merge</span>
@@ -489,6 +506,17 @@
     align-items: center;
     gap: 10px;
   }
+  .opt-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .strategy-hint {
+    margin: 0;
+    padding-inline-start: 180px;
+    font-size: var(--fs-xs);
+    line-height: 1.4;
+  }
   .check-opt {
     display: flex;
     align-items: center;
@@ -544,6 +572,9 @@
     }
     .rlabel {
       flex: none;
+    }
+    .strategy-hint {
+      padding-inline-start: 0;
     }
     .check-opt input {
       width: 18px;

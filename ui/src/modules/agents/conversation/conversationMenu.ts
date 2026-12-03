@@ -53,6 +53,7 @@ export function buildConversationMenuItems(opts: {
   onToggleExpandAll: () => void;
   onOpenAllChanges: () => void;
   onCopyMarkdown?: () => void;
+  onExportMarkdown?: () => void;
   onPrevPrompt: () => void;
   onNextPrompt: () => void;
   onJumpLatest: () => void;
@@ -81,6 +82,9 @@ export function buildConversationMenuItems(opts: {
       : []),
     ...(opts.onCopyMarkdown
       ? [{ label: 'Copy transcript (Markdown)', icon: 'copy' as const, action: opts.onCopyMarkdown }]
+      : []),
+    ...(opts.onExportMarkdown
+      ? [{ label: 'Export transcript (.md)', icon: 'download' as const, action: opts.onExportMarkdown }]
       : []),
     { separator: true },
     { label: 'Previous message of yours', icon: 'chevronUp', hint: '⌥↑', action: opts.onPrevPrompt },

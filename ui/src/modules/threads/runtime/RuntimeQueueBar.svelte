@@ -6,8 +6,10 @@
   // "Revive" line for a closed or dormant agent. The background line has
   // "Stop all" (confirmed, naming how many): the composer's Stop ends only a turn.
   import { announceShown } from '../../../lib/announce.svelte';
+  import { copyWithToast } from '../../../lib/clipboard';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import Modal from '../../../lib/components/Modal.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { plural } from '../../../lib/plural';
   import { queuedLabel, queuedRow } from './queueRows';
@@ -49,6 +51,7 @@
   // A phone (or one on its side) folds several queued messages into one line.
   const small = $derived(viewport.navDrawer);
   let showQueued = $state(false);
+  let viewingQueued = $state<QueuedPrompt | null>(null);
   const foldQueued = $derived(small && !showQueued && queued.length > 1);
 
   async function stopAll(): Promise<void> {
@@ -92,7 +95,30 @@
   async function remove(q: QueuedPrompt): Promise<void> {
     const targetSessionId = sessionId;
     try {
-      await runtimeThreads.unqueue(targetSessionId, q.id);
+      const popped = await runtimeThreads.unqueue(targetSessionId, q.id);
+      const restoreText = popped.text ?? q.text;
+      const restoreAtts = popped.attachments;
+      toasts.push('info', 'Removed queued message', undefined, 7000, {
+        action: {
+          label: 'Undo',
+          run: () => {
+            const images = restoreAtts.filter((a) => a.mime.startsWith('image/'));
+            const files = restoreAtts.filter((a) => !a.mime.startsWith('image/'));
+            void runtimeThreads
+              .prompt(
+                targetSessionId,
+                {
+                  text: restoreText,
+                  delivery: 'queue',
+                  ...(images.length ? { images } : {}),
+                  ...(files.length ? { files } : {}),
+                },
+                restoreAtts,
+              )
+              .catch((err) => toastError('Couldn’t restore queued message', err));
+          },
+        },
+      });
     } catch (e) {
       toastError('Couldn’t remove the queued message', e);
     }
@@ -134,11 +160,19 @@
     <Icon name="chevronDown" size={12} />
   </button>
 {/if}
-{#each foldQueued ? [] : queued as q (q.id)}
+{#each foldQueued ? [] : queued as q, i (q.id)}
   {@const v = queuedRow(q, { running, canSteer })}
+  {@const truncated = q.text.length > 100 || q.text.includes('\n')}
   <div class="qb" class:qb-failed={v.error} data-testid="runtime-queued" data-failed={v.error ? 'true' : undefined}>
+    {#if queued.length > 1}<span class="qb-idx">#{i + 1}</span>{/if}
     <span class="qb-text">
-      <span class="ellipsis" dir="auto" title={q.text.slice(0, 500)}>{queuedLabel(q.text)}{q.attachments ? ` (+${q.attachments})` : ''}</span>
+      {#if truncated}
+        <button type="button" class="qb-preview ellipsis" dir="auto" title="View full queued message" onclick={() => (viewingQueued = q)}>
+          {queuedLabel(q.text)}{q.attachments ? ` (+${q.attachments})` : ''}
+        </button>
+      {:else}
+        <span class="ellipsis" dir="auto" title={q.text.slice(0, 500)}>{queuedLabel(q.text)}{q.attachments ? ` (+${q.attachments})` : ''}</span>
+      {/if}
       {#if v.error}<span class="qb-error" dir="auto" use:announceShown={{ text: v.error, assertive: true }} data-testid="runtime-queued-error">{v.error}</span>{/if}
     </span>
     <!-- Send now steers into the running turn; it never stops it (Stop does that). -->
@@ -159,6 +193,20 @@
     <span class="ellipsis">{closed ? 'Closed — in History. Revive to continue this conversation.' : 'Agent stopped.'}</span>
     <button type="button" class="btn small qb-act" title={closed ? undefined : 'Start the agent again (your next message does this too)'} disabled={reopening} onclick={onreopen} data-testid="runtime-reopen">{reopening ? 'Reviving…' : 'Revive'}</button>
   </div>
+{/if}
+
+{#if viewingQueued}
+  {@const full = viewingQueued}
+  <Modal title="Queued message" width={520} onclose={() => (viewingQueued = null)}>
+    <pre class="qb-full" dir="auto">{full.text}</pre>
+    {#snippet footer()}
+      <button type="button" class="btn small ghost" onclick={() => void copyWithToast(full.text, 'Copied message')}>
+        <Icon name="copy" size={12} />Copy
+      </button>
+      <button type="button" class="btn small" onclick={() => { viewingQueued = null; void edit(full); }}>Edit in composer</button>
+      <button type="button" class="btn small primary" onclick={() => (viewingQueued = null)}>Close</button>
+    {/snippet}
+  </Modal>
 {/if}
 
 <style>
@@ -218,6 +266,38 @@
   }
   .qb-text .ellipsis {
     max-inline-size: 100%;
+  }
+  .qb-idx {
+    flex: none;
+    padding: 0 4px;
+    border-radius: var(--radius-s);
+    background: var(--surface-3);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+  }
+  .qb-preview {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+  .qb-preview:hover {
+    color: var(--text);
+    text-decoration: underline;
+  }
+  .qb-full {
+    margin: 0;
+    max-block-size: 360px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font: inherit;
+    font-size: var(--fs-s);
+    line-height: 1.5;
   }
   .qb-error {
     color: var(--danger);

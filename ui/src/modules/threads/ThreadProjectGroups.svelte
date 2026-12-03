@@ -5,11 +5,13 @@
   import type { Snippet } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { rowMenu } from '../../lib/rowMenu';
   import type { Session } from '../../lib/api/types';
   import type { FamilyRow } from './threadFamilies';
   import type { OrderedIdeProjectGroup } from './ThreadIdeProjectsSection.svelte';
   import ThreadGroupNote from './ThreadGroupNote.svelte';
   import { IdeProjectsSectionView } from './threadLazy.svelte';
+  import { threadsChrome } from './threadsChrome.svelte';
   import { threads } from './threadsStore.svelte';
 
   interface Group {
@@ -34,7 +36,7 @@
   }
   let { ideGroups, groups, foldedFamilies, rows, ontogglefamily, onnewthread, onprojectmenu, onrowclick, onreopen, onmenu, onselect }: Props = $props();
 
-  let closedFolders = $state<Record<string, boolean>>({});
+  const closedFolders = $derived(threadsChrome.closedFolders);
 </script>
 
   <div data-testid="threads-active-list">
@@ -65,7 +67,8 @@
             aria-expanded={open}
             title={grp.cwd}
             oncontextmenu={(e) => onprojectmenu(e, grp)}
-            onclick={() => (closedFolders = { ...closedFolders, [grp.key]: open })}
+            use:rowMenu
+            onclick={() => threadsChrome.toggleFolder(grp.key)}
           >
             <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
             <span class="ellipsis" dir="auto">{grp.label}</span>

@@ -338,43 +338,105 @@ fn render(
     out.trim_end().to_string()
 }
 
-/// Build the repo map for `root`. Returns `None` when there's nothing worth
-/// mapping (no parseable definitions) or on any failure.
-pub fn build_repo_map(root: &Path, opts: &RepoMapOptions) -> Option<String> {
-    let start = Instant::now();
-    let mut candidates: Vec<(PathBuf, String, LangKind)> = Vec::new();
-
-    let walker = ignore::WalkBuilder::new(root)
-        .standard_filters(true) // .gitignore, hidden, .git
-        .max_filesize(Some(opts.max_file_bytes))
-        .build();
-
-    for entry in walker {
+/// Fast-path candidate collection for git repositories and git worktrees
+/// (where `.git` is a file pointing to `gitdir: ...`) via `git ls-files`.
+#[allow(clippy::disallowed_methods)] // sync helper inside build_repo_map (runs on blocking pool)
+fn git_ls_files_candidates(
+    root: &Path,
+    opts: &RepoMapOptions,
+    start: Instant,
+) -> Option<Vec<(PathBuf, String, LangKind)>> {
+    resolve_git_dir(root)?;
+    let mut cmd = otto_git_cmd::hardened_command().into_std();
+    let output = cmd
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut candidates = Vec::with_capacity(opts.max_files.min(256));
+    for raw in output.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
         if start.elapsed() > opts.budget || candidates.len() >= opts.max_files {
             break;
         }
-        let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
+        let Ok(rel) = std::str::from_utf8(raw) else {
             continue;
-        }
-        let path = entry.path();
+        };
+        let path = root.join(rel);
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
         let Some(kind) = LangKind::from_ext(ext) else {
             continue;
         };
-        let meta = entry.metadata().ok();
-        if meta.map(|m| m.len() > opts.max_file_bytes).unwrap_or(false) {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > opts.max_file_bytes {
             continue;
         }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
-        candidates.push((path.to_path_buf(), rel, kind));
+        candidates.push((path, rel.to_string(), kind));
     }
+    Some(candidates)
+}
+
+/// Build the repo map for `root`. Returns `None` when there's nothing worth
+/// mapping (no parseable definitions) or on any failure.
+pub fn build_repo_map(root: &Path, opts: &RepoMapOptions) -> Option<String> {
+    let start = Instant::now();
+    let candidates: Vec<(PathBuf, String, LangKind)> =
+        match git_ls_files_candidates(root, opts, start) {
+            Some(c) if !c.is_empty() => c,
+            _ => {
+                let mut walked = Vec::new();
+                let walker = ignore::WalkBuilder::new(root)
+                    .standard_filters(true) // .gitignore, hidden, .git
+                    .max_filesize(Some(opts.max_file_bytes))
+                    .build();
+
+                for entry in walker {
+                    if start.elapsed() > opts.budget || walked.len() >= opts.max_files {
+                        break;
+                    }
+                    let Ok(entry) = entry else { continue };
+                    if !entry.file_type().is_some_and(|t| t.is_file()) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                        continue;
+                    };
+                    let Some(kind) = LangKind::from_ext(ext) else {
+                        continue;
+                    };
+                    let meta = entry.metadata().ok();
+                    if meta.map(|m| m.len() > opts.max_file_bytes).unwrap_or(false) {
+                        continue;
+                    }
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .to_string();
+                    walked.push((path.to_path_buf(), rel, kind));
+                }
+                walked
+            }
+        };
 
     if candidates.is_empty() {
         return None;
@@ -496,13 +558,47 @@ pub fn build_repo_map(root: &Path, opts: &RepoMapOptions) -> Option<String> {
 
 static CACHE: Mutex<Option<HashMap<String, (String, String)>>> = Mutex::new(None);
 
+/// Resolve `(git_dir, common_dir)` for both normal repos (`.git/` directory)
+/// and linked git worktrees (`.git` file containing `gitdir: ...`).
+fn resolve_git_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some((dot_git.clone(), dot_git));
+    }
+    if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let rel = raw.trim().strip_prefix("gitdir:")?.trim();
+        let git_dir = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            root.join(rel)
+        };
+        let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+            .ok()
+            .map(|c| {
+                let c = c.trim();
+                if Path::new(c).is_absolute() {
+                    PathBuf::from(c)
+                } else {
+                    git_dir.join(c)
+                }
+            })
+            .unwrap_or_else(|| git_dir.clone());
+        return Some((git_dir, common_dir));
+    }
+    None
+}
+
 /// A cheap signature of the repo's current state — the git HEAD commit. `None`
 /// (→ recompute, no caching) when it can't be determined.
 fn repo_signature(root: &Path) -> Option<String> {
-    let head = std::fs::read_to_string(root.join(".git/HEAD")).ok()?;
+    let (git_dir, common_dir) = resolve_git_dir(root)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
     if let Some(refname) = head.strip_prefix("ref: ") {
-        if let Ok(oid) = std::fs::read_to_string(root.join(".git").join(refname)) {
+        if let Ok(oid) = std::fs::read_to_string(git_dir.join(refname))
+            .or_else(|_| std::fs::read_to_string(common_dir.join(refname)))
+        {
             return Some(oid.trim().to_string());
         }
         // Packed ref — fall back to the raw HEAD pointer string.

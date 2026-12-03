@@ -4,8 +4,8 @@ import { resizeDecision } from '../src/lib/components/termFlow.ts';
 
 const tui = { force: false, preferDom: true };
 
-test('a new grid is sent and, in a TUI pane, compacted', () => {
-  assert.deepEqual(resizeDecision({ ...tui, sentChanged: true, localReflowed: true }), { send: true, compact: true });
+test('a new grid sends PTY resize only (no 4000-line scrollback compact on sidebar/window resize)', () => {
+  assert.deepEqual(resizeDecision({ ...tui, sentChanged: true, localReflowed: true }), { send: true, compact: false });
 });
 
 test('A→B→A: same final grid but a local reflow still asks for a snapshot', () => {
@@ -28,26 +28,13 @@ test('plain shells never compact (their scrollback reflows natively)', () => {
   assert.deepEqual(resizeDecision({ force: false, preferDom: false, sentChanged: false, localReflowed: true }), { send: false, compact: false });
 });
 
-// ── perf F1: only meaningful grid changes compact ─────────────────────────
-
 const grid = (cols: number, rows: number) => ({ cols, rows });
 
-test('a wider grid compacts (the widen-leaves-a-void case)', () => {
-  assert.equal(resizeDecision({ ...tui, sentChanged: true, localReflowed: true, prev: grid(120, 40), next: grid(160, 40) }).compact, true);
-});
-
-test('a narrower grid, or a row change of at most 2, does not compact', () => {
-  assert.equal(resizeDecision({ ...tui, sentChanged: true, localReflowed: true, prev: grid(160, 40), next: grid(120, 40) }).compact, false);
-  assert.equal(resizeDecision({ ...tui, sentChanged: true, localReflowed: true, prev: grid(120, 40), next: grid(120, 42) }).compact, false);
-  assert.equal(resizeDecision({ ...tui, sentChanged: true, localReflowed: true, prev: grid(120, 40), next: grid(120, 38) }).compact, false);
-  // Still sent: the PTY must learn the new grid.
-  assert.equal(resizeDecision({ ...tui, sentChanged: true, localReflowed: true, prev: grid(160, 40), next: grid(120, 40) }).send, true);
-});
-
-test('more than 2 rows either way compacts; an unknown previous grid compacts', () => {
-  assert.equal(resizeDecision({ ...tui, sentChanged: true, localReflowed: true, prev: grid(120, 40), next: grid(120, 43) }).compact, true);
-  assert.equal(resizeDecision({ ...tui, sentChanged: true, localReflowed: true, prev: grid(120, 40), next: grid(118, 30) }).compact, true);
-  assert.equal(resizeDecision({ ...tui, sentChanged: true, localReflowed: false, prev: grid(0, 0), next: grid(100, 30) }).compact, true);
+test('widen, narrow, and height changes send resize without compacting', () => {
+  assert.deepEqual(resizeDecision({ ...tui, sentChanged: true, localReflowed: true, prev: grid(120, 40), next: grid(160, 40) }), { send: true, compact: false });
+  assert.deepEqual(resizeDecision({ ...tui, sentChanged: true, localReflowed: true, prev: grid(160, 40), next: grid(120, 40) }), { send: true, compact: false });
+  assert.deepEqual(resizeDecision({ ...tui, sentChanged: true, localReflowed: true, prev: grid(120, 40), next: grid(120, 43) }), { send: true, compact: false });
+  assert.deepEqual(resizeDecision({ ...tui, sentChanged: true, localReflowed: false, prev: grid(0, 0), next: grid(100, 30) }), { send: true, compact: false });
 });
 
 test('A→B→A still compacts with grids given (nothing sent, buffer reflowed)', () => {

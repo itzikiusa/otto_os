@@ -188,6 +188,10 @@ impl ApiClientRepo {
         Self { pool }
     }
 
+    pub fn pool(&self) -> &DbPool {
+        &self.pool
+    }
+
     // --- collections --------------------------------------------------------
 
     pub async fn list_collections(&self, ws: &Id) -> Result<Vec<ApiCollection>> {
@@ -275,7 +279,14 @@ impl ApiClientRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("create api collection"))?;
-        self.get_collection(&id).await
+        Ok(ApiCollection {
+            id,
+            workspace_id: c.workspace_id,
+            name: c.name,
+            parent_id: c.parent_id,
+            position: c.position,
+            created_at: ts(&now)?,
+        })
     }
 
     pub async fn update_collection(
@@ -422,7 +433,7 @@ impl ApiClientRepo {
     }
 
     pub async fn create_request(&self, q: NewApiRequest) -> Result<ApiRequest> {
-        let id = q.id.clone().unwrap_or_else(new_id);
+        let id = q.id.unwrap_or_else(new_id);
         let now = fmt(Utc::now());
         sqlx::query(
             "INSERT INTO api_requests
@@ -450,7 +461,25 @@ impl ApiClientRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("create api request"))?;
-        self.get_request(&id).await
+        let now_ts = ts(&now)?;
+        Ok(ApiRequest {
+            id,
+            workspace_id: q.workspace_id,
+            collection_id: q.collection_id,
+            name: q.name,
+            method: q.method,
+            url: q.url,
+            headers: q.headers,
+            query: q.query,
+            body_mode: q.body_mode,
+            body: q.body,
+            auth: q.auth,
+            ssh_connection_id: q.ssh_connection_id,
+            extras: q.extras,
+            position: q.position,
+            created_at: now_ts,
+            updated_at: now_ts,
+        })
     }
 
     /// Full overwrite of the mutable fields of a request (the route handler
@@ -544,7 +573,15 @@ impl ApiClientRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("create api environment"))?;
-        self.get_environment(&id).await
+        Ok(ApiEnvironment {
+            id,
+            workspace_id: e.workspace_id,
+            name: e.name,
+            variables: e.variables,
+            secret_keys: e.secret_keys,
+            is_active: false,
+            created_at: ts(&now)?,
+        })
     }
 
     pub async fn update_environment(
@@ -646,7 +683,13 @@ impl ApiClientRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("create api automation"))?;
-        self.get_automation(&id).await
+        Ok(ApiAutomation {
+            id,
+            workspace_id: a.workspace_id,
+            name: a.name,
+            steps: a.steps,
+            created_at: ts(&now)?,
+        })
     }
 
     /// Update the mutable fields (name and/or steps) of an automation. Each
@@ -756,18 +799,19 @@ impl ApiClientRepo {
     /// `api_history_workspace_source_time`). Request urls are returned
     /// unsubstituted; the caller applies its variables.
     pub async fn known_host_urls(&self, ws: &Id) -> Result<(Vec<String>, Vec<String>)> {
-        let requests = self.request_host_urls(ws).await?;
-        let history: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT url FROM ( \
-               SELECT url FROM api_history \
-                WHERE workspace_id = ? AND source_kind = 'human' \
-                ORDER BY executed_at DESC, id DESC LIMIT 500)",
-        )
-        .bind(ws)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("api history urls"))?;
-        Ok((requests, history))
+        let history_fut = async {
+            sqlx::query_scalar(
+                "SELECT DISTINCT url FROM ( \
+                   SELECT url FROM api_history \
+                    WHERE workspace_id = ? AND source_kind = 'human' \
+                    ORDER BY executed_at DESC, id DESC LIMIT 500)",
+            )
+            .bind(ws)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("api history urls"))
+        };
+        tokio::try_join!(self.request_host_urls(ws), history_fut)
     }
 
     /// Explicit scalar projection: never reads retained request/response bodies.
@@ -939,49 +983,56 @@ impl ApiClientRepo {
     /// sizes come from `octet_length`, which SQLite answers from the record
     /// header without loading the (possibly overflowing) JSON text.
     pub async fn storage_stats(&self, ws: &Id) -> Result<otto_core::api::ApiClientStorage> {
-        let h = sqlx::query(
-            "SELECT COUNT(*) AS n,
-                    COALESCE(SUM(octet_length(request_json) + octet_length(response_json)), 0) AS b
-               FROM api_history WHERE workspace_id = ?",
-        )
-        .bind(ws)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(dberr("api history storage"))?;
-        let r = sqlx::query(
-            "SELECT COUNT(*) AS n, COALESCE(SUM(steps_total), 0) AS steps,
-                    COALESCE(SUM(octet_length(record_json)), 0) AS b
-               FROM api_automation_runs WHERE workspace_id = ?",
-        )
-        .bind(ws)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(dberr("api run storage"))?;
-        let step_bytes: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(octet_length(s.result_json)), 0)
-               FROM api_automation_runs r JOIN api_automation_run_steps s ON s.run_id = r.id
-              WHERE r.workspace_id = ?",
-        )
-        .bind(ws)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(dberr("api run step storage"))?;
-        let max_runs: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(c), 0) FROM (
-                SELECT COUNT(*) AS c FROM api_automation_runs
-                 WHERE workspace_id = ? GROUP BY automation_id)",
-        )
-        .bind(ws)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(dberr("api run storage"))?;
+        let history_fut = async {
+            sqlx::query(
+                "SELECT COUNT(*) AS n,
+                        COALESCE(SUM(octet_length(request_json) + octet_length(response_json)), 0) AS b
+                   FROM api_history WHERE workspace_id = ?",
+            )
+            .bind(ws)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(dberr("api history storage"))
+        };
+        let runs_fut = async {
+            sqlx::query(
+                "SELECT COALESCE(SUM(c), 0) AS n,
+                        COALESCE(SUM(steps), 0) AS steps,
+                        COALESCE(SUM(b), 0) AS b,
+                        COALESCE(MAX(c), 0) AS max_runs
+                   FROM (
+                     SELECT COUNT(*) AS c,
+                            COALESCE(SUM(steps_total), 0) AS steps,
+                            COALESCE(SUM(octet_length(record_json)), 0) AS b
+                       FROM api_automation_runs
+                      WHERE workspace_id = ?
+                      GROUP BY automation_id
+                   )",
+            )
+            .bind(ws)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(dberr("api run storage"))
+        };
+        let step_bytes_fut = async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(SUM(octet_length(s.result_json)), 0)
+                   FROM api_automation_runs r JOIN api_automation_run_steps s ON s.run_id = r.id
+                  WHERE r.workspace_id = ?",
+            )
+            .bind(ws)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(dberr("api run step storage"))
+        };
+        let (h, r, step_bytes) = tokio::try_join!(history_fut, runs_fut, step_bytes_fut)?;
         Ok(otto_core::api::ApiClientStorage {
             history_rows: h.get("n"),
             history_bytes: h.get("b"),
             run_rows: r.get("n"),
             step_rows: r.get("steps"),
             run_bytes: r.get::<i64, _>("b") + step_bytes,
-            max_runs_per_automation: max_runs,
+            max_runs_per_automation: r.get("max_runs"),
         })
     }
 

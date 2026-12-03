@@ -20,11 +20,12 @@
   import CodeView from './CodeView.svelte';
   import Markdown from './Markdown.svelte';
   import McpToolCard from './McpToolCard.svelte';
-  import { openFile } from '../../../lib/stores/openfile.svelte';
-  import { linkifyOutput } from './chatMarkdown';
+  import { linkifyOutput, splitLocation } from './chatMarkdown';
+  import { activatePathLink, showPathLinkMenu, PATH_LINK_CTX, type PathLinkTarget } from '../../../lib/pathLinks/open';
   import { openExternal } from '../../../lib/external';
-  import { TOOL_CHROME, editInputPatch, relPath, lastLine, patchToDiff, toolLine, toolStatus } from './format';
+  import { TOOL_CHROME, editInputPatch, fmtDuration, relPath, lastLine, patchToDiff, toolLine, toolStatus } from './format';
   import { extractRichMcpCard } from './mcpToolInfo';
+  import { now } from '../../../lib/stores/now.svelte';
   import { autoLang, ensureHljs, highlightBlock, highlightLine, langFromPath } from '../../../lib/hl';
   import type { Block } from '../../../lib/api/types';
   import { CONV_CTX, type ConvContext } from './context';
@@ -42,6 +43,9 @@
   }
   let { block, live = false, waiting = false }: Props = $props();
   const ctx = getContext<ConvContext>(CONV_CTX);
+  const linkHost = getContext<(() => PathLinkTarget) | undefined>(PATH_LINK_CTX);
+  const linkTarget = (): PathLinkTarget => linkHost?.() ?? { sessionId: ctx.sessionId, cwd: ctx.cwd };
+  const linkOpts = { openFile: ctx?.openPreview ? (path: string, line?: number) => ctx?.openPreview?.({ kind: 'file', path, line: line ?? null }) : undefined };
 
   let open = $state(false);
   // An over-cap live delta ships this result as a short preview
@@ -86,28 +90,77 @@
   const STATUS_LABEL = { ok: 'Succeeded', err: 'Failed', running: 'Running…', none: 'No result recorded' } as const;
   const blocked = $derived(waiting && status === 'running');
 
+  // Track per-step live elapsed time while running (using shared 1s clock) and
+  // freeze the measured duration if it completes while mounted.
+  let startedAt = $state<number | null>(null);
+  let finishedMs = $state<number | null>(null);
+  $effect(() => {
+    if (status === 'running') {
+      if (startedAt == null) startedAt = Date.now();
+      finishedMs = null;
+    } else if (startedAt != null && finishedMs == null) {
+      finishedMs = Math.max(0, Date.now() - startedAt);
+    }
+  });
+  const stepElapsed = $derived.by(() => {
+    if (status === 'running' && startedAt != null && !blocked) {
+      const ms = Math.max(0, now() - startedAt);
+      return ms >= 1000 ? fmtDuration(ms) : '';
+    }
+    return finishedMs != null && finishedMs >= 1000 ? fmtDuration(finishedMs) : '';
+  });
+
+  // Fast line-prefix scan for collapsed +N / -M badges without constructing full DiffResp ASTs.
+  function fastPatchStats(patch: string): { add: number; del: number } | null {
+    let add = 0;
+    let del = 0;
+    let pos = 0;
+    const len = patch.length;
+    while (pos < len) {
+      const nl = patch.indexOf('\n', pos);
+      const end = nl === -1 ? len : nl;
+      const ch = patch.charCodeAt(pos);
+      if (ch === 43 /* '+' */ && !(patch.charCodeAt(pos + 1) === 43 && patch.charCodeAt(pos + 2) === 43 && patch.charCodeAt(pos + 3) === 32)) {
+        add++;
+      } else if (ch === 45 /* '-' */ && !(patch.charCodeAt(pos + 1) === 45 && patch.charCodeAt(pos + 2) === 45 && patch.charCodeAt(pos + 3) === 32)) {
+        del++;
+      }
+      pos = end + 1;
+    }
+    return add || del ? { add, del } : null;
+  }
+  function countNewlines(s: string): number {
+    let n = 1;
+    for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) n++;
+    return n;
+  }
+
   // Edit calls carry `structuredPatch` on the result; older records (and a
   // failed edit) do not — synthesize a −old/+new hunk from the input so the
   // change is still shown as a diff, never as two blobs of text.
+  // Gated behind `open` so closed rows never allocate DiffResp / split arrays.
   const diff = $derived.by(() => {
+    if (!open) return null;
     if (result?.patch) return patchToDiff(result.patch, result.file_path);
     const synth = editInputPatch(block);
     return synth ? patchToDiff(synth, result?.file_path ?? null) : null;
   });
   const hasDiff = $derived(!!diff && diff.files.some((f) => f.hunks.length));
   const diffStats = $derived.by(() => {
-    if (!diff) return null;
-    let add = 0;
-    let del = 0;
-    for (const f of diff.files) {
-      add += f.added ?? 0;
-      del += f.deleted ?? 0;
+    if (result?.patch) return fastPatchStats(result.patch);
+    if (block.tool === 'edit' && block.input && typeof block.input === 'object') {
+      const o = block.input as { old_string?: unknown; new_string?: unknown };
+      if (typeof o.old_string === 'string' && typeof o.new_string === 'string') {
+        const del = countNewlines(o.old_string);
+        const add = countNewlines(o.new_string);
+        return add || del ? { add, del } : null;
+      }
     }
-    return add || del ? { add, del } : null;
+    return null;
   });
   /** A fresh Write has no patch — its content (from the input) is the change. */
   const writtenContent = $derived.by(() => {
-    if (block.tool !== 'write' || hasDiff) return '';
+    if (!open || block.tool !== 'write' || hasDiff) return '';
     const c = (block.input as { content?: unknown } | null)?.content;
     return typeof c === 'string' ? c : '';
   });
@@ -119,12 +172,15 @@
         : null),
   );
   const text = $derived(result?.text ?? '');
-  const mcpCard = $derived(extractRichMcpCard(block, text));
+  const mcpCard = $derived.by(() => {
+    if (block.tool !== 'other' && !open) return null;
+    return extractRichMcpCard(block, text);
+  });
   // The collapsed row's second line: a command's last output line (a preview
   // cut from the head would lie about the tail, so not for elided results).
   const tail = $derived(isShell && !previewOnly && status !== 'running' ? lastLine(text) : '');
   const command = $derived.by(() => {
-    if (!isShell || block.input == null || typeof block.input !== 'object') return '';
+    if (!open || !isShell || block.input == null || typeof block.input !== 'object') return '';
     const c = (block.input as { command?: unknown; cmd?: unknown }).command ?? (block.input as { cmd?: unknown }).cmd;
     return typeof c === 'string' ? c : Array.isArray(c) ? c.map(String).join(' ') : '';
   });
@@ -137,17 +193,17 @@
     void ensureHljs().then(() => (hlReady = true));
   });
   const lang = $derived.by(() => {
-    if (!hlReady || isShell) return null;
+    if (!open || !hlReady || isShell) return null;
     const byPath = filePath ? langFromPath(filePath) : null;
     if (byPath) return byPath;
     return autoLang(text);
   });
-  const lines = $derived(text ? text.split('\n') : []);
+  const lines = $derived(open && text ? text.split('\n') : []);
   // Long outputs render through the windowed list (uniform mono rows); short
   // ones as a plain <pre> so selection/copy stays natural.
   const windowed = $derived(lines.length > 400);
   const inputJson = $derived.by(() => {
-    if (block.input == null) return '';
+    if (!open || block.input == null) return '';
     try {
       return typeof block.input === 'string' ? block.input : JSON.stringify(block.input, null, 2);
     } catch {
@@ -157,17 +213,26 @@
   let showInput = $state(false);
   // Plain output (commands, unhighlighted text) gets its paths and URLs linked.
   const outHtml = $derived(open && !windowed && text ? (lang ? highlightBlock(text, lang) : linkifyOutput(highlightBlock(text, null))) : '');
+  function outFileRef(a: HTMLAnchorElement) {
+    const loc = a.dataset.anchor ? splitLocation(`x:${a.dataset.anchor}`) : null;
+    return { path: a.dataset.path ?? '', line: loc?.line ?? undefined, endLine: loc?.endLine, col: loc?.col ?? undefined };
+  }
   function onOutClick(e: MouseEvent): void {
     const a = e.target instanceof Element ? e.target.closest('a') : null;
     if (!a) return;
     e.preventDefault();
     if (a.classList.contains('file-ref') && a.dataset.path) {
-      const line = a.dataset.anchor ? Number(a.dataset.anchor.split(':')[0]) : null;
-      ctx?.openPreview?.({ kind: 'file', path: a.dataset.path, line });
+      void activatePathLink(outFileRef(a), linkTarget(), linkOpts);
     } else if (a.getAttribute('href')) {
       const href = a.getAttribute('href') ?? '';
       if (ctx.openUrl) ctx.openUrl(href, e.altKey);
       else void openExternal(href);
+    }
+  }
+  function onOutContext(e: MouseEvent): void {
+    const a = e.target instanceof Element ? e.target.closest('a') : null;
+    if (a?.classList.contains('file-ref') && a.dataset.path) {
+      showPathLinkMenu(e, outFileRef(a), linkTarget(), linkOpts, a);
     }
   }
   const inputHtml = $derived(open && showInput && inputJson ? highlightBlock(inputJson, hlReady ? 'json' : null) : '');
@@ -202,12 +267,16 @@
 
   const canFiles = $derived(!!ctx.sessionId && !ctx.readonly);
   function openInFiles(): void {
-    if (filePath) openFile.open(filePath);
+    if (filePath) void activatePathLink({ path: filePath }, linkTarget());
   }
   /** The side panel: a write's content as written, an edit's file with this diff. */
   function openPreview(): void {
     if (!filePath) return;
-    ctx?.openPreview?.({ kind: 'file', path: filePath, content: writtenContent || null, diff: hasDiff ? diff : null });
+    if (writtenContent || hasDiff) {
+      ctx?.openPreview?.({ kind: 'file', path: filePath, content: writtenContent || null, diff: hasDiff ? diff : null });
+    } else {
+      void activatePathLink({ path: filePath }, linkTarget(), linkOpts);
+    }
   }
   function openDiff(): void {
     if (!diff) return;
@@ -216,9 +285,18 @@
   async function copyCommand(): Promise<void> {
     await copyWithToast(command, 'command');
   }
+  async function copyOutput(): Promise<void> {
+    await copyWithToast(text, 'output');
+  }
   function bindOutClick(node: HTMLElement): { destroy(): void } {
     node.addEventListener('click', onOutClick);
-    return { destroy: () => node.removeEventListener('click', onOutClick) };
+    node.addEventListener('contextmenu', onOutContext);
+    return {
+      destroy: () => {
+        node.removeEventListener('click', onOutClick);
+        node.removeEventListener('contextmenu', onOutContext);
+      },
+    };
   }
 </script>
 
@@ -239,6 +317,9 @@
     </span>
     {#if diffStats}
       <span class="step-stats mono" title="Lines added / removed"><span class="add">+{diffStats.add}</span> <span class="del">−{diffStats.del}</span></span>
+    {/if}
+    {#if stepElapsed}
+      <span class="step-dur mono" title={status === 'running' ? 'Elapsed time' : 'Duration'}>{stepElapsed}</span>
     {/if}
     {#if result?.truncated || previewOnly}
       <span class="chip step-trunc" title={previewOnly ? 'Preview — expand to load the full output' : 'Output capped at 64 KB'}>{formatBytes(result?.bytes ?? 0)}</span>
@@ -288,11 +369,17 @@
       {:else if readView && !windowed}
         <div class="code-frame"><CodeView text={readView.text} start={readView.start} lang={lang} /></div>
       {:else if windowed}
-        <VirtualList items={lines} estimateHeight={18} class="out-vlist" findText={(l: string) => l}>
-          {#snippet row(l)}<div class="out-line mono hljs" dir="ltr">{@html highlightLine(l || ' ', lang)}</div>{/snippet}
-        </VirtualList>
+        <div class="out-wrap">
+          <button class="icon-btn out-copy reveal-on-hover" onclick={() => void copyOutput()} aria-label="Copy output" title="Copy output"><Icon name="copy" size={12} /></button>
+          <VirtualList items={lines} estimateHeight={18} class="out-vlist" findText={(l: string) => l}>
+            {#snippet row(l)}<div class="out-line mono hljs" dir="ltr">{@html highlightLine(l || ' ', lang)}</div>{/snippet}
+          </VirtualList>
+        </div>
       {:else if text}
-        <pre class="out mono hljs" class:err={status === 'err'} class:shell={isShell} dir="ltr" data-lang={lang} use:bindOutClick>{@html outHtml}</pre>
+        <div class="out-wrap">
+          <button class="icon-btn out-copy reveal-on-hover" onclick={() => void copyOutput()} aria-label="Copy output" title="Copy output"><Icon name="copy" size={12} /></button>
+          <pre class="out mono hljs" class:err={status === 'err'} class:shell={isShell} dir="ltr" data-lang={lang} use:bindOutClick>{@html outHtml}</pre>
+        </div>
       {:else if !result.image_ids.length && !previewOnly}
         <div class="pending">(no output)</div>
       {/if}
@@ -428,6 +515,14 @@
     white-space: nowrap;
     line-height: 18px;
   }
+  .step-dur {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    white-space: nowrap;
+    line-height: 18px;
+  }
   .step-stats .add {
     color: var(--success);
     font-weight: 600;
@@ -510,6 +605,20 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-m);
     background: var(--code-bg, var(--surface-2));
+  }
+  .out-wrap {
+    position: relative;
+    min-width: 0;
+  }
+  .out-copy {
+    position: absolute;
+    top: 6px;
+    inset-inline-end: 6px;
+    z-index: 2;
+    width: 22px;
+    height: 22px;
+    background: var(--surface);
+    border: 1px solid var(--border);
   }
   .out {
     margin: 0;

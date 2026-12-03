@@ -4,7 +4,8 @@
   import { plural } from '../../lib/plural';
   import { onMount, onDestroy } from 'svelte';
   import { api } from '../../lib/api/client';
-  import type { GitRecoveryEntry, GitInteractivePlan, GitBisectState, RepoStatusResp, MergeResult } from '../../lib/api/types';
+  import { copyWithToast } from '../../lib/clipboard';
+  import type { GitRecoveryEntry, GitInteractivePlan, GitBisectState, RepoStatusResp, MergeResult, RefsResp } from '../../lib/api/types';
   import { git } from '../../lib/stores/git.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -33,6 +34,8 @@
   });
   let error = $state('');
   let entries = $state<GitRecoveryEntry[]>([]);
+  let reflogFilter = $state('');
+  let refSuggestions = $state.raw<string[]>([]);
   let more = $state(true);
   // svelte-ignore state_referenced_locally
   let onto = $state(initialOnto ?? '');
@@ -41,6 +44,31 @@
   let good = $state(gitBridge.bisectTargets[id]?.good ?? '');
   let bad = $state(gitBridge.bisectTargets[id]?.bad ?? 'HEAD');
   const op = $derived(git.statusById[id]?.op_in_progress);
+
+  const filteredEntries = $derived.by(() => {
+    const q = reflogFilter.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter(
+      (e) =>
+        e.selector.toLowerCase().includes(q) ||
+        e.sha.toLowerCase().includes(q) ||
+        e.subject.toLowerCase().includes(q),
+    );
+  });
+
+  /** Branch + recent reflog SHA suggestions for rebase/bisect revision inputs. */
+  const revisionOptions = $derived.by(() => {
+    const seen = new Set<string>(['HEAD']);
+    for (const r of refSuggestions) seen.add(r);
+    for (const e of entries.slice(0, 20)) seen.add(e.sha.slice(0, 10));
+    return [...seen];
+  });
+
+  function copySha(e: MouseEvent, sha: string): void {
+    e.stopPropagation();
+    const val = e.shiftKey ? sha : sha.slice(0, 10);
+    void copyWithToast(val, e.shiftKey ? 'full commit SHA' : 'commit SHA');
+  }
 
   async function run(action: () => Promise<void>): Promise<void> {
     if (busy) return;
@@ -54,13 +82,29 @@
     const rows = await api.get<GitRecoveryEntry[]>(`/repos/${id}/reflog?limit=50&skip=${offset}`);
     if (alive) { entries = reset ? rows : [...entries, ...rows]; more = rows.length === 50; }
   }
+  async function loadRefs(): Promise<void> {
+    try {
+      const r = await api.get<RefsResp>(`/repos/${id}/refs`);
+      if (!alive) return;
+      refSuggestions = [
+        ...r.local.map((b) => b.name),
+        ...r.remote.map((b) => b.name),
+        ...r.tags.slice(0, 20).map((t) => t.name),
+      ];
+    } catch {
+      /* best-effort suggestions */
+    }
+  }
   async function refresh(): Promise<void> {
     await git.refreshStatus(id);
     const state = await api.get<GitBisectState>(`/repos/${id}/bisect`);
     if (alive) bisect = state;
     if (alive && mode === 'history') await loadHistory(true);
   }
-  onMount(() => { void run(async () => { await refresh(); if (mode !== 'history') await loadHistory(true); }); });
+  onMount(() => {
+    void loadRefs();
+    void run(async () => { await refresh(); if (mode !== 'history') await loadHistory(true); });
+  });
 
   async function recover(entry: GitRecoveryEntry): Promise<void> {
     const name = await confirmer.promptText(`Create a branch at ${entry.sha.slice(0, 10)}. Your current branch and files stay in place.`, {
@@ -139,19 +183,41 @@
     </nav>
     {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
     {#if busy}<p>Working…</p>{/if}
+    <datalist id="git-recovery-refs-{id}">
+      {#each revisionOptions as opt (opt)}
+        <option value={opt}></option>
+      {/each}
+    </datalist>
     {#if mode === 'history'}
       <p>Browse previous HEAD positions. Recover creates a new branch without moving your current branch.</p>
+      {#if entries.length > 0}
+        <input
+          type="search"
+          dir="auto"
+          placeholder="Filter reflog by selector, SHA, or message…"
+          aria-label="Filter recovery history"
+          bind:value={reflogFilter}
+        />
+      {/if}
       <div class="scroll">
-        {#each entries as entry (entry.selector)}
+        {#each filteredEntries as entry (entry.selector)}
           <div class="entry">
             <div><code>{entry.selector} · {entry.sha.slice(0, 10)}</code><p>{entry.subject}</p></div>
-            <button class="btn small" onclick={() => inspect(entry.sha)}>Inspect</button>
-            <button class="btn small" disabled={busy} onclick={() => recover(entry)}>Recover…</button>
+            <button
+              type="button"
+              class="icon-btn"
+              onclick={(e) => copySha(e, entry.sha)}
+              title="Copy SHA ({entry.sha.slice(0, 10)}) — Shift-click for full SHA"
+              aria-label="Copy SHA {entry.sha.slice(0, 10)}"
+            ><Icon name="copy" size={12} /></button>
+            <button type="button" class="btn small" onclick={() => inspect(entry.sha)}>Inspect</button>
+            <button type="button" class="btn small" disabled={busy} onclick={() => recover(entry)}>Recover…</button>
           </div>
         {/each}
         {#if entries.length === 0 && !busy}<p>No recovery history is available.</p>{/if}
+        {#if entries.length > 0 && filteredEntries.length === 0}<p>No reflog entries match “{reflogFilter}”.</p>{/if}
       </div>
-      <button class="btn" disabled={busy || !more} onclick={() => run(() => loadHistory())}>Load more</button>
+      <button type="button" class="btn" disabled={busy || !more} onclick={() => run(() => loadHistory())}>Load more</button>
     {:else if mode === 'rebase'}
       {#if op === 'rebase'}
         <p>A rebase is in progress. At an Edit stop, amend the current commit from the graph’s WIP row, then continue.</p>
@@ -163,7 +229,7 @@
         </div>
       {:else}
         <p>Preview linear commits, reorder them, squash into the previous commit, or stop to edit. Commit or stash changes before starting.</p>
-        <div class="actions"><label>Onto revision <input dir="auto" bind:value={onto} oninput={() => { plan = null; }} placeholder="main or a commit SHA" disabled={busy} /></label>
+        <div class="actions"><label>Onto revision <input dir="auto" list="git-recovery-refs-{id}" bind:value={onto} oninput={() => { plan = null; }} placeholder="main or a commit SHA" disabled={busy} /></label>
           <button class="btn" disabled={busy || !onto.trim()} onclick={preview}>Preview plan</button></div>
         {#if plan}
           <p>{plural(plan.commits.length, 'commit')} · current {plan.head_sha.slice(0, 10)} → onto {plan.onto_sha.slice(0, 10)}</p>
@@ -175,6 +241,13 @@
                   <option value="pick">Pick</option><option value="edit">Edit</option><option value="squash" disabled={index === 0}>Squash</option>
                 </select>
                 <div><code>{commit.sha.slice(0, 10)}</code><p>{commit.subject}</p></div>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  onclick={(e) => copySha(e, commit.sha)}
+                  title="Copy SHA ({commit.sha.slice(0, 10)}) — Shift-click for full SHA"
+                  aria-label="Copy SHA {commit.sha.slice(0, 10)}"
+                ><Icon name="copy" size={12} /></button>
                 <button class="btn small" aria-label="Move {commit.subject} up" title="Move {commit.subject} up" disabled={busy || index === 0} onclick={() => move(index, -1)}><Icon name="arrowUp" size={12} /></button>
                 <button class="btn small" aria-label="Move {commit.subject} down" title="Move {commit.subject} down" disabled={busy || index === plan!.commits.length - 1} onclick={() => move(index, 1)}><Icon name="arrowDown" size={12} /></button>
               </div>
@@ -188,6 +261,13 @@
       {#if bisect?.active}
         <p>{bisect.finished ? 'First bad commit found' : 'Test the current candidate, then mark the result.'}</p>
         <div class="entry"><div><code>{bisect.first_bad ?? bisect.current_sha}</code><p>{bisect.current_subject}</p></div>
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={(e) => copySha(e, bisect!.first_bad ?? bisect!.current_sha)}
+            title="Copy SHA — Shift-click for full SHA"
+            aria-label="Copy bisect commit SHA"
+          ><Icon name="copy" size={12} /></button>
           <button class="btn" onclick={() => inspect(bisect!.first_bad ?? bisect!.current_sha)}>Inspect in graph</button></div>
         {#if bisect.remaining !== null && !bisect.finished}<p>{plural(bisect.remaining, 'commit')} {bisect.remaining === 1 ? 'remains' : 'remain'} in the range.</p>{/if}
         <div class="actions">
@@ -202,8 +282,8 @@
         <details><summary>Bisect history</summary><pre>{bisect.log}</pre></details>
       {:else}
         <p>Choose known good and bad revisions, or select them from a commit’s graph menu. Progress survives closing Otto.</p>
-        <label>Known good <input dir="auto" bind:value={good} placeholder="Commit SHA or revision" disabled={busy} /></label>
-        <label>Known bad <input dir="auto" bind:value={bad} placeholder="HEAD" disabled={busy} /></label>
+        <label>Known good <input dir="auto" list="git-recovery-refs-{id}" bind:value={good} placeholder="Commit SHA or revision" disabled={busy} /></label>
+        <label>Known bad <input dir="auto" list="git-recovery-refs-{id}" bind:value={bad} placeholder="HEAD" disabled={busy} /></label>
         <button class="btn primary" disabled={busy || !good.trim() || !bad.trim()} onclick={() => bisectAction('start')}>Start bisect…</button>
       {/if}
     {/if}

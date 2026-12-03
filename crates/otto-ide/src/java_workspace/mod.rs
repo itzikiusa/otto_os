@@ -16,6 +16,7 @@ pub mod zip_jdk;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use regex::Regex;
 
@@ -342,7 +343,9 @@ pub fn parse_pom_module_scoped(
 
     let mut submodules = Vec::new();
     if let Some(mods_block) = extract_first_tag_block(&header, "modules") {
-        let mod_re = Regex::new(r"<module>\s*([^<\s]+)\s*</module>").unwrap();
+        static RE_MOD: OnceLock<Regex> = OnceLock::new();
+        let mod_re =
+            RE_MOD.get_or_init(|| Regex::new(r"<module>\s*([^<\s]+)\s*</module>").unwrap());
         for cap in mod_re.captures_iter(mods_block) {
             submodules.push(cap[1].trim().to_string());
         }
@@ -350,7 +353,8 @@ pub fn parse_pom_module_scoped(
 
     let without_dm = remove_all_tag_blocks(&stripped, "dependencyManagement");
     let mut dependencies = Vec::new();
-    let dep_re = Regex::new(r"(?s)<dependency>(.*?)</dependency>").unwrap();
+    static RE_DEP: OnceLock<Regex> = OnceLock::new();
+    let dep_re = RE_DEP.get_or_init(|| Regex::new(r"(?s)<dependency>(.*?)</dependency>").unwrap());
     for cap in dep_re.captures_iter(&without_dm) {
         let body = &cap[1];
         let body_no_excl = remove_all_tag_blocks(body, "exclusions");
@@ -420,7 +424,10 @@ pub fn parse_pom_properties_scoped(
 }
 
 fn extract_kv_tags(block: &str, out: &mut HashMap<String, String>) {
-    let re = Regex::new(r"<([A-Za-z0-9_.-]+)>\s*([^<]*?)\s*</([A-Za-z0-9_.-]+)>").unwrap();
+    static RE_KV: OnceLock<Regex> = OnceLock::new();
+    let re = RE_KV.get_or_init(|| {
+        Regex::new(r"<([A-Za-z0-9_.-]+)>\s*([^<]*?)\s*</([A-Za-z0-9_.-]+)>").unwrap()
+    });
     for cap in re.captures_iter(block) {
         if cap[1] == cap[3] {
             out.insert(cap[1].to_string(), cap[2].trim().to_string());
@@ -448,8 +455,14 @@ pub fn resolve_pom_props(val: &str, props: &HashMap<String, String>) -> String {
 }
 
 fn parse_gradle_module(dir: &Path, raw: &str) -> WorkspaceJavaModule {
-    let group_re = Regex::new(r#"(?m)^\s*group\s*=?\s*['"]([^'"]+)['"]"#).unwrap();
-    let ver_re = Regex::new(r#"(?m)^\s*version\s*=?\s*['"]([^'"]+)['"]"#).unwrap();
+    static RE_GROUP: OnceLock<Regex> = OnceLock::new();
+    static RE_VER: OnceLock<Regex> = OnceLock::new();
+    static RE_COORD: OnceLock<Regex> = OnceLock::new();
+    static RE_PROJ: OnceLock<Regex> = OnceLock::new();
+    let group_re =
+        RE_GROUP.get_or_init(|| Regex::new(r#"(?m)^\s*group\s*=?\s*['"]([^'"]+)['"]"#).unwrap());
+    let ver_re =
+        RE_VER.get_or_init(|| Regex::new(r#"(?m)^\s*version\s*=?\s*['"]([^'"]+)['"]"#).unwrap());
     let group_id = group_re
         .captures(raw)
         .map(|c| c[1].trim().to_string())
@@ -465,10 +478,12 @@ fn parse_gradle_module(dir: &Path, raw: &str) -> WorkspaceJavaModule {
         .to_string();
 
     let mut dependencies = Vec::new();
-    let coord_re = Regex::new(
-        r#"(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*['"]([^:'"]+):([^:'"]+)(?::([^'"]+))?['"]"#,
-    )
-    .unwrap();
+    let coord_re = RE_COORD.get_or_init(|| {
+        Regex::new(
+            r#"(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*['"]([^:'"]+):([^:'"]+)(?::([^'"]+))?['"]"#,
+        )
+        .unwrap()
+    });
     for cap in coord_re.captures_iter(raw) {
         dependencies.push(JavaDepCoord {
             group_id: cap[1].to_string(),
@@ -476,7 +491,8 @@ fn parse_gradle_module(dir: &Path, raw: &str) -> WorkspaceJavaModule {
             version: cap.get(3).map(|m| m.as_str().to_string()),
         });
     }
-    let proj_re = Regex::new(r#"project\s*\(\s*['"]:([^'"]+)['"]\s*\)"#).unwrap();
+    let proj_re =
+        RE_PROJ.get_or_init(|| Regex::new(r#"project\s*\(\s*['"]:([^'"]+)['"]\s*\)"#).unwrap());
     for cap in proj_re.captures_iter(raw) {
         let sub = cap[1].rsplit(':').next().unwrap_or(&cap[1]).to_string();
         dependencies.push(JavaDepCoord {
@@ -504,7 +520,11 @@ fn parse_gradle_includes(raw: &str) -> Vec<String> {
 }
 
 pub fn strip_xml_comments(xml: &str) -> String {
-    let re = Regex::new(r"(?s)<!--.*?-->").unwrap();
+    if !xml.contains("<!--") {
+        return xml.to_string();
+    }
+    static RE_XML_COMMENT: OnceLock<Regex> = OnceLock::new();
+    let re = RE_XML_COMMENT.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
     re.replace_all(xml, |caps: &regex::Captures<'_>| {
         caps[0]
             .chars()
@@ -527,11 +547,27 @@ pub fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
 }
 
 pub fn remove_all_tag_blocks(xml: &str, tag: &str) -> String {
-    let pat = format!(r"(?s)<{tag}>.*?</{tag}>");
-    let Ok(re) = Regex::new(&pat) else {
+    let open = format!("<{tag}>");
+    let Some(first) = xml.find(&open) else {
         return xml.to_string();
     };
-    re.replace_all(xml, "").into_owned()
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let mut next_open = Some(first);
+    while let Some(start) = next_open {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + open.len()..];
+        if let Some(end_rel) = after_open.find(&close) {
+            rest = &after_open[end_rel + close.len()..];
+            next_open = rest.find(&open);
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Resolve the active local Maven repository directory (`MAVEN_REPO_LOCAL` -> `M2_REPO` -> `~/.m2/repository`).

@@ -21,6 +21,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
   import { ide, type IdeFsEntry, type IdeFsTreeResp, type IdeNetworkBridgeConfig } from './ideStore.svelte';
+  import { ideProjectRecents } from './shell/ideProjectRecents.svelte';
   import IdeNetworkBridgeCard from './shell/IdeNetworkBridgeCard.svelte';
   import {
     absoluteRemoteRoot,
@@ -101,6 +102,19 @@
   const selectedConn = $derived<Connection | null>(
     sshConns.find((c) => c.id === selectedConnId) ?? sshConns[0] ?? null,
   );
+  const recentRemotePaths = $derived.by(() => {
+    const conn = selectedConn;
+    if (!conn) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const r of ideProjectRecents.list) {
+      if (r.kind === 'ssh' && r.connection_id === conn.id && r.root && !seen.has(r.root)) {
+        seen.add(r.root);
+        out.push(r.root);
+      }
+    }
+    return out.slice(0, 6);
+  });
 
   async function loadSshConnections(): Promise<void> {
     connsLoading = true;
@@ -444,6 +458,22 @@
                     </button>
                   {/if}
                 </div>
+                {#if recentRemotePaths.length > 0}
+                  <div class="ssh-recent-chips" role="group" aria-label="Recent remote paths">
+                    {#each recentRemotePaths as rp (rp)}
+                      <button
+                        type="button"
+                        class="chip mono"
+                        aria-pressed={remotePath === rp}
+                        title={`Use ${rp}`}
+                        onclick={() => {
+                          remotePath = rp;
+                          void browseRemoteDirectory(rp);
+                        }}
+                      >{rp}</button>
+                    {/each}
+                  </div>
+                {/if}
               </div>
 
               {#if remoteBrowsed}
@@ -545,6 +575,7 @@
   .ssh-hint { margin: 0; font-size: var(--fs-xs); color: var(--text-dim); }
   .ssh-path-bar { display: flex; align-items: center; gap: 6px; }
   .ssh-path-bar input { flex: 1; min-inline-size: 0; }
+  .ssh-recent-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-block-start: 6px; }
   .ssh-ws-box { display: flex; flex-direction: column; gap: 6px; }
   .ssh-ws-list, .ssh-dir-browser { display: flex; flex-direction: column; gap: 4px; max-block-size: 200px; overflow-y: auto; }
   .ssh-dir-row {

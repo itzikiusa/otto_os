@@ -6,10 +6,12 @@
   // is scrolled into view; a preview tab (italic) is kept open by a double-click.
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { rowMenu } from '../../../lib/rowMenu';
   import { onTabKey } from '../../../lib/tabKeys';
-  import { ide, type IdeOpenTab } from '../ideStore.svelte';
+  import { ide, ideBasename, type IdeOpenTab } from '../ideStore.svelte';
+  import { projectSecurity } from '../security/projectSecurity.svelte';
   import {
     canIdeNavigateBack,
     canIdeNavigateForward,
@@ -42,6 +44,75 @@
   let stripEl = $state<HTMLDivElement | null>(null);
   let dragPath = $state<string | null>(null);
   let dropTargetPath = $state<string | null>(null);
+  let canScrollLeft = $state(false);
+  let canScrollRight = $state(false);
+
+  const isOverflowing = $derived(canScrollLeft || canScrollRight);
+
+  const diagByPath = $derived.by(() => {
+    const map = new Map<string, { errors: number; warnings: number }>();
+    const add = (path: string | undefined, severity: string): void => {
+      if (!path || (severity !== 'error' && severity !== 'warning')) return;
+      const cur = map.get(path) ?? { errors: 0, warnings: 0 };
+      if (severity === 'error') cur.errors += 1;
+      else cur.warnings += 1;
+      map.set(path, cur);
+    };
+    for (const p of ide.problems) add(p.path, p.severity);
+    for (const p of projectSecurity.problems) add(p.path, p.severity);
+    return map;
+  });
+
+  function updateScrollShadows(): void {
+    const el = stripEl;
+    if (!el) {
+      canScrollLeft = false;
+      canScrollRight = false;
+      return;
+    }
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    canScrollLeft = el.scrollLeft > 2;
+    canScrollRight = maxScroll - el.scrollLeft > 2;
+  }
+
+  $effect(() => {
+    void ide.tabs.length;
+    const el = stripEl;
+    if (!el) return;
+    updateScrollShadows();
+    const ro = new ResizeObserver(updateScrollShadows);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  function openNavHistoryMenu(e: MouseEvent, dir: 'back' | 'forward'): void {
+    e.preventDefault();
+    const hist = ide.navHistory;
+    const cur = ide.navIndex;
+    const stops: Array<{ idx: number; path: string; line: number; col: number }> = [];
+    if (dir === 'back') {
+      for (let i = cur - 1; i >= Math.max(0, cur - 15); i--) {
+        const s = hist[i];
+        if (s) stops.push({ idx: i, path: s.path, line: s.line, col: s.col });
+      }
+    } else {
+      for (let i = cur + 1; i < Math.min(hist.length, cur + 16); i++) {
+        const s = hist[i];
+        if (s) stops.push({ idx: i, path: s.path, line: s.line, col: s.col });
+      }
+    }
+    if (stops.length === 0) return;
+    const items: MenuItem[] = stops.map((s) => ({
+      label: `${ideBasename(s.path)}:${s.line}`,
+      icon: 'file',
+      hint: ide.relativePath(s.path),
+      action: () => {
+        ide.navIndex = s.idx;
+        void ide.openFile(s.path, { line: s.line, col: s.col, preview: false });
+      },
+    }));
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'start' });
+  }
 
   const keymapPreset = $derived(ideKeymapPresetOf(ide.keymapPreset));
   const backTooltip = $derived.by(() => {
@@ -140,9 +211,10 @@
       type="button"
       class="icon-btn"
       aria-label="Navigate back"
-      title={backTooltip}
+      title={`${backTooltip} (right-click for history)`}
       disabled={!canIdeNavigateBack()}
       onclick={() => void navigateIdeBack()}
+      oncontextmenu={(e) => openNavHistoryMenu(e, 'back')}
       data-testid="ide-nav-back"
     >
       <Icon name="chevronLeft" size={13} />
@@ -151,25 +223,32 @@
       type="button"
       class="icon-btn"
       aria-label="Navigate forward"
-      title={forwardTooltip}
+      title={`${forwardTooltip} (right-click for history)`}
       disabled={!canIdeNavigateForward()}
       onclick={() => void navigateIdeForward()}
+      oncontextmenu={(e) => openNavHistoryMenu(e, 'forward')}
       data-testid="ide-nav-forward"
     >
       <Icon name="chevronRight" size={13} />
     </button>
   </div>
 
-  <div class="ide-tabs-strip" role="tablist" aria-label="Open files" bind:this={stripEl} data-testid="ide-tabs-strip"><!-- ui-guards: allow: open-file tabs (close ×, dirty dot, pin) are not <Tabs> page views; same keys via onTabKey -->
+  <div class="ide-tabs-strip-wrap" class:fade-left={canScrollLeft} class:fade-right={canScrollRight}>
+  <div class="ide-tabs-strip" role="tablist" aria-label="Open files" bind:this={stripEl} onscroll={updateScrollShadows} data-testid="ide-tabs-strip"><!-- ui-guards: allow: open-file tabs (close ×, dirty dot, pin) are not <Tabs> page views; same keys via onTabKey -->
     {#each ide.tabs as tab (tab.path)}
       {@const isDirty = tab.dirty ?? (tab.content !== tab.savedContent)}
       {@const isActive = tab.path === ide.activePath}
       {@const isPinned = isIdeTabPinned(tab)}
       {@const displayLabel = formatIdeTabDisplayName(tab, ide.tabs)}
+      {@const diag = diagByPath.get(tab.path)}
+      {@const hasErr = Boolean(diag && diag.errors > 0)}
+      {@const hasWarn = Boolean(diag && !hasErr && diag.warnings > 0)}
       <div
         class="ide-tab"
         class:active={isActive}
         class:preview={tab.preview}
+        class:has-error={hasErr}
+        class:has-warning={hasWarn}
         class:dragging={dragPath === tab.path}
         class:drop-target={dropTargetPath === tab.path}
         draggable="true"
@@ -202,12 +281,18 @@
               pushIdeNavLocation(ide.activePath, ide.cursorInfo.line, ide.cursorInfo.col);
             }
             ide.activePath = tab.path;
+            queueMicrotask(() => ide.editorHandleForPath(tab.path)?.focus());
           }}
           ondblclick={() => keepTab(tab.path)}
-          title={`${ide.relativePath(tab.path)}${tab.preview ? ' (preview — double-click to keep open)' : ''}${tab.readOnly ? ' (read-only)' : ''}${isDirty ? ' (unsaved)' : ''}`}
+          title={`${ide.relativePath(tab.path)}${tab.preview ? ' (preview — double-click to keep open)' : ''}${tab.readOnly ? ' (read-only)' : ''}${isDirty ? ' (unsaved)' : ''}${diag ? ` · ${diag.errors ? `${diag.errors} err` : ''}${diag.errors && diag.warnings ? ', ' : ''}${diag.warnings ? `${diag.warnings} warn` : ''}` : ''}`}
         >
-          <Icon name={isPinned ? 'pin' : tab.readOnly ? 'lock' : 'file'} size={12} />
+          <Icon name={tab.readOnly ? 'lock' : 'file'} size={12} />
           <span class="ide-tab-label" dir="ltr">{displayLabel}</span>
+          {#if hasErr}
+            <span class="ide-diag-dot is-err" aria-hidden="true"></span>
+          {:else if hasWarn}
+            <span class="ide-diag-dot is-warn" aria-hidden="true"></span>
+          {/if}
           {#if isDirty}
             <span class="ide-dirty-dot" aria-hidden="true"></span>
           {/if}
@@ -228,17 +313,20 @@
       </div>
     {/each}
   </div>
+  </div>
 
   <div class="ide-tabs-end">
     <IdePreviewModeToggle />
     <button
       type="button"
-      class="icon-btn"
+      class="icon-btn ide-tabs-overflow-btn"
+      class:is-overflow={isOverflowing}
       aria-label="All open tabs ({ide.tabs.length})"
       title="All open tabs ({ide.tabs.length})"
       onclick={openOverflowTabsMenu}
       data-testid="ide-tabs-overflow-btn"
     >
+      {#if isOverflowing}<span class="ide-tabs-count">{ide.tabs.length}</span>{/if}
       <Icon name="chevronDown" size={13} />
     </button>
     {#if ide.activePath}
@@ -284,6 +372,21 @@
     background: var(--surface); border-block-end: 1px solid var(--border); min-inline-size: 0; overflow: hidden;
   }
   .ide-nav-btns { display: inline-flex; align-items: center; gap: var(--sp-1); padding-inline: var(--sp-2); border-inline-end: 1px solid var(--border); flex-shrink: 0; }
+  .ide-tabs-strip-wrap {
+    position: relative; flex: 1; min-inline-size: 0; display: flex; align-items: stretch; overflow: hidden;
+  }
+  .ide-tabs-strip-wrap.fade-left::before,
+  .ide-tabs-strip-wrap.fade-right::after {
+    content: ''; position: absolute; inset-block: 0; inline-size: 16px; pointer-events: none; z-index: 1;
+  }
+  .ide-tabs-strip-wrap.fade-left::before {
+    inset-inline-start: 0;
+    background: linear-gradient(to right, var(--surface), transparent);
+  }
+  .ide-tabs-strip-wrap.fade-right::after {
+    inset-inline-end: 0;
+    background: linear-gradient(to left, var(--surface), transparent);
+  }
   .ide-tabs-strip { flex: 1; min-inline-size: 0; display: flex; align-items: stretch; overflow-x: auto; scrollbar-width: none; }
   .ide-tabs-strip::-webkit-scrollbar { display: none; }
   .ide-tab {
@@ -294,13 +397,20 @@
   .ide-tab.dragging { opacity: var(--disabled-opacity); }
   .ide-tab.drop-target { box-shadow: inset 2px 0 0 var(--accent-solid); }
   .ide-tab.preview .ide-tab-label { font-style: italic; }
+  .ide-tab.has-error .ide-tab-label { color: var(--danger); }
+  .ide-tab.has-warning .ide-tab-label { color: var(--warning); }
   .ide-tab-btn {
     display: inline-flex; align-items: center; gap: var(--sp-2); block-size: 100%; padding-inline: 10px var(--sp-2);
     background: transparent; border: none; color: var(--text-dim); font-size: var(--fs-xs); cursor: pointer; min-inline-size: 0;
   }
   .ide-tab.active .ide-tab-btn { color: var(--text); font-weight: 500; }
   .ide-tab-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ide-diag-dot { inline-size: 6px; block-size: 6px; border-radius: 50%; flex-shrink: 0; }
+  .ide-diag-dot.is-err { background: var(--danger); }
+  .ide-diag-dot.is-warn { background: var(--warning); }
   .ide-dirty-dot { inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--accent-solid); flex-shrink: 0; }
+  .ide-tabs-overflow-btn.is-overflow { inline-size: auto; padding-inline: var(--sp-2); gap: 2px; }
+  .ide-tabs-count { font-size: var(--fs-xs); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text-dim); }
   .ide-tab-close { opacity: var(--disabled-opacity); }
   .ide-tab:hover .ide-tab-close, .ide-tab.active .ide-tab-close { opacity: 1; }
   /* A solid sibling, never drawn over the last tab. */

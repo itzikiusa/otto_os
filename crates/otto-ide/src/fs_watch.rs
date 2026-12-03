@@ -104,6 +104,18 @@ fn changes_listing(kind: &EventKind) -> bool {
     )
 }
 
+/// Skip noisy build/VCS/dependency subtrees before invalidating caches,
+/// checking expanded-folder interest, or scheduling debounced flushes.
+fn is_noisy_watch_path(path: &Path, root: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some("target" | "node_modules" | ".git" | "dist" | ".next" | "__pycache__" | ".venv")
+        )
+    })
+}
+
 /// `dir` (as the client spells it) mapped under the canonical root whose
 /// spelling is its longest prefix; `None` when it is under none of them.
 fn canonical_dir(dir: &str, roots: &[(String, PathBuf)]) -> Option<PathBuf> {
@@ -318,6 +330,12 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
         if !rescan && !changes_listing(&ev.kind) {
             return;
         }
+        if !rescan
+            && !ev.paths.is_empty()
+            && ev.paths.iter().all(|p| is_noisy_watch_path(p, &cb.root))
+        {
+            return;
+        }
         // Any create/remove/rename/rescan under this project root invalidates
         // the IDE quick-open file index cache immediately (even for collapsed
         // directories not currently in `cb.interest`).
@@ -326,6 +344,7 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
             let interest = cb.interest.read().unwrap_or_else(|e| e.into_inner());
             ev.paths
                 .iter()
+                .filter(|p| !is_noisy_watch_path(p, &cb.root))
                 .filter_map(|p| p.parent())
                 .filter(|d| interest.contains(*d))
                 .map(Path::to_path_buf)

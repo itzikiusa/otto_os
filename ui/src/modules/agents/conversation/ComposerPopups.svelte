@@ -13,10 +13,12 @@
     attachmentCount: number;
     mentionOpen: boolean;
     fileHits: MentionEntry[];
+    fileSearching?: boolean;
     fileIdx: number;
     onfilehover: (idx: number) => void;
     onacceptmention: (entry: MentionEntry) => void;
     cmdOpen: boolean;
+    cmdPrefix?: string | null;
     suggestions: ComposerSlashCommand[];
     cmdIdx: number;
     oncmdhover: (idx: number) => void;
@@ -31,15 +33,24 @@
     attachmentCount,
     mentionOpen,
     fileHits,
+    fileSearching = false,
     fileIdx,
     onfilehover,
     onacceptmention,
     cmdOpen,
+    cmdPrefix = null,
     suggestions,
     cmdIdx,
     oncmdhover,
     onacceptcmd,
   }: Props = $props();
+
+  function splitMatch(name: string, prefix: string | null): { pre: string; hit: string; post: string } {
+    if (!prefix) return { pre: '', hit: '', post: name };
+    const i = name.toLowerCase().indexOf(prefix.toLowerCase());
+    if (i < 0) return { pre: '', hit: '', post: name };
+    return { pre: name.slice(0, i), hit: name.slice(i, i + prefix.length), post: name.slice(i + prefix.length) };
+  }
 
   let listEl = $state<HTMLDivElement | null>(null);
   let fileListEl = $state<HTMLDivElement | null>(null);
@@ -99,6 +110,8 @@
         <span class="file-path mono" dir="ltr">{f.relPath}{f.isDir ? '/' : ''}</span>
         <span class="cmd-src dim">{f.isDir ? 'dir' : ''}</span>
       </div>
+    {:else}
+      <div class="cmd-empty dim">{fileSearching ? 'Searching…' : 'No matching files'}</div>
     {/each}
     <div class="cmd-hint dim">↑↓ choose · Tab/⏎ insert · Esc dismiss</div>
   </div>
@@ -113,6 +126,7 @@
     data-slash-pop
   >
     {#each suggestions as c, i (c.name)}
+      {@const m = splitMatch(c.name, cmdPrefix)}
       <div
         id="{popId}-opt-{i}"
         class="cmd-row"
@@ -123,7 +137,7 @@
         onmousedown={(e) => { e.preventDefault(); onacceptcmd(c); }}
         onmouseenter={() => oncmdhover(i)}
       >
-        <span class="cmd-name mono" dir="ltr">/{c.name}</span>
+        <span class="cmd-name mono" dir="ltr">/{m.pre}{#if m.hit}<mark class="cmd-match">{m.hit}</mark>{/if}{m.post}</span>
         <span class="cmd-desc dim">{c.description}</span>
         <span class="cmd-src" class:interactive={c.source === 'interactive'} class:dim={c.source !== 'interactive'}>
           {c.source === 'builtin' ? '' : c.source}
@@ -151,7 +165,17 @@
     z-index: var(--z-popover);
   }
   .file-pop {
-    max-height: min(260px, 45vh, var(--pop-max));
+    max-height: min(260px, var(--pop-max));
+  }
+  .cmd-empty {
+    padding: 8px 10px;
+    font-size: var(--fs-xs);
+  }
+  .cmd-match {
+    background: var(--accent-soft-strong);
+    color: var(--text);
+    border-radius: 2px;
+    padding-inline: 1px;
   }
   .cmd-row {
     display: grid;

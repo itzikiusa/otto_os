@@ -14,7 +14,9 @@
   import { database } from '../../lib/stores/database.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import type { DbNodeKind, ObjectHit, SchemaNode } from '../../lib/api/types';
-  import { copyTextOrThrow } from '../../lib/clipboard';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { quoteIdent } from '../../lib/database/sql-dialect';
 
   // Top-level schema search / filter. Client-side, this only filters ROOT nodes
   // and already-cached subtrees — it can never find a table inside a schema you
@@ -175,29 +177,67 @@
   }
 
   async function copyName(node: SchemaNode): Promise<void> {
-    try {
-      await copyTextOrThrow(node.label);
-    } catch {
-      /* clipboard unavailable — ignore */
+    await copyWithToast(node.label, 'Name');
+  }
+
+  /** Extract qualified `schema.name` (or `db.name`) from a node path. */
+  function qualifiedNameOf(node: SchemaNode): string | null {
+    const segs = node.id.split('/');
+    const dbSeg = segs.find((s) => s.startsWith('db:') || s.startsWith('schema:'));
+    if (!dbSeg) return null;
+    const prefix = dbSeg.slice(dbSeg.indexOf(':') + 1);
+    return prefix ? `${prefix}.${node.label}` : null;
+  }
+
+  function quotedSqlTarget(node: SchemaNode): string {
+    const engine = database.capabilities?.engine ?? null;
+    const segs = node.id.split('/');
+    const dbSeg = segs.find((s) => s.startsWith('db:') || s.startsWith('schema:'));
+    const prefix = dbSeg ? dbSeg.slice(dbSeg.indexOf(':') + 1) : null;
+    return prefix ? `${quoteIdent(engine, prefix)}.${quoteIdent(engine, node.label)}` : quoteIdent(engine, node.label);
+  }
+
+  function countRows(node: SchemaNode): void {
+    if (node.kind === 'collection') {
+      void database.openInNewTab(`db.${node.label}.countDocuments({})`, { run: true, name: `COUNT ${node.label}` });
+      return;
     }
+    const target = quotedSqlTarget(node);
+    void database.openInNewTab(`SELECT COUNT(*) AS row_count FROM ${target};`, { run: true, name: `COUNT ${node.label}` });
+  }
+
+  function redisKeyQuoted(key: string): string {
+    return /\s|["']/.test(key) ? JSON.stringify(key) : key;
+  }
+
+  async function redisSetTtl(node: SchemaNode): Promise<void> {
+    const secs = await confirmer.promptText(`Expiration in seconds for “${node.label}”`, {
+      title: 'Prepare EXPIRE command',
+      confirmLabel: 'Open in editor',
+      placeholder: '3600',
+    });
+    if (!secs) return;
+    const n = Number(secs.trim());
+    if (!Number.isInteger(n) || n <= 0) return;
+    void database.openInNewTab(`EXPIRE ${redisKeyQuoted(node.label)} ${n}`, { run: false, name: `EXPIRE ${node.label}` });
+  }
+
+  function redisDeleteKey(node: SchemaNode): void {
+    // Guarded: opens in editor without auto-running so user reviews (and prod confirms).
+    void database.openInNewTab(`DEL ${redisKeyQuoted(node.label)}`, { run: false, name: `DEL ${node.label}` });
+  }
+
+  function redisTypeTone(detail: string | undefined): string {
+    const t = (detail ?? '').trim().toLowerCase().split(/\s+/)[0] ?? '';
+    if (t === 'string') return 'is-info';
+    if (t === 'hash' || t === 'json' || t === 'rejson-rl') return 'is-accent';
+    if (t === 'list' || t === 'stream') return 'is-ok';
+    if (t === 'set' || t === 'zset') return 'is-warn';
+    return '';
   }
 
   // Pretty number for the "Select Rows (Limit N)" label.
   const fmtNum = (n: number): string => n.toLocaleString();
-
-  /**
-   * Return true when a node or any of its cached descendants match the filter.
-   * Only inspects already-expanded subtrees; nodes whose children haven't been
-   * loaded yet are always included (we don't fetch on behalf of the filter).
-   */
-  function nodeMatchesFilter(node: SchemaNode, q: string): boolean {
-    if (node.label.toLowerCase().includes(q)) return true;
-    const kids = database.childrenOf(node.id);
-    if (kids) {
-      return kids.some((k) => nodeMatchesFilter(k, q));
-    }
-    return false;
-  }
 
   // The filter the TREE applies. The box (and the debounced server search)
   // follow every keystroke, but walking every cached subtree per key is what
@@ -221,18 +261,40 @@
     return () => clearTimeout(timer);
   });
 
-  const filteredRoot = $derived.by(() => {
+  // Single-pass bottom-up matched-ID index: O(N) once per filter change, O(1)
+  // per node check during tree flatten (eliminates O(N²) recursive scans).
+  const matchedIds = $derived.by<Set<string> | null>(() => {
     const q = treeFilterQ;
-    if (!q) return database.schemaRoot;
-    return database.schemaRoot.filter((n) => nodeMatchesFilter(n, q));
+    if (!q) return null;
+    const matched = new Set<string>();
+    const visit = (node: SchemaNode): boolean => {
+      let hit = node.label.toLowerCase().includes(q);
+      const kids = database.childrenOf(node.id);
+      if (kids) {
+        for (const k of kids) {
+          if (visit(k)) hit = true;
+        }
+      }
+      if (hit) matched.add(node.id);
+      return hit;
+    };
+    for (const root of database.schemaRoot) visit(root);
+    return matched;
+  });
+
+  const filteredRoot = $derived.by(() => {
+    const m = matchedIds;
+    if (!m) return database.schemaRoot;
+    return database.schemaRoot.filter((n) => m.has(n.id));
   });
 
   /** Children a node actually renders: pruned by the filter (keeping ancestors
    *  of matches; a node whose own name matched shows its whole subtree). */
   function visibleChildren(node: SchemaNode, children: SchemaNode[]): SchemaNode[] {
     const q = treeFilterQ;
-    if (!q || node.label.toLowerCase().includes(q)) return children;
-    return children.filter((k) => nodeMatchesFilter(k, q));
+    const m = matchedIds;
+    if (!q || !m || node.label.toLowerCase().includes(q)) return children;
+    return children.filter((k) => m.has(k.id));
   }
 
   /** Cap flattened children per node; a tail row reports how many were held
@@ -418,6 +480,23 @@
         icon: 'send',
         action: () => void database.getRedisValue(node, { run: false }),
       });
+      items.push({
+        label: 'Check TTL',
+        icon: 'clock',
+        action: () => void database.openInNewTab(`TTL ${redisKeyQuoted(node.label)}`, { run: true, name: `TTL ${node.label}` }),
+      });
+      items.push({
+        label: 'Set TTL…',
+        icon: 'clock',
+        action: () => void redisSetTtl(node),
+      });
+      items.push({ separator: true });
+      items.push({
+        label: 'Delete key…',
+        icon: 'trash',
+        danger: true,
+        action: () => redisDeleteKey(node),
+      });
       items.push({ separator: true });
     }
 
@@ -427,6 +506,11 @@
         label: `Select Rows (Limit ${fmtNum(database.rowLimit)})`,
         icon: 'play',
         action: () => void database.selectRows(node),
+      });
+      items.push({
+        label: 'Count rows (COUNT(*))',
+        icon: 'sigma',
+        action: () => countRows(node),
       });
       items.push({
         label: 'Send to SQL Editor',
@@ -451,6 +535,11 @@
         action: () => void database.findRows(node),
       });
       items.push({
+        label: 'Count documents',
+        icon: 'sigma',
+        action: () => countRows(node),
+      });
+      items.push({
         label: 'Send to Editor',
         icon: 'send',
         action: () => void database.sendFindToEditor(node),
@@ -469,6 +558,10 @@
 
     items.push({ separator: true });
     items.push({ label: 'Copy name', icon: 'file', action: () => void copyName(node) });
+    const qualified = qualifiedNameOf(node);
+    if (qualified && (isSqlTable || isSqlRoutine || isMongoCollection)) {
+      items.push({ label: 'Copy qualified name', icon: 'copy', action: () => void copyWithToast(qualified, 'Qualified name') });
+    }
     // CREATE statement (DDL) — SQL tables/views AND stored procedures/functions
     // (MySQL + ClickHouse via SHOW CREATE TABLE/VIEW/PROCEDURE/FUNCTION);
     // Mongo/Redis have no DDL.
@@ -680,7 +773,11 @@
       title={node.detail ? `${node.label} — ${node.detail}` : node.label}
     >
       <span class="nl-text ellipsis">{node.label}</span>
-      {#if node.detail}<span class="nl-detail ellipsis">{node.detail}</span>{/if}
+      {#if node.detail && node.kind === 'key'}
+        <span class="redis-type-chip {redisTypeTone(node.detail)}">{node.detail}</span>
+      {:else if node.detail}
+        <span class="nl-detail ellipsis">{node.detail}</span>
+      {/if}
     </button>
   </div>
 {/snippet}
@@ -722,6 +819,33 @@
   }
   .node.active-db .node-icon {
     color: var(--accent-text);
+  }
+  .redis-type-chip {
+    flex-shrink: 0;
+    padding: 0 var(--sp-1);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    line-height: 1.4;
+    text-transform: uppercase;
+  }
+  .redis-type-chip.is-info {
+    background: var(--info-soft);
+    color: var(--info);
+  }
+  .redis-type-chip.is-accent {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .redis-type-chip.is-ok {
+    background: var(--success-soft);
+    color: var(--success);
+  }
+  .redis-type-chip.is-warn {
+    background: var(--warning-soft);
+    color: var(--warning);
   }
   .caret {
     display: grid;

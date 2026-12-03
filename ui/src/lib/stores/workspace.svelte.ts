@@ -163,10 +163,40 @@ class WorkspaceStore {
   maximizedId: Id | null = $state(null);
 
   /** Open tabs in tab-bar order as typed refs (a PTY session, or a structured thread shown as a chat
-   *  pane); `openTabs` are their ids, `threadPanes` the threads'. Persisted by {@link persistTabs}. */
+   *  pane); `openTabs` are their ids, `threadPanes` the threads'. Persisted by {@link persistTabs}.
+   *  Cached by `tabRefs` identity so repeated TabBar / Splits reads pay zero allocations. */
   private tabRefs: PaneRef[] = $state.raw([]);
-  get openTabs(): Id[] { return this.tabRefs.map((r) => r.id); }
-  get threadPanes(): Id[] { return this.tabRefs.filter((r) => r.kind === 'thread').map((r) => r.id); }
+  private _tabRefsCached: PaneRef[] | null = null;
+  private _openTabsCached: Id[] = [];
+  private _openTabsSetCached: ReadonlySet<Id> = new Set();
+  private _threadPanesCached: Id[] = [];
+  private _threadPanesSetCached: ReadonlySet<Id> = new Set();
+  private syncTabCaches(): void {
+    const refs = this.tabRefs;
+    if (refs === this._tabRefsCached) return;
+    const ids: Id[] = new Array(refs.length);
+    const openSet = new Set<Id>();
+    const threads: Id[] = [];
+    const threadSet = new Set<Id>();
+    for (let i = 0; i < refs.length; i++) {
+      const r = refs[i];
+      ids[i] = r.id;
+      openSet.add(r.id);
+      if (r.kind === 'thread') {
+        threads.push(r.id);
+        threadSet.add(r.id);
+      }
+    }
+    this._tabRefsCached = refs;
+    this._openTabsCached = ids;
+    this._openTabsSetCached = openSet;
+    this._threadPanesCached = threads;
+    this._threadPanesSetCached = threadSet;
+  }
+  get openTabs(): Id[] { this.syncTabCaches(); return this._openTabsCached; }
+  get openTabsSet(): ReadonlySet<Id> { this.syncTabCaches(); return this._openTabsSetCached; }
+  get threadPanes(): Id[] { this.syncTabCaches(); return this._threadPanesCached; }
+  get threadPanesSet(): ReadonlySet<Id> { this.syncTabCaches(); return this._threadPanesSetCached; }
   /** Split panes — projections of the layout tree (leaf order; duplicates legal).
    *  Mutate via `layout` or the methods below. */
   get panes(): Id[] {
@@ -261,10 +291,10 @@ class WorkspaceStore {
     // (they are not its sessions, exactly as {@link agentSessions} has it)
     // unless the user opened one. With no workspace selected they are all there
     // is, so the grid is theirs.
-    this.mainOf(this.buckets.active, new Set(this.openTabs)),
+    this.mainOf(this.buckets.active, this.openTabsSet),
   );
 
-  private mainOf(active: Session[], open: Set<Id>): Session[] {
+  private mainOf(active: Session[], open: ReadonlySet<Id>): Session[] {
     return active.filter(
       (s) => (!inThreadsScope(s, this.sessionById) && isForeground(s) && !hiddenFromAgents(s) && (this.currentId === null || s.workspace_id !== SCRATCH_WORKSPACE_ID)) || open.has(s.id),
     );
@@ -308,7 +338,10 @@ class WorkspaceStore {
    *  together with the current workspace, scratch and runtime threads. */
   otherAgentSessions: Session[] = $derived.by(() => {
     const otherIds = new Set(this.workspaces.filter((w) => w.id !== this.currentId).map((w) => w.id));
-    const pool = new Map(this.otherWsSessions.map((s) => [s.id, s] as const));
+    const pool =
+      this.otherWsSessionById.size === this.otherWsSessions.length
+        ? this.otherWsSessionById
+        : new Map(this.otherWsSessions.map((s) => [s.id, s] as const));
     return this.otherWsSessions.filter(
       (s) => otherIds.has(s.workspace_id) && s.kind === 'agent' && isForeground(s) && !hiddenFromAgents(s) && !inThreadsScope(s, pool),
     );
@@ -877,7 +910,7 @@ class WorkspaceStore {
    *  agent being watched) — so a refresh never drops what is on screen. */
   private pinnedIds(): Id[] {
     const ids = new Set<Id>();
-    for (const t of [...parseTabRefs(lsGet(winKey(LS_TABS + this.tabsKey))), ...this.tabRefs, ...this.pendingTabs, ...layout.panes.map(sessionRef)]) if (t.kind === 'session' && !this.threadPanes.includes(t.id)) ids.add(t.id);
+    for (const t of [...parseTabRefs(lsGet(winKey(LS_TABS + this.tabsKey))), ...this.tabRefs, ...this.pendingTabs, ...layout.panes.map(sessionRef)]) if (t.kind === 'session' && !this.threadPanesSet.has(t.id)) ids.add(t.id);
     const live = this.sessions
       .filter(
         (s) =>
@@ -1271,7 +1304,7 @@ class WorkspaceStore {
    *  live-session confirm / archive-instead flow in front of this. */
   closeTab(id: Id): void {
     const closedIdx = this.openTabs.indexOf(id);
-    if (this.threadPanes.includes(id)) this.closedThreads.add(id);
+    if (this.threadPanesSet.has(id)) this.closedThreads.add(id);
     this.tabRefs = this.tabRefs.filter((t) => t.id !== id);
     this.persistTabs();
     // Remember for ⌘⇧T "reopen closed tab" (close is non-destructive).
@@ -1436,7 +1469,7 @@ class WorkspaceStore {
       const id = this.recentlyClosed[this.recentlyClosed.length - 1];
       this.recentlyClosed = this.recentlyClosed.slice(0, -1);
       if (this.closedThreads.delete(id)) this.openSession(id, 'thread');
-      if (id === DB_PANE_ID || this.sessionById.has(id) || this.threadPanes.includes(id)) {
+      if (id === DB_PANE_ID || this.sessionById.has(id) || this.threadPanesSet.has(id)) {
         this.navigateToSession(id);
         return;
       }

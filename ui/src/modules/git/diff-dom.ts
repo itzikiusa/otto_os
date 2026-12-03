@@ -6,6 +6,7 @@ import { scrollBehavior } from '../../lib/motion';
 import { loadErrorText } from '../../lib/loadError';
 import { ApiError } from '../../lib/api/client';
 import { toasts } from '../../lib/toast.svelte';
+import { isComposerSubmitKey } from './gitUiHelpers';
 
 /** Keyboard file navigation: ] / n = next file, [ / N = previous, 0 = not
  *  ours. Never while typing in a field, and bare keys only (⌘[ / ⌘] are
@@ -67,5 +68,77 @@ export function stageErrorToast(e: unknown): void {
     );
   } else {
     toasts.error('Couldn’t stage', loadErrorText(e));
+  }
+}
+
+export function composerDraftKey(stateKey: string | undefined, c: { path: string; side: string; line: number }): string {
+  return `${stateKey ?? ''}\0${c.path}\0${c.side}\0${c.line}`;
+}
+
+export function onComposerKeydown(
+  e: KeyboardEvent,
+  busy: boolean,
+  onClose: () => void,
+  onSubmit: () => void,
+): void {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!busy) onClose();
+  } else if (isComposerSubmitKey(e)) {
+    e.preventDefault();
+    onSubmit();
+  }
+}
+
+export function findNextHunkRow(rows: readonly { kind: string }[], cur: number, delta: 1 | -1): number {
+  if (delta > 0) {
+    for (let i = cur + 1; i < rows.length; i++) if (rows[i].kind === 'hunk') return i;
+  } else {
+    for (let i = cur - 1; i >= 0; i--) if (rows[i].kind === 'hunk') return i;
+  }
+  return -1;
+}
+
+export function findNextUnresolvedCommentRow(
+  rows: readonly { kind: string; comments?: readonly { resolved: boolean }[] }[],
+  cur: number,
+): number {
+  const hit = (r: { kind: string; comments?: readonly { resolved: boolean }[] }): boolean =>
+    (r.kind === 'comment' || r.kind === 'fcomments') && !!r.comments?.some((c) => !c.resolved);
+  for (let i = cur + 1; i < rows.length; i++) if (hit(rows[i])) return i;
+  for (let i = 0; i <= cur && i < rows.length; i++) if (hit(rows[i])) return i;
+  return -1;
+}
+
+export function dispatchDiffKeydown(
+  e: KeyboardEvent,
+  h: {
+    prMode: boolean;
+    isMobile: boolean;
+    canIgnoreWs: boolean;
+    currentPath: string | null;
+    navFile: (delta: -1 | 1) => void;
+    navHunk: (delta: -1 | 1) => void;
+    navComment: () => void;
+    toggleSplit: () => void;
+    toggleWrap: () => void;
+    toggleWs: () => void;
+    toggleViewed: (path: string) => void;
+  },
+): void {
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('input, textarea, select, [contenteditable]')) return;
+  const d = fileNavDelta(e);
+  if (d !== 0) { e.preventDefault(); h.navFile(d); return; }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  switch (e.key) {
+    case '}': e.preventDefault(); h.navHunk(1); break;
+    case '{': e.preventDefault(); h.navHunk(-1); break;
+    case 'c': if (h.prMode) { e.preventDefault(); h.navComment(); } break;
+    case 's': if (!h.isMobile) { e.preventDefault(); h.toggleSplit(); } break;
+    case 'w': if (h.prMode && !h.isMobile) { e.preventDefault(); h.toggleWrap(); } break;
+    case 'i': if (h.prMode && h.canIgnoreWs) { e.preventDefault(); h.toggleWs(); } break;
+    case 'v': if (h.prMode && h.currentPath) { e.preventDefault(); h.toggleViewed(h.currentPath); } break;
   }
 }

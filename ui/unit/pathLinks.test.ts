@@ -3,14 +3,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  PathResolveCache,
   candidatePaths,
   cleanPathRef,
+  hasFileExtParentSegment,
   joinRoot,
   looksLikeNonPath,
   MAX_CANDIDATES,
   notFoundDetail,
   orderRoots,
   resolvePathRef,
+  splitLocation,
+  splitSlashCandidates,
+  stripGitDiffPrefix,
   type StatAnswer,
 } from '../src/lib/pathLinks/resolve.ts';
 
@@ -30,25 +35,28 @@ function fakeStat(files: string[], dirs: string[] = [], blocked: string[] = []) 
 test('candidate order decides: the first root where the path exists wins, not the first root', async () => {
   const { stat } = fakeStat(['/b/src/app.ts', '/c/src/app.ts']);
   const res = await resolvePathRef({ path: 'src/app.ts' }, ['/a', '/b', '/c'], stat);
-  assert.deepEqual(res, { found: true, path: '/b/src/app.ts', dir: false, line: undefined, col: undefined, verified: true });
+  assert.deepEqual(res, { found: true, path: '/b/src/app.ts', dir: false, line: undefined, endLine: undefined, col: undefined, endCol: undefined, verified: true });
 });
 
 test('line and column survive resolution', async () => {
   const ref = cleanPathRef('a/b/c.rs:12:5')!;
-  assert.deepEqual(ref, { path: 'a/b/c.rs', line: 12, col: 5 });
+  assert.deepEqual(ref, { path: 'a/b/c.rs', line: 12, endLine: undefined, col: 5, endCol: undefined });
   const res = await resolvePathRef(ref, ['/x', '/y'], fakeStat(['/y/a/b/c.rs']).stat);
   assert.ok(res.found);
   assert.equal(res.path, '/y/a/b/c.rs');
   assert.equal(res.line, 12);
   assert.equal(res.col, 5);
-  assert.deepEqual(cleanPathRef('src/x.ts#L8C2'), { path: 'src/x.ts', line: 8, col: 2 });
+  assert.deepEqual(cleanPathRef('src/x.ts#L8C2'), { path: 'src/x.ts', line: 8, endLine: undefined, col: 2, endCol: undefined });
+  assert.deepEqual(cleanPathRef('crates/otto-ide/src/http.rs#L12-L34'), { path: 'crates/otto-ide/src/http.rs', line: 12, endLine: 34, col: undefined, endCol: undefined });
+  assert.deepEqual(cleanPathRef('src/main.rs(88,12)'), { path: 'src/main.rs', line: 88, endLine: undefined, col: 12, endCol: undefined });
+  assert.deepEqual(cleanPathRef('(crates/otto-pty/src/lib.rs:15)'), { path: 'crates/otto-pty/src/lib.rs', line: 15, endLine: undefined, col: undefined, endCol: undefined });
 });
 
 test('wrappers and sentence punctuation are not part of the path', () => {
   for (const raw of ['"src/x.ts"', '`src/x.ts`', '(src/x.ts)', '[src/x.ts]', '<src/x.ts>', 'src/x.ts.', '“src/x.ts”', '`src/x.ts`,']) {
     assert.equal(cleanPathRef(raw)?.path, 'src/x.ts', raw);
   }
-  assert.deepEqual(cleanPathRef('`src/x.ts:4`'), { path: 'src/x.ts', line: 4, col: undefined });
+  assert.deepEqual(cleanPathRef('`src/x.ts:4`'), { path: 'src/x.ts', line: 4, endLine: undefined, col: undefined, endCol: undefined });
 });
 
 test('a trailing slash means a folder: a file with that name does not answer it', async () => {
@@ -104,7 +112,7 @@ test('the on-demand roots (repos, workspace) are asked only when the session fol
 
 test('a candidate the daemon cannot answer (403 / busy) opens only when nothing was verified', async () => {
   const blocked = await resolvePathRef({ path: 'a.ts' }, ['/engine', '/w'], fakeStat([], [], ['/engine/a.ts']).stat);
-  assert.deepEqual(blocked, { found: true, path: '/engine/a.ts', dir: false, line: undefined, col: undefined, verified: false });
+  assert.deepEqual(blocked, { found: true, path: '/engine/a.ts', dir: false, line: undefined, endLine: undefined, col: undefined, endCol: undefined, verified: false });
   const verified = await resolvePathRef({ path: 'a.ts' }, ['/engine', '/w'], fakeStat(['/w/a.ts'], [], ['/engine/a.ts']).stat);
   assert.ok(verified.found && verified.verified);
   assert.equal(verified.path, '/w/a.ts');
@@ -121,11 +129,87 @@ test('candidates are deduped, bounded, and skip empty / relative roots', () => {
 });
 
 test('version tags, numbers, fractions and schemeless URLs are not paths', () => {
-  for (const s of ['v0.2.2', '1.2.3', '1.0.0-rc.1', 'V2.10.4', '1/2', '3/4/5', 'example.com/docs', 'www.github.io/a', 'mailto:me@x.io', 'javascript:alert(1)']) {
+  for (const s of [
+    'v0.2.2', '1.2.3', '1.0.0-rc.1', 'V2.10.4', '1/2', '3/4/5', '0/10', '4-5/10', '200/404', '2026/12/03',
+    'UI/UX', 'GET/POST', 'CPU/RAM/GPU', 'HTTP/HTTPS', 'I/O', 'N/A', 'A/B', 'OS/arch',
+    'PRAGMA/WAL/statement-cache', 'EventBus/ws_events', 'router/pages',
+    'Icon.svelte/VirtualList/Modal/ContextMenu/Toasts/CommandPalette/keys.ts', 'foo.ts/bar.ts',
+    'example.com/docs', 'www.github.io/a', 'mailto:me@x.io', 'javascript:alert(1)',
+  ]) {
     assert.equal(looksLikeNonPath(s), true, s);
     assert.equal(cleanPathRef(s), null, s);
   }
-  for (const s of ['src/v0.2.2/notes.md', 'releases/0.2.2/', 'Cargo.toml', './a.ts', '~/x']) {
+  for (const s of [
+    'src/v0.2.2/notes.md', 'releases/0.2.2/', 'Cargo.toml', './a.ts', '~/x',
+    '.github/workflows/ci.yml', 'My.app/Contents/Info.plist', 'a/crates/otto-git/src/local.rs',
+    'b/crates/otto-git/src/local.rs', '/Users/itziklavon/Library/Application Support/Otto/snips/img.png',
+  ]) {
     assert.equal(looksLikeNonPath(s), false, s);
   }
+});
+
+test('hasFileExtParentSegment and splitSlashCandidates reject prose lists while keeping dot-dir exceptions', () => {
+  assert.equal(hasFileExtParentSegment('Icon.svelte/VirtualList/Modal/ContextMenu/Toasts/CommandPalette/keys.ts'), true);
+  assert.equal(hasFileExtParentSegment('foo.ts/bar.ts'), true);
+  assert.equal(hasFileExtParentSegment('.github/workflows/ci.yml'), false);
+  assert.equal(hasFileExtParentSegment('My.app/Contents/Info.plist'), false);
+  assert.equal(hasFileExtParentSegment('conf.d/default.conf'), false);
+  assert.deepEqual(
+    splitSlashCandidates('Icon.svelte/VirtualList/Modal/ContextMenu/Toasts/CommandPalette/keys.ts'),
+    ['Icon.svelte', 'keys.ts'],
+  );
+  assert.deepEqual(splitSlashCandidates('foo.rs/bar.rs'), ['foo.rs', 'bar.rs']);
+  assert.deepEqual(splitSlashCandidates('PRAGMA/WAL/statement-cache'), []);
+  assert.deepEqual(splitSlashCandidates('EventBus/ws_events'), []);
+  assert.deepEqual(splitSlashCandidates('router/pages'), []);
+});
+
+test('splitLocation parses line ranges, columns, hash anchors and parenthesized locations', () => {
+  assert.deepEqual(splitLocation('crates/otto-server/src/routes/fs.rs:42'), { path: 'crates/otto-server/src/routes/fs.rs', line: 42, col: undefined });
+  assert.deepEqual(splitLocation('ui/src/lib/components/Terminal.svelte:10:5'), { path: 'ui/src/lib/components/Terminal.svelte', line: 10, col: 5 });
+  assert.deepEqual(splitLocation('crates/otto-ide/src/http.rs#L12-L34'), { path: 'crates/otto-ide/src/http.rs', line: 12, endLine: 34, col: undefined });
+  assert.deepEqual(splitLocation('src/main.rs(88,12)'), { path: 'src/main.rs', line: 88, col: 12 });
+  assert.deepEqual(splitLocation('src/main.rs:12:3-14:8'), { path: 'src/main.rs', line: 12, endLine: 14, col: 3, endCol: 8 });
+});
+
+test('git diff a/ and b/ prefixes fall back to stripped relative path', async () => {
+  assert.equal(stripGitDiffPrefix('a/crates/otto-git/src/local.rs'), 'crates/otto-git/src/local.rs');
+  assert.equal(stripGitDiffPrefix('b/crates/otto-git/src/local.rs'), 'crates/otto-git/src/local.rs');
+  assert.equal(stripGitDiffPrefix('crates/otto-git/src/local.rs'), null);
+  const { stat } = fakeStat(['/repo/crates/otto-git/src/local.rs']);
+  const resA = await resolvePathRef({ path: 'a/crates/otto-git/src/local.rs' }, ['/repo'], stat);
+  const resB = await resolvePathRef({ path: 'b/crates/otto-git/src/local.rs' }, ['/repo'], stat);
+  assert.ok(resA.found && resA.path === '/repo/crates/otto-git/src/local.rs');
+  assert.ok(resB.found && resB.path === '/repo/crates/otto-git/src/local.rs');
+});
+
+test('PathResolveCache deduplicates in-flight batches and enforces LRU capacity', async () => {
+  let calls = 0;
+  let clock = 1000;
+  const cache = new PathResolveCache(3, () => clock);
+  const batchResolve = async (req: { candidates: string[] }) => {
+    calls++;
+    await Promise.resolve();
+    return req.candidates.map((c) => ({
+      candidate: c,
+      exists: c.endsWith('.rs'),
+      path: c.endsWith('.rs') ? `/repo/${c}` : undefined,
+      is_dir: false,
+    }));
+  };
+  // Concurrent identical batches collapse into ONE backend call.
+  const [m1, m2] = await Promise.all([
+    cache.resolveBatch(['a.rs', 'nope'], { cwd: '/repo', batchResolve }),
+    cache.resolveBatch(['a.rs', 'nope'], { cwd: '/repo', batchResolve }),
+  ]);
+  assert.equal(calls, 1);
+  assert.equal(m1.get('a.rs')?.exists, true);
+  assert.equal(m2.get('nope')?.exists, false);
+  // Cached hit makes 0 calls.
+  await cache.resolveBatch(['a.rs'], { cwd: '/repo', batchResolve });
+  assert.equal(calls, 1);
+  // Fill past capacity 3 -> evicts oldest entry.
+  await cache.resolveBatch(['b.rs', 'c.rs', 'd.rs'], { cwd: '/repo', batchResolve });
+  assert.equal(cache.getCached('/repo', [], 'nope'), null);
+  assert.equal(cache.getCached('/repo', [], 'd.rs')?.exists, true);
 });

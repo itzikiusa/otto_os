@@ -13,13 +13,17 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { confirmProd, isProdEnv } from '../../lib/confirmProd';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { api } from '../../lib/api/client';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import { pollWhileVisible, type Poller } from '../../lib/poll';
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
 
   interface Props {
     conn: Connection;
@@ -40,14 +44,145 @@
   let busy: Record<string, boolean> = $state({});
 
   // Text-viewer modal state.
-  let viewing: { name: string; text: string; truncated: boolean; binary?: boolean } | null = $state(null);
+  let viewing: { name: string; entry: SftpEntry; text: string; truncated: boolean; binary?: boolean } | null = $state(null);
+  let viewerWrap = $state(false);
+
+  // Path bar (Go to folder: ⌘L / ⇧⌘G), dotfiles filter, sorting, keyboard selection, and failed-path retry.
+  let pathEditOpen = $state(false);
+  let pathDraft = $state('');
+  let pathInputEl = $state<HTMLInputElement | null>(null);
+  let lastRequestedPath = $state<string | null>(null);
+  let showDotfiles = $state(true);
+  type SortCol = 'name' | 'size' | 'mtime' | 'perms';
+  let sortCol = $state<SortCol>('name');
+  let sortDir = $state<'asc' | 'desc'>('asc');
+  let selectedName = $state<string | null>(null);
+  const dismissedTransfers = new SvelteSet<string>();
+
+  const visibleTransfers = $derived(view.transfers.filter((t) => !dismissedTransfers.has(t.id)));
+  const hasFinishedTransfers = $derived(
+    visibleTransfers.some((t) => t.status !== 'running' && t.status !== 'finalizing'),
+  );
+  function clearFinishedTransfers(): void {
+    for (const t of view.transfers) {
+      if (t.status !== 'running' && t.status !== 'finalizing') dismissedTransfers.add(t.id);
+    }
+  }
+
+  function toggleSort(col: SortCol): void {
+    if (sortCol === col) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+    else { sortCol = col; sortDir = 'asc'; }
+  }
+  function ariaSort(col: SortCol): 'ascending' | 'descending' | 'none' {
+    if (sortCol !== col) return 'none';
+    return sortDir === 'asc' ? 'ascending' : 'descending';
+  }
 
   // Search box — filters the current directory's listing by name (case-insensitive).
   let query = $state('');
   const shownEntries = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    return q ? view.entries.filter((e) => e.name.toLowerCase().includes(q)) : view.entries;
+    const list = view.entries.filter((e) => {
+      if (!showDotfiles && e.name.startsWith('.')) return false;
+      if (q && !e.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    const dirMul = sortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      // Keep directories grouped first when sorting by name.
+      if (sortCol === 'name') {
+        const aDir = a.kind === 'dir' ? 0 : 1;
+        const bDir = b.kind === 'dir' ? 0 : 1;
+        if (aDir !== bDir) return aDir - bDir;
+        return a.name.localeCompare(b.name) * dirMul;
+      }
+      if (sortCol === 'size') return ((a.size ?? 0) - (b.size ?? 0)) * dirMul || a.name.localeCompare(b.name);
+      if (sortCol === 'mtime') return (a.mtime ?? '').localeCompare(b.mtime ?? '') * dirMul || a.name.localeCompare(b.name);
+      return (a.perms ?? '').localeCompare(b.perms ?? '') * dirMul || a.name.localeCompare(b.name);
+    });
   });
+
+  function navigateTo(path: string): void {
+    lastRequestedPath = path;
+    selectedName = null;
+    void sftp.navigate(conn.id, path);
+  }
+  function goUp(): void {
+    if (!view.cwd || view.cwd === '/') return;
+    const trimmed = view.cwd.replace(/\/+$/, '');
+    const idx = trimmed.lastIndexOf('/');
+    const parent = idx <= 0 ? '/' : trimmed.slice(0, idx);
+    navigateTo(parent);
+  }
+  function retryFolder(): void {
+    if (lastRequestedPath) void sftp.navigate(conn.id, lastRequestedPath);
+    else void sftp.refresh(conn.id);
+  }
+  async function openPathEdit(): Promise<void> {
+    pathDraft = view.cwd || '/';
+    pathEditOpen = true;
+    await tick();
+    pathInputEl?.focus();
+    pathInputEl?.select();
+  }
+  function submitPathEdit(): void {
+    const next = pathDraft.trim();
+    pathEditOpen = false;
+    if (next) navigateTo(next);
+  }
+  function onSftpKeydown(e: KeyboardEvent): void {
+    if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'l' || (e.shiftKey && e.key.toLowerCase() === 'g'))) {
+      e.preventDefault();
+      if (pathEditOpen) pathEditOpen = false;
+      else void openPathEdit();
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+    if (viewing || downloadFor || uploadOpen) return;
+    if (e.key === 'ArrowDown' && shownEntries.length > 0) {
+      e.preventDefault();
+      const idx = selectedName ? shownEntries.findIndex((x) => x.name === selectedName) : -1;
+      const next = shownEntries[Math.min(shownEntries.length - 1, idx + 1)];
+      if (next) selectedName = next.name;
+    } else if (e.key === 'ArrowUp' && shownEntries.length > 0) {
+      e.preventDefault();
+      const idx = selectedName ? shownEntries.findIndex((x) => x.name === selectedName) : shownEntries.length;
+      const prev = shownEntries[Math.max(0, idx - 1)];
+      if (prev) selectedName = prev.name;
+    } else if (e.key === 'Enter' && selectedName) {
+      const entry = shownEntries.find((x) => x.name === selectedName);
+      if (entry) { e.preventDefault(); onRowActivate(entry); }
+    } else if (e.key === 'Backspace' && view.cwd && view.cwd !== '/') {
+      e.preventDefault();
+      goUp();
+    }
+  }
+
+  function scpSnippet(remotePath: string): string {
+    const p = (conn.params ?? {}) as Record<string, unknown>;
+    const host = String(p.host ?? conn.name).trim();
+    const user = String(p.user ?? '').trim();
+    const port = p.port != null && String(p.port) !== '' ? String(p.port) : '';
+    const quoted = `'${remotePath.replace(/'/g, "'\\''")}'`;
+    return `scp${port ? ` -P ${port}` : ''} ${user ? `${user}@` : ''}${host}:${quoted} .`;
+  }
+
+  function rowMenu(event: MouseEvent, e: SftpEntry): void {
+    event.preventDefault();
+    selectedName = e.name;
+    const remotePath = sftp.childPath(conn.id, e.name);
+    ctxMenu.show(event, [
+      { label: 'Copy remote path', icon: 'copy', action: () => void copyWithToast(remotePath, 'Remote path') },
+      { label: 'Copy scp command', icon: 'terminal', action: () => void copyWithToast(scpSnippet(remotePath), 'scp command') },
+      { separator: true },
+      ...(isTextLike(e) ? [{ label: 'View', icon: 'eye' as const, disabled: !!busy[e.name], action: () => void openViewer(e) }] : []),
+      ...(e.kind !== 'dir' ? [{ label: 'Download', icon: 'fetch' as const, disabled: !!busy[e.name] || !auth.isRoot, title: auth.isRoot ? undefined : HOST_PATH_DENIED, action: () => (downloadFor = e) }] : []),
+      { label: 'Rename', icon: 'edit', disabled: !canWrite, title: canWrite ? undefined : WRITE_DENIED, action: () => void renameEntry(e) },
+      { separator: true },
+      { label: 'Delete…', icon: 'trash', danger: true, disabled: !canWrite, title: canWrite ? undefined : WRITE_DENIED, action: () => void deleteEntry(e) },
+    ]);
+  }
 
   // Window the listing: a 50k-entry directory (/var/log, a spool, /tmp) took
   // ~6 s of layout and 1M nodes rendered whole. Only the visible rows (plus
@@ -155,8 +290,9 @@
   }
 
   function onRowActivate(e: SftpEntry): void {
+    selectedName = e.name;
     if (e.kind === 'dir' || (e.kind === 'symlink' && !isTextLike(e))) {
-      void sftp.navigate(conn.id, sftp.childPath(conn.id, e.name));
+      navigateTo(sftp.childPath(conn.id, e.name));
     } else if (isTextLike(e)) {
       void openViewer(e);
     }
@@ -167,7 +303,7 @@
     busy = { ...busy, [e.name]: true };
     try {
       const resp = await sftp.readText(conn.id, path);
-      viewing = { name: e.name, ...resp };
+      viewing = { name: e.name, entry: e, ...resp };
     } catch (err) {
       toastError('Couldn’t read the file', err);
     } finally {
@@ -193,11 +329,14 @@
 
   async function doUpload(localPath: string): Promise<void> {
     uploadOpen = false;
-    // Overwriting an existing remote file asks first on EVERY environment (the
-    // upload replaces it with no undo); prod gets its own confirm below anyway.
+    // Freeze the confirmed remote target BEFORE any confirmation dialog so a
+    // directory change while the modal is open can never redirect the upload.
+    const frozenDir = view.cwd || '/';
     const base = localPath.split(/[\\/]/).pop() ?? '';
+    const frozenRemotePath = frozenDir.endsWith('/') ? `${frozenDir}${base}` : `${frozenDir}/${base}`;
+    const targetHostLabel = `${conn.name}${frozenDir ? ` · ${frozenDir}` : ''}`;
     if (!isProd && base && view.entries.some((e) => e.name === base)) {
-      const ok = await confirmer.ask(`“${base}” already exists in ${view.cwd || '/'} on ${hostLabel()}. Uploading replaces it.`, {
+      const ok = await confirmer.ask(`“${base}” already exists in ${frozenDir} on ${targetHostLabel}. Uploading replaces it.`, {
         title: 'Replace the existing file?',
         confirmLabel: 'Replace',
         danger: true,
@@ -208,14 +347,31 @@
       const ok = await confirmProd({
         env: conn.environment,
         verb: 'Upload',
-        where: `SFTP ${hostLabel()}`,
-        what: `${localPath} → ${view.cwd || '/'} (an existing file with the same name is overwritten)`,
+        where: `SFTP ${targetHostLabel}`,
+        what: `${localPath} → ${frozenRemotePath} (an existing file with the same name is overwritten)`,
       });
       if (!ok) return;
     }
     try {
-      await sftp.upload(conn.id, localPath);
-      toasts.success('Uploaded', localPath);
+      if ((sftp.state(conn.id).cwd || '/') === frozenDir) {
+        await sftp.upload(conn.id, localPath);
+      } else {
+        // Upload directly to the exact confirmed path without relying on current cwd.
+        const started = await api.post<SftpTransfer>(`/connections/${conn.id}/sftp/transfers`, {
+          direction: 'upload',
+          local_path: localPath,
+          remote_path: frozenRemotePath,
+        });
+        for (;;) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          await sftp.loadTransfers(conn.id);
+          const cur = sftp.state(conn.id).transfers.find((t) => t.id === started.id);
+          if (!cur) throw new Error('Transfer is no longer available; refresh to check its status.');
+          if (cur.status === 'completed') break;
+          if (cur.status !== 'running' && cur.status !== 'finalizing') throw new Error(cur.error ?? `Transfer ${cur.status}`);
+        }
+      }
+      toasts.success('Uploaded', `${localPath} → ${frozenRemotePath}`);
       await sftp.refresh(conn.id);
     } catch (err) {
       toastError('Couldn’t upload the file', err);
@@ -302,22 +458,24 @@
   }
 </script>
 
+<svelte:window onkeydown={onSftpKeydown} />
+
 <Modal title={`Files — ${conn.name}`} width={860} onclose={close}>
-  <div class="sftp">
+  <div class="sftp" role="region" aria-label="SFTP file browser">
     {#if isProd}
       <div class="prod-banner" role="note">
         <EnvBadge env={conn.environment} />
         <span>Production host — uploads, new folders, renames and deletes ask you to confirm first.</span>
       </div>
     {/if}
-    <!-- Toolbar: up / refresh / new folder / upload -->
+    <!-- Toolbar: up / refresh / new folder / upload / dotfiles -->
     <div class="toolbar">
       <button
         class="btn small"
-        title="Up one folder"
+        title="Up one folder (Backspace)"
         aria-label="Up one folder"
         disabled={!view.cwd || view.cwd === '/'}
-        onclick={() => sftp.up(conn.id)}
+        onclick={goUp}
       >
         <Icon name="arrowUp" size={13} />
       </button>
@@ -335,6 +493,15 @@
       <button class="btn small primary" disabled={!canWrite || !auth.isRoot} title={!auth.isRoot ? HOST_PATH_DENIED : canWrite ? undefined : WRITE_DENIED} onclick={() => (uploadOpen = true)}>
         <Icon name="arrowUp" size={12} /> Upload
       </button>
+      <button
+        class="btn small"
+        class:active-toggle={showDotfiles}
+        aria-pressed={showDotfiles}
+        onclick={() => (showDotfiles = !showDotfiles)}
+        title={showDotfiles ? 'Hide hidden dotfiles' : 'Show hidden dotfiles'}
+      >
+        <Icon name={showDotfiles ? 'eye' : 'eyeOff'} size={12} /> Dotfiles
+      </button>
       <span class="grow"></span>
       <input dir="ltr"
         class="sftp-search"
@@ -345,9 +512,15 @@
       />
     </div>
 
-    {#if view.transfers.length > 0}
+    {#if visibleTransfers.length > 0}
       <div class="transfers" aria-label="File transfers">
-        {#each view.transfers as transfer (transfer.id)}
+        <div class="transfers-head">
+          <span>Transfers ({visibleTransfers.length})</span>
+          {#if hasFinishedTransfers}
+            <button type="button" class="btn small ghost" onclick={clearFinishedTransfers}>Clear finished</button>
+          {/if}
+        </div>
+        {#each visibleTransfers as transfer (transfer.id)}
           <div class="transfer">
             <span class="ellipsis" dir="ltr" title={transfer.remote_path}>{transfer.direction === 'upload' ? 'Upload' : 'Download'} {transfer.remote_path}</span>
             <span>{TRANSFER_STATUS[transfer.status] ?? transfer.status} · {humanSize(transfer.bytes)}{transfer.total_bytes !== null ? ` / ${humanSize(transfer.total_bytes)}` : ''} · {transfer.elapsed_secs}s</span>
@@ -361,12 +534,50 @@
       </div>
     {/if}
 
-    <!-- Breadcrumb -->
-    <div class="crumbs mono" dir="ltr">
-      {#each crumbs as c, i (c.path)}
-        {#if i > 0}<span class="sep">/</span>{/if}
-        <button class="crumb" onclick={() => sftp.navigate(conn.id, c.path)}>{c.label}</button>
-      {/each}
+    <!-- Breadcrumb / Go to folder (⌘L / ⇧⌘G) + Copy current path -->
+    <div class="crumbs-bar">
+      {#if pathEditOpen}
+        <form class="path-form" onsubmit={(e) => { e.preventDefault(); submitPathEdit(); }}>
+          <input
+            dir="ltr"
+            bind:this={pathInputEl}
+            class="path-input mono"
+            bind:value={pathDraft}
+            placeholder="/path/to/folder"
+            aria-label="Go to remote folder path"
+            spellcheck="false"
+            onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); pathEditOpen = false; } }}
+          />
+          <button type="submit" class="btn small primary">Go</button>
+          <button type="button" class="btn small" onclick={() => (pathEditOpen = false)}>Cancel</button>
+        </form>
+      {:else}
+        <div class="crumbs mono" dir="ltr">
+          {#each crumbs as c, i (c.path)}
+            {#if i > 0}<span class="sep">/</span>{/if}
+            <button class="crumb" onclick={() => navigateTo(c.path)}>{c.label}</button>
+          {/each}
+        </div>
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => void openPathEdit()}
+          aria-label="Go to folder (⌘L)"
+          title="Go to folder (⌘L / ⇧⌘G)"
+        >
+          <Icon name="edit" size={12} />
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={!view.cwd}
+          onclick={() => view.cwd && void copyWithToast(view.cwd, 'Current path')}
+          aria-label="Copy current path"
+          title="Copy current path"
+        >
+          <Icon name="copy" size={12} />
+        </button>
+      {/if}
     </div>
 
     {#if view.truncated && !view.loading}
@@ -378,22 +589,44 @@
       {#if view.loading}
         <div class="pad"><Skeleton rows={8} height={24} label="files" /></div>
       {:else if view.error}
-        <div class="pad"><LoadState what="the folder" variant="compact" error={view.error} empty onretry={() => sftp.refresh(conn.id)} /></div>
+        <div class="pad"><LoadState what={lastRequestedPath ? `folder ${lastRequestedPath}` : 'the folder'} variant="compact" error={view.error} empty onretry={retryFolder} /></div>
       {:else if view.entries.length === 0}
         <div class="dim pad">Empty directory.</div>
       {:else if shownEntries.length === 0}
-        <div class="dim pad">No files match “{query.trim()}”.</div>
+        <div class="dim pad">{query.trim() ? `No files match “${query.trim()}”.` : 'Only hidden dotfiles in this directory.'}</div>
       {:else}
-        <div class="head sftp-row">
-          <span class="cell name">Name</span>
-          <span class="cell size">Size</span>
-          <span class="cell mtime">Modified</span>
-          <span class="cell perms mono">Perms</span>
+        <div class="head sftp-row" role="row">
+          <span class="cell name" role="columnheader" aria-sort={ariaSort('name')}>
+            <button type="button" class="sort-btn" onclick={() => toggleSort('name')}>
+              Name {#if sortCol === 'name'}<Icon name={sortDir === 'asc' ? 'chevronUp' : 'chevronDown'} size={12} />{/if}
+            </button>
+          </span>
+          <span class="cell size" role="columnheader" aria-sort={ariaSort('size')}>
+            <button type="button" class="sort-btn" onclick={() => toggleSort('size')}>
+              Size {#if sortCol === 'size'}<Icon name={sortDir === 'asc' ? 'chevronUp' : 'chevronDown'} size={12} />{/if}
+            </button>
+          </span>
+          <span class="cell mtime" role="columnheader" aria-sort={ariaSort('mtime')}>
+            <button type="button" class="sort-btn" onclick={() => toggleSort('mtime')}>
+              Modified {#if sortCol === 'mtime'}<Icon name={sortDir === 'asc' ? 'chevronUp' : 'chevronDown'} size={12} />{/if}
+            </button>
+          </span>
+          <span class="cell perms mono" role="columnheader" aria-sort={ariaSort('perms')}>
+            <button type="button" class="sort-btn" onclick={() => toggleSort('perms')}>
+              Perms {#if sortCol === 'perms'}<Icon name={sortDir === 'asc' ? 'chevronUp' : 'chevronDown'} size={12} />{/if}
+            </button>
+          </span>
           <span class="cell actions"></span>
         </div>
         {#if win.top}<div class="tw-spacer" aria-hidden="true" style="height:{win.top}px"></div>{/if}
         {#each rowsWindow as e (e.name)}
-          <div class="sftp-row entry">
+          <div
+            role="row"
+            tabindex="-1"
+            class="sftp-row entry"
+            class:selected={selectedName === e.name}
+            oncontextmenu={(ev) => rowMenu(ev, e)}
+          >
             <button
               class="cell name nav"
               onclick={() => onRowActivate(e)}
@@ -444,6 +677,15 @@
               >
                 <Icon name="trash" size={13} />
               </button>
+              <button
+                class="icon-btn"
+                title="More actions"
+                aria-label="More actions for {e.name}"
+                aria-haspopup="menu"
+                onclick={(ev) => rowMenu(ev, e)}
+              >
+                <Icon name="more" size={13} />
+              </button>
             </span>
           </div>
         {/each}
@@ -476,21 +718,58 @@
 
 <!-- Read-only text viewer. -->
 {#if viewing}
-  <Modal title={`View — ${viewing.name}`} width={820} onclose={() => (viewing = null)}>
-    {#if viewing.binary}
+  {@const currentView = viewing}
+  <Modal title={`View — ${currentView.name}`} width={820} onclose={() => (viewing = null)}>
+    <div class="viewer-bar">
+      {#if !currentView.binary}
+        <button type="button" class="btn small" onclick={() => void copyWithToast(currentView.text, 'File contents')}>
+          <Icon name="copy" size={12} /> Copy
+        </button>
+        <button
+          type="button"
+          class="btn small"
+          class:active-toggle={viewerWrap}
+          aria-pressed={viewerWrap}
+          onclick={() => (viewerWrap = !viewerWrap)}
+        >
+          <Icon name="wrap" size={12} /> Wrap
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="btn small"
+        disabled={!auth.isRoot}
+        title={auth.isRoot ? 'Download file' : HOST_PATH_DENIED}
+        onclick={() => { downloadFor = currentView.entry; viewing = null; }}
+      >
+        <Icon name="download" size={12} /> Download
+      </button>
+    </div>
+    {#if currentView.binary}
       <div class="trunc">This is a binary file, so it isn’t shown. Download it to open it.</div>
     {:else}
-      {#if viewing.truncated}
+      {#if currentView.truncated}
         <div class="trunc">Showing the first 1 MiB — file is larger.</div>
       {/if}
-      <pre class="viewer mono" dir="ltr">{viewing.text}</pre>
+      <pre class="viewer mono" class:wrapped={viewerWrap} dir="ltr">{currentView.text}</pre>
     {/if}
   </Modal>
 {/if}
 
 <style>
   .transfers { max-height: 180px; overflow: auto; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  .transfers-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); margin-block-end: var(--sp-1); font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
   .transfer { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 4px 0; font-size: var(--fs-s); }
+  .active-toggle { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
+  .crumbs-bar { display: flex; align-items: center; gap: var(--sp-1); min-width: 0; }
+  .crumbs-bar .crumbs { flex: 1; min-width: 0; }
+  .path-form { display: flex; align-items: center; gap: var(--sp-2); flex: 1; min-width: 0; }
+  .path-input { flex: 1; min-width: 0; background: var(--surface-2); border: 1px solid var(--accent-line); border-radius: var(--radius-s); color: var(--text); font-size: var(--fs-s); padding: 4px 8px; }
+  .sort-btn { display: inline-flex; align-items: center; gap: var(--sp-1); border: 0; padding: 0; background: transparent; color: inherit; font: inherit; text-transform: inherit; letter-spacing: inherit; cursor: pointer; }
+  .sort-btn:hover { color: var(--text); }
+  .sftp-row.entry.selected { background: var(--sel-fill); }
+  .viewer-bar { display: flex; align-items: center; gap: var(--sp-2); margin-block-end: var(--sp-2); }
+  .viewer.wrapped { white-space: pre-wrap; overflow-wrap: anywhere; }
   .transfer > .ellipsis { max-width: 45%; }
   .transfer progress { width: 100px; }
   .sftp {

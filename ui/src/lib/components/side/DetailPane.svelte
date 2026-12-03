@@ -102,7 +102,9 @@
   $effect(() => {
     const row = anchor?.parentElement;
     if (!row) return;
-    const ro = new ResizeObserver(() => (rowW = row.clientWidth));
+    const ro = new ResizeObserver((entries) => {
+      rowW = entries[0]?.contentRect.width ?? row.clientWidth;
+    });
     ro.observe(row);
     rowW = row.clientWidth;
     return () => ro.disconnect();
@@ -151,12 +153,16 @@
     onclose();
   }
 
+  $effect(() => {
+    if (!open || sheet) return;
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
   function openMenu(e: MouseEvent): void {
     if (menu) ctxMenu.showAt(e.currentTarget as HTMLElement, menu(), { align: 'end' });
   }
 </script>
-
-<svelte:window onkeydown={onKey} />
 
 <span class="dp-anchor" bind:this={anchor} aria-hidden="true"></span>
 

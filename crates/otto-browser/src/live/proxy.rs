@@ -30,6 +30,9 @@ const REP_ATYP_UNSUPPORTED: u8 = 8;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 128;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// RFC 8305 Happy Eyeballs stagger between alternate address-family dials so
+/// an unreachable IPv6 route never stalls IPv4 for a full `CONNECT_TIMEOUT`.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
 /// The target of one CONNECT.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,20 +140,18 @@ async fn serve(
             return Ok(());
         }
     };
-    let mut upstream = None;
-    for a in addrs {
-        #[cfg(test)]
-        let a = match fixture {
-            Some((public, local)) if a == public => local,
-            Some(_) => continue,
-            None => a,
-        };
-        if let Ok(Ok(s)) = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(a)).await {
-            upstream = Some(s);
-            break;
-        }
-    }
-    let Some(mut upstream) = upstream else {
+    #[cfg(test)]
+    let candidates: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter_map(|a| match fixture {
+            Some((public, local)) if a == public => Some(local),
+            Some(_) => None,
+            None => Some(a),
+        })
+        .collect();
+    #[cfg(not(test))]
+    let candidates: Vec<SocketAddr> = addrs;
+    let Some(mut upstream) = connect_happy_eyeballs(candidates).await else {
         reply(&mut client, REP_HOST_UNREACHABLE).await?;
         return Ok(());
     };
@@ -158,6 +159,110 @@ async fn serve(
     reply(&mut client, REP_OK).await?;
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
+}
+
+/// Interleave IPv6 and IPv4 candidates (RFC 8305 §4) while preserving the
+/// first address's family preference.
+fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if addrs.len() <= 2 {
+        return addrs;
+    }
+    let first_is_v6 = addrs[0].is_ipv6();
+    let mut primary = Vec::with_capacity(addrs.len());
+    let mut secondary = Vec::with_capacity(addrs.len());
+    for a in addrs {
+        if a.is_ipv6() == first_is_v6 {
+            primary.push(a);
+        } else {
+            secondary.push(a);
+        }
+    }
+    if secondary.is_empty() {
+        return primary;
+    }
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let mut p = primary.into_iter();
+    let mut s = secondary.into_iter();
+    loop {
+        match (p.next(), s.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => {
+                out.push(a);
+                out.extend(p);
+                break;
+            }
+            (None, Some(b)) => {
+                out.push(b);
+                out.extend(s);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Staggered Happy Eyeballs connect: launch the preferred address first, then
+/// race subsequent interleaved addresses every `HAPPY_EYEBALLS_DELAY` (or
+/// immediately if all in-flight dials fail), bounded overall by
+/// `CONNECT_TIMEOUT`.
+async fn connect_happy_eyeballs(candidates: Vec<SocketAddr>) -> Option<TcpStream> {
+    let candidates = interleave_families(candidates);
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(candidates[0]))
+            .await
+            .ok()
+            .and_then(Result::ok);
+    }
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let mut iter = candidates.into_iter();
+    let mut in_flight: JoinSet<std::io::Result<TcpStream>> = JoinSet::new();
+    let mut next_launch: Option<tokio::time::Instant> = None;
+
+    if let Some(first) = iter.next() {
+        in_flight.spawn(TcpStream::connect(first));
+        next_launch = Some(tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY);
+    }
+
+    loop {
+        if in_flight.is_empty() {
+            let next = iter.next()?;
+            in_flight.spawn(TcpStream::connect(next));
+            next_launch = Some(tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY);
+        }
+        let launch_at = next_launch.unwrap_or(deadline);
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {
+                in_flight.abort_all();
+                return None;
+            }
+            res = in_flight.join_next() => {
+                match res {
+                    Some(Ok(Ok(stream))) => {
+                        in_flight.abort_all();
+                        return Some(stream);
+                    }
+                    Some(_) => {}
+                    None => return None,
+                }
+            }
+            _ = tokio::time::sleep_until(launch_at), if next_launch.is_some() => {
+                if let Some(next) = iter.next() {
+                    in_flight.spawn(TcpStream::connect(next));
+                    next_launch = Some(tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY);
+                } else {
+                    next_launch = None;
+                }
+            }
+        }
+    }
 }
 
 /// Resolve + vet (pinned addresses) — the netguard rule, applied at dial time.

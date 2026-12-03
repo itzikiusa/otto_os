@@ -6,14 +6,12 @@
   import type * as CmIdeMod from '../../lib/components/cm-ide-extensions';
   import { readIdePreferences } from '../../lib/components/cm-ide-prefs';
 
-  let histReady = $state(false);
   void Promise.all([
     import('../../lib/components/cm-ide-theme'),
     import('../../lib/components/cm-ide-history'),
     import('../../lib/components/cm-editor-smart'),
   ]).then(([themeMod, histMod, smartMod]) => {
     registerIdeEditorCore(themeMod, histMod, smartMod);
-    histReady = true;
   });
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -39,8 +37,8 @@
   import {
     areIdeBreakpointsMuted, classifyIdeFile, evictPersistedIdeGitBase, fetchIdeGitBlame,
     flushAutoLocalHistorySnapshot, getIdeProjectFolders, getPersistedIdeGitBaseDigest,
-    getPersistedIdeGitBaseSnapshot, ideEditorPrefs, idePreviewMode, navigateIdeBack, navigateIdeForward,
-    performIdeDive, pushIdeNavLocation, resolveIdeGitBaseContent,
+    getPersistedIdeGitBaseSnapshot, GIT_BASE_CLEAN_SENTINEL, ideEditorPrefs, idePreviewMode, navigateIdeBack, navigateIdeForward,
+    performIdeDive, pushIdeNavLocation, resolveIdeGitBaseContent, resolvePersistedIdeGitBase,
     setPersistedIdeGitBase,
   } from './editor/ideEditorStoreBridge.svelte';
   import type { ideGit as IdeGitSingleton } from './git/ideGitController.svelte';
@@ -124,12 +122,12 @@
     const digestNow = (): string => (liveGit ? liveGit.fileStatusDigest(filePath) : 'pending');
     const digest = digestNow(), prev = getPersistedIdeGitBaseDigest(filePath);
     if (!force && !needsGitBaseRead(prev, digest, filePath in gitBaseByPath || gitBaseCtlByPath.has(filePath))) {
-      if (prev !== digest && filePath in gitBaseByPath) setPersistedIdeGitBase(filePath, gitBaseByPath[filePath], digest);
+      if (prev !== digest && filePath in gitBaseByPath) setPersistedIdeGitBase(filePath, gitBaseByPath[filePath], digest, tab.savedContent);
       return;
     }
     if (!force && !tab.truncated && liveGit?.isFileKnownClean(filePath)) {
-      gitBaseCtlByPath.get(filePath)?.abort(); setPersistedIdeGitBase(filePath, tab.savedContent, digest);
-      if (gitBaseByPath[filePath] !== tab.savedContent || !(filePath in gitBaseByPath)) gitBaseByPath = { ...gitBaseByPath, [filePath]: tab.savedContent };
+      gitBaseCtlByPath.get(filePath)?.abort(); setPersistedIdeGitBase(filePath, tab.savedContent, digest, tab.savedContent);
+      if (gitBaseByPath[filePath] !== GIT_BASE_CLEAN_SENTINEL || !(filePath in gitBaseByPath)) gitBaseByPath = { ...gitBaseByPath, [filePath]: GIT_BASE_CLEAN_SENTINEL };
       return;
     }
     gitBaseCtlByPath.get(filePath)?.abort();
@@ -139,9 +137,10 @@
       .then((base) => {
         if (ctl.signal.aborted) return;
         const now = digestNow(), settled = settledGitBaseDigest(digest, now);
-        setPersistedIdeGitBase(filePath, base, settled);
-        if (gitBaseByPath[filePath] !== base || !(filePath in gitBaseByPath)) {
-          gitBaseByPath = { ...gitBaseByPath, [filePath]: base };
+        const stored = base === tab.savedContent ? GIT_BASE_CLEAN_SENTINEL : base;
+        setPersistedIdeGitBase(filePath, base, settled, tab.savedContent);
+        if (gitBaseByPath[filePath] !== stored || !(filePath in gitBaseByPath)) {
+          gitBaseByPath = { ...gitBaseByPath, [filePath]: stored };
         }
         if (settled !== now) refreshGitBaseForTab(tab); // HEAD moved while this read was in flight
       })
@@ -161,7 +160,7 @@
     if (!langAnalyzerMod) void import('./editor/ideLangAnalyzer').then((m) => { langAnalyzerMod = m; });
     if (!gutterHunksMod) void import('./git/ideGutterHunks').then((m) => { gutterHunksMod = m; });
     if (!liveGit) void import('./git/ideGitController.svelte').then((m) => { liveGit = m.ideGit; });
-    if (!cur.loading && !cur.error && histReady) { stagedPrimaryTab = cur; everMountedEditor = true; }
+    if (!cur.loading && !cur.error) { stagedPrimaryTab = cur; everMountedEditor = true; }
     else if (stagedPrimaryTab && !ide.tabs.some((t) => t.path === stagedPrimaryTab?.path)) stagedPrimaryTab = null;
   });
 
@@ -169,7 +168,7 @@
     const cur = ide.splitTab;
     if (!cur) { stagedSplitTab = null; return; }
     if (!liveGit) void import('./git/ideGitController.svelte').then((m) => { liveGit = m.ideGit; });
-    if (!cur.loading && !cur.error && histReady) { stagedSplitTab = cur; everMountedEditor = true; }
+    if (!cur.loading && !cur.error) { stagedSplitTab = cur; everMountedEditor = true; }
     else if (stagedSplitTab && !ide.tabs.some((t) => t.path === stagedSplitTab?.path)) stagedSplitTab = null;
   });
 
@@ -292,7 +291,12 @@
       : null,
   );
   const pathSegments = $derived(ide.activeTab ? ide.relativePath(ide.activeTab.path).split('/').filter(Boolean) : []);
-  const diffBaseFor = (t: IdeOpenTab): string | null => (gitBaseByPath[t.path] !== undefined ? (gitBaseByPath[t.path] ?? null) : t.savedContent);
+  const resolvedGitBaseFor = (t: IdeOpenTab): string | null | undefined =>
+    t.path in gitBaseByPath ? resolvePersistedIdeGitBase(gitBaseByPath[t.path], t.savedContent) : undefined;
+  const diffBaseFor = (t: IdeOpenTab): string | null => {
+    const gb = resolvedGitBaseFor(t);
+    return gb !== undefined ? (gb ?? null) : t.savedContent;
+  };
   let activeGitHunks = $state<IdeGutterHunk[]>([]);
   let lastHunkPath = '';
   $effect(() => {
@@ -532,7 +536,7 @@
           {@const pTab = stagedPrimaryTab}
           <CodeEditor
             bind:this={primaryEditorRef}
-            path={pTab.path} content={pTab.content} savedContent={pTab.savedContent} gitBaseContent={gitBaseByPath[pTab.path]}
+            path={pTab.path} content={pTab.content} savedContent={pTab.savedContent} gitBaseContent={resolvedGitBaseFor(pTab)}
             blameByLine={blameEnabledByPath[pTab.path] ? (blameByPath[pTab.path] ?? null) : null}
             root={ide.target.root} {projectFolders} language={pTab.language}
             readOnly={pTab.readOnly || !ide.canEditCollab} keepStates={true} lsp={!ide.collabIsGuest} ideMode={true}
@@ -627,7 +631,7 @@
               {@const sTab = stagedSplitTab}
               <CodeEditor
                 bind:this={splitEditorRef}
-                path={sTab.path} content={sTab.content} savedContent={sTab.savedContent} gitBaseContent={gitBaseByPath[sTab.path]}
+                path={sTab.path} content={sTab.content} savedContent={sTab.savedContent} gitBaseContent={resolvedGitBaseFor(sTab)}
                 blameByLine={blameEnabledByPath[sTab.path] ? (blameByPath[sTab.path] ?? null) : null}
                 root={ide.target.root} {projectFolders} language={sTab.language}
                 readOnly={sTab.readOnly || !ide.canEditCollab} findOwner={false} keepStates={true} lsp={!ide.collabIsGuest} ideMode={true}

@@ -192,6 +192,15 @@ impl Store {
         Ok(rows.iter().map(Self::vault_from_row).collect())
     }
 
+    /// Lightweight deduplicated vault id list without correlated `COUNT(*)`
+    /// subqueries on `vault_notes` / `vault_links` (for fast ⌘K search).
+    pub async fn list_vault_ids(&self) -> Result<Vec<i64>> {
+        sqlx::query_scalar("SELECT MIN(id) AS id FROM vaults GROUP BY root_path ORDER BY id")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("vault.list_ids"))
+    }
+
     pub async fn get_vault_metadata(&self, id: i64) -> Result<VaultRec> {
         let row = sqlx::query("SELECT id, ws_id, name, root_path, okf, created_at, last_scan_at, scan_state FROM vaults WHERE id = ?")
             .bind(id).fetch_optional(&self.pool).await.map_err(dberr("vault.metadata"))?
@@ -235,9 +244,14 @@ impl Store {
         Ok(())
     }
 
-    /// Unregister: removes the vault row + every derived index row. Never
-    /// touches the files on disk.
+    /// Unregister: removes the vault row + every derived index row in ONE
+    /// transaction. Never touches the files on disk.
     pub async fn delete_vault(&self, id: i64) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("vault.delete.begin"))?;
         for sql in [
             "DELETE FROM vault_links WHERE vault_id = ?",
             "DELETE FROM vault_tags WHERE vault_id = ?",
@@ -247,10 +261,11 @@ impl Store {
         ] {
             sqlx::query(sql)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(dberr("vault.delete"))?;
         }
+        tx.commit().await.map_err(dberr("vault.delete.commit"))?;
         // By rowid through the doc map; absent tables (no FTS5) are fine.
         let _ = self.fts_clear_vault(id).await;
         Ok(())
@@ -333,44 +348,24 @@ impl Store {
     }
 
     async fn status_counts(&self, id: i64) -> Result<StatusCounts> {
-        let notes = sqlx::query_scalar("SELECT COUNT(*) FROM vault_notes WHERE vault_id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("vault.status.notes"))?;
-        let links = sqlx::query_scalar("SELECT COUNT(*) FROM vault_links WHERE vault_id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("vault.status.links"))?;
-        let unresolved: i64 = sqlx::query(
-            "SELECT COUNT(*) AS c FROM vault_links WHERE vault_id = ? AND dst_path IS NULL",
+        let row = sqlx::query(
+            "SELECT \
+               (SELECT COUNT(*) FROM vault_notes WHERE vault_id = ?1) AS notes, \
+               (SELECT COUNT(*) FROM vault_links WHERE vault_id = ?1) AS links, \
+               (SELECT COUNT(*) FROM vault_links WHERE vault_id = ?1 AND dst_path IS NULL) AS unresolved, \
+               (SELECT COUNT(DISTINCT tag) FROM vault_tags WHERE vault_id = ?1) AS tags, \
+               (SELECT COUNT(*) FROM vault_files WHERE vault_id = ?1) AS attachments",
         )
         .bind(id)
         .fetch_one(&self.pool)
         .await
-        .map_err(dberr("vault.status"))?
-        .get("c");
-        let tags: i64 =
-            sqlx::query("SELECT COUNT(DISTINCT tag) AS c FROM vault_tags WHERE vault_id = ?")
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(dberr("vault.status"))?
-                .get("c");
-        let attachments: i64 =
-            sqlx::query("SELECT COUNT(*) AS c FROM vault_files WHERE vault_id = ?")
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(dberr("vault.status"))?
-                .get("c");
+        .map_err(dberr("vault.status"))?;
         Ok(StatusCounts {
-            notes,
-            links,
-            unresolved,
-            tags,
-            attachments,
+            notes: row.get("notes"),
+            links: row.get("links"),
+            unresolved: row.get("unresolved"),
+            tags: row.get("tags"),
+            attachments: row.get("attachments"),
         })
     }
 
@@ -572,14 +567,35 @@ impl Store {
                 .await
                 .map_err(dberr("vault.index.links"))?;
         }
-        for (rowid, dst) in incoming {
-            sqlx::query("UPDATE vault_links SET dst_path=? WHERE rowid=? AND vault_id=?")
-                .bind(dst)
-                .bind(rowid)
-                .bind(vault)
-                .execute(&mut *tx)
-                .await
-                .map_err(dberr("vault.index.incoming"))?;
+        if !incoming.is_empty() {
+            // Group incoming link rewrites by destination path so a rename or
+            // create updating hundreds of backlinks executes in 1 batched
+            // `UPDATE ... WHERE rowid IN (...)` per distinct destination.
+            let mut by_dst: std::collections::HashMap<Option<&str>, Vec<i64>> =
+                std::collections::HashMap::new();
+            for (rowid, dst) in incoming {
+                by_dst.entry(dst.as_deref()).or_default().push(*rowid);
+            }
+            for (dst, rowids) in by_dst {
+                for chunk in rowids.chunks(400) {
+                    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                        "UPDATE vault_links SET dst_path = ",
+                    );
+                    qb.push_bind(dst)
+                        .push(" WHERE vault_id = ")
+                        .push_bind(vault)
+                        .push(" AND rowid IN (");
+                    let mut sep = qb.separated(", ");
+                    for rowid in chunk {
+                        sep.push_bind(*rowid);
+                    }
+                    qb.push(")");
+                    qb.build()
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(dberr("vault.index.incoming"))?;
+                }
+            }
         }
         if matches!(fts, FtsIndexing::Enabled) {
             fts_put_conn(tx, vault, &note.row.path, &note.row.title, &note.body)

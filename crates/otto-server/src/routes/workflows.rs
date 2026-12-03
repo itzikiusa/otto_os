@@ -31,26 +31,43 @@ pub async fn node_types() -> Json<Vec<NodeTypeSpec>> {
     Json(workflow_engine::node_catalog())
 }
 
+#[derive(serde::Serialize)]
+pub struct WorkflowListItem {
+    #[serde(flatten)]
+    workflow: Workflow,
+    last_run: Option<otto_state::workflow_last_runs::LastRun>,
+    running_count: u32,
+}
+
 /// `GET /workspaces/{wid}/workflows`
 pub async fn list_workflows(
     Path(wid): Path<Id>,
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<Vec<Value>>> {
+) -> ApiResult<Json<Vec<WorkflowListItem>>> {
     crate::auth::require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    let wfs = repo(&ctx).list(&wid).await.map_err(ApiError)?;
-    // Each row's status column: its latest run and its runs in flight.
-    let runs = otto_state::workflow_last_runs::last_runs(&ctx.pool, &wid)
-        .await
-        .map_err(ApiError)?;
-    let row = |wf: Workflow| {
-        let last = runs.iter().find(|r| r.0 == wf.id);
-        let mut v = serde_json::to_value(wf).unwrap_or_default();
-        v["last_run"] = json!(last.map(|r| &r.1));
-        v["running_count"] = json!(last.map_or(0, |r| r.2));
-        v
-    };
-    Ok(Json(wfs.into_iter().map(row).collect()))
+    let wf_repo = repo(&ctx);
+    let (wfs, runs) = tokio::try_join!(
+        wf_repo.list(&wid),
+        otto_state::workflow_last_runs::last_runs(&ctx.pool, &wid)
+    )
+    .map_err(ApiError)?;
+    let mut run_map: std::collections::HashMap<Id, _> =
+        runs.into_iter().map(|(id, r, c)| (id, (r, c))).collect();
+    Ok(Json(
+        wfs.into_iter()
+            .map(|workflow| {
+                let (last_run, running_count) = run_map
+                    .remove(&workflow.id)
+                    .map_or((None, 0), |(r, c)| (Some(r), c));
+                WorkflowListItem {
+                    workflow,
+                    last_run,
+                    running_count,
+                }
+            })
+            .collect(),
+    ))
 }
 
 /// `POST /workspaces/{wid}/workflows`

@@ -17,6 +17,7 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import ProjectBadge from '../../lib/components/ProjectBadge.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -204,15 +205,14 @@
     manualSort || tokensSort,
     (id) => wsName(id),
   ));
-  const historyRows = $derived(
-    [...ws.archivedAgentSessions, ...(rt ? rt.rows(true).filter((s) => isForeground(s) && scope(s)) : [])].filter(matches),
-  );
+  // Short-circuit historyRows while History fold is closed so long archived lists cost zero per delta.
+  const historyRows = $derived.by(() => {
+    if (!agentsInboxState.historyOpen) return [] as Session[];
+    return [...ws.archivedAgentSessions, ...(rt ? rt.rows(true).filter((s) => isForeground(s) && scope(s)) : [])].filter(matches);
+  });
   const telegram = $derived(ws.telegramSessions.filter(matches));
   const slack = $derived(ws.slackSessions.filter(matches));
 
-  // ── Select mode: Tile · Archive · Delete for the checked rows ────────────
-  // Archive / Delete span workspaces (respecting per-workspace role); Tile stays
-  // scoped to same-workspace rows (the tiled grid shows this workspace's sessions).
   const own = (s: Session): boolean => s.workspace_id === ws.currentId || s.workspace_id === SCRATCH_WORKSPACE_ID;
   const canSelect = (s: Session): boolean => !isThread(s) && ws.canEditSession(s);
   const selectable = $derived(
@@ -220,8 +220,19 @@
       .filter(canSelect),
   );
   const selIds = $derived(selectable.filter((s) => sel.has(s.id)).map((s) => s.id));
-  const liveSel = $derived(selIds.filter((id) => !ws.archivedAgentSessions.some((a) => a.id === id)));
+  const archivedIds = $derived(new Set(ws.archivedAgentSessions.map((a) => a.id)));
+  const liveSel = $derived(selIds.filter((id) => !archivedIds.has(id)));
   const tileSel = $derived(selectable.filter((s) => sel.has(s.id) && own(s) && !s.archived).map((s) => s.id));
+  $effect(() => {
+    if (!selectMode) return;
+    const onEsc = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      setSelectMode(false);
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  });
   function toggleSel(id: string): void {
     const next = new Set(sel);
     if (next.has(id)) next.delete(id);
@@ -344,6 +355,7 @@
           // Session · Share · Danger — the tab and pane menus' order.
           ...(edit ? [{ label: 'Rename…', icon: 'edit' as const, action: () => void rename(s) }] : []),
           ...(other ? [] : [{ label: 'Open beside', icon: 'split' as const, action: () => void ws.openInSplit(s.id) }]),
+          ...(s.cwd ? [{ label: 'Copy folder path', icon: 'copy' as const, action: () => void copyWithToast(s.cwd!, 'folder path') }] : []),
           ...(manualSort && ownIds.has(s.id)
             ? [{ label: 'Move to top', icon: 'arrowUp' as const, action: () => { const ids = shownOwn(); sessionOrder.dragTo(ids, s.id, ids[0]); } }]
             : []),
@@ -403,6 +415,36 @@
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, ws.workspaces.length >= 5 ? { filter: true, filterPlaceholder: 'Switch workspace…', maxVisible: 12 } : undefined);
   }
   let searchEl = $state<HTMLInputElement | null>(null);
+  let listsEl = $state<HTMLDivElement | null>(null);
+  function onSearchKeydown(e: KeyboardEvent): void {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (query) query = '';
+      else searchEl?.blur();
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      listsEl?.querySelector<HTMLElement>('.tr-main')?.focus();
+    } else if (e.key === 'Enter') {
+      const first = inbox.flatMap((g) => (isCollapsed(g) ? [] : g.sessions))[0];
+      if (first) {
+        e.preventDefault();
+        open(new MouseEvent('click'), first);
+      }
+    }
+  }
+  function onListKeydown(e: KeyboardEvent): void {
+    if (!manualSort || !e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    const rowEl = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-session-id]');
+    const sid = rowEl?.dataset.sessionId;
+    if (!sid || !ownIds.has(sid)) return;
+    const ids = shownOwn();
+    const idx = ids.indexOf(sid);
+    const nextIdx = idx + (e.key === 'ArrowUp' ? -1 : 1);
+    if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
+    e.preventDefault();
+    sessionOrder.dragTo(ids, sid, ids[nextIdx]);
+  }
   function clearSearch(): void {
     query = '';
     searchEl?.focus();
@@ -492,7 +534,7 @@
   {#snippet searchRow()}
     <div class="side-search ai-search">
       <Icon name="search" size={14} />
-      <input bind:this={searchEl} type="search" dir="auto" bind:value={query} placeholder="Filter sessions…" aria-label="Search sessions, branches, workspaces" data-testid="agents-search" />
+      <input bind:this={searchEl} type="search" dir="auto" bind:value={query} placeholder="Filter sessions…" aria-label="Search sessions, branches, workspaces" data-testid="agents-search" onkeydown={onSearchKeydown} />
       {#if query}
         <button type="button" class="icon-btn ai-tool" aria-label="Clear search" title="Clear search" onclick={clearSearch}><Icon name="x" size={12} /></button>
       {/if}
@@ -521,32 +563,47 @@
     {/if}
   {/snippet}
 
-  <div class="ai-lists" class:grouped>
+  <div class="ai-lists" class:grouped bind:this={listsEl} onkeydown={onListKeydown} role="presentation">
+    {#if isFiltering()}
+      <div class="ai-filter-note">
+        <span>{ws.needsYouFilter ? 'Only what needs you' : 'Filtered'}{query.trim() ? ` · “${query.trim()}”` : ''}</span>
+        <button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>
+      </div>
+    {/if}
     <div class="ai-list" data-testid="agents-list">
       {#each inbox as group (group.kind + ':' + group.key)}
         {#if group.kind === 'workspace'}
           {@const name = wsName(group.key)}
           {@const expanded = !isCollapsed(group)}
-          <InboxFold
-            label={name}
-            count={group.sessions.length}
-            {expanded}
-            sticky
-            folder
-            testid={`agents-workspace-${group.key}`}
-            ontoggle={isFiltering() ? undefined : () => toggleWorkspace(group.key)}
-          >
-            {#snippet leading()}<ProjectBadge {name} />{/snippet}
-            {#if expanded}
-              {#each group.sessions as s (s.id)}{@render row(s, false)}{/each}
-            {/if}
-          </InboxFold>
+          <div class="ai-ws-group">
+            <InboxFold
+              label={name}
+              count={group.sessions.length}
+              {expanded}
+              sticky
+              folder
+              testid={`agents-workspace-${group.key}`}
+              ontoggle={isFiltering() ? undefined : () => toggleWorkspace(group.key)}
+            >
+              {#snippet leading()}<ProjectBadge {name} />{/snippet}
+              {#if expanded}
+                {#each group.sessions as s (s.id)}<div data-session-id={s.id}>{@render row(s, false)}</div>{/each}
+              {/if}
+            </InboxFold>
+            <button
+              type="button"
+              class="icon-btn ai-ws-new reveal-on-hover"
+              aria-label="New session in {name}"
+              title="New session in {name}"
+              onclick={() => (group.key === SCRATCH_WORKSPACE_ID ? newScratchSession() : void newSessionIn(group.key))}
+            ><Icon name="plus" size={12} /></button>
+          </div>
         {:else if group.kind === 'status'}
           <InboxFold label={SESSION_LIST_STATUS_LABELS[group.key]} count={group.sessions.length} sticky>
-            {#each group.sessions as s (s.id)}{@render row(s)}{/each}
+            {#each group.sessions as s (s.id)}<div data-session-id={s.id}>{@render row(s)}</div>{/each}
           </InboxFold>
         {:else}
-          {#each group.sessions as s (s.id)}{@render row(s)}{/each}
+          {#each group.sessions as s (s.id)}<div data-session-id={s.id}>{@render row(s)}</div>{/each}
         {/if}
       {:else}
         {#if isFiltering()}
@@ -654,6 +711,28 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
+  }
+  .ai-filter-note {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: var(--radius-s);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: var(--fs-xs);
+  }
+  .ai-ws-group {
+    position: relative;
+  }
+  .ai-ws-new {
+    position: absolute;
+    inset-block-start: 2px;
+    inset-inline-end: 24px;
+    z-index: var(--z-sticky);
+    width: 22px;
+    height: 22px;
   }
   .ai-list {
     display: flex;

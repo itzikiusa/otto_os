@@ -1146,7 +1146,26 @@ fn host_port(host: &str, port: u16) -> String {
     }
 }
 
+fn shared_default_client() -> Result<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(types::upstream)?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
 fn build_client(cfg: &ResolvedConfig) -> Result<reqwest::Client> {
+    // Share a single pooled reqwest::Client for standard HTTP / verified-system-TLS
+    // connections so opening multiple ClickHouse connections doesn't reload root CAs
+    // or spawn redundant connection pools.
+    let uses_default_tls = !cfg.tls.enabled() || (cfg.tls.verify && cfg.tls.ca_cert.is_none());
+    if cfg.param_str("__tunnel_host").is_none() && uses_default_tls {
+        return shared_default_client();
+    }
     // Bound connection establishment (TCP+TLS) so a misconfigured endpoint (e.g.
     // HTTPS against a plain-HTTP port, or the native 9000/9440 port) fails fast
     // with a clear error instead of hanging forever. The per-request wall-clock

@@ -4,18 +4,30 @@
 //! immediately in existing sessions. Feature, workspace, token, native
 //! credential, and approval ceilings remain caller responsibilities.
 
+use std::sync::Arc;
+
+use dashmap::DashMap;
 use otto_core::access::{
     validate_operation, validate_policy, AccessDecision, AccessMode, AccessPolicy, AccessRule,
     ResourceAccessChecker, ResourceRef, RuleEffect, SubjectKind,
 };
 use otto_core::domain::User;
 use otto_core::{Error, Id, Result};
+use otto_state::resource_access::group_membership_generation;
 use otto_state::DbPool;
 use otto_state::ResourceAccessRepo;
+
+const MAX_GROUP_CACHE_ENTRIES: usize = 4096;
+
+type UserGroupsCache = DashMap<Id, (u64, Arc<[Id]>)>;
 
 #[derive(Clone)]
 pub struct ResourceAccess {
     repo: ResourceAccessRepo,
+    /// Per-instance user → (membership generation, group_ids) cache.
+    /// Scoped to this instance's pool and immediately invalidated whenever
+    /// `group_membership_generation()` advances.
+    groups_cache: Arc<UserGroupsCache>,
 }
 
 impl ResourceAccess {
@@ -23,7 +35,29 @@ impl ResourceAccess {
         let pool: DbPool = pool.into();
         Self {
             repo: ResourceAccessRepo::new(pool),
+            groups_cache: Arc::new(DashMap::new()),
         }
+    }
+
+    async fn cached_groups_for_user(&self, user_id: &Id) -> Result<Arc<[Id]>> {
+        let gen = group_membership_generation();
+        if let Some(entry) = self.groups_cache.get(user_id) {
+            if entry.0 == gen {
+                return Ok(entry.1.clone());
+            }
+        }
+        let groups: Arc<[Id]> = self.repo.groups_for_user(user_id).await?.into();
+        if group_membership_generation() == gen {
+            if self.groups_cache.len() >= MAX_GROUP_CACHE_ENTRIES {
+                self.groups_cache.retain(|_, (g, _)| *g == gen);
+                if self.groups_cache.len() >= MAX_GROUP_CACHE_ENTRIES {
+                    self.groups_cache.clear();
+                }
+            }
+            self.groups_cache
+                .insert(user_id.clone(), (gen, groups.clone()));
+        }
+        Ok(groups)
     }
 
     pub async fn evaluate(
@@ -37,7 +71,20 @@ impl ResourceAccess {
             .repo
             .get_live_policy(resource.kind, &resource.id)
             .await?;
-        let groups = self.repo.groups_for_user(&user.id).await?;
+        // Short-circuit before fetching group memberships when the decision
+        // depends only on user status or Legacy policy mode.
+        if user.disabled || user.is_root || policy.mode == AccessMode::Legacy {
+            return Self::evaluate_policy(
+                &user.id,
+                user.is_root,
+                user.disabled,
+                &[],
+                &policy,
+                resource,
+                operation,
+            );
+        }
+        let groups = self.cached_groups_for_user(&user.id).await?;
         Self::evaluate_policy(
             &user.id,
             user.is_root,
@@ -66,7 +113,18 @@ impl ResourceAccess {
         resource: &ResourceRef,
         operation: &str,
     ) -> Result<AccessDecision> {
-        let groups = self.repo.groups_for_user(&user.id).await?;
+        if user.disabled || user.is_root || policy.mode == AccessMode::Legacy {
+            return Self::evaluate_policy(
+                &user.id,
+                user.is_root,
+                user.disabled,
+                &[],
+                policy,
+                resource,
+                operation,
+            );
+        }
+        let groups = self.cached_groups_for_user(&user.id).await?;
         Self::evaluate_policy(
             &user.id,
             user.is_root,

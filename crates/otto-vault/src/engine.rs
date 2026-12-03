@@ -15,7 +15,6 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::parse;
 use crate::resolve::ResolveIndex;
@@ -1060,6 +1059,181 @@ impl VaultEngine {
         Ok(())
     }
 
+    /// Targeted reconciliation for watcher-reported file paths: updates only
+    /// the affected notes/files instead of walking the entire vault tree.
+    /// Returns `Ok(true)` if handled completely, or `Ok(false)` when the caller
+    /// should fall back to a full `kick_scan` (e.g. cold cache, conflict, or
+    /// incomplete batch).
+    pub(crate) async fn reconcile_paths(
+        &self,
+        id: i64,
+        root: &Path,
+        changed_notes: Vec<String>,
+        changed_files: Vec<(String, i64, i64)>,
+        removed_notes: Vec<String>,
+        removed_files: Vec<String>,
+    ) -> Result<bool> {
+        let lock = self.scan_lock(id);
+        let _guard = lock.lock().await;
+        #[cfg(test)]
+        if self.scan_override.lock().unwrap().is_some() || self.scan_pause.lock().unwrap().is_some()
+        {
+            return Ok(false);
+        }
+        let state = self.index_state(id);
+        if state.cache.read().unwrap().is_none() || !state.disk_dirs_scanned.load(Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        self.fts_ready().await;
+        let epoch = {
+            let _publication = state.publication.lock().await;
+            state.start_scan()
+        };
+        struct Finish(Arc<crate::index::IndexState>);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                self.0.finish_scan();
+            }
+        }
+        let _finish = Finish(state.clone());
+        let gen_before = self.generation(id).load(Ordering::Relaxed);
+        let mut incomplete = false;
+
+        // 1. Prepare and index changed notes.
+        let mut batch = Vec::with_capacity(changed_notes.len());
+        for rel in changed_notes {
+            if state.changed_since(&rel, epoch) {
+                continue;
+            }
+            match self.preparation.file(root.join(&rel), rel.clone()).await {
+                Ok(prepared) => batch.push(prepared),
+                Err(Error::Conflict(_)) => {
+                    incomplete = true;
+                }
+                Err(e) => {
+                    tracing::warn!(vault = id, path = %rel, error = %e, "vault note skipped by targeted reconcile");
+                }
+            }
+        }
+        if !batch.is_empty() {
+            incomplete |= self.index_scan_batch(id, &state, epoch, batch).await?;
+        }
+
+        // 2. Verify and upsert changed non-note files.
+        if !changed_files.is_empty() {
+            let candidates: Vec<(String, i64, i64)> = changed_files
+                .into_iter()
+                .filter(|(rel, ..)| !state.changed_since(rel, epoch))
+                .collect();
+            if !candidates.is_empty() {
+                let root_owned = root.to_path_buf();
+                let (mut verified, chunk_incomplete) = tokio::task::spawn_blocking(move || {
+                    scan::verify_changed_files_batch(&root_owned, candidates)
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("stat files join: {e}")))?;
+                incomplete |= chunk_incomplete;
+                let _publication = state.publication.lock().await;
+                state.check_active()?;
+                verified.retain(|(rel, ..)| !state.changed_since(rel, epoch));
+                if !verified.is_empty() {
+                    let added = state.cache.read().unwrap().as_ref().is_some_and(|cache| {
+                        verified
+                            .iter()
+                            .any(|(rel, ..)| !cache.records.contains_key(rel))
+                    });
+                    if added {
+                        state.links_dirty.store(true, Ordering::Relaxed);
+                    }
+                    let mut repair = IndexRepair {
+                        state: &state,
+                        last_scan: self.last_scan_cell(id),
+                        graph: self.graph_generation(id),
+                        complete: false,
+                    };
+                    self.store.upsert_files_batch(id, &verified).await?;
+                    {
+                        let mut cached = state.cache.write().unwrap();
+                        if let Some(cache) = cached.as_mut() {
+                            for (rel, ..) in verified {
+                                cache.upsert(crate::index::IndexRecord::file(rel));
+                            }
+                        } else {
+                            incomplete = true;
+                        }
+                    }
+                    self.generation(id).fetch_add(1, Ordering::Relaxed);
+                    repair.complete = true;
+                }
+            }
+        }
+
+        // 3. Verify and prune removed notes & files.
+        if !incomplete && (!removed_notes.is_empty() || !removed_files.is_empty()) {
+            let filter_protected = !otto_core::secret_paths::protected_set().in_protected_dir(root);
+            let candidates: Vec<(String, bool)> = removed_notes
+                .into_iter()
+                .map(|p| (p, true))
+                .chain(removed_files.into_iter().map(|p| (p, false)))
+                .filter(|(rel, _)| !state.changed_since(rel, epoch))
+                .collect();
+            if !candidates.is_empty() {
+                let root_owned = root.to_path_buf();
+                let (mut notes, mut files, chunk_incomplete) =
+                    tokio::task::spawn_blocking(move || {
+                        scan::verify_removed_batch(&root_owned, candidates, filter_protected)
+                    })
+                    .await
+                    .map_err(|e| Error::Internal(format!("stat removed join: {e}")))?;
+                incomplete |= chunk_incomplete;
+                let _publication = state.publication.lock().await;
+                state.check_active()?;
+                notes.retain(|rel| !state.changed_since(rel, epoch));
+                files.retain(|rel| !state.changed_since(rel, epoch));
+                if !notes.is_empty() || !files.is_empty() {
+                    state.links_dirty.store(true, Ordering::Relaxed);
+                    let mut repair = IndexRepair {
+                        state: &state,
+                        last_scan: self.last_scan_cell(id),
+                        graph: self.graph_generation(id),
+                        complete: false,
+                    };
+                    self.store.remove_notes_batch(id, &notes).await?;
+                    self.store.remove_files_batch(id, &files).await?;
+                    if let Some(cache) = state.cache.write().unwrap().as_mut() {
+                        for rel in notes.iter().chain(files.iter()) {
+                            cache.remove(rel);
+                        }
+                    }
+                    self.generation(id).fetch_add(1, Ordering::Relaxed);
+                    if !notes.is_empty() {
+                        self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+                    }
+                    repair.complete = true;
+                }
+            }
+        }
+
+        if state.links_dirty.load(Ordering::Relaxed) {
+            let _publication = state.publication.lock().await;
+            state.check_active()?;
+            self.reconcile_links(id, &state).await?;
+            state.links_dirty.store(false, Ordering::Relaxed);
+        }
+
+        if incomplete {
+            return Ok(false);
+        }
+        let changed = self.generation(id).load(Ordering::Relaxed) != gen_before;
+        if changed {
+            self.store.set_scan_state(id, "idle", true).await?;
+        }
+        self.last_scan_cell(id)
+            .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+        Ok(true)
+    }
+
     pub async fn status(self: &Arc<Self>, ws: &str, id: i64) -> Result<VaultStatus> {
         let v = self.get_scoped(ws, id).await?;
         let v_root = v.root_path.clone();
@@ -1278,41 +1452,13 @@ impl VaultEngine {
     }
 
     pub(crate) async fn text_file_bytes(parent: &OwnedFd, name: &str) -> Result<Option<Vec<u8>>> {
-        match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) if FileType::from_raw_mode(stat.st_mode).is_symlink() => {
-                return Err(Error::Forbidden(
-                    "text artifact target must not be a symlink".into(),
-                ))
-            }
-            Ok(_) => {}
-            Err(Errno::NOENT) => return Ok(None),
-            Err(e) => {
-                return Err(Error::Internal(format!(
-                    "inspect text artifact {name}: {e}"
-                )))
-            }
-        }
-        let fd = match rustix::fs::openat(
-            parent,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP) => {
-                return Err(Error::Forbidden(
-                    "text artifact target must not be a symlink".into(),
-                ))
-            }
-            Err(e) => return Err(Error::Internal(format!("open text artifact {name}: {e}"))),
-        };
-        let mut file = tokio::fs::File::from_std(std::fs::File::from(fd));
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        let parent_dup = parent
+            .try_clone()
+            .map_err(|e| Error::Internal(format!("dup parent dir fd: {e}")))?;
+        let name_owned = name.to_string();
+        tokio::task::spawn_blocking(move || Self::text_file_bytes_sync(&parent_dup, &name_owned))
             .await
-            .map_err(|e| Error::Internal(format!("read text artifact {name}: {e}")))?;
-        Ok(Some(bytes))
+            .map_err(|e| Error::Internal(format!("read text artifact task: {e}")))?
     }
 
     /// Write a unique same-directory temp and rename it relative to the held
@@ -1347,7 +1493,8 @@ impl VaultEngine {
     /// held parent fd: `NOFOLLOW` (a swapped-in symlink is refused) and
     /// `NONBLOCK` (a FIFO put in its place cannot park the save), and only a
     /// regular file's bytes are read (checked by `fstat` on the opened fd).
-    async fn recheck_target(parent: &OwnedFd, name: &str) -> Result<Recheck> {
+    fn recheck_target_sync(parent: &OwnedFd, name: &str) -> Result<Recheck> {
+        use std::io::Read as _;
         let fd = match rustix::fs::openat(
             parent,
             name,
@@ -1374,20 +1521,42 @@ impl VaultEngine {
         if !FileType::from_raw_mode(stat.st_mode).is_file() {
             return Ok(Recheck::Special);
         }
-        let mut file = tokio::fs::File::from_std(std::fs::File::from(fd));
+        let mut file = std::fs::File::from(fd);
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
-            .await
             .map_err(|e| Error::Internal(format!("recheck text artifact {name}: {e}")))?;
         Ok(Recheck::Regular(bytes))
     }
 
+    /// Offload the entire temp-write + `sync_all` + guarded recheck +
+    /// `renameat` + APFS directory `fsync` sequence into a single blocking task
+    /// so directory `fsync` never stalls a Tokio worker thread.
     async fn atomic_replace_guarded(
         parent: &OwnedFd,
         name: &str,
         bytes: &[u8],
         guard: Option<(Option<&[u8]>, &str)>,
     ) -> Result<()> {
+        let parent_dup = parent
+            .try_clone()
+            .map_err(|e| Error::Internal(format!("dup parent dir fd: {e}")))?;
+        let name_owned = name.to_string();
+        let bytes_owned = bytes.to_vec();
+        let guard_owned = guard.map(|(exp, what)| (exp.map(|b| b.to_vec()), what.to_string()));
+        tokio::task::spawn_blocking(move || {
+            Self::atomic_replace_guarded_sync(&parent_dup, &name_owned, &bytes_owned, guard_owned)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("replace text artifact task: {e}")))?
+    }
+
+    fn atomic_replace_guarded_sync(
+        parent: &OwnedFd,
+        name: &str,
+        bytes: &[u8],
+        guard: Option<(Option<Vec<u8>>, String)>,
+    ) -> Result<()> {
+        use std::io::Write as _;
         let temp = format!(".{name}.otto-tmp-{}", otto_core::new_id());
         let mode = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
             .map(|stat| Mode::from_bits_truncate(stat.st_mode & 0o777))
@@ -1399,16 +1568,14 @@ impl VaultEngine {
             mode,
         )
         .map_err(|e| Error::Internal(format!("create text artifact temp {temp}: {e}")))?;
-        let write = async {
-            let mut file = tokio::fs::File::from_std(std::fs::File::from(fd));
+        let write = (|| -> Result<()> {
+            let mut file = std::fs::File::from(fd);
             file.write_all(bytes)
-                .await
                 .map_err(|e| Error::Internal(format!("write text artifact temp {temp}: {e}")))?;
             file.sync_all()
-                .await
                 .map_err(|e| Error::Internal(format!("flush text artifact temp {temp}: {e}")))?;
             drop(file);
-            match guard {
+            match &guard {
                 None => rustix::fs::renameat(parent, temp.as_str(), parent, name)
                     .map_err(|e| Error::Internal(format!("replace text artifact {name}: {e}")))?,
                 Some((expected, what)) => {
@@ -1424,7 +1591,7 @@ impl VaultEngine {
                             hook();
                         }
                     }
-                    match Self::recheck_target(parent, name).await? {
+                    match Self::recheck_target_sync(parent, name)? {
                         Recheck::Absent if expected.is_some() => {
                             return Err(Error::Conflict(format!(
                                 "{what} changed on disk (removed meanwhile)"
@@ -1438,7 +1605,7 @@ impl VaultEngine {
                                 "{what} changed on disk (created meanwhile)"
                             )))
                         }
-                        Recheck::Regular(now) if Some(now.as_slice()) != expected => {
+                        Recheck::Regular(now) if expected.as_deref() != Some(now.as_slice()) => {
                             return Err(Error::Conflict(format!(
                                 "{what} changed on disk (hash {})",
                                 hex_sha256(&now)
@@ -1469,8 +1636,7 @@ impl VaultEngine {
             }
             rustix::fs::fsync(parent)
                 .map_err(|e| Error::Internal(format!("flush text artifact directory: {e}")))
-        }
-        .await;
+        })();
         if write.is_err() {
             let _ = rustix::fs::unlinkat(parent, temp.as_str(), AtFlags::empty());
         }
@@ -2503,6 +2669,32 @@ impl VaultEngine {
     pub async fn read_asset(&self, ws: &str, id: i64, path: &str) -> Result<(PathBuf, Vec<u8>)> {
         self.read_asset_capped(ws, id, path, Self::MAX_ASSET_BYTES)
             .await
+    }
+
+    /// Resolve, confine, and safely open an attachment for streaming without
+    /// buffering the entire file in RAM. Enforces the same `O_NOFOLLOW |
+    /// O_NONBLOCK`, regular-file, and [`Self::MAX_ASSET_BYTES`] checks as
+    /// [`Self::read_asset`].
+    pub async fn open_asset(
+        &self,
+        ws: &str,
+        id: i64,
+        path: &str,
+    ) -> Result<(PathBuf, tokio::fs::File, u64)> {
+        let v = self.get_scoped(ws, id).await?;
+        let rel = Self::check_rel(path)?;
+        let root_path = v.root_path.clone();
+        let cap = Self::MAX_ASSET_BYTES;
+        tokio::task::spawn_blocking(move || {
+            let abs = Self::abs_confined(&root_path, &rel).map_err(|e| match e {
+                Error::NotFound(_) => Error::NotFound(format!("asset {rel}")),
+                other => other,
+            })?;
+            let (file, len) = open_regular_file_capped_sync(&abs, &rel, cap)?;
+            Ok((abs, tokio::fs::File::from_std(file), len))
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("asset open task failed: {e}")))?
     }
 
     pub(crate) async fn read_asset_capped(
@@ -3588,11 +3780,12 @@ fn slug(s: &str) -> String {
 }
 
 /// Open `abs` without following a symlink or blocking on a FIFO, verify it is
-/// a regular file, and read at most `cap` bytes (reading `cap + 1` to detect
-/// truncation without loading an unbounded file into memory).
-fn read_regular_file_capped_sync(abs: &Path, rel: &str, cap: usize) -> Result<Vec<u8>> {
-    use std::io::Read;
-
+/// a regular file, and check its length is at most `cap` bytes.
+fn open_regular_file_capped_sync(
+    abs: &Path,
+    rel: &str,
+    cap: usize,
+) -> Result<(std::fs::File, u64)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -3627,6 +3820,23 @@ fn read_regular_file_capped_sync(abs: &Path, rel: &str, cap: usize) -> Result<Ve
             Err(Error::Forbidden(format!("asset {rel}: not a regular file")))
         };
     }
+
+    let len = meta.len();
+    if len > cap as u64 {
+        return Err(Error::PayloadTooLarge(format!(
+            "asset {rel} exceeds {cap} byte limit"
+        )));
+    }
+    Ok((file, len))
+}
+
+/// Open `abs` without following a symlink or blocking on a FIFO, verify it is
+/// a regular file, and read at most `cap` bytes (reading `cap + 1` to detect
+/// truncation without loading an unbounded file into memory).
+fn read_regular_file_capped_sync(abs: &Path, rel: &str, cap: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+
+    let (file, _) = open_regular_file_capped_sync(abs, rel, cap)?;
 
     let mut bytes = Vec::with_capacity(cap.min(64 * 1024));
     file.take(cap as u64 + 1)

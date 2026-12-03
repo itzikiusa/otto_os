@@ -9,6 +9,8 @@
   import Modal from '../../../lib/components/Modal.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { api } from '../../../lib/api/client';
+  import { copyWithToast } from '../../../lib/clipboard';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { announceShown } from '../../../lib/announce.svelte';
   import { router } from '../../../lib/router.svelte';
@@ -18,6 +20,61 @@
   import { resultDestinations } from '../runInput';
   import { issueBlocks } from '../editor/stepRules';
   import { buildInput, chatOrigin, fromJson, prefill as prefillState, startFields, startProblem, type FormState } from './startForm';
+
+  interface RecentInputEntry {
+    label: string;
+    savedAt: number;
+    input: Record<string, unknown>;
+  }
+  const RECENT_PREFIX = 'otto.wf.recentInputs.';
+  const DRAFT_PREFIX = 'otto.wf.startDraft.';
+
+  function loadRecentInputs(wfId: string): RecentInputEntry[] {
+    try {
+      const raw = localStorage.getItem(RECENT_PREFIX + wfId);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.slice(0, 5) : [];
+    } catch {
+      return [];
+    }
+  }
+  function saveRecentInput(wfId: string, payload: Record<string, unknown>): void {
+    const keys = Object.keys(payload);
+    if (!keys.length) return;
+    const summary = keys
+      .slice(0, 2)
+      .map((k) => {
+        const v = payload[k];
+        const s = typeof v === 'string' ? v : JSON.stringify(v);
+        return `${k}: ${s.length > 26 ? `${s.slice(0, 26)}…` : s}`;
+      })
+      .join(' · ');
+    const next: RecentInputEntry[] = [
+      { label: summary || 'Run input', savedAt: Date.now(), input: payload },
+      ...loadRecentInputs(wfId).filter((r) => JSON.stringify(r.input) !== JSON.stringify(payload)),
+    ].slice(0, 5);
+    try {
+      localStorage.setItem(RECENT_PREFIX + wfId, JSON.stringify(next));
+    } catch { /* ignore quota */ }
+  }
+  function loadDraft(wfId: string): FormState | null {
+    try {
+      const raw = sessionStorage.getItem(DRAFT_PREFIX + wfId);
+      return raw ? (JSON.parse(raw) as FormState) : null;
+    } catch {
+      return null;
+    }
+  }
+  function saveDraft(wfId: string, state: FormState): void {
+    try {
+      sessionStorage.setItem(DRAFT_PREFIX + wfId, JSON.stringify(state));
+    } catch { /* ignore */ }
+  }
+  function clearDraft(wfId: string): void {
+    try {
+      sessionStorage.removeItem(DRAFT_PREFIX + wfId);
+    } catch { /* ignore */ }
+  }
 
   interface Props {
     /** The workflow to run; null with `workflows`: the first field picks it. */
@@ -42,18 +99,56 @@
   const fields = $derived(startFields(trigger));
   const anyRequired = $derived(fields.some((f) => f.required));
 
-  // The form's state is this modal's (and this workflow's): it dies with it.
+  // Restore a kept draft (e.g. after jumping to fix validation) unless prefill is active.
   let fromRun = $state(untrack(() => !!prefill));
   let form = $state<FormState>({ values: {}, extra: {} });
+  let validationFailed = $state(false);
+  const recentInputs = $derived(wf ? loadRecentInputs(wf.id) : []);
   $effect.pre(() => {
     const f = fields;
-    form = fromRun && prefill ? prefillState(f, prefill.input) : { values: {}, extra: {} };
+    const id = wf?.id;
+    if (fromRun && prefill) {
+      form = prefillState(f, prefill.input);
+    } else if (id) {
+      form = loadDraft(id) ?? { values: {}, extra: {} };
+    } else {
+      form = { values: {}, extra: {} };
+    }
   });
   const origin = $derived(fromRun && prefill ? chatOrigin(prefill.input) : null);
   /** "Only this page" (default, also on Run again) or the original thread. */
   let sendTo = $state<'page' | 'origin'>('page');
   const input = $derived(buildInput(fields, form, sendTo === 'origin' ? origin : null));
   const problem = $derived(startProblem(fields, form, input));
+
+  function openRecentMenu(e: MouseEvent): void {
+    if (!recentInputs.length) return;
+    const items: MenuItem[] = recentInputs.map((r) => ({
+      label: r.label,
+      icon: 'clock',
+      action: () => {
+        fromRun = false;
+        jsonDraft = null;
+        jsonError = '';
+        form = prefillState(fields, r.input);
+      },
+    }));
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
+  }
+
+  function jumpToFix(): void {
+    if (!wf) return;
+    saveDraft(wf.id, form);
+    onclose();
+    router.go(`workflows/${wf.id}`);
+  }
+
+  function onFormKeydown(e: KeyboardEvent): void {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      void run();
+    }
+  }
 
   const kinds = $derived(new Set(wf?.graph.nodes.flatMap((n) => [n.kind, ...(((n.params as { steps?: { kind?: string }[] } | null)?.steps ?? []).map((s) => s?.kind ?? ''))]) ?? []));
   let reviewMode = $state<'' | ReviewMode>('');
@@ -76,10 +171,12 @@
   }
 
   function clear(): void {
+    if (wf) clearDraft(wf.id);
     fromRun = false;
     sendTo = 'page';
     jsonDraft = null;
     jsonError = '';
+    form = { values: {}, extra: {} };
   }
 
   let busy = $state(false);
@@ -88,6 +185,7 @@
   let tried = $state(false);
   async function run(): Promise<void> {
     tried = true;
+    validationFailed = false;
     if (!wf || problem || jsonError || busy) return;
     const target = wf;
     busy = true;
@@ -100,11 +198,15 @@
       const found = [...(check.problems ?? []), ...(check.issues ?? []).filter((i) => issueBlocks(i, 'run'))];
       if (!check.valid || found.length > 0) {
         const n = Math.max(1, found.length);
-        error = `Couldn’t start the run. The workflow has ${n} ${n === 1 ? 'problem' : 'problems'}${found[0] ? `: ${found[0].message}` : ''}. Open the workflow to fix it.`;
+        saveDraft(target.id, form);
+        validationFailed = true;
+        error = `Couldn’t start the run. The workflow has ${n} ${n === 1 ? 'problem' : 'problems'}${found[0] ? `: ${found[0].message}` : ''}.`;
         return;
       }
       const body: RunWorkflowReq = { input, ...(reviewMode ? { review_mode: reviewMode } : {}) };
       const started = await api.post<WorkflowRun>(`/workflows/${target.id}/run`, body);
+      saveRecentInput(target.id, input);
+      clearDraft(target.id);
       onclose();
       if (onstarted) onstarted(started);
       else router.go(`workflows/${target.id}/runs/${started.id}`);
@@ -116,8 +218,15 @@
   }
 </script>
 
+<svelte:window onkeydown={onFormKeydown} />
+
 <Modal title={workflow ? `Run ${workflow.name}` : 'Run a workflow'} width={520} bottom dismissable={!busy} {onclose}>
   <form class="sr" data-testid="wf-start-form" onsubmit={(e) => { e.preventDefault(); void run(); }}>
+    {#if recentInputs.length}
+      <div class="sr-top-tools">
+        <button type="button" class="btn small" onclick={openRecentMenu}>Recent inputs ▾</button>
+      </div>
+    {/if}
     {#if !workflow}
       <label class="sr-field">
         <span class="sr-label">Workflow</span>
@@ -175,7 +284,18 @@
     </div>
 
     <details class="sr-json" bind:open={jsonOpen}>
-      <summary>Input as JSON</summary>
+      <summary>
+        <span>Input as JSON</span>
+        {#if jsonOpen}
+          <button
+            type="button"
+            class="btn small sr-copy-json"
+            onclick={(e) => { e.preventDefault(); e.stopPropagation(); void copyWithToast(jsonText, 'Run input JSON'); }}
+          >
+            <Icon name="copy" size={12} />Copy JSON
+          </button>
+        {/if}
+      </summary>
       {#if jsonOpen}
         <textarea dir="ltr" rows="8" spellcheck="false" aria-label="Run input (JSON)" data-testid="wf-start-json"
           aria-invalid={jsonError ? 'true' : undefined} value={jsonText} oninput={(e) => onJson(e.currentTarget.value)}
@@ -184,13 +304,18 @@
       {/if}
     </details>
     {#if error || (tried && problem)}
-      <p class="sr-err" use:announceShown={{ text: error || problem || '', assertive: true }}>{error || problem}</p>
+      <p class="sr-err" use:announceShown={{ text: error || problem || '', assertive: true }}>
+        {error || problem}
+        {#if validationFailed && wf}
+          {' '}<button type="button" class="sr-link" onclick={jumpToFix}>Open workflow to fix (keeps draft)</button>
+        {/if}
+      </p>
     {/if}
   </form>
   {#snippet footer()}
     <span class="sr-usual">{#if typicalMs}<Icon name="clock" size={12} />Usually about {elapsed(typicalMs)}{/if}</span>
     <button type="button" class="btn" onclick={onclose} disabled={busy}>Cancel</button>
-    <button type="button" class="btn primary" data-testid="wf-start-run" disabled={!wf || busy} onclick={() => void run()}>
+    <button type="button" class="btn primary" data-testid="wf-start-run" title="Run (⌘↵)" disabled={!wf || busy} onclick={() => void run()}>
       <Icon name="play" size={12} />{busy ? 'Starting…' : 'Run'}
     </button>
   {/snippet}
@@ -201,6 +326,10 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
+  }
+  .sr-top-tools {
+    display: flex;
+    justify-content: flex-end;
   }
   .sr-field {
     display: flex;
@@ -298,9 +427,15 @@
     color: var(--text-dim);
   }
   .sr-json summary {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
     cursor: pointer;
     font-size: var(--fs-s);
     color: var(--text);
+  }
+  .sr-copy-json {
+    margin-inline-start: auto;
   }
   .sr-json textarea {
     margin-block-start: var(--sp-2);

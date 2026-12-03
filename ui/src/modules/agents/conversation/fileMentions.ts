@@ -33,7 +33,19 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const CACHE_TTL_MS = 30_000;
+const DIR_CACHE_MAX = 100;
 const dirCache = new Map<string, { at: number; entries: FsEntry[] }>();
+
+function pruneDirCache(now: number): void {
+  for (const [k, v] of dirCache) {
+    if (now - v.at >= CACHE_TTL_MS) dirCache.delete(k);
+  }
+  while (dirCache.size > DIR_CACHE_MAX) {
+    const oldest = dirCache.keys().next().value;
+    if (oldest === undefined) break;
+    dirCache.delete(oldest);
+  }
+}
 
 function normRoot(root: string): string {
   return root.replace(/\/+$/, '');
@@ -48,11 +60,19 @@ function toRel(absPath: string, root: string): string {
 
 async function listDirCached(dirPath: string, signal?: AbortSignal): Promise<FsEntry[]> {
   const clean = normRoot(dirPath) || '/';
+  const now = Date.now();
   const hit = dirCache.get(clean);
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.entries;
+  if (hit && now - hit.at < CACHE_TTL_MS) {
+    dirCache.delete(clean);
+    dirCache.set(clean, hit);
+    return hit.entries;
+  }
+  if (hit) dirCache.delete(clean);
   const res = await browseWorkspaceFiles(clean, signal);
   const filtered = (res.entries ?? []).filter((e) => !IGNORED_DIRS.has(e.name) && !e.name.startsWith('.DS_Store'));
-  dirCache.set(clean, { at: Date.now(), entries: filtered });
+  const at = Date.now();
+  dirCache.set(clean, { at, entries: filtered });
+  if (dirCache.size > DIR_CACHE_MAX) pruneDirCache(at);
   return filtered;
 }
 

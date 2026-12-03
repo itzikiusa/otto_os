@@ -53,8 +53,8 @@ export class ApiClientStore {
   /** id → full saved request, for open tabs (dirty check, secret stripping,
    *  history unmask) and recently opened rows. Replaced wholesale. */
   fullRequests: Map<Id, ApiRequest> = $state.raw(new Map());
-  environments: ApiEnvironment[] = $state([]);
-  history: ApiHistorySummary[] = $state([]);
+  environments: ApiEnvironment[] = $state.raw([]);
+  history: ApiHistorySummary[] = $state.raw([]);
   historyLoadingId: string | null = $state(null);
   /** The workspace's history list has loaded at least once (so an empty list
    *  means "nothing sent yet", not "still loading"). */
@@ -64,7 +64,7 @@ export class ApiClientStore {
   historyLoadError: string | null = $state(null);
   historyAgentOnly = $state(false);
   /** Workspace `ssh`-kind connections, for the Settings-tab "SSH tunnel" picker. */
-  sshConnections: Connection[] = $state([]);
+  sshConnections: Connection[] = $state.raw([]);
 
 
   /** Bumped to ask ApiPage to show the request editor (it may be showing the
@@ -246,6 +246,7 @@ export class ApiClientStore {
         api.get<ApiOverviewRequest[]>(`${base}/requests/summaries`),
         api.get<ApiEnvironment[]>(`${base}/environments`),
         this.loadHistory(),
+        this.loadSshConnections(),
       ]);
       if (!current()) return;
       this.collections = collections;
@@ -274,16 +275,25 @@ export class ApiClientStore {
         this.listsSettledFor = wid;
       }
     }
-    if (current()) void this.loadSshConnections();
   }
 
-  /** Load the workspace's `ssh`-kind connections for the SSH-tunnel picker.
-   * Best-effort: a Viewer without connections access just sees an empty list. */
+  /** Load the workspace's `ssh`-kind connections for the SSH-tunnel picker,
+   *  reusing the shared `connectionList` cache when already loaded.
+   *  Best-effort: a Viewer without connections access just sees an empty list. */
   async loadSshConnections(): Promise<void> {
     const current = this.workspaceOwner();
     const wid = this.wsId();
     if (!wid) return;
     try {
+      try {
+        const mod = await import('./connectionList.svelte');
+        if (mod.connectionList?.loaded && !mod.connectionList.error) {
+          if (current()) this.sshConnections = mod.connectionList.rows.filter((c) => c.kind === 'ssh');
+          return;
+        }
+      } catch {
+        /* connectionList unavailable (e.g. isolated unit sandbox) — fall back to direct GET */
+      }
       const all = await api.get<Connection[]>(`/workspaces/${wid}/connections`);
       if (current()) this.sshConnections = all.filter((c) => c.kind === 'ssh');
     } catch {

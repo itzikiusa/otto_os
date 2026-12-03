@@ -12,7 +12,7 @@
       "music": "intro",
       "captions": [
         "Your agents. Your repos. Your data. Your infrastructure.",
-        "Otto: every coding agent, one native Mac app."
+        "Otto 0.7.4: every coding agent, one compact ~88 MB native Mac app."
       ]
     },
     {
@@ -22,7 +22,7 @@
       "bars": 2,
       "music": "chorus",
       "captions": [
-        "Home shows live sessions, dashboards, usage and findings."
+        "Home shows live sessions, dashboards, usage and findings, with lazy views for ~60% leaner WebView memory."
       ]
     },
     {
@@ -110,7 +110,8 @@
       "bars": 4,
       "music": "chorus",
       "captions": [
-        "The IDE: your projects in order, a language server beside you, a test run and a breakpoint hit."
+        "The IDE opens instantly on cold load, with viewport-first inlay hints and semantic tokens.",
+        "Your projects in order, run configurations with live test trees, and a breakpoint hit."
       ]
     },
     {
@@ -148,8 +149,8 @@
       "title": "Security scans",
       "bars": 4,
       "captions": [
-        "Security scans the project on your Mac, confined: Opengrep for the code, Trivy for dependencies and secrets.",
-        "Findings show by severity, in Problems and in the editor gutter."
+        "Security runs confined on your Mac: Opengrep, Trivy, gosec, Gitleaks and govulncheck.",
+        "Discover API Routes, run OWASP ZAP DAST, and triage findings in Problems and the editor gutter."
       ]
     },
     {
@@ -177,8 +178,13 @@
       "section": "git",
       "title": "Git and AI review",
       "bars": 3,
+      "captionBeats": [
+        8,
+        4
+      ],
       "captions": [
-        "Git opens on History, your changes on top. Multi-agent review turns findings into tracked fixes."
+        "Git opens on History with repo tabs, Worktrees and always-visible Pull and Push.",
+        "Multi-agent review turns findings into tracked fixes."
       ]
     },
     {
@@ -187,7 +193,7 @@
       "title": "Product and Design Hall",
       "bars": 2,
       "captions": [
-        "A story’s designs, with versions, compare and pinned comments, in Design Hall."
+        "Design Hall pairs story versions and compare with 28 bundled Blender 3D skills in Product."
       ]
     },
     {
@@ -252,8 +258,8 @@
       "title": "Updates",
       "bars": 4,
       "captions": [
-        "Check for Updates… shows what is new in 0.7.0 and downloads it.",
-        "Restart to finish: Otto lists what keeps running first."
+        "Check for Updates… downloads the compact ~88 MB 0.7.4 build and supersedes any stale staged release.",
+        "Restart when ready: Otto lists what keeps running first."
       ]
     },
     {

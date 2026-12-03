@@ -136,21 +136,48 @@ function appendBoundedOutput(prev: string | undefined, chunk: string): string {
 }
 
 function upsertMut<T extends { id: string }>(list: T[], next: T): void {
-  const i = list.findIndex((x) => x.id === next.id);
-  if (i < 0) list.push(next);
-  else list[i] = next;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].id === next.id) {
+      list[i] = next;
+      return;
+    }
+  }
+  list.push(next);
+}
+
+/** O(1) item-id → array-index lookup keyed by `items` array identity. Lives in
+ *  a WeakMap so it drops automatically with old projections without altering
+ *  the serialized `RuntimeProjection` shape. */
+const itemIndexCache = new WeakMap<readonly TurnItem[], Map<string, number>>();
+
+function buildItemIndex(items: readonly TurnItem[]): Map<string, number> {
+  const map = new Map<string, number>();
+  for (let i = 0; i < items.length; i++) map.set(items[i].id, i);
+  return map;
+}
+
+function getItemIndex(items: readonly TurnItem[]): Map<string, number> {
+  let map = itemIndexCache.get(items);
+  if (!map) {
+    map = buildItemIndex(items);
+    itemIndexCache.set(items, map);
+  }
+  return map;
 }
 
 export function replaceHydratedItem(p: RuntimeProjection, item: TurnItem): RuntimeProjection {
   let mergedItem = item;
-  if (item.type === 'file_change' && !item.diff_str) {
-    const prev = p.items.find((x) => x.id === item.id);
+  const prevIdx = getItemIndex(p.items).get(item.id);
+  if (item.type === 'file_change' && !item.diff_str && prevIdx !== undefined) {
+    const prev = p.items[prevIdx];
     if (prev?.type === 'file_change' && prev.diff_str) {
       mergedItem = { ...item, diff_str: prev.diff_str };
     }
   }
   const items = p.items.slice();
-  upsertItemMut(items, mergedItem);
+  const nextIndex = new Map(getItemIndex(p.items));
+  upsertItemMut(items, mergedItem, nextIndex);
+  itemIndexCache.set(items, nextIndex);
   return { ...p, items };
 }
 
@@ -176,17 +203,32 @@ function preserveHydratedItems(prevItems: readonly TurnItem[], nextItems: TurnIt
   return changed ? merged : nextItems;
 }
 
-function upsertItemMut(items: TurnItem[], item: TurnItem): void {
-  // Streamed updates land on the newest items: search from the end.
-  let i = items.length - 1;
-  while (i >= 0 && items[i].id !== item.id) i--;
-  if (i >= 0) {
-    items[i] = item;
-    return;
+function upsertItemMut(items: TurnItem[], item: TurnItem, index?: Map<string, number>): void {
+  if (index) {
+    const existing = index.get(item.id);
+    if (existing !== undefined && items[existing]?.id === item.id) {
+      items[existing] = item;
+      return;
+    }
+  } else {
+    let i = items.length - 1;
+    while (i >= 0 && items[i].id !== item.id) i--;
+    if (i >= 0) {
+      items[i] = item;
+      return;
+    }
   }
   let at = items.length;
   while (at > 0 && items[at - 1].ordinal > item.ordinal) at--;
-  items.splice(at, 0, item);
+  if (at === items.length) {
+    items.push(item);
+    index?.set(item.id, at);
+  } else {
+    items.splice(at, 0, item);
+    if (index) {
+      for (let i = at; i < items.length; i++) index.set(items[i].id, i);
+    }
+  }
 }
 
 function sortedEvents(events: readonly RuntimeEvent[]): readonly RuntimeEvent[] {
@@ -213,6 +255,7 @@ function foldEventBatch(
   let turnsCloned = false;
   let items = p.items;
   let itemsCloned = false;
+  let itemIndex: Map<string, number> | null = null;
   let requests = p.requests;
   let requestsCloned = false;
   let plans = p.plans;
@@ -253,10 +296,11 @@ function foldEventBatch(
       }
       case 'turn_item.updated': {
         if (!itemsCloned) {
+          itemIndex = new Map(getItemIndex(items));
           items = items.slice();
           itemsCloned = true;
         }
-        upsertItemMut(items, ev.turn_item);
+        upsertItemMut(items, ev.turn_item, itemIndex!);
         const st = ev.turn_item.status;
         const settled = st !== 'running' && st !== 'pending' && st !== 'waiting';
         if (
@@ -317,6 +361,7 @@ function foldEventBatch(
   }
 
   if (!mutated) return { projection: p, gap };
+  if (itemsCloned && itemIndex) itemIndexCache.set(items, itemIndex);
   return {
     projection: {
       ...p,

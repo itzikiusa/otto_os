@@ -263,6 +263,7 @@ fn main() {
             updater::update_state,
             updater::update_check,
             updater::update_download,
+            updater::update_download_newer,
             updater::update_restart,
             updater::update_set_auto,
             updater::update_set_prereleases,
@@ -298,9 +299,9 @@ fn main() {
             // input context routes arrow/function keys to navigation selectors.
             let _ = window.set_focus();
 
-            // Hidden chrome: defer assistant bar pre-warm past cold paint (⌥Space
-            // still builds on demand) and init the menu-bar item + popover.
-            bar::init(app.handle());
+            // Menu-bar status icon only (both the assistant bar and the tray
+            // popover build lazily on first summon so boot avoids spare
+            // WebContent processes).
             tray::init(app.handle());
             // Clipboard history: its store + pasteboard watcher (reads
             // nothing until the person turns it on); the panel builds lazily.

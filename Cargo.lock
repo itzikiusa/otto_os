@@ -4375,6 +4375,7 @@ dependencies = [
  "chrono",
  "ignore",
  "otto-core",
+ "otto-git-cmd",
  "otto-state",
  "otto-transcript",
  "serde",
@@ -5246,6 +5247,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tower",
  "tracing",
 ]
@@ -5280,7 +5282,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "axum",
  "axum-server",

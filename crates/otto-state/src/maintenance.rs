@@ -161,6 +161,13 @@ pub struct CompactReport {
     pub auto_vacuum: i64,
 }
 
+/// Single-round-trip stats snapshot via SQLite's pragma table-valued functions.
+const STATS_SQL: &str = "SELECT \
+    (SELECT page_size FROM pragma_page_size), \
+    (SELECT page_count FROM pragma_page_count), \
+    (SELECT freelist_count FROM pragma_freelist_count), \
+    (SELECT auto_vacuum FROM pragma_auto_vacuum)";
+
 async fn pragma_i64(pool: &DbPool, name: &str) -> Result<i64> {
     // `name` is a compile-time constant from this module, never input.
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!("PRAGMA {name}")))
@@ -171,11 +178,16 @@ async fn pragma_i64(pool: &DbPool, name: &str) -> Result<i64> {
 
 /// Current size / freelist / auto-vacuum mode.
 pub async fn stats(pool: &DbPool) -> Result<DbStats> {
+    let (page_size, page_count, freelist_count, auto_vacuum): (i64, i64, i64, i64) =
+        sqlx::query_as(STATS_SQL)
+            .fetch_one(pool.writer())
+            .await
+            .map_err(dberr("pragma stats"))?;
     Ok(DbStats {
-        page_size: pragma_i64(pool, "page_size").await?,
-        page_count: pragma_i64(pool, "page_count").await?,
-        freelist_count: pragma_i64(pool, "freelist_count").await?,
-        auto_vacuum: pragma_i64(pool, "auto_vacuum").await?,
+        page_size,
+        page_count,
+        freelist_count,
+        auto_vacuum,
     })
 }
 
@@ -235,6 +247,10 @@ pub async fn hourly(pool: &DbPool) -> Result<MaintenanceReport> {
             report.vacuumed_pages = (before - after).max(0);
         }
     }
+    // Release unused SQLite page-cache memory back to the allocator.
+    let _ = sqlx::query("PRAGMA shrink_memory")
+        .execute(pool.writer())
+        .await;
     Ok(report)
 }
 
@@ -430,11 +446,16 @@ async fn conn_i64(c: &mut sqlx::SqliteConnection, sql: &str) -> Result<i64> {
 }
 
 async fn conn_stats(c: &mut sqlx::SqliteConnection) -> Result<DbStats> {
+    let (page_size, page_count, freelist_count, auto_vacuum): (i64, i64, i64, i64) =
+        sqlx::query_as(STATS_SQL)
+            .fetch_one(&mut *c)
+            .await
+            .map_err(dberr("offline compact: stats"))?;
     Ok(DbStats {
-        page_size: conn_i64(c, "PRAGMA page_size").await?,
-        page_count: conn_i64(c, "PRAGMA page_count").await?,
-        freelist_count: conn_i64(c, "PRAGMA freelist_count").await?,
-        auto_vacuum: conn_i64(c, "PRAGMA auto_vacuum").await?,
+        page_size,
+        page_count,
+        freelist_count,
+        auto_vacuum,
     })
 }
 

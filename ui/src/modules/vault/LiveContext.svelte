@@ -57,6 +57,7 @@
   // only: nothing here changes another module's state beyond navigating.
   import { untrack } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
+  import { rel } from '../../lib/stores/now.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
@@ -96,6 +97,7 @@
 
   let ctx = $state<Ctx | null>(null);
   let loading = $state(false);
+  let updatedAt = $state(0);
   let seq = 0;
 
   /** 403/404 mean "feature off or no access" — an absent source, not an error. */
@@ -200,6 +202,7 @@
     const prior = results.get(rkey);
     if (!force && prior && Date.now() - prior.at < RESULT_TTL_MS) {
       ctx = prior.ctx as Ctx;
+      updatedAt = prior.at;
       loading = false;
       return;
     }
@@ -227,7 +230,8 @@
     ]);
     if (mine !== seq || signal.aborted) return;
     ctx = { workloads, repos, connections, collections, dashboards, failed };
-    if (!failed.length) results.set(rkey, { at: Date.now(), ctx });
+    updatedAt = Date.now();
+    if (!failed.length) results.set(rkey, { at: updatedAt, ctx });
     loading = false;
   }
 
@@ -294,9 +298,10 @@
 <section class="live" aria-label="Live context" aria-busy={loading} bind:this={host} data-testid="vault-live-context">
   <h4>
     <Icon name="radar" size={13} /> Live context
-    {#if ctx && !loading}
-      <button class="refresh" title="Refresh live context" aria-label="Refresh live context" onclick={refresh}>
-        <Icon name="refresh" size={12} />
+    {#if updatedAt && !loading}<span class="updated">Updated {rel(updatedAt)}</span>{/if}
+    {#if ctx || loading}
+      <button type="button" class="refresh" title="Refresh live context" aria-label="Refresh live context" disabled={loading} onclick={refresh}>
+        {#if loading}<span class="spinner lc-spin" role="img" aria-label="Refreshing live context"></span>{:else}<Icon name="refresh" size={12} />{/if}
       </button>
     {/if}
   </h4>
@@ -398,8 +403,11 @@
     letter-spacing: .06em;
     color: var(--text-dim);
   }
+  .updated { font-weight: 400; text-transform: none; letter-spacing: normal; color: var(--text-dim); margin-inline-start: auto; }
   .refresh {
     margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
     background: none;
     border: 0;
     color: var(--text-dim);
@@ -407,6 +415,8 @@
     padding: 2px;
     border-radius: var(--radius-s);
   }
+  .updated + .refresh { margin-inline-start: 4px; }
+  .lc-spin { --spinner-size: 12px; }
   .refresh:hover { color: var(--text); }
   p { margin: 4px 0; font-size: var(--fs-s); }
   .dim { color: var(--text-dim); }

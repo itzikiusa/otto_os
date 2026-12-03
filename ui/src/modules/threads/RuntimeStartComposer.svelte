@@ -32,6 +32,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { STAGE_SLASH_COMMANDS } from './newThreadMenus';
   import { addComposerContext, assembleComposerMessage, fileMentionContext, type ComposerContext } from './runtime/composerContext';
+  import { fileDrop } from './runtime/composerDrop';
   import CouncilStagePicker from './runtime/CouncilStagePicker.svelte';
   import { council, councilAgentLabel } from './runtime/councilStore.svelte';
   import { handleSlashMenuKey } from './runtime/runtimeComposer';
@@ -88,10 +89,12 @@
     /** Text to open with, replacing the box ("Continue with this answer"); `onprefilled` takes it. */
     prefill?: string | null;
     onprefilled?: () => void;
+    /** Notify the host when the prompt text changes (e.g. worktree branch preview). */
+    onpromptchange?: (text: string) => void;
   }
   let {
     cwd, pickerStart = '', draftKey, compact = false, hideCalmAccess = false, runtimeOnly = false, allowCouncil = true, defaultProvider, rememberScope,
-    accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, below, prefill = null, onprefilled,
+    accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, below, prefill = null, onprefilled, onpromptchange,
   }: Props = $props();
 
   const ready = (p: string): boolean => providerReadiness(p).available;
@@ -136,6 +139,7 @@
     const key = draftKey;
     const val = prompt;
     if (key === hydratedKey) saveTransientComposerDraft(key, val);
+    onpromptchange?.(val);
   });
   const agentLabel = $derived.by(() => {
     const meta = auth.meta;
@@ -237,6 +241,21 @@
   /** The text in the box (the host names a branch from it). */
   export function draftText(): string {
     return prompt;
+  }
+
+  /** Replace the composer draft and focus it (used by prompt starter chips). */
+  export function setDraft(text: string): void {
+    prompt = text;
+    focus(true);
+  }
+
+  function handleDropFiles(dropped: File[]): void {
+    if (!files.can.images) {
+      ownError = `${harnessLabel(provider)} takes no file attachments here.`;
+      return;
+    }
+    ownError = '';
+    void files.add(dropped);
   }
 
   /** Start with a message the host wrote (a suggestion, a menu ask) and the
@@ -433,7 +452,14 @@
   const accessShown = $derived(!!accessMode && runtime && !councilOn && (!hideCalmAccess || accessMode === 'full-access' || accessMode !== (threadAccessDefault.skipPermissions ? 'full-access' : 'approval-required')));
 </script>
 
-<div class="nt-composer" class:compact class:plan={planShown} bind:this={composerBoxEl} data-testid="start-composer">
+<div
+  class="nt-composer"
+  class:compact
+  class:plan={planShown}
+  bind:this={composerBoxEl}
+  use:fileDrop={{ box: () => composerBoxEl, onfiles: handleDropFiles }}
+  data-testid="start-composer"
+>
   {#if cmdOpen && StageSlashView.component}
     <StageSlashView.component
       id={slashPopId}
@@ -498,7 +524,7 @@
   {/if}
 
   {#if allowCouncil}
-    <CouncilStagePicker part="seats" {provider} model={selectedModel} effort={selectedEffort} />
+    <CouncilStagePicker part="seats" {provider} model={selectedModel} effort={selectedEffort} onadd={openModelMenu} />
   {/if}
   <div class="nt-foot">
     <!-- One attach control: a file or folder goes in as an @ mention (the
@@ -611,7 +637,13 @@
     border-radius: var(--radius-m);
   }
   .nt-composer:focus-within {
-    border-color: var(--border-strong);
+    border-color: var(--accent-line-strong);
+    box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-card);
+  }
+  .nt-composer:global([data-drop]) {
+    border-color: var(--accent-solid);
+    background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface));
+    box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-card);
   }
   .nt-composer.plan {
     border-color: color-mix(in srgb, var(--warning) 42%, var(--border));

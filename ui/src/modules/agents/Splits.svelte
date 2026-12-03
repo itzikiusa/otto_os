@@ -11,7 +11,8 @@
   import SplitNode from './SplitNode.svelte';
   import { ws, DB_PANE_ID } from '../../lib/stores/workspace.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
-  import { layout, type Preset, type Rect, type Side } from '../../lib/stores/splitLayout.svelte';
+  import { layout, presetItems, type Preset, type Rect, type Side } from '../../lib/stores/splitLayout.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { api } from '../../lib/api/client';
   import { toasts } from '../../lib/toast.svelte';
@@ -107,6 +108,7 @@
   let broadcastMode = $state(false);
   let broadcastText = $state('');
   let broadcastBusy = $state(false);
+  let broadcastToggleBtn = $state<HTMLButtonElement | null>(null);
 
   // Deduped: split() clones the focused id into the new pane, so a raw pane
   // list can carry the same session twice — the broadcast would hit it twice.
@@ -138,7 +140,11 @@
       );
       if (targetWorkspace === scope && broadcastText.trim() === text) broadcastText = '';
       const n = resp.session_ids.length;
-      toasts.info('Broadcast sent', `Delivered to ${plural(n, 'session')}.`);
+      if (n < broadcastTargets.length) {
+        toasts.warn('Broadcast partially delivered', `Delivered to ${n} of ${broadcastTargets.length} visible sessions.`);
+      } else {
+        toasts.info('Broadcast sent', `Delivered to ${plural(n, 'session')}.`);
+      }
     } catch (e) {
       toastError('Couldn’t send the broadcast', e);
     } finally {
@@ -167,24 +173,36 @@
       void sendBroadcast();
     }
     if (e.key === 'Escape') {
+      e.preventDefault();
       broadcastMode = false;
       broadcastText = '';
+      broadcastToggleBtn?.focus();
     }
   }
+  const maxLeaf = $derived(
+    ws.maximizedId && layout.leaves.length > 1
+      ? (layout.leaves.find((l) => l.ref.id === ws.maximizedId) ?? null)
+      : null,
+  );
 </script>
 
 <div class="splits" class:has-broadcast={broadcastMode}>
   {#if broadcastTargets.length >= 2 && !broadcastable}
     <p class="hint">Broadcast requires every selected session to belong to the same workspace.</p>
   {/if}
-  {#if ws.panes.length >= 2 && broadcastTargets.length >= 2 && broadcastable}
+  {#if ws.panes.length >= 2}
     <div class="broadcast-bar-wrap">
-      <button
-        class="btn small broadcast-toggle"
-        class:active={broadcastMode}
-        onclick={() => { broadcastMode = !broadcastMode; }}
-        title={broadcastMode ? 'Exit broadcast mode (Esc)' : 'Type once, send to every visible session'}
-      ><Icon name="send" size={12} />{broadcastMode ? 'Exit broadcast' : 'Broadcast'}</button>
+      {#if broadcastTargets.length >= 2 && broadcastable}
+        <button
+          bind:this={broadcastToggleBtn}
+          type="button"
+          class="btn small broadcast-toggle"
+          class:active={broadcastMode}
+          aria-pressed={broadcastMode}
+          onclick={() => { broadcastMode = !broadcastMode; }}
+          title={broadcastMode ? 'Exit broadcast mode (Esc)' : 'Type once, send to every visible session'}
+        ><Icon name="send" size={12} />{broadcastMode ? 'Exit broadcast' : 'Broadcast'}</button>
+      {/if}
       {#if broadcastMode}
         <input dir="auto"
           class="broadcast-input"
@@ -196,10 +214,20 @@
           onkeydown={onBroadcastKeydown}
         />
         <button
+          type="button"
           class="btn small primary"
           disabled={broadcastBusy || broadcastText.trim() === ''}
           onclick={() => void sendBroadcast()}
         >{broadcastBusy ? 'Sending…' : `Send to ${broadcastTargets.length}`}</button>
+      {:else}
+        <span class="bar-grow"></span>
+        <button
+          type="button"
+          class="btn small ghost"
+          aria-haspopup="menu"
+          title="Split layout presets"
+          onclick={(e) => ctxMenu.showAt(e.currentTarget, presetItems())}
+        >Layout <Icon name="chevronDown" size={12} /></button>
       {/if}
     </div>
   {/if}
@@ -209,7 +237,7 @@
            crush terminals to ~175px wide: focus the active leaf full-width
            without destroying the saved desktop layout (TabBar switches tabs). -->
       {@const phoneLeaf = viewport.isPhone && layout.leaves.length > 1 ? (layout.leaves[layout.focusedIndex] ?? layout.leaves[0]) : null}
-      <SplitNode node={phoneLeaf ?? layout.tree} {mountedKeys} />
+      <SplitNode node={maxLeaf ?? phoneLeaf ?? layout.tree} {mountedKeys} />
     {/if}
   </div>
 </div>
@@ -234,6 +262,9 @@
   }
   .broadcast-toggle {
     gap: 4px;
+  }
+  .bar-grow {
+    flex: 1;
   }
   .broadcast-toggle.active {
     border-color: var(--accent);

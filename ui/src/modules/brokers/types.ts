@@ -33,6 +33,14 @@ export interface ReplayEvidence {
 export type { BrokerReplayResp as ReplayResp } from '../../lib/api/types';
 export type { ReplayPrefill } from './messagePrefill';
 
+/** Cross-tab jump from Consumer Groups into TopicDetail at a specific partition & offset. */
+export interface TopicJumpTarget {
+  topic: string;
+  partition: number;
+  offset: number;
+  seq: number;
+}
+
 // ---- Offset-reset dry-run preview -------------------------------------------
 
 export interface DryRunPartition {

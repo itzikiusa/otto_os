@@ -338,6 +338,141 @@ pub fn avro_to_json_with(schema: &apache_avro::Schema, body: &[u8]) -> anyhow::R
 /// is fetched when a message is opened.
 pub const PREVIEW_BYTES: usize = 2 * 1024;
 
+/// Decode a key/value directly into list-preview shape, avoiding base64
+/// encoding (`raw_base64`) and multi-megabyte JSON pretty-printing when the
+/// payload exceeds [`PREVIEW_BYTES`] and will be truncated anyway.
+pub fn decode_payload_preview(bytes: Option<&[u8]>, requested: ValueFormat) -> DecodedPayload {
+    let Some(bytes) = bytes else {
+        return decode_payload(None, requested);
+    };
+    // Small payloads may still keep `raw_base64` (base64 expands 4/3x), so run
+    // the full decoder + `to_preview` to preserve exact behavior for small rows.
+    if bytes.len() <= (PREVIEW_BYTES * 3) / 4 {
+        let mut p = decode_payload(Some(bytes), requested);
+        to_preview(&mut p);
+        return p;
+    }
+    let slice_utf8_prefix = |src: &[u8]| -> Option<String> {
+        let cap = src.len().min(PREVIEW_BYTES);
+        match std::str::from_utf8(&src[..cap]) {
+            Ok(s) => Some(s.to_string()),
+            Err(e) if e.error_len().is_none() => std::str::from_utf8(&src[..e.valid_up_to()])
+                .ok()
+                .map(str::to_string),
+            Err(_) => None,
+        }
+    };
+    match requested {
+        ValueFormat::Hex => DecodedPayload {
+            format: "hex".into(),
+            text: hex::encode(&bytes[..bytes.len().min(PREVIEW_BYTES / 2)]),
+            schema_id: None,
+            raw_base64: None,
+            truncated: true,
+            notice: None,
+        },
+        ValueFormat::Base64 => {
+            let take = ((PREVIEW_BYTES / 4) * 3).min(bytes.len());
+            let mut text = b64(&bytes[..take]);
+            text.truncate(PREVIEW_BYTES);
+            DecodedPayload {
+                format: "base64".into(),
+                text,
+                schema_id: None,
+                raw_base64: None,
+                truncated: true,
+                notice: None,
+            }
+        }
+        ValueFormat::Utf8 => {
+            if let Some(prefix) = slice_utf8_prefix(bytes) {
+                if is_texty(&prefix) {
+                    return DecodedPayload {
+                        format: "string".into(),
+                        text: prefix,
+                        schema_id: None,
+                        raw_base64: None,
+                        truncated: true,
+                        notice: None,
+                    };
+                }
+            }
+            DecodedPayload {
+                format: "hex".into(),
+                text: hex::encode(&bytes[..bytes.len().min(PREVIEW_BYTES / 2)]),
+                schema_id: None,
+                raw_base64: None,
+                truncated: true,
+                notice: None,
+            }
+        }
+        ValueFormat::Json | ValueFormat::Auto | ValueFormat::Avro => {
+            if let Some(prefix) = slice_utf8_prefix(bytes) {
+                let trimmed_head = prefix.trim_start();
+                let first = trimmed_head.as_bytes().first().copied();
+                let last = bytes
+                    .iter()
+                    .rev()
+                    .find(|b| !b.is_ascii_whitespace())
+                    .copied();
+                let looks_json_container = matches!(
+                    (first, last),
+                    (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']'))
+                );
+                if looks_json_container && is_texty(&prefix) {
+                    return DecodedPayload {
+                        format: "json".into(),
+                        text: prefix,
+                        schema_id: None,
+                        raw_base64: None,
+                        truncated: true,
+                        notice: None,
+                    };
+                }
+                if is_texty(&prefix) {
+                    return DecodedPayload {
+                        format: "string".into(),
+                        text: prefix,
+                        schema_id: None,
+                        raw_base64: None,
+                        truncated: true,
+                        notice: None,
+                    };
+                }
+            }
+            if let Some(v) = protobuf_wire_to_json(bytes) {
+                let mut p = DecodedPayload {
+                    format: "protobuf".into(),
+                    text: pretty(&v),
+                    schema_id: None,
+                    raw_base64: None,
+                    truncated: true,
+                    notice: None,
+                };
+                to_preview(&mut p);
+                p.raw_base64 = None;
+                p.truncated = true;
+                return p;
+            }
+            DecodedPayload {
+                format: "hex".into(),
+                text: hex::encode(&bytes[..bytes.len().min(PREVIEW_BYTES / 2)]),
+                schema_id: None,
+                raw_base64: None,
+                truncated: true,
+                notice: None,
+            }
+        }
+        ValueFormat::Protobuf => {
+            let mut p = decode_payload(Some(bytes), ValueFormat::Protobuf);
+            to_preview(&mut p);
+            p.raw_base64 = None;
+            p.truncated = true;
+            p
+        }
+    }
+}
+
 /// Shrink a decoded payload to a list preview: text capped at
 /// [`PREVIEW_BYTES`], `raw_base64` dropped, `truncated` set — only when the
 /// payload is actually bigger than the cap (small payloads pass untouched, so

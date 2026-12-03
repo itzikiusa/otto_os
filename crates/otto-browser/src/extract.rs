@@ -50,19 +50,13 @@ impl Links {
 /// `<script>`/`<style>` content is always dropped, independent of whether the
 /// caller already ran `readability` first.
 pub fn html_to_markdown(html: &str) -> String {
-    markdown_with(html, &mut None)
+    markdown_with(html, &["script", "style"], &mut None)
 }
 
-fn markdown_with(html: &str, links: &mut Option<Links>) -> String {
+fn markdown_with(html: &str, skip: &[&str], links: &mut Option<Links>) -> String {
     let document = Html::parse_document(html);
-    let mut out = String::new();
-    walk_markdown(
-        document.tree.root(),
-        &mut out,
-        &["script", "style"],
-        0,
-        links,
-    );
+    let mut out = String::with_capacity(html.len().min(64 * 1024));
+    walk_markdown(document.tree.root(), &mut out, skip, 0, links);
     normalize(&out)
 }
 
@@ -71,32 +65,23 @@ fn markdown_with(html: &str, links: &mut Option<Links>) -> String {
 /// clicked through. Relative `href`s resolve against `page_url`; a
 /// fragment-only link, any non-http(s) target and every link past
 /// [`MAX_LINKS`] keeps its text only.
+///
+/// Single-pass over one `Html::parse_document` tree instead of parsing,
+/// re-serializing, and parsing a second time.
 pub fn page_markdown(html: &str, page_url: &str) -> String {
-    let Ok(base) = reqwest::Url::parse(page_url) else {
-        return html_to_markdown(&readability(html));
-    };
-    let fresh = |base: &reqwest::Url| {
-        Some(Links {
-            base: base.clone(),
-            kept: 0,
-        })
-    };
-    let cleaned = readability_with(html, &mut fresh(&base));
-    markdown_with(&cleaned, &mut fresh(&base))
+    let mut links = reqwest::Url::parse(page_url)
+        .ok()
+        .map(|base| Links { base, kept: 0 });
+    markdown_with(html, NOISE_TAGS, &mut links)
 }
 
 /// Strip script/style/nav/footer/header/aside subtrees and reconstruct the
 /// remaining article-ish content as plain HTML (attributes dropped) — feed
 /// the result to `html_to_markdown`, or display it directly.
 pub fn readability(html: &str) -> String {
-    readability_with(html, &mut None)
-}
-
-/// [`readability`], keeping each kept link's resolved `href` (see [`Links`]).
-fn readability_with(html: &str, links: &mut Option<Links>) -> String {
     let document = Html::parse_document(html);
-    let mut out = String::new();
-    walk_html(document.tree.root(), &mut out, NOISE_TAGS, 0, links);
+    let mut out = String::with_capacity(html.len().min(64 * 1024));
+    walk_html(document.tree.root(), &mut out, NOISE_TAGS, 0);
     out.trim().to_string()
 }
 
@@ -145,7 +130,7 @@ fn walk_markdown(
             };
             if let Some(level) = heading_level {
                 out.push('\n');
-                out.push_str(&"#".repeat(level));
+                out.push_str(&"######"[..level]);
                 out.push(' ');
             } else if tag == "li" {
                 out.push_str("\n- ");
@@ -173,13 +158,7 @@ fn walk_markdown(
     }
 }
 
-fn walk_html(
-    node: NodeRef<'_, Node>,
-    out: &mut String,
-    skip: &[&str],
-    depth: usize,
-    links: &mut Option<Links>,
-) {
+fn walk_html(node: NodeRef<'_, Node>, out: &mut String, skip: &[&str], depth: usize) {
     if depth > MAX_WALK_DEPTH {
         return;
     }
@@ -191,19 +170,9 @@ fn walk_html(
             }
             out.push('<');
             out.push_str(tag);
-            // The one attribute kept: a link's resolved, web-only `href`.
-            let href = match (tag, links.as_mut()) {
-                ("a", Some(links)) => el.attr("href").and_then(|h| links.resolve(h)),
-                _ => None,
-            };
-            if let Some(href) = href {
-                out.push_str(" href=\"");
-                push_escaped(out, &href.replace('"', "%22"));
-                out.push('"');
-            }
             out.push('>');
             for child in node.children() {
-                walk_html(child, out, skip, depth + 1, links);
+                walk_html(child, out, skip, depth + 1);
             }
             out.push_str("</");
             out.push_str(tag);
@@ -215,7 +184,7 @@ fn walk_html(
         Node::Text(text) => push_escaped(out, text),
         _ => {
             for child in node.children() {
-                walk_html(child, out, skip, depth + 1, links);
+                walk_html(child, out, skip, depth + 1);
             }
         }
     }

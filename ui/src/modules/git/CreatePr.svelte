@@ -19,6 +19,7 @@
   import { lsGet, lsRemove, lsSet } from '../../lib/storage';
   import { onDestroy } from 'svelte';
   import { invalidateFocusPrs } from './focusPrHelpers';
+  import { isComposerSubmitKey } from './gitUiHelpers';
 
   interface Props {
     repoId: string;
@@ -229,6 +230,25 @@
     }
   }
 
+  const canSwapBranches = $derived(
+    source !== '' && target !== '' && source !== target && branches.some((b) => b.name === target) && targetNames.includes(source),
+  );
+  function swapBranches(): void {
+    if (!canSwapBranches) return;
+    const prevSource = source;
+    source = target;
+    target = prevSource;
+  }
+  const canCreate = $derived(
+    !busy && !drafting && title.trim() !== '' && source !== '' && target !== '' && source !== target,
+  );
+  function onSubmitKey(e: KeyboardEvent): void {
+    if (isComposerSubmitKey(e)) {
+      e.preventDefault();
+      if (canCreate) void create();
+    }
+  }
+
   async function create(): Promise<void> {
     // Refuse BEFORE the push: a remote Otto can't open PRs on would get the
     // branch pushed and then fail.
@@ -236,6 +256,8 @@
       toasts.warn('Pull requests aren’t available', 'This repository’s remote isn’t GitHub, Bitbucket Cloud or GitLab.');
       return;
     }
+    // Commit any uncommitted reviewer text typed without pressing Enter so it isn't silently dropped.
+    if (revQuery.trim() !== '') addReviewer(revQuery);
     busy = true;
     try {
       // Push the SELECTED source branch first (sets upstream for a fresh
@@ -322,7 +344,15 @@
         {#each branches as b (b.name)}<option value={b.name}>{b.name}</option>{/each}
       </select>
     </div>
-    <span class="dim branch-arrow" style="margin-top: 16px">→</span>
+    <button
+      type="button"
+      class="icon-btn branch-swap"
+      style="margin-top: 16px"
+      disabled={!canSwapBranches || busy || drafting}
+      aria-label="Swap source and target branches"
+      title={canSwapBranches ? 'Swap source and target branches' : 'Target branch must exist locally to swap'}
+      onclick={swapBranches}
+    ><Icon name="swap" size={14} /></button>
     <div class="field grow" style="margin: 0">
       <label for="pr-tgt">Target</label>
       <select id="pr-tgt" class="input" bind:value={target}>
@@ -352,6 +382,7 @@
         aria-activedescendant={revOpen ? `pr-rev-opt-${revActive}` : undefined}
         oninput={() => queryCollaborators(revQuery)}
         onkeydown={onReviewerKey}
+        onblur={() => { if (!revOpen && revQuery.trim() !== '') addReviewer(revQuery); }}
         autocomplete="off"
         spellcheck="false"
       />
@@ -398,12 +429,12 @@
 
   <div class="field">
     <label for="pr-title">Title</label>
-    <input dir="auto" id="pr-title" class="input" bind:value={title} />
+    <input dir="auto" id="pr-title" class="input" bind:value={title} onkeydown={onSubmitKey} />
   </div>
 
   <div class="field">
     <label for="pr-desc">Description <span class="dim">(markdown)</span></label>
-    <textarea dir="auto" id="pr-desc" class="input" rows="6" bind:value={description}></textarea>
+    <textarea dir="auto" id="pr-desc" class="input" rows="6" bind:value={description} onkeydown={onSubmitKey}></textarea>
   </div>
   <!-- Outward: say where it goes and who sees it before the button does it. -->
   <p class="cp-where dim">
@@ -424,7 +455,8 @@
     <button class="btn" disabled={busy} onclick={requestClose}>Cancel</button>
     <button
       class="btn primary"
-      disabled={busy || drafting || title.trim() === '' || source === '' || target === '' || source === target}
+      disabled={!canCreate}
+      title="Open pull request (⌘↵)"
       onclick={create}
     >
       {phase === 'pushing' ? 'Pushing…' : phase === 'creating' ? 'Opening…' : 'Open pull request'}
@@ -437,15 +469,8 @@
      never forces the modal wider than the viewport. */
   .branch-row .field { min-width: 0; }
   .branch-row select.input { width: 100%; min-width: 0; }
-  .branch-arrow { display: inline-block; }
-  /* Desktop only: the source→target arrow mirrors in place under RTL. On mobile
-     the arrow becomes a downward separator (rotate 90deg, below) — already
-     direction-neutral — so the flip must not fight that. */
-  @media (min-width: 1025px) {
-    :global([dir='rtl']) .branch-arrow {
-      transform: scaleX(-1);
-    }
-  }
+  .branch-swap { flex: none; align-self: center; color: var(--text-dim); }
+  .branch-swap:hover:not(:disabled) { color: var(--text); }
   .draft-row {
     display: flex;
     align-items: center;
@@ -552,7 +577,7 @@
       align-items: stretch;
       gap: 8px;
     }
-    .branch-arrow {
+    .branch-swap {
       align-self: center;
       margin-top: 0 !important;
       transform: rotate(90deg);

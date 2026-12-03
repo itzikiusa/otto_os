@@ -21,6 +21,7 @@ export interface PrFilesFeed {
   current: string | null;
   jump: (path: string) => Promise<void>;
   toggleViewed: (path: string) => void;
+  setAllViewed?: (viewed: boolean) => void;
 }
 
 /** The feed key of PR `n`, and the all-commits viewer's `viewedStorageKey`. */

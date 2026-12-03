@@ -244,30 +244,40 @@ fn search_tree(
                 continue;
             };
             bytes += content.len() as u64;
-            // Skip binary (NUL in the first chunk).
-            if content.iter().take(1024).any(|&b| b == 0) {
+            if content.iter().take(1024).any(|&b| b == 0)
+                || (needle_lower.is_ascii()
+                    && !otto_sessions::host_util::contains_ascii_icase(
+                        &content,
+                        needle_lower.as_bytes(),
+                    ))
+            {
                 continue;
             }
             let text = String::from_utf8_lossy(&content);
-            let lower = text.to_lowercase();
-            if !lower.contains(needle_lower) {
-                continue;
-            }
             let rel = p
                 .strip_prefix(root)
                 .unwrap_or(&p)
                 .to_string_lossy()
                 .to_string();
-            // Lowercasing never adds or removes a newline, so the two line
-            // iterators stay aligned.
-            for (i, (line, low)) in text.lines().zip(lower.lines()).enumerate() {
-                if low.contains(needle_lower) {
+            let nb = needle_lower.as_bytes();
+            let lower_fallback = (!needle_lower.is_ascii()).then(|| text.to_lowercase());
+            if lower_fallback
+                .as_deref()
+                .is_some_and(|l| !l.contains(needle_lower))
+            {
+                continue;
+            }
+            for (i, line) in text.lines().enumerate() {
+                let hit = if needle_lower.is_ascii() {
+                    otto_sessions::host_util::contains_ascii_icase(line.as_bytes(), nb)
+                } else {
+                    line.to_lowercase().contains(needle_lower)
+                };
+                if hit {
                     let snippet: String = line.trim().chars().take(240).collect();
-                    matches.push(json!({
-                        "file": rel,
-                        "line": i + 1,
-                        "text": redact_text(&snippet).value,
-                    }));
+                    matches.push(
+                        json!({"file": rel, "line": i + 1, "text": redact_text(&snippet).value}),
+                    );
                     if matches.len() >= limits.max {
                         break;
                     }

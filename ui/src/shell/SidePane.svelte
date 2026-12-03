@@ -58,14 +58,12 @@
       const observer = new ResizeObserver(schedule);
       observer.observe(el);
       window.addEventListener('resize', schedule);
-      window.addEventListener('scroll', schedule, true);
       schedule();
       return () => {
         scheduleLayout = undefined;
         cancelAnimationFrame(raf);
         observer.disconnect();
         window.removeEventListener('resize', schedule);
-        window.removeEventListener('scroll', schedule, true);
         layouts.stop();
         stop();
       };

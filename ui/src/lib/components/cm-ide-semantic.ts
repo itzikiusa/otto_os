@@ -8,13 +8,14 @@ import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate
 import type { IdeDiagnostic } from '../api/types.ts';
 import { hasLiveLspDiagnosticsForFile } from './cm-ide-drafts.ts';
 import { lspServerHintsField } from './cm-ide-lsp-inlay.ts';
-import { extractGoBuildTagsFromSource, normalizeIdeLspLanguage, resolveIdeLspModuleRoot, rewriteGoBuildTagDiagnostic } from './cm-ide-lsp-completion.ts';
-import { isAnyLspRootConnecting, watchLspConnecting } from './cm-ide-lsp-transport.ts';
+import { extractGoBuildTagsFromSource, normalizeIdeLspLanguage, resolveIdeLspModuleRoot, rewriteGoBuildTagDiagnostic, shouldAttachIdeLsp } from './cm-ide-lsp-completion.ts';
+import { getLspTransportState, isAnyLspRootConnecting, watchLspConnecting } from './cm-ide-lsp-transport.ts';
 import { isSpringConfigPath, springConfigCompletion } from './cm-spring-config.ts';
 import type { IdeEditorPreferences } from './cm-ide-theme.ts';
 import {
   analyzeGoImports, analyzeJavaDiagnostics, buildSymbolModel, computeRainbowBrackets, CONTROL_KW, detectSemanticLang,
-  GENERAL_KW, getCachedSemanticDoc, GO_BUILTIN_TYPES, inferGoImportPkgNames, splitTopLevelCommas, visibleBracketSpansFromIndex,
+  GENERAL_KW, getCachedSemanticDoc, GO_BUILTIN_TYPES, inferGoImportPkgNames, isAsciiIdentCont, isAsciiIdentStart,
+  splitTopLevelCommas, visibleBracketSpansFromIndex,
   type ClientDiagQuickFix, type ClientIdeDiagnostic, type FileSymbolModel, type JavaDiagPrefs,
   type RainbowBracketSpan, type SemanticLangKind, type SemanticRole, type SemanticTokenSpan,
 } from './cm-ide-semantic-model.ts';
@@ -160,9 +161,9 @@ export function classifySemanticTokensWithModel(
           continue;
         }
       }
-      if (/[A-Za-z_$]/.test(ch)) {
+      if (isAsciiIdentStart(docText.charCodeAt(i))) {
         let end = i + 1;
-        while (end < to && /[\w$]/.test(docText[end])) end++;
+        while (end < to && isAsciiIdentCont(docText.charCodeAt(end))) end++;
         const word = docText.slice(i, end);
         let prev = i - 1;
         while (prev >= 0 && (docText[prev] === ' ' || docText[prev] === '\t')) prev--;
@@ -457,6 +458,27 @@ async function isWarmPooledLspPresent(lang: SemanticLangKind, opts: Pick<CreateI
   } catch { return false; }
 }
 
+const SEMANTIC_ROLE_MARKS = new Map<SemanticRole, Decoration>();
+function markForSemanticRole(role: SemanticRole): Decoration {
+  let m = SEMANTIC_ROLE_MARKS.get(role);
+  if (!m) {
+    m = Decoration.mark({ class: `cm-syn-${role}` });
+    SEMANTIC_ROLE_MARKS.set(role, m);
+  }
+  return m;
+}
+const UNUSED_MARK = Decoration.mark({ class: 'cm-syn-unused' });
+const RB_MARKS = new Map<string, Decoration>();
+function markForBracket(level: 1 | 2 | 3 | 4 | 'unmatched', active: boolean): Decoration {
+  const cls = level === 'unmatched' ? 'cm-syn-rb-unmatched' : `cm-syn-rb-${level}${active ? ' cm-syn-rb-active' : ''}`;
+  let m = RB_MARKS.get(cls);
+  if (!m) {
+    m = Decoration.mark({ class: cls });
+    RB_MARKS.set(cls, m);
+  }
+  return m;
+}
+
 export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Extension {
   const lang = detectSemanticLang(opts.filePath, opts.language);
   const autoFoldKey = opts.filePath || '__untitled__';
@@ -474,28 +496,29 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
       decorations: DecorationSet = Decoration.none;
       private timer: ReturnType<typeof setTimeout> | null = null;
       private refreshTimer: ReturnType<typeof setTimeout> | null = null;
-      private initRaf: number | null = null;
       private abort: AbortController | null = null;
       private offTransport: (() => void) | null = null;
       private didAutoFold = false;
       private hadSemanticDiags = false;
       private readonly lspServerLang = normalizeIdeLspLanguage(opts.language || lang) ?? (opts.language || lang);
       private readonly lspResolvedRoot = opts.root ? resolveIdeLspModuleRoot(opts.root, opts.filePath, opts.projectFolders) : '';
+      private readonly lspEligible = Boolean(opts.root && opts.filePath && shouldAttachIdeLsp(opts.filePath, opts.language || lang, opts.root));
 
       constructor(view: EditorView) {
-        if (typeof requestAnimationFrame === 'function') {
-          this.decorations = Decoration.none;
-          this.initRaf = requestAnimationFrame(() => { this.initRaf = null; if (view.dom.isConnected) view.dispatch({ effects: semanticRefreshEffect.of(null) }); });
-        } else {
-          this.decorations = this.compute(view);
-        }
+        // Compute initial viewport decorations synchronously so cold open never flashes an uncolored frame.
+        this.decorations = this.compute(view);
         queueMicrotask(() => {
           if (!view.dom.isConnected) return;
           this.maybeAutoFoldImports(view);
           if (this.deferIfLspConnecting(view)) return;
           void isWarmPooledLspPresent(lang, opts).then((warm) => {
             if (!view.dom.isConnected || this.deferIfLspConnecting(view)) return;
-            this.scheduleDiagnostics(view, warm ? 750 : 10);
+            const lspState = this.lspResolvedRoot ? getLspTransportState(this.lspResolvedRoot, this.lspServerLang) : 'idle';
+            if (this.lspEligible && (warm || lspState === 'ready' || lspState === 'idle')) {
+              this.scheduleDiagnostics(view, warm || lspState === 'ready' ? 1200 : 800);
+            } else {
+              this.scheduleDiagnostics(view, 10);
+            }
           });
         });
       }
@@ -513,8 +536,6 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         return true;
       }
 
-      private cancelInitRaf() { if (this.initRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.initRaf); this.initRaf = null; }
-
       update(u: ViewUpdate) {
         if (u.docChanged || u.selectionSet) { this.didAutoFold = true; markAutoFoldHandled(u.view, autoFoldKey); }
         const has = (t: typeof semanticRefreshEffect | typeof setServerUnresolvedEffect): boolean =>
@@ -522,7 +543,6 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         if (u.docChanged) {
           // compute() rebuilds the whole-file model (doc.toString, symbols, brackets, identifier
           // counts) for every new doc: per keystroke that is O(file). Shift the marks instead.
-          this.cancelInitRaf();
           this.decorations = this.decorations.map(u.changes);
           if (this.refreshTimer) clearTimeout(this.refreshTimer);
           const view = u.view;
@@ -533,14 +553,13 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
           this.scheduleDiagnostics(u.view, 250);
         } else if (has(semanticRefreshEffect) || u.viewportChanged || has(setServerUnresolvedEffect) || (u.selectionSet && !this.refreshTimer)
           || serverHintsChanged(u)) {
-          this.cancelInitRaf();
           if (this.refreshTimer) clearTimeout(this.refreshTimer);
           this.refreshTimer = null;
           this.decorations = this.compute(u.view);
         }
       }
 
-      destroy() { this.cancelInitRaf(); this.offTransport?.(); this.offTransport = null; if (this.timer) clearTimeout(this.timer); if (this.refreshTimer) clearTimeout(this.refreshTimer); this.abort?.abort(); }
+      destroy() { this.offTransport?.(); this.offTransport = null; if (this.timer) clearTimeout(this.timer); if (this.refreshTimer) clearTimeout(this.refreshTimer); this.abort?.abort(); }
 
       maybeAutoFoldImports(view: EditorView) {
         const prefs = opts.getPreferences();
@@ -738,21 +757,25 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         const wantBrackets = Boolean(prefs.rainbowBrackets && lang !== 'csv');
         // The language server's hints and usage lenses, once it answers, replace the guesses below.
         const server = view.state.field(lspServerHintsField, false)?.owned;
+        const lspState = this.lspResolvedRoot ? getLspTransportState(this.lspResolvedRoot, this.lspServerLang) : 'idle';
+        const lspActiveOrConnecting =
+          lspState === 'ready' ||
+          isAnyLspRootConnecting([this.lspResolvedRoot, opts.root], this.lspServerLang);
         const wantHints = Boolean(prefs.inlayHints && !server?.hints);
-        const wantCv = Boolean(prefs.codeVision && !server?.lenses && lang !== 'csv' && lang !== 'json');
+        const wantCv = Boolean(prefs.codeVision && !server?.lenses && !lspActiveOrConnecting && lang !== 'csv' && lang !== 'json');
         const { docText, model, identCounts, brackets } = getCachedSemanticDoc(view.state.doc, lang, extraUnres, prefs, wantBrackets, wantCv);
         const items: Range<Decoration>[] = [];
 
         for (const tok of classifySemanticTokensWithModel(docText, lang, model, vis)) {
           const f = Math.max(0, Math.min(docLen, tok.from)), t = Math.max(f, Math.min(docLen, tok.to));
-          if (t > f) items.push(Decoration.mark({ class: `cm-syn-${tok.role}` }).range(f, t));
+          if (t > f) items.push(markForSemanticRole(tok.role).range(f, t));
         }
 
         if (prefs.unusedImports !== false && !hasLiveLspDiagnosticsForFile(opts.root, opts.filePath)) {
           for (const ur of model.unusedRanges) {
             if (!vis.some((r) => ur.to > r.from && ur.from < r.to)) continue;
             const f = Math.max(0, Math.min(docLen, ur.from)), t = Math.max(f, Math.min(docLen, ur.to));
-            if (t > f) items.push(Decoration.mark({ class: 'cm-syn-unused' }).range(f, t));
+            if (t > f) items.push(UNUSED_MARK.range(f, t));
           }
         }
 
@@ -760,8 +783,7 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
           for (const rb of visibleBracketSpansFromIndex(brackets, vis, view.state.selection.main.head)) {
             const f = Math.max(0, Math.min(docLen, rb.from)), t = Math.max(f, Math.min(docLen, rb.to));
             if (t <= f) continue;
-            const cls = rb.level === 'unmatched' ? 'cm-syn-rb-unmatched' : `cm-syn-rb-${rb.level}${rb.active ? ' cm-syn-rb-active' : ''}`;
-            items.push(Decoration.mark({ class: cls }).range(f, t));
+            items.push(markForBracket(rb.level, rb.active).range(f, t));
           }
         }
 

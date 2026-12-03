@@ -35,9 +35,11 @@
   // the same action), the hold card, what the run delivered, or a goal run's
   // criteria. Engine approval gates keep RunSync's preview-then-approve flow.
   import ApprovalActions from '../../../lib/components/ApprovalActions.svelte';
+  import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
+  import { copyWithToast } from '../../../lib/clipboard';
   import { elapsed } from '../../../lib/statusWords';
   import type { RunSync } from '../runSync.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
@@ -62,6 +64,7 @@
 
   const kind = $derived(cardKind(run, runState));
   const wait = $derived(oldestWait(run));
+  const extraWaits = $derived(Math.max(0, (run.overview?.attention?.length ?? 0) - 1));
   const waitName = $derived(wait ? (wait.name && wait.name !== wait.node_id ? wait.name : nodeName(wait.node_id)) : '');
   let busy = $state<'approve' | 'deny' | null>(null);
 
@@ -72,7 +75,18 @@
     const child = node?.children?.find((c) => c.status === 'error');
     const ended = node?.started_at && node.duration_ms != null ? new Date(Date.parse(node.started_at) + node.duration_ms).toISOString() : run.finished_at;
     const meta = [node ? nodeName(node.node_id) : fs?.name, child?.label, child ? null : node?.thread?.provider, ended ? `failed at ${clockTime(ended)}` : null];
-    return { ...errorParts(error), meta: meta.filter(Boolean).join(' · ') };
+    return { ...errorParts(error), rawError: error, nodeId: node?.node_id ?? fs?.node_id ?? null, meta: meta.filter(Boolean).join(' · ') };
+  });
+
+  const holdSummary = $derived.by(() => {
+    const g = run.overview?.goal;
+    if (!g) return '';
+    const parts = [
+      g.criteria_total ? `Criteria ${g.criteria_met ?? 0} of ${g.criteria_total} met` : '',
+      `Iteration ${g.iteration} of ${g.max_iterations}`,
+      `${elapsed(g.active_ms)}${g.max_active_ms ? ` of ${elapsed(g.max_active_ms)}` : ''} active`,
+    ];
+    return parts.filter(Boolean).join(' · ');
   });
 
   async function decide(approve: boolean, note?: string | null): Promise<void> {
@@ -122,8 +136,23 @@
       <h3 class="title danger"><Icon name="x" size={13} /><span dir="auto">{failure.title}</span></h3>
       {#if failure.body}<p class="body" dir="auto">{failure.body}</p>{/if}
       {#if failure.meta}<p class="meta">{failure.meta}</p>{/if}
+      <div class="actions">
+        <button type="button" class="btn small" onclick={() => void copyWithToast(failure.rawError, 'Error')}>
+          <Icon name="copy" size={12} />Copy error
+        </button>
+        {#if failure.nodeId}
+          {@const failId = failure.nodeId}
+          <button type="button" class="btn small" onclick={() => onopenstep(failId, 'conversation')}>
+            <Icon name="chevronRight" size={12} />Jump to failed step
+          </button>
+        {/if}
+      </div>
     {:else if kind === 'approval'}
-      <h3 class="title"><Icon name="shield" size={13} /><span dir="auto">{waitName || nodeName(run.approval_node_id ?? '')} asks to go ahead</span></h3>
+      <h3 class="title">
+        <Icon name="shield" size={13} />
+        <span dir="auto">{waitName || nodeName(run.approval_node_id ?? '')} asks to go ahead</span>
+        {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
+      </h3>
       {#if where}<p class="meta">Where: <strong>{where}</strong> · Who sees it: everyone on it</p>{/if}
       {#if wait?.text}<p class="body" dir="auto">{wait.text}</p>{/if}
       {#if sync.approvalNeedsPreview}
@@ -133,7 +162,7 @@
           <p class="body" dir="auto"><strong>{sync.approvalPreview.request.reviewed_content.title}</strong> — publish via {sync.approvalPreview.account_label}.</p>
         {/if}
       {/if}
-      {#if wait}<button type="button" class="link" onclick={() => onopenstep(wait.node_id, 'preview')}>Show all</button>{/if}
+      {#if wait}<button type="button" class="link" onclick={() => onopenstep(wait.node_id, 'preview')}>Inspect full preview</button>{/if}
       <div class="actions">
         <ApprovalActions
           busy={busy ?? (sync.approving ? sync.approvingKind : null)}
@@ -146,14 +175,26 @@
         />
       </div>
     {:else if kind === 'question' && wait}
-      <h3 class="title"><Icon name="comment" size={13} /><span dir="auto">{waitName} asks:</span></h3>
+      <h3 class="title">
+        <Icon name="comment" size={13} />
+        <span dir="auto">{waitName} asks:</span>
+        {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
+      </h3>
       <p class="body" dir="auto">{wait.text.split('\n')[0]}</p>
       <div class="actions"><button type="button" class="btn primary" onclick={() => onopenstep(wait.node_id, 'conversation')}>Answer in the conversation</button></div>
     {:else if kind === 'limit' && wait}
-      <h3 class="title"><Icon name="clock" size={13} /><span dir="auto">{wait.text || `The usage limit stopped ${waitName}.`}</span></h3>
+      <h3 class="title">
+        <Icon name="clock" size={13} />
+        <span dir="auto">{wait.text || `The usage limit stopped ${waitName}.`}</span>
+        {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
+      </h3>
       {#if wait.resets_at}<p class="body">Otto continues it at {clockTime(wait.resets_at)}, when the limit resets.</p>{/if}
     {:else if kind === 'verify' && wait}
-      <h3 class="title"><Icon name="userCheck" size={13} /><span dir="auto">Check that {wait.text} — record what you verified</span></h3>
+      <h3 class="title">
+        <Icon name="userCheck" size={13} />
+        <span dir="auto">Check that {wait.text} — record what you verified</span>
+        {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
+      </h3>
       <textarea class="input" rows="3" dir="auto" aria-label="What you verified" placeholder="What you checked and what you saw" bind:value={evidence}></textarea>
       <div class="actions">
         <button type="button" class="btn" data-testid="wf-verify-not-met" onclick={() => record(false)}>Not met…</button>
@@ -161,6 +202,7 @@
       </div>
     {:else if kind === 'hold'}
       <h3 class="title"><Icon name="pause" size={13} /><span dir="auto">{run.overview?.hold?.reason ?? run.hold?.reason ?? 'The run is held.'}</span></h3>
+      {#if holdSummary}<p class="meta">{holdSummary}</p>{/if}
       <div class="actions">
         {#if runState === 'exhausted'}
           <button type="button" class="btn primary" data-testid="wf-hold-extend" onclick={openExtend}>Extend and resume…</button>

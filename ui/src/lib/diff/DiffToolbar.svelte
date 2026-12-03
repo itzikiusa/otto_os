@@ -1,5 +1,6 @@
 <script lang="ts">
-  // Top stats, search filter, collapse-all, and layout mode bar for `DiffViewer.svelte`.
+  // Top stats, search filter, collapse-all, wrap, and layout mode bar for `DiffViewer.svelte`.
+  import Icon from '../components/Icon.svelte';
   import { plural } from '../plural';
 
   interface Props {
@@ -13,9 +14,11 @@
     allCollapsed: boolean;
     isMobile: boolean;
     mode: 'unified' | 'split';
+    wrapLines?: boolean;
     onsearchchange: (next: string) => void;
     ontoggleallcollapsed: () => void;
     onmodechange: (next: 'unified' | 'split') => void;
+    ontogglewrap?: () => void;
   }
 
   let {
@@ -29,9 +32,11 @@
     allCollapsed,
     isMobile,
     mode,
+    wrapLines = true,
     onsearchchange,
     ontoggleallcollapsed,
     onmodechange,
+    ontogglewrap,
   }: Props = $props();
 </script>
 
@@ -62,10 +67,20 @@
       placeholder="Search files & diff…"
       value={rawSearch}
       oninput={(e) => onsearchchange(e.currentTarget.value)}
+      onkeydown={(e) => { if (e.key === 'Escape' && rawSearch) { e.preventDefault(); onsearchchange(''); } }}
       aria-label="Search files and diff content"
     />
     {#if search}
       <span class="toolbar-match-count">{matchCount} match{matchCount === 1 ? '' : 'es'}</span>
+    {/if}
+    {#if rawSearch}
+      <button
+        type="button"
+        class="toolbar-search-clear"
+        aria-label="Clear search"
+        title="Clear search"
+        onclick={() => onsearchchange('')}
+      ><Icon name="x" size={12} /></button>
     {/if}
   </div>
   {#if fileCount > 1}
@@ -79,6 +94,16 @@
     >{allCollapsed ? 'Expand all' : 'Collapse all'}</button>
   {/if}
   {#if !isMobile}
+    {#if ontogglewrap}
+      <button
+        type="button"
+        class="icon-btn wrap-tog"
+        aria-pressed={wrapLines}
+        aria-label="Wrap long lines"
+        title={wrapLines ? 'Long lines wrap — click to scroll horizontally' : 'Long lines scroll horizontally — click to wrap'}
+        onclick={ontogglewrap}
+      ><Icon name="wrap" size={14} /></button>
+    {/if}
     <div class="segmented" role="group" aria-label="Diff layout">
       <button
         type="button"
@@ -132,16 +157,39 @@
     font-size: var(--fs-xs);
     block-size: 26px;
     padding-block: 0;
-    padding-inline: 8px;
+    padding-inline: 8px 28px;
     inline-size: 180px;
   }
   .toolbar-match-count {
     position: absolute;
-    inset-inline-end: 8px;
+    inset-inline-end: 24px;
     font-size: var(--fs-xs);
     color: var(--text-dim);
     pointer-events: none;
     white-space: nowrap;
+  }
+  .toolbar-search-clear {
+    position: absolute;
+    inset-inline-end: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 18px;
+    block-size: 18px;
+    border: none;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    padding: 0;
+  }
+  .toolbar-search-clear:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .wrap-tog[aria-pressed='true'] {
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   @media (max-width: 1024px) {
     .diff-toolbar {

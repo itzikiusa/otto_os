@@ -29,7 +29,7 @@
   import { PullRequestsView, SettingsView, UsageView } from './threadLazy.svelte';
   import { threadRepos } from './threadRepos.svelte';
   import { registry } from '../../lib/commands.svelte';
-  import { openAdjacentThread, openNextNeedsYou, THREAD_KEYS, threadNav } from './threadNav.svelte';
+  import { openAdjacentThread, openNextNeedsYou, THREAD_KEYS, threadNav, threadNeedsYou } from './threadNav.svelte';
   import { sidebarOrder } from './threadSidebarNav';
   import { originGroups, threadOrigin } from './threadOrigins';
   import { inboxOrder, type FamilyRow } from './threadFamilies';
@@ -50,7 +50,7 @@
   import { buildSidebarLegacyThreadMenu, reviveLegacyThread } from './threadMenu';
   import { runtimeThreadMenu } from './runtime/runtimeMenu';
   import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
-  import { bulkArchiveOrCloseThreads } from './threadBulkActions';
+  import { bulkArchiveOrCloseThreads, bulkDeleteThreads, bulkHistoryThreads, bulkPinThreads } from './threadBulkActions';
   import { threads } from './threadsStore.svelte';
 
   interface Props {
@@ -60,12 +60,24 @@
   let { onselect, onstartroom }: Props = $props();
 
   const search = $derived(threads.sidebarSearch);
+  const onlyNeedsYou = $derived(threadsChrome.onlyNeedsYou);
+  const hasFilter = $derived(!!search.trim() || threads.projectFilters.length > 0 || onlyNeedsYou);
   const historyExpanded = $derived(threads.historyExpanded);
   const workingExpanded = $derived(threads.workingExpanded);
   const foldedFamilies = $derived(threads.foldedFamilies);
   let selectMode = $state(false);
   let sel = $state<Set<string>>(new Set());
   let archivedError = $state<string | null>(null);
+  let sidebarBodyEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    if (!selectMode) return;
+    const onEsc = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') { e.preventDefault(); setSelectMode(false); }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  });
 
   async function loadArchived(more = false): Promise<void> {
     archivedError = null;
@@ -159,6 +171,7 @@
 
   function matchesFilters(s: Session): boolean {
     if (!threads.inProjectFilter(s.cwd)) return false;
+    if (onlyNeedsYou && !threadNeedsYou(s.id) && inboxLive.kindsOf(s.id).length === 0) return false;
     const q = search.trim().toLowerCase();
     if (!q) return true;
     const br = sessionBranch(s, git.repos, git.statusById) ?? '';
@@ -331,7 +344,7 @@
   });
   $effect(() =>
     registry.register('threads-nav', [
-      { id: 'threads.next-needs-you', title: 'Next thread that needs you', group: 'Threads', shortcut: THREAD_KEYS.needsYou, keywords: 'waiting approval question attention', run: () => void openNextNeedsYou() },
+      { id: 'threads.next-needs-you', title: 'Next thread that needs you', group: 'Threads', shortcut: THREAD_KEYS.needsYou, keywords: 'waiting approval question attention', run: () => void openNextNeedsYou({ notify: true }) },
       { id: 'threads.next', title: 'Next thread', group: 'Threads', shortcut: THREAD_KEYS.next, run: () => void openAdjacentThread(1) },
       { id: 'threads.previous', title: 'Previous thread', group: 'Threads', shortcut: THREAD_KEYS.previous, run: () => void openAdjacentThread(-1) },
     ]),
@@ -417,9 +430,10 @@
     selectMode = on;
     if (!on) sel = new Set();
   }
-  async function archiveSelected(): Promise<void> {
-    if (await bulkArchiveOrCloseThreads(selRows)) setSelectMode(false);
-  }
+  async function archiveSelected(): Promise<void> { if (await bulkArchiveOrCloseThreads(selRows)) setSelectMode(false); }
+  async function pinSelected(): Promise<void> { if (await bulkPinThreads(selRows)) setSelectMode(false); }
+  async function historySelected(): Promise<void> { if (await bulkHistoryThreads(selRows)) setSelectMode(false); }
+  async function deleteSelected(): Promise<void> { if (await bulkDeleteThreads(selRows)) setSelectMode(false); }
 
   function handleRowClick(e: MouseEvent, s: Session): void {
     if (selectMode && canSelect(s)) return toggleSel(s.id);
@@ -499,9 +513,12 @@
   }
 
   let searchInputEl = $state<HTMLInputElement | null>(null);
-  function clearSearch(): void {
-    threads.setSidebarSearch('');
-    searchInputEl?.focus();
+  function clearSearch(): void { threads.setSidebarSearch(''); searchInputEl?.focus(); }
+  function clearAllFilters(): void { threads.setSidebarSearch(''); threads.projectFilters = []; threadsChrome.onlyNeedsYou = false; }
+  function onSearchKey(e: KeyboardEvent): void {
+    if (e.key === 'Escape') { e.preventDefault(); if (search) clearSearch(); else searchInputEl?.blur(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); sidebarBodyEl?.querySelector<HTMLElement>('.tr-main')?.focus(); }
+    else if (e.key === 'Enter') { const first = sidebarBodyEl?.querySelector<HTMLElement>('.tr-main'); if (first) { e.preventDefault(); first.click(); } }
   }
 </script>
 
@@ -527,7 +544,10 @@
       <input type="checkbox" aria-label="Select all threads" checked={selRows.length > 0 && selRows.length === selectable.length} indeterminate={selRows.length > 0 && selRows.length < selectable.length} onchange={() => (sel = selRows.length === selectable.length ? new Set() : new Set(selectable.map((s) => s.id)))} />
       <span class="ellipsis">{selRows.length > 0 ? selRows.length : 'All'}</span>
     </label>
+    <button type="button" class="btn small ghost" disabled={selRows.length === 0} title="Pin or unpin selected" onclick={() => void pinSelected()}>Pin</button>
+    <button type="button" class="btn small ghost" disabled={selRows.length === 0} title="Move selected to History" onclick={() => void historySelected()}>History</button>
     <button type="button" class="btn small ghost" disabled={selRows.length === 0} data-testid="threads-archive-selected" onclick={() => void archiveSelected()}>Archive</button>
+    <button type="button" class="btn small ghost th-del" disabled={selRows.length === 0} data-testid="threads-delete-selected" onclick={() => void deleteSelected()}>Delete…</button>
     <button type="button" class="btn small ghost" data-testid="threads-select-done" onclick={() => setSelectMode(false)}>Done</button>
   </div>
 {/snippet}
@@ -550,88 +570,63 @@
         dir="auto"
         value={search}
         oninput={(e) => threads.setSidebarSearch(e.currentTarget.value)}
+        onkeydown={onSearchKey}
         placeholder="Filter threads…"
         aria-label="Search threads, branches, projects"
         data-testid="threads-search"
       />
       {#if search}
-        <button
-          type="button"
-          class="icon-btn th-search-clear"
-          aria-label="Clear search"
-          title="Clear search"
-          onclick={clearSearch}
-        ><Icon name="x" size={12} /></button>
-      {/if}
-      {#if selectMode || selectable.length > 0}
-        <button
-          type="button"
-          class="icon-btn"
-          class:th-on={selectMode}
-          aria-pressed={selectMode}
-          aria-label="Select threads"
-          title={selectMode ? 'Done selecting' : 'Select threads to archive or close'}
-          data-testid="threads-select-toggle"
-          onclick={() => setSelectMode(!selectMode)}
-        >
-          <Icon name={selectMode ? 'check' : 'square'} size={14} />
-        </button>
+        <button type="button" class="icon-btn th-search-clear" aria-label="Clear search" title="Clear search" onclick={clearSearch}><Icon name="x" size={12} /></button>
       {/if}
       <button
         type="button"
         class="icon-btn"
-        class:th-on={threads.projectFilters.length > 0}
-        aria-haspopup="menu"
-        aria-label="Filter by project: {activeFilterLabel}"
-        title="Filter by project ({activeFilterLabel})"
-        data-testid="threads-project-filter"
-        aria-expanded={!!filterAnchor}
-        onpointerenter={() => FilterPopover.prefetch()}
-        onclick={(e) => (filterAnchor = filterAnchor ? null : e.currentTarget)}
-      >
+        class:th-on={onlyNeedsYou}
+        aria-pressed={onlyNeedsYou}
+        aria-label="Only what needs you"
+        title={onlyNeedsYou ? 'Showing only threads that need you' : 'Only what needs you'}
+        data-testid="threads-needs-filter"
+        onclick={() => (threadsChrome.onlyNeedsYou = !threadsChrome.onlyNeedsYou)}
+      ><Icon name="hand" size={14} /></button>
+      {#if selectMode || selectable.length > 0}
+        <button type="button" class="icon-btn" class:th-on={selectMode} aria-pressed={selectMode} aria-label="Select threads" title={selectMode ? 'Done selecting (Esc)' : 'Select threads'} data-testid="threads-select-toggle" onclick={() => setSelectMode(!selectMode)}>
+          <Icon name={selectMode ? 'check' : 'square'} size={14} />
+        </button>
+      {/if}
+      <button type="button" class="icon-btn" class:th-on={threads.projectFilters.length > 0} aria-haspopup="menu" aria-label="Filter by project: {activeFilterLabel}" title="Filter by project ({activeFilterLabel})" data-testid="threads-project-filter" aria-expanded={!!filterAnchor} onpointerenter={() => FilterPopover.prefetch()} onclick={(e) => (filterAnchor = filterAnchor ? null : e.currentTarget)}>
         <Icon name="filter" size={14} />
       </button>
     </div>
   {/snippet}
   {#snippet footer()}<ThreadSidebarFooter />{/snippet}
 
-  {#if threads.projectFilters.length > 0}
+  {#if threads.projectFilters.length > 0 || onlyNeedsYou}
     <div class="th-filter-note">
-      <span class="ellipsis">Showing {activeFilterLabel}</span>
-      <button type="button" class="btn small ghost" data-testid="threads-filter-clear" onclick={() => (threads.projectFilters = [])}>
-        Clear
-      </button>
+      <span class="ellipsis">Showing {[onlyNeedsYou ? 'needs you' : null, threads.projectFilters.length > 0 ? activeFilterLabel : null].filter(Boolean).join(' · ')}</span>
+      <button type="button" class="btn small ghost" data-testid="threads-filter-clear" onclick={() => { threads.projectFilters = []; threadsChrome.onlyNeedsYou = false; }}>Clear</button>
     </div>
   {/if}
 
   <!-- The list scrolls; Working and History stay pinned above the footer. -->
-  <div class="th-body">
+  <div class="th-body" bind:this={sidebarBodyEl}>
   <div class="th-scroll">
     {#if pinnedThreads.length > 0}
       <InboxFold label="Pinned" ariaLabel="Pinned threads">
         <div class="th-list" data-testid="threads-pinned-list">
           {#each pinnedThreads as s (s.id)}
-            <ThreadSidebarRow
-              session={s}
-              variant="pinned"
-              select={selectMode && canSelect(s) ? { on: true, checked: sel.has(s.id), ontoggle: () => toggleSel(s.id) } : null}
-              onrowclick={handleRowClick}
-              onreopen={(sess, beside) => void reopenArchived(sess, beside)}
-              onmenu={showThreadMenu}
-              {onselect}
-            />
+            <ThreadSidebarRow session={s} variant="pinned" select={selectMode && canSelect(s) ? { on: true, checked: sel.has(s.id), ontoggle: () => toggleSel(s.id) } : null} onrowclick={handleRowClick} onreopen={(sess, beside) => void reopenArchived(sess, beside)} onmenu={showThreadMenu} {onselect} />
           {/each}
         </div>
       </InboxFold>
     {/if}
 
     {#if grouped ? ideProjectGroups.length === 0 && projectGroups.length === 0 : sections.main.length === 0}
-      {#if search.trim()}
+      {#if hasFilter && pinnedThreads.length === 0 && sections.working.length === 0 && sideGroups.length === 0}
         <div class="th-empty">
-          <p>No threads match</p>
-          <button type="button" class="btn small ghost" onclick={clearSearch}>Clear search</button>
+          <p>{onlyNeedsYou ? 'Nothing needs you right now' : 'No threads match'}</p>
+          <button type="button" class="btn small ghost" onclick={clearAllFilters}>Clear filters</button>
         </div>
-      {:else if sections.working.length === 0 && pinnedThreads.length === 0}
+      {:else if !hasFilter && sections.working.length === 0 && pinnedThreads.length === 0 && sideGroups.length === 0 && historyCount === 0}
         <div class="th-empty">
           <p>No threads yet</p>
           <button type="button" class="btn small ghost" data-testid="threads-empty-new" onclick={() => newThreadIn(null)}>New thread</button>
@@ -750,7 +745,9 @@
 <style>
   /* The pane's one search row: a field with the project filter at its end. */
   .th-on { color: var(--accent-text); }
-  .th-sel-bar { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--sp-2); }
+  .th-search input[type='search']::-webkit-search-cancel-button { display: none; }
+  .th-sel-bar { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); }
+  .th-del { color: var(--danger); }
   .th-sel-count { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; flex: 1; padding-inline-start: 8px; font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; }
   .th-sel-bar :global(.btn) { flex: none; }
   .th-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 14px 8px; font-size: var(--fs-s); color: var(--text-dim); flex-shrink: 0; }

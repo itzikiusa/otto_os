@@ -343,6 +343,13 @@ export class EditFlow {
     });
   }
 
+  /** Revert a single parked cell edit back to its original loaded value. */
+  revertCell(rowIdx: number, colIdx: number): void {
+    this.withRow(rowIdx, (p) => {
+      p.cells.delete(colIdx);
+    });
+  }
+
   isEditableCell(colIdx: number): boolean {
     if (!this.editable) return false;
     const col = this.result?.columns[colIdx]; // PK column(s) — but Mongo's `_id`, a reviewed rename (mongoRenameId) — and base64 bytes (no faithful text box) read-only
@@ -970,6 +977,13 @@ export class EditFlow {
     edit: { rowIdx: number; colIdx: number } | null;
     /** `raw` is a binary column's base64 — CellViewer shows it as hex bytes. */
     binary?: boolean;
+    /** Column / row context for title, type subtitle and smart value decoders. */
+    rowIdx?: number;
+    colIdx?: number;
+    colName?: string;
+    typeHint?: string | null;
+    isNull?: boolean;
+    originalValue?: unknown;
   } | null = $state(null);
   viewerEditing: boolean = $state(false);
   viewerDraft: string = $state('');
@@ -983,16 +997,25 @@ export class EditFlow {
       rowIdx >= 0 && colIdx >= 0 && !this.reviewSql && this.isEditableCell(colIdx)
         ? { rowIdx, colIdx }
         : null;
+    const col = colIdx >= 0 ? this.result?.columns[colIdx] : undefined;
+    const meta = {
+      rowIdx: rowIdx >= 0 ? rowIdx : undefined,
+      colIdx: colIdx >= 0 ? colIdx : undefined,
+      colName: col?.name,
+      typeHint: col?.type_hint ?? null,
+      isNull: v === null || v === undefined,
+      originalValue: v,
+    };
     this.viewerEditing = false;
     this.viewerErr = null;
-    if (typeof v === 'string' && this.result?.columns[colIdx]?.binary) {
-      this.viewer = { raw: v, sql: false, formatted: false, edit: null, binary: true };
+    if (typeof v === 'string' && col?.binary) {
+      this.viewer = { raw: v, sql: false, formatted: false, edit: null, binary: true, ...meta };
     } else if (typeof v === 'string') {
-      this.viewer = { raw: v, sql: looksLikeSql(v), formatted: looksLikeSql(v), edit };
+      this.viewer = { raw: v, sql: looksLikeSql(v), formatted: looksLikeSql(v), edit, ...meta };
     } else if (v === null || v === undefined) {
-      this.viewer = { raw: 'NULL', sql: false, formatted: false, edit };
+      this.viewer = { raw: 'NULL', sql: false, formatted: false, edit, ...meta };
     } else {
-      this.viewer = { raw: prettyJson(v), sql: false, formatted: false, edit };
+      this.viewer = { raw: prettyJson(v), sql: false, formatted: false, edit, ...meta };
     }
   }
 

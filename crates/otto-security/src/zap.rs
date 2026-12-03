@@ -12,6 +12,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use otto_core::{Error, Result};
@@ -48,15 +49,33 @@ pub enum ZapBackend {
     Local(PathBuf),
 }
 
-/// Detect whether OWASP ZAP can run via local `zap.sh` or Docker.
+const ZAP_PROBE_TTL: Duration = Duration::from_secs(30);
+
+type ZapProbeCacheEntry = Option<(Instant, Option<ZapBackend>)>;
+
+/// Detect whether OWASP ZAP can run via local `zap.sh` or Docker (cached for 30s
+/// so UI status polls don't re-probe sockets/subprocesses on every request).
 pub async fn detect_backend() -> Option<ZapBackend> {
-    if let Some(local) = find_local_zap() {
-        return Some(ZapBackend::Local(local));
+    static PROBE_CACHE: OnceLock<Mutex<ZapProbeCacheEntry>> = OnceLock::new();
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((checked_at, ref backend)) = *guard {
+            if checked_at.elapsed() < ZAP_PROBE_TTL {
+                return backend.clone();
+            }
+        }
     }
-    if docker_daemon_ready().await {
-        return Some(ZapBackend::Docker);
+    let detected = if let Some(local) = find_local_zap() {
+        Some(ZapBackend::Local(local))
+    } else if docker_daemon_ready().await {
+        Some(ZapBackend::Docker)
+    } else {
+        None
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), detected.clone()));
     }
-    None
+    detected
 }
 
 /// Status badge for the IDE Security overview header and Settings panel.
@@ -371,16 +390,8 @@ async fn run_via_docker(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let docker = which_in_path("docker")
-        .or_else(|| {
-            let p = PathBuf::from("/usr/local/bin/docker");
-            p.is_file().then_some(p)
-        })
-        .or_else(|| {
-            let p = PathBuf::from("/opt/homebrew/bin/docker");
-            p.is_file().then_some(p)
-        })
-        .ok_or_else(|| Error::Upstream("Docker CLI not found.".into()))?;
+    let docker =
+        find_docker_bin().ok_or_else(|| Error::Upstream("Docker CLI not found.".into()))?;
 
     // Refresh the OWASP ZAP :stable image every 24h so OWASP passive/API rules stay up to date
     // (best-effort: falls back to any locally cached image if offline).

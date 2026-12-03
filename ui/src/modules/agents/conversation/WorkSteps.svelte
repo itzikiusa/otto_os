@@ -28,8 +28,10 @@
     active?: boolean;
     /** The agent is stopped waiting for you on this response's open call. */
     waiting?: boolean;
+    /** Search match reveal: open the group so the match becomes visible. */
+    forceOpen?: boolean;
   }
-  let { steps, durationMs = null, live = false, active = live, waiting = false }: Props = $props();
+  let { steps, durationMs = null, live = false, active = live, waiting = false, forceOpen = false }: Props = $props();
   const ctx = getContext<ConvContext | undefined>(CONV_CTX);
   const agentName = $derived(providerName(ctx?.provider));
 
@@ -44,6 +46,7 @@
   const single = $derived(visible.length === 1 && visible[0].kind === 'tool_call');
   // Initial-open only: a live response starts expanded, the reader owns it after.
   let open = $state(untrack(() => live));
+  const expanded = $derived(open || forceOpen);
   const dur = $derived(fmtDuration(durationMs));
   const tip = $derived(
     [`${calls} ${calls === 1 ? 'step' : 'steps'}`, dur && `took ${dur}`, thinking && `thought ${thinking}×`].filter(Boolean).join(' · '),
@@ -58,8 +61,8 @@
     <ToolStep block={visible[0] as Extract<Block, { kind: 'tool_call' }>} live={active} {waiting} />
   </div>
 {:else if visible.length}
-  <div class="steps" class:open data-steps={calls} data-failed={failed || undefined}>
-    <button class="steps-head" onclick={() => (open = !open)} aria-expanded={open} title={tip}>
+  <div class="steps" class:open={expanded} data-steps={calls} data-failed={failed || undefined}>
+    <button class="steps-head" onclick={() => (open = !expanded)} aria-expanded={expanded} title={tip}>
       <span class="steps-mark" class:running class:wait={running && waiting} class:bad={!running && failed > 0} aria-hidden="true">
         {#if running && waiting}<Icon name="warning" size={12} />
         {:else if running}<span class="spinner" style:--spinner-size="10px" aria-hidden="true"></span>
@@ -69,9 +72,9 @@
       <span class="steps-title">{summary}</span>
       {#if failed}<span class="steps-fail">{failed} failed</span>{/if}
       <span class="steps-meta">{dur ? `${dur} · ` : ''}{calls} {calls === 1 ? 'step' : 'steps'}</span>
-      <span class="steps-caret" aria-hidden="true"><Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} /></span>
+      <span class="steps-caret" aria-hidden="true"><Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} /></span>
     </button>
-    {#if open}
+    {#if expanded}
       <div class="steps-list">
         {#each steps as s, i (s.kind === 'tool_call' ? s.id : s.kind === 'subagent' ? s.agent_id : `${s.kind}-${i}`)}
           {#if s.kind === 'thinking'}

@@ -13,6 +13,7 @@
 //! - anything else ⇒ `Error::Invalid` with a **redacted** stderr tail.
 
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use otto_core::{Error, Result};
@@ -20,6 +21,7 @@ use otto_state::K8sCluster;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Default per-call wall clock for one kubectl invocation.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,6 +30,72 @@ pub const REQUEST_TIMEOUT: &str = "20s";
 /// Message prefix the UI matches to offer the installer.
 pub const NOT_INSTALLED_MSG: &str =
     "kubectl not installed — open the Kubernetes module to install it";
+
+/// Daemon-wide cap on concurrent `kubectl` children spawned through [`run_raw`].
+/// Splits permits across an interactive lane (clicks/refreshes) and a
+/// background lane (health checks, scrapes, sweeps) so background fan-outs
+/// never starve interactive UI calls (mirrors `otto-aws/src/cli.rs`).
+pub const MAX_CONCURRENT_CHILDREN: usize = 12;
+pub const BACKGROUND_PERMITS: usize = 6;
+pub const INTERACTIVE_PERMITS: usize = MAX_CONCURRENT_CHILDREN - BACKGROUND_PERMITS;
+
+/// Which share of the child cap a `kubectl` call draws from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Interactive,
+    Background,
+    Stream,
+}
+
+tokio::task_local! {
+    static LANE: Lane;
+}
+
+/// Run `f` with every `kubectl` call inside it on the background lane.
+pub async fn background<F: std::future::Future>(f: F) -> F::Output {
+    LANE.scope(Lane::Background, f).await
+}
+
+/// Run `f` with every `kubectl` call inside it outside the child cap.
+pub async fn uncapped<F: std::future::Future>(f: F) -> F::Output {
+    LANE.scope(Lane::Stream, f).await
+}
+
+/// The lane of the current task (`Interactive` outside any scope).
+pub fn current_lane() -> Lane {
+    LANE.try_with(|l| *l).unwrap_or(Lane::Interactive)
+}
+
+fn interactive_sem() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(INTERACTIVE_PERMITS))
+}
+
+fn background_sem() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(BACKGROUND_PERMITS))
+}
+
+async fn acquire_lane(lane: Lane) -> Result<Option<SemaphorePermit<'static>>> {
+    let closed = |_| Error::Internal("k8s runner closed".into());
+    let (fg, bg) = (interactive_sem(), background_sem());
+    match lane {
+        Lane::Stream => Ok(None),
+        Lane::Background => bg.acquire().await.map(Some).map_err(closed),
+        Lane::Interactive => {
+            if let Ok(p) = fg.try_acquire() {
+                return Ok(Some(p));
+            }
+            if let Ok(p) = bg.try_acquire() {
+                return Ok(Some(p));
+            }
+            tokio::select! {
+                p = fg.acquire() => p.map(Some).map_err(closed),
+                p = bg.acquire() => p.map(Some).map_err(closed),
+            }
+        }
+    }
+}
 
 /// Raw result of one CLI run (contract §1 `CliOutput`).
 #[derive(Debug, Clone)]
@@ -77,6 +145,7 @@ async fn run_raw_untraced(
     timeout: Duration,
     stdin: Option<&[u8]>,
 ) -> Result<CliOutput> {
+    let _permit = acquire_lane(current_lane()).await?;
     let started = Instant::now();
     let mut cmd = Command::new(program);
     otto_core::aws_env::apply_aws_env(

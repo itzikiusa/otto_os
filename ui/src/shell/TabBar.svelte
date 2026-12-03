@@ -78,9 +78,41 @@
   // visual feedback at all.
   let tabsEl: HTMLElement | null = $state(null);
   let overflowing = $state(false);
+  let fadeStart = $state(false);
+  let fadeEnd = $state(false);
 
   function measureOverflow(): void {
-    overflowing = !!tabsEl && tabsEl.scrollWidth > tabsEl.clientWidth + 1;
+    const el = tabsEl;
+    if (!el) {
+      overflowing = false;
+      fadeStart = false;
+      fadeEnd = false;
+      return;
+    }
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    overflowing = maxScroll > 1;
+    const pos = Math.abs(el.scrollLeft);
+    fadeStart = overflowing && pos > 2;
+    fadeEnd = overflowing && pos < maxScroll - 2;
+  }
+  function onTabsWheel(e: WheelEvent): void {
+    const el = tabsEl;
+    if (!el || !overflowing) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      el.scrollLeft += e.deltaY;
+      e.preventDefault();
+    }
+  }
+  function openOverflowMenu(btn: HTMLElement): void {
+    ctxMenu.showAt(
+      btn,
+      ws.openTabs.map((id) => ({
+        label: title(id),
+        icon: id === DB_PANE_ID ? 'db' : ws.threadPanes.includes(id) ? 'threads' : 'terminal',
+        checked: ws.activeSessionId === id,
+        action: () => activate(id),
+      })),
+    );
   }
 
   $effect(() => {
@@ -112,6 +144,11 @@
       e.preventDefault();
       const rtl = getComputedStyle(e.currentTarget as Element).direction === 'rtl';
       moveTab(id, (e.key === 'ArrowRight') !== rtl ? 1 : -1);
+      return;
+    }
+    if (e.key === 'F2' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      startRename(id);
       return;
     }
     if ((e.key === 'Delete' || e.key === 'Backspace') && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -177,7 +214,7 @@
         : []),
       ...(tabIdx < ws.openTabs.length - 1
         ? [{
-            label: 'Close to the right',
+            label: 'Close tabs after',
             icon: 'x',
             action: () => closeMany(ws.openTabs.slice(tabIdx + 1)),
           }]
@@ -226,14 +263,28 @@
     draft = title(id);
   }
 
+  function focusTab(id: string): void {
+    void tick().then(() =>
+      tabsEl?.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(id)}"] .tab-main`)?.focus(),
+    );
+  }
+  function cancelRename(): void {
+    const id = renamingId;
+    renamingId = null;
+    if (id) focusTab(id);
+  }
   async function commitRename(): Promise<void> {
     const id = renamingId;
     renamingId = null;
     if (!id) return;
     const next = draft.trim();
-    if (!next || next === title(id)) return;
+    if (!next || next === title(id)) {
+      focusTab(id);
+      return;
+    }
     try {
       await ws.renameSession(id, next);
+      focusTab(id);
     } catch (e) {
       toastError('Couldn’t rename the session', e);
     }
@@ -358,7 +409,7 @@
   <HeaderChrome part="lead" show={pageNav.show} />
   <!-- The strip only with two or more tabs in the tabbed view (A3): one tab
        repeats the pane's own header, and the tiled grid shows every tab. -->
-  <div class="tabs" class:overflowing bind:this={tabsEl} onscroll={measureOverflow} role="tablist" aria-label="Session tabs">
+  <div class="tabs" class:fade-start={fadeStart} class:fade-end={fadeEnd} bind:this={tabsEl} onscroll={measureOverflow} onwheel={onTabsWheel} role="tablist" aria-label="Session tabs">
     {#each ws.viewMode === 'tabs' && ws.openTabs.length > 1 ? ws.openTabs : [] as id, tabIdx (id)}
       <!-- The tab is the main <button role="tab">; the × is its SIBLING (a
            button inside a tab is a nested control screen readers can't
@@ -381,8 +432,8 @@
             aria-label="Session name"
             onblur={commitRename}
             onkeydown={(e) => {
-              if (e.key === 'Enter') commitRename();
-              else if (e.key === 'Escape') renamingId = null;
+              if (e.key === 'Enter') void commitRename();
+              else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
             }}
           />
         {:else}
@@ -438,6 +489,18 @@
       </div>
     {/each}
   </div>
+  {#if overflowing && ws.viewMode === 'tabs' && ws.openTabs.length > 1}
+    <button
+      type="button"
+      class="icon-btn new-tab"
+      aria-haspopup="menu"
+      aria-label="All open tabs ({ws.openTabs.length})"
+      title="All open tabs ({ws.openTabs.length})"
+      onclick={(e) => openOverflowMenu(e.currentTarget)}
+    >
+      <Icon name="chevronDown" size={12} />
+    </button>
+  {/if}
   <div class="view-toggle" role="group" aria-label="View mode">
     <button
       class:active={ws.viewMode === 'tabs'}
@@ -511,24 +574,26 @@
   .tabs::-webkit-scrollbar {
     display: none;
   }
-  /* Overflow affordance: when the strip scrolls, fade both ends so it's clear
-     more tabs exist off-screen (the scrollbar itself is hidden). */
-  .tabs.overflowing {
-    /* A mask reads only alpha: opaque black = shown, transparent = faded. */
-    mask-image: linear-gradient(
-      to right,
-      transparent 0,
-      rgb(0 0 0) 14px,
-      rgb(0 0 0) calc(100% - 14px),
-      transparent 100%
-    );
-    -webkit-mask-image: linear-gradient(
-      to right,
-      transparent 0,
-      rgb(0 0 0) 14px,
-      rgb(0 0 0) calc(100% - 14px),
-      transparent 100%
-    );
+  /* Logical start/end overflow fades — only the scrolled side fades. */
+  .tabs.fade-start {
+    mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%);
+  }
+  .tabs.fade-end {
+    mask-image: linear-gradient(to right, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%);
+  }
+  .tabs.fade-start.fade-end {
+    mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) calc(100% - 14px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) calc(100% - 14px), transparent 100%);
+  }
+  :global([dir='rtl']) .tabs.fade-start {
+    mask-image: linear-gradient(to left, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%);
+    -webkit-mask-image: linear-gradient(to left, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%);
+  }
+  :global([dir='rtl']) .tabs.fade-end {
+    mask-image: linear-gradient(to left, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to left, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%);
   }
   .tab {
     display: flex;

@@ -14,11 +14,9 @@ use crate::DbPool;
 mod pre13;
 pub(crate) mod template;
 
-/// Writer connections. Two, not one: a deferred read-only transaction or a
-/// long statement on one never stalls every other write in-process, while at
-/// most one connection at a time sits in SQLite's busy handler (see
-/// [`crate::DbPool`]).
-const WRITE_CONNECTIONS: u32 = 2;
+/// Single writer connection: SQLite only permits one writer at a time anyway,
+/// so a second writer only duplicates page cache and adds busy-handler churn.
+const WRITE_CONNECTIONS: u32 = 1;
 /// Read-only connections: WAL lets all of them run beside the writer.
 const READ_CONNECTIONS: u32 = 8;
 
@@ -32,39 +30,41 @@ pub async fn open(path: &Path) -> Result<DbPool> {
 
     template::seed_fresh_if_configured(path).await;
 
+    // Shared options for both pools. Raised statement cache (512 vs sqlx's 100
+    // default) stops prepared-statement eviction across Otto's 200+ queries.
     let base_opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
         .map_err(|e| Error::Internal(format!("sqlite options: {e}")))?
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        // WAL defaults to synchronous=FULL: an fsync (full disk barrier on
-        // macOS) on EVERY commit. With one writer at a time, concurrent write
-        // load queued interactive statements for seconds (observed: trivial
-        // agent_trail INSERTs at 3-6s, create-session at 2-3s). NORMAL is the
-        // documented safe pairing with WAL — the log survives app/OS crashes;
-        // only a power-loss can drop the last few commits, never corrupt.
-        .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5))
-        // Without a limit a checkpointed WAL keeps its high-water size on
-        // disk forever (206 MB observed). 64 MiB: big enough that normal
-        // bursts never re-grow it, small enough to cap the waste
-        // (14-daemon-perf P3; the hourly `maintenance::hourly` TRUNCATEs).
-        .pragma("journal_size_limit", "67108864")
+        .statement_cache_capacity(512)
         .pragma("mmap_size", "268435456")
         .pragma("temp_store", "MEMORY");
-    // Writer gets a 64 MiB page cache; each of the 8 readers gets 16 MiB so
-    // hot B-tree pages stay resident without multiplying writer memory × 8.
-    let opts = base_opts.clone().pragma("cache_size", "-65536");
-    // Readers share the file but never write: `read_only` makes a mis-routed
-    // write fail loudly. Journal mode is the file's (WAL, set by the writer).
+    // Writer gets a 16 MiB page cache; WAL + synchronous=NORMAL avoids an fsync
+    // on every commit while surviving app/OS crashes; 4000-page autocheckpoint
+    // (~16 MiB) avoids frequent mid-burst checkpoints; 64 MiB journal_size_limit
+    // caps high-water WAL size on disk (14-daemon-perf P3).
+    let opts = base_opts
+        .clone()
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .pragma("journal_size_limit", "67108864")
+        .pragma("wal_autocheckpoint", "4000")
+        .pragma("cache_size", "-16384");
+    // Readers share the file (backed by the OS page cache) and never write:
+    // 4 MiB per reader avoids 8×16 MiB userspace cache duplication, `read_only`
+    // + `query_only=ON` make any mis-routed write fail loudly, and write-only
+    // pragmas (`journal_mode`, `synchronous`, `wal_autocheckpoint`) are skipped.
     let read_opts = base_opts
         .create_if_missing(false)
-        .journal_mode(SqliteJournalMode::Wal)
         .read_only(true)
-        .pragma("cache_size", "-16384");
+        .pragma("query_only", "ON")
+        .pragma("cache_size", "-4096");
 
     let pool = SqlitePoolOptions::new()
         .max_connections(WRITE_CONNECTIONS)
+        // Local file SQLite never silently disconnects; skip `SELECT 1` on acquire.
+        .test_before_acquire(false)
         .connect_with(opts)
         .await
         .map_err(|e| Error::Internal(format!("sqlite connect: {e}")))?;
@@ -105,6 +105,7 @@ pub async fn open(path: &Path) -> Result<DbPool> {
     // Lazily connected: the file (and its WAL) exist by now.
     let read = SqlitePoolOptions::new()
         .max_connections(READ_CONNECTIONS)
+        .test_before_acquire(false)
         .connect_lazy_with(read_opts);
     Ok(DbPool::split(read, pool))
 }

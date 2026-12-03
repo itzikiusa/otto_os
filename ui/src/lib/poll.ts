@@ -68,6 +68,42 @@ function docHidden(): boolean {
   return typeof document !== 'undefined' && document.visibilityState === 'hidden';
 }
 
+const UNFOCUSED_GRACE_MS = 20_000;
+const UNFOCUSED_MULT = 4;
+const WAKE_STAGGER_MIN_MS = 50;
+const WAKE_STAGGER_SPAN_MS = 400;
+
+let unfocusedSince: number | null = null;
+let focusListenersInstalled = false;
+const focusReschedulers = new Set<() => void>();
+
+function ensureFocusTracking(): void {
+  if (focusListenersInstalled || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  focusListenersInstalled = true;
+  if (typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus()) {
+    unfocusedSince = Date.now();
+  }
+  window.addEventListener('blur', () => {
+    if (unfocusedSince === null) unfocusedSince = Date.now();
+  });
+  window.addEventListener('focus', () => {
+    const wasSlowed = unfocusedSince !== null && Date.now() - unfocusedSince >= UNFOCUSED_GRACE_MS;
+    unfocusedSince = null;
+    if (wasSlowed) {
+      for (const fn of focusReschedulers) fn();
+    }
+  });
+}
+
+function isUnfocusedSlow(): boolean {
+  if (unfocusedSince === null) return false;
+  if (typeof document !== 'undefined' && typeof document.hasFocus === 'function' && document.hasFocus()) {
+    unfocusedSince = null;
+    return false;
+  }
+  return Date.now() - unfocusedSince >= UNFOCUSED_GRACE_MS;
+}
+
 export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
   const floor = opts.floorMs ?? 1000;
   const maxBackoff = Math.max(1, opts.maxBackoff ?? 8);
@@ -88,9 +124,11 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
     // passes getters so the cadence follows the event socket's state.
     const base = Math.max(opts.ms, floor);
     const hiddenNow = opts.hidden ?? 'pause';
-    const hiddenBase = typeof hiddenNow === 'number' && docHidden() ? Math.max(hiddenNow, floor) : base;
+    const hidden = docHidden();
+    const hiddenBase = typeof hiddenNow === 'number' && hidden ? Math.max(hiddenNow, floor) : base;
+    const focusMult = !hidden && isUnfocusedSlow() ? UNFOCUSED_MULT : 1;
     const backoff = Math.min(2 ** failures, maxBackoff);
-    const d = hiddenBase * backoff;
+    const d = hiddenBase * focusMult * backoff;
     return jitter > 0 ? Math.round(d * (1 - jitter + Math.random() * 2 * jitter)) : d;
   };
 
@@ -138,11 +176,25 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
     if (stopped || docHidden()) return;
     if (owed) {
       if (handle !== undefined) clearTimeout(handle);
-      void tick(true);
+      if (jitter > 0) {
+        // Stagger owed wakeups over 50–450 ms to avoid a tab-switch thundering herd.
+        const stagger = WAKE_STAGGER_MIN_MS + Math.round(Math.random() * WAKE_STAGGER_SPAN_MS);
+        handle = setTimeout(() => {
+          handle = undefined;
+          void tick(true);
+        }, stagger);
+      } else {
+        void tick(true);
+      }
     } else if (typeof hiddenMode === 'number') {
       // Back from a slow hidden cadence: re-arm at the visible one.
       if (!inFlight) schedule();
     }
+  };
+
+  const onFocusSnap = (): void => {
+    if (stopped || docHidden() || inFlight || owed) return;
+    schedule();
   };
 
   const stop = (): void => {
@@ -151,6 +203,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
     if (handle !== undefined) clearTimeout(handle);
     inFlight?.abort();
     inFlight = null;
+    focusReschedulers.delete(onFocusSnap);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     opts.signal?.removeEventListener('abort', stop);
   };
@@ -159,6 +212,8 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
     stopped = true;
     return { stop() {}, now() {} };
   }
+  ensureFocusTracking();
+  focusReschedulers.add(onFocusSnap);
   opts.signal?.addEventListener('abort', stop);
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
   if (opts.immediate === false) schedule();

@@ -1,8 +1,10 @@
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
   import { formatBytes } from '../../lib/metric-format';
   import { pluralNoun } from '../../lib/plural';
   import { api } from '../../lib/api/client';
+  import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -10,12 +12,13 @@
   import { quietCadence } from '../../lib/pollBackoff';
   import type { ClusterMetrics, ClusterOverview, Id } from '../../lib/api/types';
   import { metricsUnreachable, rateText, totalText } from './brokerFigures';
-  import { brokers } from '../../lib/stores/brokers.svelte';
+  import { brokers, type ClusterView } from '../../lib/stores/brokers.svelte';
 
   interface Props {
     clusterId: Id;
+    onselecttab?: (tab: ClusterView) => void;
   }
-  let { clusterId }: Props = $props();
+  let { clusterId, onselecttab }: Props = $props();
   const unreachable = $derived(metricsUnreachable(brokers.clusters.find((c) => c.id === clusterId)?.metrics_url));
 
   let overview = $state<ClusterOverview | null>(null);
@@ -99,8 +102,12 @@
     };
   });
 
+  const sparkPoints = $derived(metrics?.throughput.slice(-60) ?? []);
   const peakRate = $derived(
-    Math.max(1, ...(metrics?.throughput.map((p) => p.messages_per_sec) ?? [1])),
+    sparkPoints.reduce((m, p) => (p.messages_per_sec > m ? p.messages_per_sec : m), 1),
+  );
+  const currentRate = $derived(
+    sparkPoints.length ? sparkPoints[sparkPoints.length - 1].messages_per_sec : null,
   );
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).
@@ -127,21 +134,49 @@
   {:else if error && !overview}
     <LoadState what="the cluster overview" {loading} {error} empty onretry={() => attempt++} />
   {:else if overview}
+    <div class="overview-bar">
+      <span class="muted small">Cluster summary</span>
+      <button
+        type="button"
+        class="btn small"
+        onclick={() => attempt++}
+        disabled={loading}
+        title="Refresh cluster overview and metrics"
+      >
+        <Icon name="refresh" size={12} /> Refresh
+      </button>
+    </div>
+
     <div class="cards">
       <div class="card">
         <span class="k">Brokers</span><span class="v">{overview.brokers.length}</span>
       </div>
-      <div class="card">
-        <span class="k">Topics</span>
-        <span class="v">{overview.topic_count - overview.internal_topic_count}</span>
-        <span class="sub">+{overview.internal_topic_count} internal</span>
-      </div>
+      {#if onselecttab}
+        <button type="button" class="card card-btn" onclick={() => onselecttab('topics')} title="Open Topics tab">
+          <span class="k card-k-row"><span>Topics</span><Icon name="chevronRight" size={12} /></span>
+          <span class="v">{overview.topic_count - overview.internal_topic_count}</span>
+          <span class="sub">+{overview.internal_topic_count} internal</span>
+        </button>
+      {:else}
+        <div class="card">
+          <span class="k">Topics</span>
+          <span class="v">{overview.topic_count - overview.internal_topic_count}</span>
+          <span class="sub">+{overview.internal_topic_count} internal</span>
+        </div>
+      {/if}
       <div class="card">
         <span class="k">Partitions</span><span class="v">{fmtNum(overview.partition_count)}</span>
       </div>
-      <div class="card">
-        <span class="k">Consumer groups</span><span class="v">{overview.consumer_group_count}</span>
-      </div>
+      {#if onselecttab}
+        <button type="button" class="card card-btn" onclick={() => onselecttab('groups')} title="Open Consumer groups tab">
+          <span class="k card-k-row"><span>Consumer groups</span><Icon name="chevronRight" size={12} /></span>
+          <span class="v">{overview.consumer_group_count}</span>
+        </button>
+      {:else}
+        <div class="card">
+          <span class="k">Consumer groups</span><span class="v">{overview.consumer_group_count}</span>
+        </div>
+      {/if}
       <div class="card">
         <span class="k">Throughput</span>
         <!-- The first sweep is only a baseline: "measuring…" until a rate exists, never a fake 0. -->
@@ -169,23 +204,49 @@
         </div>
       {/if}
       {#if overview.cluster_id}
+        {@const cid = overview.cluster_id}
         <div class="card wide">
-          <span class="k">Cluster ID</span><span class="mono">{overview.cluster_id}</span>
+          <span class="k">Cluster ID</span>
+          <div class="cid-row">
+            <span class="mono">{cid}</span>
+            <button
+              type="button"
+              class="icon-btn"
+              onclick={() => void copyWithToast(cid, 'cluster ID')}
+              aria-label="Copy cluster ID"
+              title="Copy cluster ID"
+            >
+              <Icon name="copy" size={12} />
+            </button>
+          </div>
         </div>
       {/if}
     </div>
 
     <section>
-      <h4>Throughput (messages/sec)</h4>
-      {#if metrics && metrics.throughput.length > 1}
-        <div class="spark">
-          {#each metrics.throughput.slice(-60) as p (p.ts_ms)}
-            <div
-              class="bar"
-              style="height: {Math.max(2, (p.messages_per_sec / peakRate) * 100)}%"
-              title="{Math.round(p.messages_per_sec)}/s"
-            ></div>
-          {/each}
+      <div class="sec-head">
+        <h4>Throughput (messages/sec)</h4>
+        {#if sparkPoints.length > 1}
+          <span class="spark-scale mono">
+            Peak {Math.round(peakRate).toLocaleString()}/s · Now {currentRate !== null ? Math.round(currentRate).toLocaleString() : '—'}/s
+          </span>
+        {/if}
+      </div>
+      {#if sparkPoints.length > 1}
+        <div class="spark-wrap">
+          <div class="spark-axis mono" aria-hidden="true">
+            <span>{Math.round(peakRate).toLocaleString()}/s</span>
+            <span>0</span>
+          </div>
+          <div class="spark">
+            {#each sparkPoints as p (p.ts_ms)}
+              <div
+                class="bar"
+                style="height: {Math.max(2, (p.messages_per_sec / peakRate) * 100)}%"
+                title="{Math.round(p.messages_per_sec).toLocaleString()}/s · {new Date(p.ts_ms).toLocaleTimeString()}"
+              ></div>
+            {/each}
+          </div>
         </div>
       {:else}
         <p class="muted small">Sampling… the chart fills in as you watch.</p>
@@ -262,8 +323,14 @@
     padding: 16px;
     display: flex;
     flex-direction: column;
-    gap: 22px;
+    gap: 18px;
     overflow: auto;
+  }
+  .overview-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
   }
   .cards {
     display: grid;
@@ -278,9 +345,31 @@
     flex-direction: column;
     gap: 2px;
     background: var(--surface);
+    text-align: start;
+    color: var(--text);
+  }
+  .card-btn {
+    cursor: pointer;
+    font: inherit;
+    transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+  }
+  .card-btn:hover {
+    border-color: var(--accent-line);
+    background: var(--hover);
+  }
+  .card-k-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
   }
   .card.wide {
     grid-column: 1 / -1;
+  }
+  .cid-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
   .card.warn-card {
     border-color: color-mix(in srgb, var(--warning) 50%, transparent);
@@ -307,11 +396,42 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+  }
   h4 {
     margin: 0 0 8px;
     font-size: var(--fs-m);
   }
+  .sec-head h4 {
+    margin: 0;
+  }
+  .spark-scale {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .spark-wrap {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .spark-axis {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    text-align: end;
+    padding: 4px 0;
+    flex: none;
+  }
   .spark {
+    flex: 1;
     display: flex;
     align-items: flex-end;
     gap: 2px;

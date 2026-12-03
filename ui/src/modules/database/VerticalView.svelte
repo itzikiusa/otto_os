@@ -299,11 +299,15 @@
     el.tabIndex = 0;
   }
 
+  let initializedTrees = new WeakSet<HTMLElement>();
   function ensureTreeStops(root: HTMLElement): void {
     for (const tree of root.querySelectorAll<HTMLElement>('[role="tree"]')) {
-      if (tree.querySelector('[role="treeitem"][tabindex="0"]')) continue;
+      if (initializedTrees.has(tree) && tree.querySelector('[role="treeitem"][tabindex="0"]')) continue;
       const first = tree.querySelector<HTMLElement>('[role="treeitem"]');
-      if (first) first.tabIndex = 0;
+      if (first) {
+        first.tabIndex = 0;
+        initializedTrees.add(tree);
+      }
     }
   }
 
@@ -456,11 +460,24 @@
       <button class="vv-tool" onclick={expandAll} title="Open every nested field of the drawn records">Expand all</button>
       <button class="vv-tool" onclick={() => setMode('none')} title="Close every nested field">Collapse all</button>
       <button class="vv-tool" onclick={() => setMode('budget')} title="Back to the default: open what fits the node budget" disabled={!resettable}>Reset</button>
+      <button
+        class="vv-tool"
+        disabled={objRows.length === 0}
+        onclick={() => copyWithToast(prettyJson(objRows.map((r) => r.obj)), ['Copied', `${objRows.length} records copied as JSON`])}
+        title="Copy all drawn records as a JSON array"
+      >Copy all JSON</button>
       {#if canEdit}<span class="vv-hint dim"><Icon name="edit" size={12} />double-click or Enter to edit · right-click, ⋯ or ⇧F10 for more</span>{/if}
     </div>
   {/if}
+  {#if comparePick !== null}
+    <div class="compare-banner" data-find-skip>
+      <Icon name="split" size={12} />
+      <span>Comparing record #{comparePick + 1} — pick a second record from its ⋯ menu.</span>
+      <button type="button" class="vv-tool" onclick={() => (comparePick = null)}>Cancel</button>
+    </div>
+  {/if}
   {#if viewTruncated}<div class="alt-note dim" data-find-skip>Showing first {viewCap} of {totalRows} rows.</div>{/if}
-  {#each objRows as { obj, idx }, ri (ri)}
+  {#each objRows as { obj, idx }, ri (idx)}
     {@const plan = plans[ri] ?? new Set<string>()}
     <div class="vrec" class:compare-pick={comparePick === idx} data-jrec={ri}>
       <div class="vrec-head mono" data-find-skip>
@@ -593,6 +610,23 @@
     border-radius: var(--radius-s);
     margin-bottom: 8px;
     overflow: hidden;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 160px;
+  }
+  .compare-banner {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    margin-block-end: var(--sp-2);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: var(--fs-xs);
+  }
+  .compare-banner .vv-tool {
+    margin-inline-start: auto;
   }
   .vrec.compare-pick {
     border-color: var(--accent-line-strong);

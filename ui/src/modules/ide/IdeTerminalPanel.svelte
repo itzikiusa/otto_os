@@ -35,6 +35,9 @@
   let spawning = $state(false);
   let spawnError = $state<string | null>(null);
   let primaryRef = $state<ReturnType<typeof LazyTerminal> | undefined>();
+  let secondaryRef = $state<ReturnType<typeof LazyTerminal> | undefined>();
+  let focusedPane = $state<'primary' | 'secondary'>('primary');
+  let selectedShell = $state<'default' | 'zsh' | 'bash' | 'fish'>('default');
 
   const isSshTarget = $derived(ide.target.kind === 'ssh' && !!ide.target.connection_id);
   const targetKey = $derived(
@@ -97,6 +100,15 @@
   const secondTab = $derived(
     savedSplit ? (targetTabs.find((t) => t.id !== activeTab?.id) ?? null) : null,
   );
+  const focusedTab = $derived(focusedPane === 'secondary' && secondTab ? secondTab : activeTab);
+  const focusedRef = $derived(focusedPane === 'secondary' && secondTab ? secondaryRef : primaryRef);
+  const focusedExited = $derived(
+    Boolean(focusedTab && focusedTab.kind === 'local' && ws.statusMap[focusedTab.id] === 'exited'),
+  );
+
+  $effect(() => {
+    if (!secondTab && focusedPane === 'secondary') focusedPane = 'primary';
+  });
 
   // Handle "Open in terminal" requests from the Project tree context menu.
   $effect(() => {
@@ -119,7 +131,7 @@
     spawnError = null;
   });
 
-  async function spawnTerminal(customCwd?: string): Promise<void> {
+  async function spawnTerminal(customCwd?: string, shellOverride?: 'default' | 'zsh' | 'bash' | 'fish'): Promise<void> {
     if (spawning || !ide.hasTarget) return;
     spawning = true;
     spawnError = null;
@@ -130,6 +142,7 @@
     const launchConnName = ide.target.connection_name;
     const launchCwd = customCwd || launchRoot;
     const dirName = ideBasename(launchCwd) || folderLabel;
+    const shell = shellOverride ?? selectedShell;
     try {
       const idx = nextTabNumber;
       if (launchIsSsh && launchConnId) {
@@ -155,17 +168,27 @@
         savedActiveByTarget[launchTargetKey] = s.id;
       } else {
         const sub = launchCwd && launchCwd !== launchRoot ? ` · ${dirName}` : '';
-        const label = `Terminal ${idx}${sub}`;
+        const shellTag = shell !== 'default' ? ` (${shell})` : '';
+        const label = `Terminal ${idx}${shellTag}${sub}`;
         const s = await ws.createSessionQuiet(
           {
             kind: 'agent',
             provider: 'shell',
             title: `IDE · ${dirName}`,
             cwd: launchCwd || null,
-            meta: { surface: 'ide', ide_terminal: true, ide_root: launchRoot, ide_label: label },
+            meta: {
+              surface: 'ide',
+              ide_terminal: true,
+              ide_root: launchRoot,
+              ide_label: label,
+              ...(shell !== 'default' ? { ide_shell: shell } : {}),
+            },
           },
           { scratch: ws.current === null && ws.currentId !== SCRATCH_WORKSPACE_ID },
         );
+        if (shell !== 'default') {
+          void ws.sendInput(s.id, `exec ${shell}`, true).catch(() => {});
+        }
         const entry: IdeTermTab = {
           id: s.id,
           label,
@@ -187,17 +210,92 @@
     }
   }
 
-  /** "Show in Agents" (off by default: an IDE shell stays out of Agents), saved on the session. */
+  async function renameTerminal(tab: IdeTermTab): Promise<void> {
+    const next = await confirmer.promptText('Terminal tab name', {
+      title: 'Rename terminal',
+      confirmLabel: 'Rename',
+      initial: tab.label,
+    });
+    const trimmed = next?.trim();
+    if (!trimmed || trimmed === tab.label) return;
+    savedTabs = savedTabs.map((t) => (t.id === tab.id ? { ...t, label: trimmed } : t));
+    if (tab.kind === 'local') {
+      void ws.updateSessionMeta(tab.id, { ide_label: trimmed }).catch((err) => toastError('Couldn’t save terminal name', err));
+    }
+  }
+
+  async function restartExitedTerminal(tab: IdeTermTab): Promise<void> {
+    if (tab.kind === 'local') {
+      try {
+        await ws.restartSession(tab.id);
+      } catch (e) {
+        toastError('Couldn’t restart shell', e);
+      }
+      return;
+    }
+    await spawnTerminal(tab.cwd);
+  }
+
+  function clearFocusedTerminal(): void {
+    if (!focusedTab) return;
+    void ws.sendInput(focusedTab.id, '\x0c', false).catch(() => {});
+    focusedRef?.focus();
+  }
+
+  async function toggleSplit(): Promise<void> {
+    if (!savedSplit && targetTabs.length === 1 && ide.hasTarget) {
+      const keepId = activeTab?.id ?? null;
+      savedSplit = true;
+      await spawnTerminal();
+      if (keepId) {
+        savedActiveByTarget[targetKey] = keepId;
+        focusedPane = 'secondary';
+      }
+      return;
+    }
+    savedSplit = !savedSplit;
+  }
+
+  function openShellMenu(e: MouseEvent): void {
+    const shells: Array<{ id: 'default' | 'zsh' | 'bash' | 'fish'; label: string }> = [
+      { id: 'default', label: 'Default login shell' },
+      { id: 'zsh', label: 'zsh' },
+      { id: 'bash', label: 'bash' },
+      { id: 'fish', label: 'fish' },
+    ];
+    ctxMenu.showAt(
+      e.currentTarget as HTMLElement,
+      shells.map((sh) => ({
+        label: sh.label,
+        checked: selectedShell === sh.id,
+        action: () => {
+          selectedShell = sh.id;
+          void spawnTerminal(undefined, sh.id);
+        },
+      })),
+      { align: 'end' },
+    );
+  }
+
+  /** Context menu for terminal tabs: Rename, Restart (when exited), Show in Agents, Close. */
   function tabMenu(e: MouseEvent, tab: IdeTermTab): void {
-    if (tab.kind !== 'local') return;
     e.preventDefault();
-    const shown = ws.getSession(tab.id)?.meta?.show_in_agents === true;
+    const isExited = tab.kind === 'local' && ws.statusMap[tab.id] === 'exited';
+    const shown = tab.kind === 'local' && ws.getSession(tab.id)?.meta?.show_in_agents === true;
     ctxMenu.show(e, [
-      {
-        label: 'Show in Agents',
-        checked: shown,
-        action: () => void ws.updateSessionMeta(tab.id, { show_in_agents: !shown }).catch((err) => toastError('Couldn’t change Show in Agents', err)),
-      },
+      { label: 'Rename tab…', icon: 'edit', action: () => void renameTerminal(tab) },
+      ...(isExited ? [{ label: 'Restart shell', icon: 'refresh' as const, action: () => void restartExitedTerminal(tab) }] : []),
+      ...(tab.kind === 'local'
+        ? [
+            {
+              label: 'Show in Agents',
+              checked: shown,
+              action: () => void ws.updateSessionMeta(tab.id, { show_in_agents: !shown }).catch((err) => toastError('Couldn’t change Show in Agents', err)),
+            },
+          ]
+        : []),
+      { separator: true },
+      { label: 'Close terminal…', icon: 'trash', danger: true, action: () => void killTerminal(tab) },
     ]);
   }
 
@@ -236,18 +334,30 @@
     {#if targetTabs.length > 0}
       <div class="iterm-tabs" role="group" aria-label="IDE terminals">
         {#each targetTabs as t (t.id)}
+          {@const exited = t.kind === 'local' && ws.statusMap[t.id] === 'exited'}
           <button
             type="button"
             class="iterm-tab"
             class:is-active={t.id === activeTab?.id}
             class:is-split-peer={t.id === secondTab?.id}
+            class:is-exited={exited}
             aria-pressed={t.id === activeTab?.id}
-            title={t.id === secondTab?.id ? `${t.cwd} (split pane)` : t.cwd}
-            onclick={() => (savedActiveByTarget[targetKey] = t.id)}
+            title={`${t.cwd}${exited ? ' (exited)' : ''}${t.id === secondTab?.id ? ' (split pane)' : ''} — double-click to rename`}
+            onclick={() => {
+              if (t.id === secondTab?.id) focusedPane = 'secondary';
+              else {
+                savedActiveByTarget[targetKey] = t.id;
+                focusedPane = 'primary';
+              }
+            }}
+            ondblclick={() => void renameTerminal(t)}
             oncontextmenu={(e) => tabMenu(e, t)}
           >
             <Icon name="terminal" size={12} />
             <span>{t.label}</span>
+            {#if exited}
+              <span class="iterm-exited-dot" title="Shell exited" aria-hidden="true"></span>
+            {/if}
           </button>
         {/each}
       </div>
@@ -255,15 +365,37 @@
 
     <span class="grow"></span>
 
+    {#if focusedExited && focusedTab}
+      <button
+        type="button"
+        class="btn small ghost iterm-restart-btn"
+        title="Restart exited shell"
+        onclick={() => focusedTab && void restartExitedTerminal(focusedTab)}
+        data-testid="ide-terminal-restart"
+      >
+        <Icon name="refresh" size={12} />
+        <span>Restart shell</span>
+      </button>
+    {/if}
     <button
       type="button"
       class="icon-btn"
-      aria-label="Find in terminal"
-      title="Find in terminal"
-      disabled={!activeTab}
-      onclick={() => primaryRef?.openFind()}
+      aria-label="Find in focused terminal"
+      title="Find in focused terminal"
+      disabled={!focusedTab}
+      onclick={() => focusedRef?.openFind()}
     >
       <Icon name="search" size={12} />
+    </button>
+    <button
+      type="button"
+      class="icon-btn"
+      aria-label="Clear terminal screen"
+      title="Clear terminal screen"
+      disabled={!focusedTab}
+      onclick={clearFocusedTerminal}
+    >
+      <Icon name="format" size={12} />
     </button>
     <button
       type="button"
@@ -275,25 +407,39 @@
     >
       <Icon name="plus" size={13} />
     </button>
+    {#if !isSshTarget}
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="Choose shell (zsh, bash, fish)"
+        title="New terminal with shell…"
+        aria-haspopup="menu"
+        disabled={!ide.hasTarget || spawning}
+        onclick={openShellMenu}
+        data-testid="ide-terminal-shell-picker"
+      >
+        <Icon name="chevronDown" size={12} />
+      </button>
+    {/if}
     <button
       type="button"
       class="icon-btn"
       class:is-split={savedSplit && targetTabs.length > 1}
       aria-pressed={savedSplit}
       aria-label="Split terminals side by side"
-      title="Split terminals side by side"
-      disabled={targetTabs.length < 2}
-      onclick={() => (savedSplit = !savedSplit)}
+      title={targetTabs.length === 1 ? 'Split terminal (opens a second shell)' : 'Split terminals side by side'}
+      disabled={!ide.hasTarget || targetTabs.length < 1 || spawning}
+      onclick={() => void toggleSplit()}
     >
       <Icon name="split" size={13} />
     </button>
     <button
       type="button"
       class="icon-btn"
-      aria-label="Kill active terminal"
-      title="Kill active terminal"
-      disabled={!activeTab}
-      onclick={() => activeTab && void killTerminal(activeTab)}
+      aria-label="Kill focused terminal"
+      title="Kill focused terminal"
+      disabled={!focusedTab}
+      onclick={() => focusedTab && void killTerminal(focusedTab)}
     >
       <Icon name="trash" size={13} />
     </button>
@@ -339,14 +485,28 @@
     <!-- No floating zoom/copy pill over the output: ⌘+ / ⌘− size the text, right-click or ⌘C copies. -->
     <div class="iterm-stage otto-force-dark" class:is-split={!!secondTab}>
       {#key activeTab.id}
-        <div class="iterm-pane">
+        <div
+          class="iterm-pane"
+          role="group"
+          aria-label={`Terminal ${activeTab.label}`}
+          class:is-focused={!!secondTab && focusedPane === 'primary'}
+          onfocusin={() => (focusedPane = 'primary')}
+          onpointerdown={() => (focusedPane = 'primary')}
+        >
           <LazyTerminal bind:this={primaryRef} sessionId={activeTab.id} forceDark autoFocus resumeOnOpen showToolbar={false} />
         </div>
       {/key}
       {#if secondTab}
         {#key secondTab.id}
-          <div class="iterm-pane">
-            <LazyTerminal sessionId={secondTab.id} forceDark resumeOnOpen showToolbar={false} />
+          <div
+            class="iterm-pane"
+            role="group"
+            aria-label={`Terminal ${secondTab.label}`}
+            class:is-focused={focusedPane === 'secondary'}
+            onfocusin={() => (focusedPane = 'secondary')}
+            onpointerdown={() => (focusedPane = 'secondary')}
+          >
+            <LazyTerminal bind:this={secondaryRef} sessionId={secondTab.id} forceDark resumeOnOpen showToolbar={false} />
           </div>
         {/key}
       {/if}
@@ -415,6 +575,21 @@
   }
   .is-split {
     color: var(--accent-text);
+  }
+  .iterm-exited-dot {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 50%;
+    background: var(--warning);
+    flex-shrink: 0;
+  }
+  .iterm-restart-btn {
+    color: var(--warning);
+    block-size: 22px;
+    padding-block: 0;
+  }
+  .iterm-pane.is-focused {
+    box-shadow: inset 0 2px 0 var(--accent-solid);
   }
   .iterm-state {
     flex: 1;

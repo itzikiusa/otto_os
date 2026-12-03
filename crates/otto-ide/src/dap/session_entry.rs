@@ -257,13 +257,18 @@ fn skip_unfinished_steps(snap: &mut IdeDebugSessionSnapshot) {
     snap.current_step = None;
 }
 
+pub(super) struct OutputBuffer {
+    entries: VecDeque<IdeDebugOutputEntry>,
+    total_bytes: usize,
+}
+
 pub(super) struct SessionEntry {
     pub(super) created_seq: u64,
     pub(super) owner_user_id: String,
     pub(super) orig_req: RwLock<IdeStartDebugReq>,
     pub(super) orig_ctx: RwLock<DapStartContext>,
     pub(super) snapshot: RwLock<IdeDebugSessionSnapshot>,
-    pub(super) output_buf: Mutex<VecDeque<IdeDebugOutputEntry>>,
+    pub(super) output_buf: Mutex<OutputBuffer>,
     pub(super) temp_run_to_cursor: Mutex<Option<(String, u32)>>,
     /// The last breakpoint stop: where it was and its instruction pointer
     /// (see `is_same_line_relocation`).
@@ -303,16 +308,25 @@ impl SessionEntry {
     ) -> Arc<Self> {
         let owner_user_id = ctx.owner_user_id.clone();
         let (events_tx, _) = broadcast::channel(128);
-        let mut output_buf = VecDeque::with_capacity(initial_output.len().min(MAX_DEBUG_OUTPUT));
+        let mut entries: VecDeque<IdeDebugOutputEntry> =
+            VecDeque::with_capacity(initial_output.len().min(MAX_DEBUG_OUTPUT));
+        let mut total_bytes = 0usize;
         let mut last_seq = 0u64;
         for mut item in initial_output {
-            if output_buf.len() >= MAX_DEBUG_OUTPUT {
-                output_buf.pop_front();
+            if entries.len() >= MAX_DEBUG_OUTPUT {
+                if let Some(removed) = entries.pop_front() {
+                    total_bytes = total_bytes.saturating_sub(removed.text.len());
+                }
             }
             last_seq += 1;
             item.seq = last_seq;
-            output_buf.push_back(item);
+            total_bytes = total_bytes.saturating_add(item.text.len());
+            entries.push_back(item);
         }
+        let output_buf = OutputBuffer {
+            entries,
+            total_bytes,
+        };
         let initial_snap = IdeDebugSessionSnapshot {
             id,
             revision: 1,
@@ -380,6 +394,7 @@ impl SessionEntry {
         self.output_buf
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .iter()
             .cloned()
             .collect()
@@ -584,20 +599,22 @@ impl SessionEntry {
         }
         {
             let mut buf = self.output_buf.lock().unwrap_or_else(|e| e.into_inner());
-            if buf.len() >= MAX_DEBUG_OUTPUT {
-                buf.pop_front();
+            if buf.entries.len() >= MAX_DEBUG_OUTPUT {
+                if let Some(removed) = buf.entries.pop_front() {
+                    buf.total_bytes = buf.total_bytes.saturating_sub(removed.text.len());
+                }
             }
             // Assigned under the buffer lock so ring order and `seq` order agree.
             let seq = self.output_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            buf.push_back(IdeDebugOutputEntry {
+            buf.total_bytes = buf.total_bytes.saturating_add(clipped.len());
+            buf.entries.push_back(IdeDebugOutputEntry {
                 category: category.to_string(),
                 text: clipped,
                 seq,
             });
-            let mut total_bytes: usize = buf.iter().map(|e| e.text.len()).sum();
-            while total_bytes > MAX_DEBUG_OUTPUT_BYTES && buf.len() > 1 {
-                if let Some(removed) = buf.pop_front() {
-                    total_bytes = total_bytes.saturating_sub(removed.text.len());
+            while buf.total_bytes > MAX_DEBUG_OUTPUT_BYTES && buf.entries.len() > 1 {
+                if let Some(removed) = buf.entries.pop_front() {
+                    buf.total_bytes = buf.total_bytes.saturating_sub(removed.text.len());
                 }
             }
         }

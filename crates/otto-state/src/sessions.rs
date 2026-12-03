@@ -347,8 +347,10 @@ impl SessionsRepo {
     }
 
     pub async fn create(&self, s: NewSession) -> Result<Session> {
-        self.project_context(&s.workspace_id, &s.meta).await?;
-        self.network_profile(&s.workspace_id, &s.meta).await?;
+        tokio::try_join!(
+            self.project_context(&s.workspace_id, &s.meta),
+            self.network_profile(&s.workspace_id, &s.meta),
+        )?;
         let id = new_id();
         let now = fmt(Utc::now());
         sqlx::query(
@@ -373,7 +375,23 @@ impl SessionsRepo {
         .await
         .map_err(dberr("create session"))?;
         bump_attribution_generation();
-        self.get(&id).await
+        let now_ts = ts(&now)?;
+        Ok(Session {
+            id,
+            workspace_id: s.workspace_id,
+            kind: s.kind,
+            provider: s.provider,
+            title: s.title,
+            status: SessionStatus::Running,
+            cwd: s.cwd,
+            provider_session_id: s.provider_session_id,
+            connection_id: s.connection_id,
+            created_by: s.created_by,
+            created_at: now_ts,
+            last_active_at: now_ts,
+            archived: false,
+            meta: s.meta,
+        })
     }
 
     pub async fn get(&self, id: &Id) -> Result<Session> {

@@ -40,6 +40,7 @@
   import { duplicateStepNode, GraphHistory } from './graphHistory';
   import PhoneOutline from './PhoneOutline.svelte';
   import { continueClashes, issueBlocks, missingSkills, stepProvider, wireAfter } from './stepRules';
+  import VersionCompareModal from './VersionCompareModal.svelte';
   import { plural } from '../../../lib/plural';
 
   interface Props {
@@ -54,6 +55,7 @@
   let graph = $state<WorkflowGraph>({ nodes: [], edges: [] });
   let types = $state<NodeTypeSpec[]>([]);
   let triggers = $state<WorkflowTrigger[]>([]);
+  let triggersError = $state<string | null>(null);
   let loadError = $state<string | null>(null);
   let dirty = $state(false);
   let selectedId = $state<string | null>(null);
@@ -65,7 +67,26 @@
   let starting = $state(false);
   let saving = $state(false);
   let instructions = $state('');
+  let instrMode = $state<'edit' | 'preview'>('edit');
+  let instrHtml = $state('');
+  let compareVersion = $state<number | null>(null);
+  let focusRequest = $state<{ id: string; seq: number } | null>(null);
+  let focusSeq = 0;
+  let copiedNode = $state<WorkflowNode | null>(null);
+  let histVer = $state(0);
   const history = new GraphHistory(50);
+  const canUndo = $derived((void histVer, history.canUndo));
+  const canRedo = $derived((void histVer, history.canRedo));
+  const instrWords = $derived(instructions.trim() ? instructions.trim().split(/\s+/).length : 0);
+  $effect(() => {
+    if (instrMode !== 'preview') return;
+    const text = instructions;
+    let alive = true;
+    void import('../../../lib/md').then(({ renderMarkdownGfm }) => {
+      if (alive) instrHtml = renderMarkdownGfm(text, { breaks: true });
+    });
+    return () => { alive = false; };
+  });
   /** "Open the prompt in a larger editor": one text param of the selected step. */
   let zoom = $state<{ field: string; label: string } | null>(null);
   const pickers = new InspectorOptions();
@@ -85,13 +106,25 @@
     else panel = p;
   }
 
+  async function reloadTriggers(): Promise<void> {
+    triggersError = null;
+    try {
+      triggers = await api.get<WorkflowTrigger[]>(`/workflows/${encodeURIComponent(workflowId)}/triggers`);
+    } catch (e) {
+      triggersError = loadErrorText(e);
+    }
+  }
   async function load(): Promise<void> {
     loadError = null;
+    triggersError = null;
     try {
       const [w, t, tr] = await Promise.all([
         api.get<Workflow>(`/workflows/${encodeURIComponent(workflowId)}`),
         api.get<NodeTypeSpec[]>('/workflows/node-types'),
-        api.get<WorkflowTrigger[]>(`/workflows/${encodeURIComponent(workflowId)}/triggers`).catch(() => []),
+        api.get<WorkflowTrigger[]>(`/workflows/${encodeURIComponent(workflowId)}/triggers`).catch((e) => {
+          triggersError = loadErrorText(e);
+          return [] as WorkflowTrigger[];
+        }),
       ]);
       apply(w);
       types = t;
@@ -108,6 +141,7 @@
     issues = [];
     blockers = [];
     history.reset();
+    histVer++;
   }
   $effect(() => {
     void workflowId;
@@ -127,26 +161,30 @@
   ]);
   const onlyWarnings = $derived(problems.every((p) => p.warning));
 
+  function pushHistory(snap: WorkflowGraph, opts?: { coalesceKey?: string }): void {
+    history.push(snap, opts);
+    histVer++;
+  }
   function edit(mutate: (n: WorkflowNode) => void): void {
     if (!selected) return;
-    history.push($state.snapshot(graph), { coalesceKey: `node:${selected.id}` });
+    pushHistory($state.snapshot(graph), { coalesceKey: `node:${selected.id}` });
     mutate(selected);
     dirty = true;
   }
   function editEdge(mutate: (e: WorkflowEdge) => void): void {
     if (!selectedEdge) return;
-    history.push($state.snapshot(graph), { coalesceKey: `edge:${selectedEdge.id}` });
+    pushHistory($state.snapshot(graph), { coalesceKey: `edge:${selectedEdge.id}` });
     mutate(selectedEdge);
     dirty = true;
   }
   function connect(source: string, target: string): void {
     if (source === target || graph.edges.some((e) => e.source === source && e.target === target)) return;
-    history.push($state.snapshot(graph));
+    pushHistory($state.snapshot(graph));
     graph.edges = [...graph.edges, { id: nextEdgeId(graph.edges, source, target), source, target }];
     dirty = true;
   }
   function deleteNode(id: string): void {
-    history.push($state.snapshot(graph));
+    pushHistory($state.snapshot(graph));
     graph.nodes = graph.nodes.filter((n) => n.id !== id);
     graph.edges = graph.edges.filter((e) => e.source !== id && e.target !== id);
     if (selectedId === id) selectedId = null;
@@ -156,7 +194,7 @@
     const snap = $state.snapshot(graph);
     const res = duplicateStepNode(snap, id);
     if (!res) return;
-    history.push(snap);
+    pushHistory(snap);
     graph = res.graph;
     selectedId = res.newNodeId;
     selectedEdgeId = null;
@@ -164,15 +202,37 @@
     inspectorOpen = true;
     dirty = true;
   }
+  function pasteCopiedNode(): void {
+    if (!copiedNode || copiedNode.kind === 'manual_trigger') return;
+    const snap = $state.snapshot(graph);
+    const existing = new Set(snap.nodes.map((n) => n.id));
+    let id = `${copiedNode.kind}-${Math.random().toString(36).slice(2, 7)}`;
+    while (existing.has(id)) id = `${copiedNode.kind}-${Math.random().toString(36).slice(2, 7)}`;
+    pushHistory(snap);
+    const after = selectedId ?? autoLayout(snap).layers.at(-1)?.at(-1) ?? null;
+    const clone: WorkflowNode = { ...structuredClone(copiedNode), id, name: `${copiedNode.name || copiedNode.kind} copy` };
+    graph.nodes = [...graph.nodes, clone];
+    const edges: { id: string }[] = [...graph.edges];
+    graph.edges = wireAfter(graph.edges, after, id, (s, tg) => {
+      const eid = nextEdgeId(edges, s, tg);
+      edges.push({ id: eid });
+      return eid;
+    });
+    selectedId = id;
+    selectedEdgeId = null;
+    panel = null;
+    inspectorOpen = true;
+    dirty = true;
+  }
   function deleteEdge(id: string): void {
-    history.push($state.snapshot(graph));
+    pushHistory($state.snapshot(graph));
     graph.edges = graph.edges.filter((e) => e.id !== id);
     if (selectedEdgeId === id) selectedEdgeId = null;
     dirty = true;
   }
   /** "+ Step": after the selected step (else the last one), wired in. */
   function addStep(t: NodeTypeSpec): void {
-    history.push($state.snapshot(graph));
+    pushHistory($state.snapshot(graph));
     const id = `${t.kind}-${Math.random().toString(36).slice(2, 7)}`;
     const layers = autoLayout(graph).layers;
     const after = selectedId ?? layers.at(-1)?.at(-1) ?? null;
@@ -185,9 +245,29 @@
     });
     selectedId = id;
     selectedEdgeId = null;
+    panel = null;
+    inspectorOpen = true;
+    dirty = true;
+  }
+  /** Insert a step in the middle of an existing edge (preserving its condition on the incoming half). */
+  function insertOnEdge(edgeId: string, t: NodeTypeSpec): void {
+    const edge = graph.edges.find((e) => e.id === edgeId);
+    if (!edge) return;
+    pushHistory($state.snapshot(graph));
+    const id = `${t.kind}-${Math.random().toString(36).slice(2, 7)}`;
+    graph.nodes = [...graph.nodes, { id, kind: t.kind, name: t.label, x: 0, y: 0, params: {} }];
+    const rest = graph.edges.filter((e) => e.id !== edgeId);
+    const e1: WorkflowEdge = { id: nextEdgeId(rest, edge.source, id), source: edge.source, target: id, ...(edge.condition ? { condition: edge.condition } : {}) };
+    const e2: WorkflowEdge = { id: nextEdgeId([...rest, e1], id, edge.target), source: id, target: edge.target };
+    graph.edges = [...rest, e1, e2];
+    selectedId = id;
+    selectedEdgeId = null;
+    panel = null;
+    inspectorOpen = true;
     dirty = true;
   }
   function restoreGraphSnapshot(next: WorkflowGraph | null): void {
+    histVer++;
     if (!next) return;
     graph = next;
     if (selectedId && !next.nodes.some((n) => n.id === selectedId)) selectedId = null;
@@ -205,6 +285,7 @@
     selectedEdgeId = null;
     panel = null;
     inspectorOpen = true;
+    focusRequest = { id: nodeId, seq: ++focusSeq };
   }
   function stepMenu(e: MouseEvent): void {
     const items: MenuItem[] = types.filter((t) => t.kind !== 'manual_trigger').map((t) => ({ label: t.label, hint: t.category, title: t.description, action: () => addStep(t) }));
@@ -235,8 +316,11 @@
       return false;
     }
     saving = true;
+    // Snapshot BEFORE async validation so edits typed while validating aren't mixed in.
+    const submitted = $state.snapshot(graph);
+    const submittedInstructions = instructionsDirty ? instructions : undefined;
     try {
-      const check = await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${id}/validate`, { graph });
+      const check = await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${id}/validate`, { graph: submitted });
       issues = check.issues ?? [];
       // A draft saves with its run issues (DR-028); only a save issue stops it.
       if (issues.some((i) => issueBlocks(i, 'save'))) {
@@ -244,8 +328,6 @@
         toasts.error('Not saved — resolve the problems above the canvas');
         return false;
       }
-      const submitted = $state.snapshot(graph);
-      const submittedInstructions = instructionsDirty ? instructions : undefined;
       const ok = await workflowsUi.saveGraph(id, submitted, wf.version, (w) => { wf = w; }, apply, submittedInstructions);
       if (ok && JSON.stringify($state.snapshot(graph)) === JSON.stringify(submitted)) dirty = false;
       if (ok) toasts.success('Saved');
@@ -277,6 +359,16 @@
     } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.metaKey)) {
       e.preventDefault();
       redoGraph();
+    } else if (key === 'd' && selected && selected.kind !== 'manual_trigger') {
+      e.preventDefault();
+      duplicateNode(selected.id);
+    } else if (key === 'c' && selected && selected.kind !== 'manual_trigger' && !window.getSelection()?.toString()) {
+      e.preventDefault();
+      copiedNode = $state.snapshot(selected);
+      toasts.info(`Copied “${selected.name || selected.kind}”`);
+    } else if (key === 'v' && copiedNode) {
+      e.preventDefault();
+      pasteCopiedNode();
     }
   }
 
@@ -309,7 +401,22 @@
   }
   async function restore(v: number): Promise<void> {
     const id = workflowId; // the version the person confirms, whatever opens meanwhile
-    if (!(await confirmer.ask(`The workflow goes back to version ${v}, saved as a new version. The current one stays in Versions.`, { title: `Restore version ${v}?`, confirmLabel: 'Restore' }))) return;
+    if (hasUnsaved) {
+      const choice = await confirmer.choose(
+        `You have unsaved edits. Save them first, or discard them before restoring version ${v}?`,
+        {
+          title: `Restore version ${v}?`,
+          options: [
+            { value: 'save', label: 'Save & restore', kind: 'primary' },
+            { value: 'discard', label: 'Discard & restore', kind: 'danger' }, // ui-guards: allow
+          ],
+        },
+      );
+      if (!choice.value) return;
+      if (choice.value === 'save' && !(await save())) return;
+    } else {
+      if (!(await confirmer.ask(`The workflow goes back to version ${v}, saved as a new version. The current one stays in Versions.`, { title: `Restore version ${v}?`, confirmLabel: 'Restore' }))) return;
+    }
     try {
       const w = await restoreWorkflowVersion(id, v);
       if (id === workflowId) {
@@ -428,7 +535,14 @@
               {/if}
             </div>
           {/if}
-          <EditorCanvas {graph} {selectedId} {selectedEdgeId} {invalid} {triggers} {defaultProvider}
+          {#if triggersError}
+            <div class="ed-trig-err">
+              <LoadState what="triggers" variant="compact" error={triggersError} empty onretry={() => void reloadTriggers()} />
+            </div>
+          {/if}
+          <EditorCanvas {graph} {selectedId} {selectedEdgeId} {invalid} {triggers} {types} {defaultProvider}
+            {canUndo} {canRedo} onundo={undoGraph} onredo={redoGraph} {focusRequest}
+            onaddstep={addStep} oninsertonedge={insertOnEdge}
             onselect={(id) => { selectedId = id; if (id) { panel = null; inspectorOpen = true; } }}
             onedgeselect={(id) => { selectedEdgeId = id; if (id) { panel = null; inspectorOpen = true; } }}
             onconnect={connect} ondeletenode={deleteNode} onduplicatenode={duplicateNode} ondeleteedge={deleteEdge} />
@@ -455,15 +569,34 @@
           {#if panel === 'triggers'}
             <TriggersPanel {workflowId} workflowName={wf.name} bind:triggers />
           {:else if panel === 'instructions'}
-            <p class="node-hint">Every run and every step follows these.</p>
-            <textarea dir="auto" class="ed-instr" rows="14" aria-label="Instructions" bind:value={instructions}></textarea>
+            <div class="ed-instr-head">
+              <p class="node-hint">Every run and every step follows these · {plural(instrWords, 'word')}</p>
+              <div class="ed-seg" role="group" aria-label="Instructions view">
+                <button type="button" class="ed-seg-b" class:on={instrMode === 'edit'} aria-pressed={instrMode === 'edit'} onclick={() => (instrMode = 'edit')}>Edit</button>
+                <button type="button" class="ed-seg-b" class:on={instrMode === 'preview'} aria-pressed={instrMode === 'preview'} onclick={() => (instrMode = 'preview')}>Preview</button>
+              </div>
+            </div>
+            {#if instrMode === 'edit'}
+              <textarea dir="auto" class="ed-instr" rows="14" aria-label="Instructions" bind:value={instructions}></textarea>
+            {:else}
+              <div class="ed-md-prev" dir="auto">
+                {#if instructions.trim()}{@html instrHtml}{:else}<span class="node-hint">No instructions yet.</span>{/if}
+              </div>
+            {/if}
             <button type="button" class="btn small" disabled={instructions === (wf.instructions ?? '')} onclick={() => void saveInstructions()}>Save instructions</button>
           {:else if panel === 'versions'}
             <LoadState what="the versions" variant="compact" loading={!versions && !versionsError} error={versionsError} onretry={() => void openVersions()}>
               <ol class="ed-versions">
                 {#each versions ?? [] as v (v.id)}
-                  <li><span>Version {v.version}{v.note ? ` · ${v.note}` : ''}<span class="node-hint"> · {rel(v.created_at)}</span></span>
-                    {#if v.version !== wf.version}<button type="button" class="btn small ghost" onclick={() => void restore(v.version)}>Restore</button>{/if}</li>
+                  <li>
+                    <span>Version {v.version}{v.note ? ` · ${v.note}` : ''}<span class="node-hint"> · {rel(v.created_at)}</span></span>
+                    {#if v.version !== wf.version}
+                      <span class="ed-vacts">
+                        <button type="button" class="btn small ghost" onclick={() => (compareVersion = v.version)}>Compare</button>
+                        <button type="button" class="btn small ghost" onclick={() => void restore(v.version)}>Restore</button>
+                      </span>
+                    {/if}
+                  </li>
                 {/each}
               </ol>
               {#if versionsMore && versions?.length}
@@ -472,7 +605,7 @@
             </LoadState>
           {:else if selected}
             {#key selected.id}
-              <StepInspector node={selected} {graph} {types} wsId={wf.workspace_id} {pickers} {defaultProvider} workflowName={wf.name} onedit={edit} onzoom={(field, label) => (zoom = { field, label })} />
+              <StepInspector node={selected} {graph} {types} wsId={wf.workspace_id} {pickers} {defaultProvider} workflowName={wf.name} onedit={edit} onzoom={(field, label) => (zoom = { field, label })} onduplicate={duplicateNode} ondelete={deleteNode} />
             {/key}
           {:else if selectedEdge}
             {#key selectedEdge.id}
@@ -496,6 +629,18 @@
     <textarea dir="auto" class="ed-instr" rows="28" aria-label={zoom.label} value={zoomText}
       oninput={(e) => { const v = e.currentTarget.value; const f = zoom!.field; edit((n) => (n.params = withParam(n.params, f, v))); }}></textarea>
   </Modal>
+{/if}
+
+{#if compareVersion !== null && wf}
+  <VersionCompareModal
+    {workflowId}
+    version={compareVersion}
+    currentVersion={wf.version ?? 1}
+    currentGraph={graph}
+    currentInstructions={instructions}
+    onrestore={(v) => void restore(v)}
+    onclose={() => (compareVersion = null)}
+  />
 {/if}
 
 {#if starting && wf}
@@ -621,6 +766,26 @@
     border-block-end: 1px solid var(--border);
     font-size: var(--fs-s);
   }
+  .ed-vacts { display: inline-flex; align-items: center; gap: var(--sp-1); flex: none; }
+  .ed-trig-err { padding: 4px var(--sp-4); border-block-end: 1px solid var(--border); background: var(--surface); }
+  .ed-instr-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; }
+  .ed-seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
+  .ed-seg-b { padding: 2px 8px; border: 0; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-xs); cursor: pointer; }
+  .ed-seg-b:hover { background: var(--hover); color: var(--text); }
+  .ed-seg-b.on { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+  .ed-md-prev {
+    min-block-size: 200px;
+    max-block-size: 360px;
+    overflow: auto;
+    padding: var(--sp-3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    font-size: var(--fs-s);
+    line-height: 1.5;
+  }
+  .ed-md-prev :global(p) { margin: 0 0 var(--sp-2); }
+  .ed-md-prev :global(p:last-child) { margin-block-end: 0; }
   .node-hint {
     margin: 0;
     font-size: var(--fs-s);

@@ -3,27 +3,32 @@
   // the message is sent: an image shows as a readable preview (aspect kept,
   // never cropped) that opens full size on click, a PDF as its name.
   import Icon from '../../../lib/components/Icon.svelte';
+  import { formatBytes } from '../../../lib/metric-format';
   import type { ComposerFile } from '../../../lib/stores/runtimeDrafts.svelte';
   import Lightbox from '../../../lib/components/Lightbox.svelte';
 
   let { images, onremove }: { images: ComposerFile[]; onremove: (index: number) => void } = $props();
   let opened = $state<ComposerFile | null>(null);
+  const fileSize = (b64: string): string => formatBytes(Math.max(0, Math.round((b64.length * 3) / 4)));
 </script>
 
 <div class="rt-images" data-testid="runtime-images">
   {#each images as img, i (i)}
+    {@const sizeLabel = fileSize(img.data_base64)}
     {#if img.mime.startsWith('image/')}
       <span class="rt-thumb">
-        <button type="button" class="rt-thumb-open" aria-label="Open {img.name}" title={img.name} onclick={() => (opened = img)}>
+        <button type="button" class="rt-thumb-open" aria-label="Open {img.name}" title="{img.name} ({sizeLabel})" onclick={() => (opened = img)}>
           <img src="data:{img.mime};base64,{img.data_base64}" alt={img.name} />
         </button>
+        <span class="rt-thumb-size">{sizeLabel}</span>
         <button type="button" class="rt-thumb-x" aria-label="Remove {img.name}" title="Remove" onclick={() => onremove(i)}>
           <Icon name="x" size={12} />
         </button>
       </span>
     {:else}
-      <span class="rt-image">
+      <span class="rt-image" title="{img.name} ({sizeLabel})">
         <Icon name="file" size={12} /><span class="ellipsis" dir="auto">{img.name}</span>
+        <span class="rt-file-size">{sizeLabel}</span>
         <button type="button" class="icon-btn" aria-label="Remove {img.name}" title="Remove" onclick={() => onremove(i)}>
           <Icon name="x" size={12} />
         </button>
@@ -72,6 +77,25 @@
     min-inline-size: 64px;
     max-inline-size: min(240px, 100%);
     object-fit: contain;
+  }
+  .rt-thumb-size {
+    position: absolute;
+    inset-block-end: 4px;
+    inset-inline-start: 4px;
+    padding: 0 4px;
+    border-radius: var(--radius-s);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+  }
+  .rt-file-size {
+    flex: none;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
   }
   .rt-thumb-x {
     position: absolute;

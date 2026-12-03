@@ -15,8 +15,10 @@
   import { sessionState } from '../../../lib/status';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import type { RuntimeProviderOrSlug } from '../../../lib/api/types';
+  import { threadsChrome } from '../threadsChrome.svelte';
+  import { messagePanes } from '../threadRelay';
   import { threads } from '../threadsStore.svelte';
-  import { answerItems, askEverySeat, continueWithAnswer, judgeChoices, seatNamer, stopSeats, synthesizeWith } from './councilStore.svelte';
+  import { answerItems, askEverySeat, continueWithAnswer, copyAnswer, judgeChoices, keepSeat, seatNamer, stopSeats, synthesizeWith } from './councilStore.svelte';
   import { PANE_STATE_LABEL, stoppable, stripModel, synthGate, type StripChip } from './paneStrip';
   import { runtimeThreads } from './runtimeThreads.svelte';
   import { runtimeViews } from './runtimeView.svelte';
@@ -49,6 +51,7 @@
   const busy = $derived(stoppable(model.chips));
   const synth = $derived(model.chips.find((c) => c.seat === 0 && c.id === council?.synthesis?.id) ?? null);
   const answered = $derived(synth?.state === 'answered');
+  const focusedChip = $derived(model.chips.find((c) => c.focused) ?? null);
   const anchorId = $derived(focusedId ?? paneIds[0] ?? null);
   const visible = $derived(phone ? !!council : paneIds.length >= 2);
   let stopping = $state(false);
@@ -69,7 +72,13 @@
     if (stopping) return;
     stopping = true;
     try {
-      await stopSeats(busy.map((c) => c.id));
+      const ids = busy.map((c) => c.id);
+      const rtIds = ids.filter((id) => !!runtimeThreads.get(id));
+      const legacyIds = ids.filter((id) => !runtimeThreads.get(id));
+      const tasks: Promise<unknown>[] = [];
+      if (rtIds.length) tasks.push(stopSeats(rtIds));
+      for (const id of legacyIds) tasks.push(ws.sendInput(id, '\x03'));
+      await Promise.allSettled(tasks);
     } finally {
       stopping = false;
     }
@@ -150,6 +159,39 @@
           Compare <Icon name="chevronDown" size={12} />
         </button>
       {:else if council}
+        {#if paneIds.length > 1}
+          <button
+            type="button"
+            class="btn small ghost"
+            class:ps-on={threadsChrome.syncScroll}
+            aria-pressed={threadsChrome.syncScroll}
+            title="Scroll all compared panes together"
+            data-testid="pane-strip-sync-scroll"
+            onclick={() => (threadsChrome.syncScroll = !threadsChrome.syncScroll)}
+          >
+            <Icon name="link" size={12} />Sync scroll
+          </button>
+        {/if}
+        {#if focusedChip && focusedChip.state === 'answered'}
+          <button
+            type="button"
+            class="btn small ghost"
+            title="Copy the focused model’s answer"
+            data-testid="pane-strip-copy-answer"
+            onclick={() => void copyAnswer(focusedChip.id)}
+          >
+            <Icon name="copy" size={12} />Copy answer
+          </button>
+          <button
+            type="button"
+            class="btn small ghost"
+            title="Keep only this model open in single view"
+            data-testid="pane-strip-keep-seat"
+            onclick={() => keepSeat(focusedChip.id)}
+          >
+            <Icon name="check" size={12} />Keep this seat
+          </button>
+        {/if}
         <button type="button" class="btn small ghost" data-testid="pane-strip-ask" onclick={() => anchorId && void askEverySeat(anchorId)}>
           <Icon name="send" size={12} />Ask every model…
         </button>
@@ -187,6 +229,15 @@
         {#if synth && answered}
           <button type="button" class="btn small primary" data-testid="pane-strip-continue" onclick={() => void continueWithAnswer(synth.id)}>
             Continue with this answer
+          </button>
+        {/if}
+      {:else}
+        <button type="button" class="btn small ghost" data-testid="pane-strip-message-all" onclick={() => void messagePanes(paneIds)}>
+          <Icon name="send" size={12} />Message all…
+        </button>
+        {#if busy.length}
+          <button type="button" class="btn small ghost" disabled={stopping} data-testid="pane-strip-stop" onclick={() => void stopAll()}>
+            <Icon name="stop" size={12} />{stopping ? 'Stopping…' : 'Stop all'}
           </button>
         {/if}
       {/if}
@@ -326,6 +377,10 @@
   .ps-actions [aria-disabled='true'] {
     opacity: var(--disabled-opacity);
     cursor: default;
+  }
+  .ps-on {
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   /* Narrow canvas: chips keep their names; the state word and the reason go
      to the chip's / button's title. */

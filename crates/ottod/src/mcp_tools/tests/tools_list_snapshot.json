@@ -212,6 +212,7 @@
     "otto_update_issue",
     "otto_update_personal_agent",
     "otto_update_personal_agent_schedule",
+    "otto_update_pr",
     "otto_update_scheduled_task",
     "otto_usage_summary",
     "otto_vault_backlinks",
@@ -334,6 +335,7 @@
     "otto_ui_request_control",
     "otto_update_confluence_page",
     "otto_update_issue",
+    "otto_update_pr",
     "otto_update_scheduled_task",
     "otto_usage_summary",
     "otto_vault_backlinks",
@@ -563,6 +565,7 @@
     "otto_update_issue",
     "otto_update_personal_agent",
     "otto_update_personal_agent_schedule",
+    "otto_update_pr",
     "otto_update_scheduled_task",
     "otto_usage_summary",
     "otto_vault_backlinks",
@@ -701,6 +704,7 @@
     "otto_update_issue",
     "otto_update_personal_agent",
     "otto_update_personal_agent_schedule",
+    "otto_update_pr",
     "otto_update_scheduled_task",
     "otto_vault_backlinks",
     "otto_vault_dir",
@@ -814,6 +818,7 @@
     "otto_ui_request_control",
     "otto_update_confluence_page",
     "otto_update_issue",
+    "otto_update_pr",
     "otto_update_scheduled_task",
     "otto_usage_summary",
     "otto_vault_backlinks",
@@ -3128,6 +3133,31 @@
           "items": {
             "type": "string"
           }
+        }
+      }
+    },
+    "otto_update_pr": {
+      "type": "object",
+      "properties": {
+        "repo_id": {
+          "type": "string",
+          "description": "Repo id, name, path or remote (any readable workspace). Omit = this session's repo."
+        },
+        "number": {
+          "type": "integer",
+          "description": "Pull request number (otto.list_prs)."
+        },
+        "pr_number": {
+          "type": "integer",
+          "description": "Alias of `number`."
+        },
+        "title": {
+          "type": "string",
+          "description": "New pull request title (omit to keep current)."
+        },
+        "description": {
+          "type": "string",
+          "description": "New pull request description / body in Markdown (omit to keep current)."
         }
       }
     },

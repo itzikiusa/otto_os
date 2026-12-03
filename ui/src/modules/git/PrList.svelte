@@ -156,7 +156,11 @@
       })
       .catch((e) => {
         if (!active) return;
-        if (hit) return; // a failed revalidation keeps the cached rows
+        if (hit) {
+          // Keep the cached rows, but tell the user revalidation failed with Retry.
+          refreshError = failText(causeOf(e), loadErrorText(e));
+          return;
+        }
         prs = [];
         hasMore = false;
         error = e instanceof Error && e.message ? e.message : 'Couldn’t load pull requests.';
@@ -485,7 +489,14 @@
   {/snippet}
 
   <!-- Always mounted: a status region inserted with its text is usually silent. -->
-  <div class="pr-refresh-err" role="status" class:empty={!refreshError}>{refreshError ? `Couldn’t refresh: ${refreshError}` : ''}</div>
+  <div class="pr-refresh-err" role="status" class:empty={!refreshError}>
+    {#if refreshError}
+      <span class="pr-refresh-msg" title={refreshError}>
+        {lastUpdated ? `Last refreshed ${rel(lastUpdated)}` : 'Showing cached list'} · Couldn’t refresh
+      </span>
+      <button type="button" class="btn small ghost" disabled={refreshing} onclick={() => void refresh(true)}>Retry</button><!-- ui-guards: allow -->
+    {/if}
+  </div>
 
   {#if prs.length === 0 && prefs.review}
     <EmptyState icon="eye" title="No reviews requested from you" body="No open pull request asks you for a review right now."
@@ -594,9 +605,19 @@
     padding: 0;
   }
   .pr-refresh-err {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     padding: 6px 12px;
     font-size: var(--fs-xs);
     color: var(--danger);
+  }
+  .pr-refresh-msg {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .pr-selcount {
     font-size: var(--fs-s);

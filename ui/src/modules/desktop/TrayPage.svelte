@@ -1,12 +1,11 @@
 <script lang="ts">
   // Menu-bar popover (`#/tray`, the desktop shell's `otto-tray` panel, 360×520
-  // over native popover vibrancy). Loaded once, hidden, at app start: it reads
-  // the existing endpoints — sessions, pending MCP approvals, notifications —
-  // again only when their events say they changed (see below), lists
-  // Needs you · Running · Today, and reports the counts to the shell so
-  // the menu-bar glyph shows a dot while work runs and turns amber when
-  // something needs you. Rows open the full Otto window at the right route.
-  // The assistant's own threads/reminders arrive with the assistant API.
+  // over native popover vibrancy). Built lazily on first click: it reads the
+  // existing endpoints — sessions, pending MCP approvals, notifications — only
+  // while shown, and disconnects its socket/pollers whenever hidden. The
+  // menu-bar glyph and tooltip themselves are driven from the primary app
+  // window (`lib/trayStatus.ts`). Rows open the full Otto window at the right
+  // route.
   import { onMount } from 'svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -28,6 +27,7 @@
   import { hiddenFromAgents, isForeground, SCRATCH_WORKSPACE_ID, visibleOnThisDevice } from '../../lib/stores/workspace.svelte';
   import {
     bar,
+    isTauri,
     onDesktopEvent,
     openInOtto,
     shortcuts,
@@ -194,12 +194,10 @@
       .slice(0, TODAY_MAX);
   });
 
-  // The glyph reports only a COMPLETE, error-free picture: an unavailable
-  // list must never read as "no agents need attention".
-  $effect(() => {
-    if (!loaded || loadError) return;
-    void tray.setStatus(running.length, needs.length).catch(() => {});
-  });
+  /** Popover visibility: lazily mounted when opened, so starts shown; set
+   *  false on `otto://tray-hidden` (or document hidden) to disconnect the
+   *  socket and stop pollers until the next `otto://tray-shown`. */
+  let shown = $state(true);
 
   /** One list: fetch on the background lane, keep the last good value on
    *  failure (the error shows with Retry). */
@@ -239,18 +237,17 @@
     if (e.key === 'Escape') void tray.hidePopover().catch(() => {});
   }
 
-  // Live only once signed in; the boot flow (App.svelte) moves the phase.
+  // Live only while signed in AND visible; hiding disconnects the socket and
+  // stops all pollers so the hidden popover stays completely idle.
   $effect(() => {
-    if (auth.phase !== 'ready') return;
+    if (auth.phase !== 'ready' || !shown) return;
     const sock = new TopicSocket(TOPICS);
     sock.start();
     // The tray has its own socket — its dots go stale when THAT one drops.
     sockUp = sock.registry.connected();
     const offConn = sock.registry.onConnection((c) => (sockUp = c));
-    // Hidden most of its life, yet its counts drive the menu-bar glyph: with
-    // the socket down it keeps the old cadence while hidden (`hidden`).
     const q = (on: readonly string[], run: (s: AbortSignal) => Promise<boolean>, safetyMs?: number) =>
-      liveQuery({ run, on, fallbackMs: POLL_MS, hidden: POLL_MS, safetyMs }, sock.registry);
+      liveQuery({ run, on, fallbackMs: POLL_MS, hidden: 'pause', safetyMs }, sock.registry);
     const ps = [
       q([], part<WorkspaceWithRole[]>('workspaces', '/workspaces', (v) => (workspaces = v))),
       q(
@@ -258,7 +255,7 @@
         part<Session[]>('working', '/sessions?archived=false&status=working', (v) => (working = v)),
       ),
       // Every approval write emits the event: no 5-minute re-read while the
-      // socket is up (it was ~360 GET /mcp/approvals a day with the tray idle).
+      // socket is up.
       q(['mcp_approval_changed'], part<McpApproval[]>('approvals', '/mcp/approvals?status=pending', (v) => (approvals = v)), EVENT_COMPLETE_SAFETY_MS),
       q(['notification', 'notifications_changed'], part<Notice[]>('notices', '/notifications', (v) => (notices = v))),
     ];
@@ -267,6 +264,7 @@
       for (const p of ps) p.stop();
       offConn();
       sock.stop();
+      sockUp = false;
       if (pollers === ps) pollers = [];
     };
   });
@@ -281,9 +279,28 @@
       })
       .catch(() => {});
     let disposed = false;
-    let unlisten: (() => void) | null = null;
+    let unlistenShown: (() => void) | null = null;
+    let unlistenHidden: (() => void) | null = null;
     let unlistenDaemon: (() => void) | null = null;
-    void onDesktopEvent('otto://tray-shown', refreshAll).then((fn) => (disposed ? fn() : (unlisten = fn)));
+    const onShown = (): void => {
+      if (shown) refreshAll();
+      else shown = true;
+    };
+    const onHidden = (): void => {
+      shown = false;
+    };
+    const onVis = (): void => {
+      if (document.visibilityState === 'hidden') shown = false;
+      else if (document.visibilityState === 'visible' && !shown) shown = true;
+    };
+    document.addEventListener('visibilitychange', onVis);
+    void onDesktopEvent('otto://tray-shown', onShown).then((fn) => (disposed ? fn() : (unlistenShown = fn)));
+    if (isTauri) {
+      void import('@tauri-apps/api/webviewWindow')
+        .then(({ getCurrentWebviewWindow }) => getCurrentWebviewWindow().listen('otto://tray-hidden', onHidden))
+        .then((fn) => (disposed ? fn() : (unlistenHidden = fn)))
+        .catch(() => {});
+    }
     void daemonSupervisor
       .onState((report) => (daemonReport = report))
       .then((fn) => (disposed ? fn() : (unlistenDaemon = fn)))
@@ -296,7 +313,9 @@
       .catch(() => {});
     return () => {
       disposed = true;
-      unlisten?.();
+      document.removeEventListener('visibilitychange', onVis);
+      unlistenShown?.();
+      unlistenHidden?.();
       unlistenDaemon?.();
     };
   });

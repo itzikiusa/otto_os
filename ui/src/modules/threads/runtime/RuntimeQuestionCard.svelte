@@ -1,6 +1,14 @@
+<script lang="ts" module>
+  import type { QuestionAnswer as DraftQuestionAnswer } from '../../../lib/api/types';
+  // Preserve draft answers while stepping through multiple pending requests (Next/Prev).
+  const draftStore = new Map<string, { answers: [string, DraftQuestionAnswer][]; other: [string, boolean][] }>();
+</script>
+
 <script lang="ts">
   import { SvelteMap } from 'svelte/reactivity';
   import type { QuestionAnswer, RuntimeRequest } from '../../../lib/api/types';
+  import { focusOnMount } from '../../../lib/focusOnMount';
+  import { isMacPlatform } from '../../../lib/keys';
   import { offersOther, otherAnswer, questionAnswerError, questionOutcome } from './questions';
   import { runtimeThreads } from './runtimeThreads.svelte';
   import { announce } from '../../../lib/announce.svelte';
@@ -14,10 +22,27 @@
   let { request, sessionId, agent, onanswered, docked = false }: { request: RuntimeRequest; sessionId: string; agent: string; onanswered: () => void; docked?: boolean } = $props();
   const answers = new SvelteMap<string, QuestionAnswer>();
   const other = new SvelteMap<string, boolean>();
+  const mac = isMacPlatform();
   let busy = $state(false);
   let error = $state<string | null>(null);
   const live = $derived(request.status === 'pending' && request.response_capability.type === 'live');
   const questions = $derived(request.questions ?? []);
+  let restoredId = '';
+  $effect(() => {
+    const id = request.id;
+    if (restoredId === id) return;
+    restoredId = id;
+    const saved = draftStore.get(id);
+    if (!saved) return;
+    answers.clear();
+    other.clear();
+    for (const [k, v] of saved.answers) answers.set(k, v);
+    for (const [k, v] of saved.other) other.set(k, v);
+  });
+  function syncDraft(): void {
+    if (!live) return;
+    draftStore.set(request.id, { answers: [...answers.entries()], other: [...other.entries()] });
+  }
   function initializeEmptyAnswers(): void {
     for (const q of questions) {
       if (q.allow_empty && !answers.has(q.id)) {
@@ -32,11 +57,16 @@
     const values = answer?.type === 'multi' ? answer.values : [];
     answers.set(id, { question_id: id, type: 'multi', values: checked ? [...values, value] : values.filter((v) => v !== value) });
   }
+  $effect(() => {
+    if (!live) return;
+    draftStore.set(request.id, { answers: [...answers.entries()], other: [...other.entries()] });
+  });
   async function dismiss(action: 'decline' | 'cancel'): Promise<void> {
     if (busy || !live) return;
     busy = true; error = null;
     try {
       await runtimeThreads.dismissQuestion(sessionId, request.id, action);
+      draftStore.delete(request.id);
       announce('Question dismissed'); onanswered();
     } catch (e) { error = `Couldn’t dismiss the question. ${loadErrorText(e)} Try again.`; }
     finally { busy = false; }
@@ -55,6 +85,7 @@
     if (link) void openExternal(link);
     try {
       await runtimeThreads.respondQuestion(sessionId, request.id, values);
+      draftStore.delete(request.id);
       announce('Answer sent');
       onanswered();
     } catch (e) {
@@ -78,18 +109,23 @@
           <label class="question-option">
             <input type={q.kind === 'multi' ? 'checkbox' : 'radio'} name={`${request.id}-${index}`}
               checked={!other.get(q.id) && (answers.get(q.id)?.type === 'single' ? (answers.get(q.id) as Extract<QuestionAnswer, { type: 'single' }>).value === option.value : answers.get(q.id)?.type === 'multi' && (answers.get(q.id) as Extract<QuestionAnswer, { type: 'multi' }>).values.includes(option.value))}
-              onchange={(e) => { other.set(q.id, false); if (q.kind === 'multi') toggle(q.id, option.value, e.currentTarget.checked); else answers.set(q.id, { question_id: q.id, type: 'single', value: option.value }); }} />
+              onchange={(e) => { other.set(q.id, false); if (q.kind === 'multi') toggle(q.id, option.value, e.currentTarget.checked); else { answers.set(q.id, { question_id: q.id, type: 'single', value: option.value }); syncDraft(); } }} />
             <span dir="auto">{option.label}{#if option.description}<small>{option.description}</small>{/if}</span>
           </label>
         {/each}
         {#if offersOther(q)}
           <label class="question-option"><input type="radio" name={`${request.id}-${index}`} checked={other.get(q.id) === true}
-            onchange={() => { other.set(q.id, true); answers.set(q.id, otherAnswer(q.id, '')); }} data-testid="runtime-question-other" />Other</label>
+            onchange={() => { other.set(q.id, true); answers.set(q.id, otherAnswer(q.id, '')); syncDraft(); }} data-testid="runtime-question-other" />Other</label>
         {/if}
         {#if q.kind === 'text' || other.get(q.id)}
           <label class="question-text">Your answer
-            <textarea rows="2" dir="auto" value={answers.get(q.id)?.type === 'text' ? (answers.get(q.id) as Extract<QuestionAnswer, { type: 'text' }>).text : ''}
-              oninput={(e) => { answers.set(q.id, otherAnswer(q.id, e.currentTarget.value)); }}></textarea>
+            {#if other.get(q.id)}
+              <textarea rows="2" dir="auto" use:focusOnMount value={answers.get(q.id)?.type === 'text' ? (answers.get(q.id) as Extract<QuestionAnswer, { type: 'text' }>).text : ''}
+                oninput={(e) => { answers.set(q.id, otherAnswer(q.id, e.currentTarget.value)); syncDraft(); }}></textarea>
+            {:else}
+              <textarea rows="2" dir="auto" value={answers.get(q.id)?.type === 'text' ? (answers.get(q.id) as Extract<QuestionAnswer, { type: 'text' }>).text : ''}
+                oninput={(e) => { answers.set(q.id, otherAnswer(q.id, e.currentTarget.value)); syncDraft(); }}></textarea>
+            {/if}
           </label>
         {/if}
       {:else}
@@ -103,7 +139,9 @@
   {#if live}
     <div class="qc-foot">
       <button class="btn qc-btn" type="button" disabled={busy} onclick={() => void dismiss('decline')}>Skip question</button>
-      <button class="btn primary qc-btn" type="submit" disabled={busy} data-testid="runtime-question-send">{busy ? 'Sending…' : 'Send answer'}</button>
+      <button class="btn primary qc-btn" type="submit" disabled={busy} data-testid="runtime-question-send">
+        {busy ? 'Sending…' : 'Send answer'}{#if !busy}<kbd class="qc-kbd">{mac ? '⌘↵' : 'Ctrl+↵'}</kbd>{/if}
+      </button>
     </div>
   {/if}
 </form>
@@ -114,7 +152,11 @@
   fieldset { border: 0; padding: 0; margin: 0 0 12px; min-width: 0; }
   legend { font-size: var(--fs-s); font-weight: 600; }
   .question-prompt { margin: 4px 0 8px; overflow-wrap: anywhere; }
-  .question-option { display: flex; align-items: start; gap: 8px; padding: 6px 0; min-height: var(--hit-min); font-size: var(--fs-s); overflow-wrap: anywhere; }
+  .question-option { display: flex; align-items: start; gap: 8px; padding: 6px 8px; margin-block: 2px; border: 1px solid transparent; border-radius: var(--radius-s); min-height: var(--hit-min); font-size: var(--fs-s); overflow-wrap: anywhere; cursor: pointer; }
+  .question-option:hover { background: var(--hover); }
+  .question-option:has(input:checked) { background: var(--accent-soft); border-color: var(--accent-line); }
+  .qc-kbd { margin-inline-start: 6px; font: inherit; font-size: var(--fs-xs); opacity: 0.75; }
+  @media (hover: none) { .qc-kbd { display: none; } }
   .question-option input { margin-block-start: 4px; flex-shrink: 0; }
   .question-option small { display: block; color: var(--text-dim); font-size: var(--fs-xs); }
   .question-text { display: grid; gap: 4px; font-size: var(--fs-s); }

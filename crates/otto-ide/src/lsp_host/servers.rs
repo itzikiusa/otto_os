@@ -298,8 +298,22 @@ pub struct RemoteLspSpec {
 
 /// Collect deterministic `bin` / `.bin` / `shims` / tool directories installed under
 /// `<data_dir>/toolchains` and `~/.otto/toolchains` without recursive tree walks.
+/// Cached by `(data_dir, toolchains_mtime)` for 60 s and invalidated by [`invalidate_detect_cache`].
 #[allow(clippy::disallowed_methods)]
 pub fn collect_toolchain_bin_dirs(data_dir: &Path) -> Vec<PathBuf> {
+    let now = Instant::now();
+    let tc_mtime = std::fs::metadata(data_dir.join("toolchains"))
+        .and_then(|m| m.modified())
+        .ok();
+    let cache_key = (data_dir.to_path_buf(), tc_mtime);
+    if let Ok(guard) = detect_caches().lock() {
+        if let Some((born, cached)) = guard.toolchain_bins.get(&cache_key) {
+            if now.duration_since(*born) < DETECT_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
     let mut out =
         crate::toolchains::ToolchainManager::new(data_dir.to_path_buf()).extra_local_bin_dirs();
     let root = data_dir.join("toolchains");
@@ -315,6 +329,18 @@ pub fn collect_toolchain_bin_dirs(data_dir: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out.dedup();
+
+    if let Ok(mut guard) = detect_caches().lock() {
+        if guard.toolchain_bins.len() >= MAX_IDE_DETECT_CACHE_ENTRIES {
+            guard
+                .toolchain_bins
+                .retain(|_, (born, _)| now.duration_since(*born) < DETECT_CACHE_TTL);
+            if guard.toolchain_bins.len() >= MAX_IDE_DETECT_CACHE_ENTRIES {
+                guard.toolchain_bins.clear();
+            }
+        }
+        guard.toolchain_bins.insert(cache_key, (now, out.clone()));
+    }
     out
 }
 
@@ -474,12 +500,38 @@ fn collect_developer_bin_dirs(
 }
 
 /// Build an augmented `PATH` string scoped to `caller_is_root` and an optional
-/// injected login-shell snapshot.
+/// injected login-shell snapshot (cached for 60 s and invalidated by [`invalidate_detect_cache`]).
+#[allow(clippy::disallowed_methods)]
 pub fn augmented_local_path_for_user(
     data_dir: &Path,
     shell_env: Option<&BTreeMap<String, String>>,
     caller_is_root: bool,
 ) -> String {
+    let now = Instant::now();
+    let tc_mtime = std::fs::metadata(data_dir.join("toolchains"))
+        .and_then(|m| m.modified())
+        .ok();
+    let shell_path = shell_env.and_then(|m| m.get("PATH")).cloned();
+    let sys_path = if caller_is_root {
+        std::env::var("PATH").unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let cache_key: AugPathKey = (
+        data_dir.to_path_buf(),
+        tc_mtime,
+        shell_path,
+        sys_path.clone(),
+        caller_is_root,
+    );
+    if let Ok(guard) = detect_caches().lock() {
+        if let Some((born, cached)) = guard.aug_paths.get(&cache_key) {
+            if now.duration_since(*born) < DETECT_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
     let mut parts: Vec<String> = Vec::with_capacity(32);
     let mut push_unique = |s: String| {
         if !s.is_empty() && !parts.contains(&s) {
@@ -495,12 +547,24 @@ pub fn augmented_local_path_for_user(
         }
     }
     if caller_is_root {
-        let sys_path = std::env::var("PATH").unwrap_or_default();
         for seg in sys_path.split(':') {
             push_unique(seg.to_string());
         }
     }
-    parts.join(":")
+    let joined = parts.join(":");
+
+    if let Ok(mut guard) = detect_caches().lock() {
+        if guard.aug_paths.len() >= MAX_IDE_DETECT_CACHE_ENTRIES {
+            guard
+                .aug_paths
+                .retain(|_, (born, _)| now.duration_since(*born) < DETECT_CACHE_TTL);
+            if guard.aug_paths.len() >= MAX_IDE_DETECT_CACHE_ENTRIES {
+                guard.aug_paths.clear();
+            }
+        }
+        guard.aug_paths.insert(cache_key, (now, joined.clone()));
+    }
+    joined
 }
 
 /// Build an augmented `PATH` string prepending `<data_dir>/toolchains` bin dirs
@@ -841,12 +905,18 @@ fn resolve_plugin_spec_in_search(spec: &PluginLspServerSpec, search_dirs: &[Path
 
 const DETECT_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_IDE_DETECT_CACHE_ENTRIES: usize = 16;
+const MAX_SINGLE_DETECT_CACHE_ENTRIES: usize = 64;
 
 type IdeDetectKey = (PathBuf, Option<SystemTime>, Vec<(String, String)>);
+type SingleDetectKey = (IdeDetectKey, String, String);
+type AugPathKey = (PathBuf, Option<SystemTime>, Option<String>, String, bool);
 
 struct DetectCaches {
     plain: Option<(Instant, Vec<Resolved>)>,
     with_ide: HashMap<IdeDetectKey, (Instant, Vec<Resolved>)>,
+    single_with_ide: HashMap<SingleDetectKey, (Instant, Option<Resolved>)>,
+    toolchain_bins: HashMap<(PathBuf, Option<SystemTime>), (Instant, Vec<PathBuf>)>,
+    aug_paths: HashMap<AugPathKey, (Instant, String)>,
 }
 
 fn detect_caches() -> &'static Mutex<DetectCaches> {
@@ -855,6 +925,9 @@ fn detect_caches() -> &'static Mutex<DetectCaches> {
         Mutex::new(DetectCaches {
             plain: None,
             with_ide: HashMap::new(),
+            single_with_ide: HashMap::new(),
+            toolchain_bins: HashMap::new(),
+            aug_paths: HashMap::new(),
         })
     })
 }
@@ -864,6 +937,9 @@ pub fn invalidate_detect_cache() {
     if let Ok(mut guard) = detect_caches().lock() {
         guard.plain = None;
         guard.with_ide.clear();
+        guard.single_with_ide.clear();
+        guard.toolchain_bins.clear();
+        guard.aug_paths.clear();
     }
 }
 
@@ -1000,10 +1076,17 @@ pub fn resolve_lang_with_ide(
         .map(|s| (s.language.clone(), s.command.clone()))
         .collect();
     let cache_key: IdeDetectKey = (data_dir.to_path_buf(), tc_mtime, spec_fp);
+    let env_path_snap = std::env::var("PATH").unwrap_or_default();
+    let single_key: SingleDetectKey = (cache_key.clone(), norm.to_string(), env_path_snap);
     if let Ok(guard) = detect_caches().lock() {
         if let Some((born, cached)) = guard.with_ide.get(&cache_key) {
             if now.duration_since(*born) < DETECT_CACHE_TTL {
                 return cached.iter().find(|r| r.lang == norm).cloned();
+            }
+        }
+        if let Some((born, cached)) = guard.single_with_ide.get(&single_key) {
+            if now.duration_since(*born) < DETECT_CACHE_TTL {
+                return cached.clone();
             }
         }
     }
@@ -1027,6 +1110,19 @@ pub fn resolve_lang_with_ide(
             }
             None => resolved = Some(plugin_resolved),
         }
+    }
+    if let Ok(mut guard) = detect_caches().lock() {
+        if guard.single_with_ide.len() >= MAX_SINGLE_DETECT_CACHE_ENTRIES {
+            guard
+                .single_with_ide
+                .retain(|_, (born, _)| now.duration_since(*born) < DETECT_CACHE_TTL);
+            if guard.single_with_ide.len() >= MAX_SINGLE_DETECT_CACHE_ENTRIES {
+                guard.single_with_ide.clear();
+            }
+        }
+        guard
+            .single_with_ide
+            .insert(single_key, (now, resolved.clone()));
     }
     resolved
 }

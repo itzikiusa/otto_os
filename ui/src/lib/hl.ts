@@ -142,9 +142,11 @@ export { escapeHtml };
 // keeps insertion order = recency): the old clear-all-when-full turned the
 // second pass over a >20k-unique-line diff into 100 % misses.
 const hlCache = new Map<string, string>();
-const HL_CACHE_MAX = 20_000;
-/** Evicted together once the cap is hit, so eviction isn't a per-insert cost. */
-const HL_EVICT_BATCH = 2_000;
+const HL_CACHE_MAX = 10_000;
+const HL_CACHE_MAX_CHARS = 2_000_000;
+/** Lines longer than this (e.g. minified bundles/JSON) are escaped without tokenizing. */
+export const HL_LINE_MAX = 2_000;
+let hlCacheChars = 0;
 
 function cacheGet(key: string): string | undefined {
   const hit = hlCache.get(key);
@@ -156,14 +158,22 @@ function cacheGet(key: string): string | undefined {
 }
 
 function cachePut(key: string, html: string): void {
-  if (hlCache.size >= HL_CACHE_MAX) {
-    let n = 0;
-    for (const k of hlCache.keys()) {
-      hlCache.delete(k);
-      if (++n >= HL_EVICT_BATCH) break;
-    }
+  const cost = key.length + html.length;
+  if (cost > HL_CACHE_MAX_CHARS / 4) return;
+  const prev = hlCache.get(key);
+  if (prev !== undefined) {
+    hlCacheChars -= key.length + prev.length;
+    hlCache.delete(key);
   }
   hlCache.set(key, html);
+  hlCacheChars += cost;
+  while (hlCache.size > HL_CACHE_MAX || (hlCache.size > 1 && hlCacheChars > HL_CACHE_MAX_CHARS)) {
+    const oldest = hlCache.keys().next().value;
+    if (oldest === undefined) break;
+    const oldVal = hlCache.get(oldest);
+    if (oldVal !== undefined) hlCacheChars = Math.max(0, hlCacheChars - (oldest.length + oldVal.length));
+    hlCache.delete(oldest);
+  }
 }
 
 /** Languages tried by [`autoLang`] — the ones agents actually print
@@ -198,9 +208,9 @@ export function highlightBlock(text: string, lang: string | null): string {
   }
 }
 
-/** Highlight a single line; returns trusted HTML (escaped on fallback). */
+/** Highlight a single line; returns trusted HTML (escaped on fallback or minified lines > HL_LINE_MAX). */
 export function highlightLine(content: string, lang: string | null): string {
-  if (!lang || !hljs || !hljs.getLanguage(lang)) return escapeHtml(content);
+  if (!lang || !hljs || !hljs.getLanguage(lang) || content.length > HL_LINE_MAX) return escapeHtml(content);
   const key = `${lang} ${content}`;
   const hit = cacheGet(key);
   if (hit !== undefined) return hit;
@@ -263,24 +273,54 @@ export function splitHighlighted(html: string): string[] {
 }
 
 // Recently highlighted blocks (a preview reopened, a code block re-rendered
-// after hljs landed). Small: the md cache above it keeps the rendered prose.
-const blockCache = new Map<string, string[]>();
-const BLOCK_CACHE_MAX = 48;
+// after hljs landed). Keyed by dual-32-bit hash + length + head/tail instead
+// of duplicating 64 KB source strings as Map keys, bounded to 16 entries / 1M chars.
+const blockCache = new Map<string, { lines: string[]; chars: number }>();
+const BLOCK_CACHE_MAX = 16;
+const BLOCK_CACHE_MAX_CHARS = 1_000_000;
+let blockCacheChars = 0;
 /** Blocks past this size are escaped, not tokenized (a 400 KB file preview
  *  would stall the main thread for ~0.5 s). */
 export const HL_BLOCK_MAX = 256 * 1024;
 
+function hasOversizedLine(text: string): boolean {
+  let start = 0;
+  while (start < text.length) {
+    const nl = text.indexOf('\n', start);
+    const end = nl < 0 ? text.length : nl;
+    if (end - start > HL_LINE_MAX) return true;
+    if (nl < 0) break;
+    start = nl + 1;
+  }
+  return false;
+}
+
+function blockCacheKey(lang: string, text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  const head = text.slice(0, 32);
+  const tail = text.length > 32 ? text.slice(-32) : '';
+  return `${lang}\0${text.length}\0${h1 >>> 0}\0${h2 >>> 0}\0${head}\0${tail}`;
+}
+
 /** Highlight `text` as ONE block and return its lines as trusted HTML
- *  (escaped when hljs is not loaded, the language is unknown, or the block is
- *  over `HL_BLOCK_MAX`). */
+ *  (escaped when hljs is not loaded, the language is unknown, a minified line
+ *  exceeds `HL_LINE_MAX`, or the block is over `HL_BLOCK_MAX`). */
 export function highlightLines(text: string, lang: string | null): string[] {
-  if (!lang || !hljs || !hljs.getLanguage(lang) || text.length > HL_BLOCK_MAX) return text.split('\n').map(escapeHtml);
-  const key = `${lang}\u0000${text}`;
+  if (!lang || !hljs || !hljs.getLanguage(lang) || text.length > HL_BLOCK_MAX || hasOversizedLine(text)) {
+    return text.split('\n').map(escapeHtml);
+  }
+  const key = blockCacheKey(lang, text);
   const hit = blockCache.get(key);
   if (hit) {
     blockCache.delete(key);
     blockCache.set(key, hit);
-    return hit;
+    return hit.lines;
   }
   let out: string[];
   try {
@@ -289,10 +329,18 @@ export function highlightLines(text: string, lang: string | null): string[] {
     out = text.split('\n').map(escapeHtml);
   }
   if (text.length <= 64 * 1024) {
-    blockCache.set(key, out);
-    if (blockCache.size > BLOCK_CACHE_MAX) {
-      const oldest = blockCache.keys().next().value;
-      if (oldest !== undefined) blockCache.delete(oldest);
+    let chars = 0;
+    for (let i = 0; i < out.length; i++) chars += out[i].length;
+    if (chars <= BLOCK_CACHE_MAX_CHARS) {
+      blockCache.set(key, { lines: out, chars });
+      blockCacheChars += chars;
+      while (blockCache.size > BLOCK_CACHE_MAX || (blockCache.size > 1 && blockCacheChars > BLOCK_CACHE_MAX_CHARS)) {
+        const oldest = blockCache.keys().next().value;
+        if (oldest === undefined) break;
+        const dropped = blockCache.get(oldest);
+        if (dropped) blockCacheChars = Math.max(0, blockCacheChars - dropped.chars);
+        blockCache.delete(oldest);
+      }
     }
   }
   return out;

@@ -149,6 +149,139 @@ pub(crate) async fn head_sha_and_subject(root: PathBuf) -> Option<(String, Strin
     .flatten()
 }
 
+/// Well-known SHA-1 empty tree OID (`git hash-object -t tree /dev/null`).
+pub(crate) const SHA1_EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Returns `true` when `root` opens as a standard SHA-1 repository in `libgit2`
+/// (which does not support SHA-256 object format). Used to avoid spawning
+/// `git hash-object -t tree --stdin` on SHA-1 repos while keeping SHA-256 fallback.
+pub(crate) async fn is_sha1_repo(root: PathBuf) -> bool {
+    off_runtime(usize::MAX, move || Repository::open(&root).is_ok())
+        .await
+        .unwrap_or(false)
+}
+
+/// Detect any active multi-step git operation (`rebase` / `merge` /
+/// `cherry_pick` / `revert`) in ONE blocking filesystem hop instead of
+/// 6 sequential `tokio::fs::metadata` hops.
+pub(crate) async fn op_in_progress_fs(root: PathBuf) -> Option<&'static str> {
+    off_runtime(usize::MAX, move || {
+        let gd = git_dir_fs(&root)?;
+        for (file, op) in [
+            ("rebase-merge", "rebase"),
+            ("rebase-apply", "rebase"),
+            ("MERGE_HEAD", "merge"),
+            ("CHERRY_PICK_HEAD", "cherry_pick"),
+            ("REVERT_HEAD", "revert"),
+        ] {
+            if std::fs::metadata(gd.join(file)).is_ok() {
+                return Some(op);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Read the branch HEAD symbolically points to (`Ok(Some(branch))`), detached
+/// (`Ok(None)`), or `Err(())` when `libgit2` cannot answer (e.g. SHA-256 repo),
+/// signalling the caller to fall back to `git symbolic-ref`.
+pub(crate) async fn symbolic_head(root: PathBuf) -> std::result::Result<Option<String>, ()> {
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).map_err(|_| ())?;
+        let head = repo.find_reference("HEAD").map_err(|_| ())?;
+        match head.kind() {
+            Some(git2::ReferenceType::Symbolic) => {
+                let target = head.symbolic_target().map_err(|_| ())?.ok_or(())?;
+                if let Some(short) = target.strip_prefix("refs/heads/") {
+                    if !short.is_empty() {
+                        return Ok(Some(short.to_string()));
+                    }
+                }
+                Err(())
+            }
+            Some(git2::ReferenceType::Direct) => Ok(None),
+            None => Err(()),
+        }
+    })
+    .await
+    .map_err(|_| ())?
+}
+
+/// Checked-out branch name (including unborn branches), or `"HEAD"` when
+/// detached. `Err(())` tells the caller to fall back to `git`.
+pub(crate) async fn current_branch(root: PathBuf) -> std::result::Result<String, ()> {
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).map_err(|_| ())?;
+        let head = repo.find_reference("HEAD").map_err(|_| ())?;
+        match head.kind() {
+            Some(git2::ReferenceType::Symbolic) => {
+                let target = head.symbolic_target().map_err(|_| ())?.ok_or(())?;
+                if let Some(short) = target.strip_prefix("refs/heads/") {
+                    if !short.is_empty() {
+                        return Ok(short.to_string());
+                    }
+                }
+                Err(())
+            }
+            Some(git2::ReferenceType::Direct) if head.target().is_some() => Ok("HEAD".to_string()),
+            _ => Err(()),
+        }
+    })
+    .await
+    .map_err(|_| ())?
+}
+
+/// In-process `git rev-parse <reference>` via `git2`. Returns `None` on any
+/// error or unrecognized revspec so `LocalGit::rev_parse` falls back to `git`
+/// and preserves exact error messages and SHA-256 support.
+pub(crate) async fn rev_parse(root: PathBuf, reference: String) -> Option<String> {
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).ok()?;
+        let obj = repo.revparse_single(&reference).ok()?;
+        Some(obj.id().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// In-process `git rev-parse --verify --quiet refs/heads/<branch>` via `git2`.
+/// Returns `None` if `libgit2` cannot open the repo (e.g. SHA-256), letting
+/// `LocalGit::branch_exists` fall back to `git`.
+pub(crate) async fn branch_exists(root: PathBuf, branch: String) -> Option<bool> {
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).ok()?;
+        let refname = format!("refs/heads/{branch}");
+        let exists = repo
+            .find_reference(&refname)
+            .and_then(|r| r.resolve())
+            .is_ok_and(|r| r.target().is_some());
+        Some(exists)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// In-process `git rev-parse --verify --quiet <r>^{commit}` via `git2`.
+/// Returns `None` for revspecs with `@`/`:`/leading `-` or non-SHA-1 repos so
+/// the caller falls back to `git`.
+pub(crate) async fn verify_commit_ref(root: PathBuf, reference: String) -> Option<bool> {
+    if reference.starts_with('-') || reference.contains('@') || reference.contains(':') {
+        return None;
+    }
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).ok()?;
+        Some(peel_rev_to_commit_oid(&repo, &reference).is_some())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Read a blob at `rev:rel_path`, capped at `max_bytes`. Returns:
 /// - `Ok(Some((bytes, truncated)))` if found as a blob,
 /// - `Ok(None)` if revision/path is missing or not a blob (e.g. a tree),

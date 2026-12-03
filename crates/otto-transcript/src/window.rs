@@ -56,27 +56,36 @@ impl LineIndex {
                 ..Self::default()
             };
         }
+        let remaining = meta.len() - self.end;
+        if remaining == 0 {
+            return Ok(());
+        }
         f.seek(SeekFrom::Start(self.end))?;
-        let mut reader = f.take(meta.len() - self.end);
-        let mut buf = vec![0u8; SCAN_CHUNK];
+        let mut reader = f.take(remaining);
+        let mut buf = vec![0u8; (remaining as usize).min(SCAN_CHUNK)];
         let (mut at, mut line, mut blank) = (self.end, self.end, true);
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 return Ok(());
             }
-            let mut rest = &buf[..n];
-            while let Some(nl) = memchr::memchr(b'\n', rest) {
-                blank = blank && rest[..nl].iter().all(u8::is_ascii_whitespace);
+            let mut prev = 0usize;
+            for nl in memchr::memchr_iter(b'\n', &buf[..n]) {
+                if blank && !buf[prev..nl].iter().all(u8::is_ascii_whitespace) {
+                    blank = false;
+                }
                 if !blank {
                     self.starts.push(line);
                 }
-                at += nl as u64 + 1;
-                (line, blank, self.end) = (at, true, at);
-                rest = &rest[nl + 1..];
+                let next = at + (nl - prev) as u64 + 1;
+                (at, line, blank, self.end) = (next, next, true, next);
+                prev = nl + 1;
             }
-            blank = blank && rest.iter().all(u8::is_ascii_whitespace);
-            at += rest.len() as u64;
+            let tail = &buf[prev..n];
+            if blank && !tail.iter().all(u8::is_ascii_whitespace) {
+                blank = false;
+            }
+            at += tail.len() as u64;
         }
     }
 }
@@ -91,16 +100,18 @@ fn file_id(_: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
+type IndexCache = HashMap<PathBuf, Arc<RwLock<LineIndex>>>;
+
+fn index_cache() -> &'static Mutex<IndexCache> {
+    static CACHE: OnceLock<Mutex<IndexCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
 /// Shared cached `RwLock<LineIndex>` slot brought up to date without cloning
 /// the offset vector on concurrent reads.
 fn line_index_slot(path: &Path) -> std::io::Result<Arc<RwLock<LineIndex>>> {
-    type Slot = Arc<RwLock<LineIndex>>;
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Slot>>> = OnceLock::new();
     let slot = {
-        let mut map = CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut map = index_cache().lock().unwrap_or_else(|p| p.into_inner());
         if map.len() >= CACHED_INDEXES && !map.contains_key(path) {
             if let Some(old) = map.keys().next().cloned() {
                 map.remove(&old);
@@ -118,6 +129,217 @@ fn line_index_slot(path: &Path) -> std::io::Result<Arc<RwLock<LineIndex>>> {
         idx.update(path)?;
     }
     Ok(slot)
+}
+
+/// Cached `(file_id, byte_offset, record_count)` for cold tail opens so
+/// reopening a long transcript scans 0 bytes before the tail window without
+/// allocating a full `LineIndex` (`Vec<u64>`).
+type TailCountCache = HashMap<PathBuf, (Option<(u64, u64)>, u64, usize)>;
+
+fn tail_count_cache() -> &'static Mutex<TailCountCache> {
+    static CACHE: OnceLock<Mutex<TailCountCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Offset just past the last `b'\n'` in `f` (matching `LineIndex::end`).
+fn last_complete_end(f: &mut std::fs::File, len: u64) -> std::io::Result<u64> {
+    const PROBE: usize = 64 * 1024;
+    let mut pos = len;
+    let mut buf = [0u8; PROBE];
+    while pos > 0 {
+        let start = pos.saturating_sub(PROBE as u64);
+        let want = (pos - start) as usize;
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(&mut buf[..want])?;
+        if let Some(nl) = memchr::memrchr(b'\n', &buf[..want]) {
+            return Ok(start + nl as u64 + 1);
+        }
+        pos = start;
+    }
+    Ok(0)
+}
+
+/// Count complete non-blank lines in `[from..to)` using SIMD `memchr_iter`
+/// without storing line offsets.
+fn count_non_blank_lines(f: &mut std::fs::File, from: u64, to: u64) -> std::io::Result<usize> {
+    if to <= from {
+        return Ok(0);
+    }
+    f.seek(SeekFrom::Start(from))?;
+    let remaining = to - from;
+    let mut reader = f.by_ref().take(remaining);
+    let mut buf = vec![0u8; (remaining as usize).min(256 * 1024)];
+    let mut count = 0usize;
+    let mut blank = true;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(count);
+        }
+        let mut prev = 0usize;
+        for nl in memchr::memchr_iter(b'\n', &buf[..n]) {
+            if blank && !buf[prev..nl].iter().all(u8::is_ascii_whitespace) {
+                blank = false;
+            }
+            if !blank {
+                count += 1;
+            }
+            blank = true;
+            prev = nl + 1;
+        }
+        let tail = &buf[prev..n];
+        if blank && !tail.iter().all(u8::is_ascii_whitespace) {
+            blank = false;
+        }
+    }
+}
+
+/// Count non-blank records strictly before `start`, reusing any cached
+/// `(file_id, offset, count)` checkpoint at or before `start`.
+fn records_before(
+    path: &Path,
+    f: &mut std::fs::File,
+    fid: Option<(u64, u64)>,
+    start: u64,
+) -> std::io::Result<usize> {
+    if start == 0 {
+        return Ok(0);
+    }
+    let cached = tail_count_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(path)
+        .copied();
+    let count = match cached {
+        Some((cf, off, cnt)) if cf == fid && off == start => return Ok(cnt),
+        Some((cf, off, cnt)) if cf == fid && off < start => {
+            cnt + count_non_blank_lines(f, off, start)?
+        }
+        _ => count_non_blank_lines(f, 0, start)?,
+    };
+    let mut map = tail_count_cache().lock().unwrap_or_else(|p| p.into_inner());
+    if map.len() >= CACHED_INDEXES && !map.contains_key(path) {
+        if let Some(old) = map.keys().next().cloned() {
+            map.remove(&old);
+        }
+    }
+    map.insert(path.to_path_buf(), (fid, start, count));
+    Ok(count)
+}
+
+/// Fast seek-to-tail path for cold opens (`before == None` and file larger
+/// than `budget`, with no warm `LineIndex`): seeks directly to
+/// `end.saturating_sub(budget)`, advances to the first complete non-blank
+/// line, and folds in one pass without building a full `LineIndex` (`Vec<u64>`).
+fn fold_window_cold_tail<'a>(
+    provider: Provider,
+    path: &Path,
+    opts: FoldOpts<'a>,
+    mut budget: u64,
+) -> std::io::Result<Option<Window<'a>>> {
+    let mut f = std::fs::File::open(path)?;
+    let meta = f.metadata()?;
+    let len = meta.len();
+    if len <= budget {
+        return Ok(None);
+    }
+    let fid = file_id(&meta);
+    let end = last_complete_end(&mut f, len)?;
+    if end == 0 {
+        let mut folder = Folder::new(provider, opts);
+        folder.start_at(0);
+        folder.set_base(0);
+        return Ok(Some(Window {
+            folder,
+            first: 0,
+            start: 0,
+            end: 0,
+            base: 0,
+        }));
+    }
+    loop {
+        let seek_target = end.saturating_sub(budget);
+        let read_from = seek_target.saturating_sub(1);
+        let read_len = end - read_from;
+        let mut raw = Vec::with_capacity(read_len as usize);
+        f.seek(SeekFrom::Start(read_from))?;
+        f.by_ref().take(read_len).read_to_end(&mut raw)?;
+
+        let mut rel = if seek_target == 0 {
+            0usize
+        } else if raw.first() == Some(&b'\n') {
+            1usize
+        } else {
+            match memchr::memchr(b'\n', &raw[1..]) {
+                Some(nl) => nl + 2,
+                None => {
+                    if budget < MAX_WINDOW_BYTES {
+                        budget = (budget * 4).min(MAX_WINDOW_BYTES);
+                        continue;
+                    }
+                    return Err(crate::limit_exceeded());
+                }
+            }
+        };
+
+        // Advance past any blank lines to match `LineIndex`'s first non-blank line.
+        while rel < raw.len() {
+            let Some(nl) = memchr::memchr(b'\n', &raw[rel..]) else {
+                break;
+            };
+            if raw[rel..rel + nl].iter().all(u8::is_ascii_whitespace) {
+                rel += nl + 1;
+            } else {
+                break;
+            }
+        }
+        if rel >= raw.len() {
+            if seek_target == 0 {
+                let mut folder = Folder::new(provider, opts);
+                folder.start_at(0);
+                folder.set_base(0);
+                return Ok(Some(Window {
+                    folder,
+                    first: 0,
+                    start: end,
+                    end,
+                    base: 0,
+                }));
+            }
+            if budget < MAX_WINDOW_BYTES {
+                budget = (budget * 4).min(MAX_WINDOW_BYTES);
+                continue;
+            }
+            return Ok(None);
+        }
+
+        let start = read_from + rel as u64;
+        if end - start > budget.max(MAX_WINDOW_BYTES) {
+            return Err(crate::limit_exceeded());
+        }
+        let first = records_before(path, &mut f, fid, start)?;
+        let mut folder = Folder::new(provider, opts.clone());
+        folder.start_at(first);
+        folder.seed_bytes(&raw[rel..]);
+        let second = folder.turn_first(1);
+        let base = match second {
+            _ if first == 0 => 0,
+            Some(b) => b,
+            None if budget < MAX_WINDOW_BYTES => {
+                budget = (budget * 4).min(MAX_WINDOW_BYTES);
+                continue;
+            }
+            None => first,
+        };
+        folder.set_base(base);
+        return Ok(Some(Window {
+            folder,
+            first,
+            start,
+            end,
+            base,
+        }));
+    }
 }
 
 /// The line index of `path`, brought up to date (cached per path, so a
@@ -193,6 +415,16 @@ pub fn fold_window<'a>(
     before: Option<usize>,
     mut budget: u64,
 ) -> std::io::Result<Window<'a>> {
+    if before.is_none()
+        && !index_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(path)
+    {
+        if let Some(window) = fold_window_cold_tail(provider, path, opts.clone(), budget)? {
+            return Ok(window);
+        }
+    }
     let slot = line_index_slot(path)?;
     let (stop, end) = {
         let index = slot.read().unwrap_or_else(|p| p.into_inner());

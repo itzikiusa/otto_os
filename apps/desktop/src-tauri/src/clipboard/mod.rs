@@ -24,7 +24,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use history::{Entry, Kind, PastePlan};
@@ -61,6 +61,9 @@ struct Store {
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
+/// Wakes the pasteboard watcher when capture is enabled/resumed or stopped so
+/// the watcher thread stays completely parked (0 wakeups) while off or paused.
+static WAKE: Condvar = Condvar::new();
 
 fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> Result<R, String> {
     let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
@@ -191,7 +194,17 @@ pub fn init(app: &AppHandle) {
     });
     let app = app.clone();
     std::thread::spawn(move || loop {
-        std::thread::sleep(POLL);
+        {
+            let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
+            while !g
+                .as_ref()
+                .is_some_and(|s| s.settings.enabled && !s.settings.paused)
+            {
+                // Park with zero wakeups while clipboard capture is off or paused.
+                g = WAKE.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+            let _ = WAKE.wait_timeout(g, POLL);
+        }
         poll_once(&app);
     });
 }
@@ -204,6 +217,9 @@ fn poll_once(app: &AppHandle) {
     else {
         return;
     };
+    if !capture {
+        return;
+    }
     let tick = on_main(app, move || {
         let pb = NSPasteboard::generalPasteboard();
         let (count, access) = (pb.changeCount(), mac::access(&pb));
@@ -417,8 +433,13 @@ pub fn clipboard_status() -> Result<Status, String> {
 
 /// Turn capture on/off (off deletes the history) or pause/resume it.
 #[tauri::command]
-pub fn clipboard_set(enabled: Option<bool>, paused: Option<bool>) -> Result<Status, String> {
-    with_store(|s| {
+pub fn clipboard_set(
+    app: AppHandle,
+    enabled: Option<bool>,
+    paused: Option<bool>,
+) -> Result<Status, String> {
+    let became_active = with_store(|s| {
+        let was_active = s.settings.enabled && !s.settings.paused;
         if let Some(on) = enabled {
             s.settings = Settings {
                 enabled: on,
@@ -432,7 +453,23 @@ pub fn clipboard_set(enabled: Option<bool>, paused: Option<bool>) -> Result<Stat
             s.settings.paused = p;
         }
         save(s);
+        let now_active = s.settings.enabled && !s.settings.paused;
+        !was_active && now_active
     })?;
+    if became_active {
+        // Snapshot the current pasteboard changeCount before waking the watcher
+        // so content copied while disabled or paused is never retroactively captured.
+        if let Some((count, access)) = on_main(&app, || {
+            let pb = NSPasteboard::generalPasteboard();
+            (pb.changeCount(), mac::access(&pb))
+        }) {
+            let _ = with_store(|s| {
+                s.change_count = count;
+                s.access = access;
+            });
+        }
+    }
+    WAKE.notify_all();
     status()
 }
 

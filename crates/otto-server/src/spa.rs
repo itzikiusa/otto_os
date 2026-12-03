@@ -3,6 +3,7 @@
 //! `ui/dist`, so a frontend edit does not recompile the entire server.
 //! Without an asset loader, non-API paths serve a development placeholder.
 
+use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::Html;
 use axum::response::{IntoResponse, Response};
@@ -76,13 +77,19 @@ pub const SPA_CSP: &str = "default-src 'self'; \
     base-uri 'self'; \
     frame-ancestors 'self'";
 
-/// Stamp the document-hardening headers on every SPA response.
+/// Stamp hardening headers on SPA responses; CSP applies only to HTML documents.
 fn harden(mut response: Response) -> Response {
     let h = response.headers_mut();
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SPA_CSP),
-    );
+    let is_html = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/html"));
+    if is_html {
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(SPA_CSP),
+        );
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -96,6 +103,13 @@ fn harden(mut response: Response) -> Response {
         HeaderValue::from_static("same-origin"),
     );
     response
+}
+
+fn cow_body(data: Cow<'static, [u8]>) -> Body {
+    match data {
+        Cow::Borrowed(b) => Body::from(Bytes::from_static(b)),
+        Cow::Owned(v) => Body::from(v),
+    }
 }
 
 fn serve_spa(path: &str, load: AssetLoader) -> Response {
@@ -114,7 +128,7 @@ fn serve_spa_inner(path: &str, load: AssetLoader) -> Response {
         let mime = mime_guess::from_path(candidate).first_or_octet_stream();
         let mut response = (
             [(header::CONTENT_TYPE, mime.as_ref().to_string())],
-            data.into_owned(),
+            cow_body(data),
         )
             .into_response();
         let cache = if candidate == "index.html" {
@@ -144,7 +158,7 @@ fn serve_spa_inner(path: &str, load: AssetLoader) -> Response {
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
                 (header::CACHE_CONTROL, REVALIDATE),
             ],
-            index.into_owned(),
+            cow_body(index),
         )
             .into_response(),
         None => (StatusCode::NOT_FOUND, "UI not built").into_response(),
@@ -380,11 +394,11 @@ mod tests {
 
     #[tokio::test]
     async fn spa_responses_carry_csp_and_anti_framing() {
-        for path in [
-            "/",
-            "/rooms/x",
-            "/assets/main.js",
-            "/assets/gone-AbCdEfGh.js",
+        for (path, expect_csp) in [
+            ("/", true),
+            ("/rooms/x", true),
+            ("/assets/main.js", false),
+            ("/assets/gone-AbCdEfGh.js", false),
         ] {
             let app = Router::new()
                 .fallback(move |uri: Uri| spa_fallback_with_assets(uri, Some(fixture)));
@@ -393,11 +407,18 @@ mod tests {
                 .await
                 .unwrap();
             let h = response.headers();
-            let csp = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
-            assert!(csp.contains("frame-ancestors 'self'"), "{path}: {csp}");
-            assert!(csp.contains("object-src 'none'"), "{path}");
-            assert!(!csp.contains("ipc:"), "tauri-only source leaked: {csp}");
-            assert!(!csp.contains("  "), "no stray whitespace from line joins");
+            if expect_csp {
+                let csp = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+                assert!(csp.contains("frame-ancestors 'self'"), "{path}: {csp}");
+                assert!(csp.contains("object-src 'none'"), "{path}");
+                assert!(!csp.contains("ipc:"), "tauri-only source leaked: {csp}");
+                assert!(!csp.contains("  "), "no stray whitespace from line joins");
+            } else {
+                assert!(
+                    !h.contains_key(header::CONTENT_SECURITY_POLICY),
+                    "{path}: non-HTML asset should omit CSP"
+                );
+            }
             assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{path}");
             assert_eq!(h[header::X_FRAME_OPTIONS], "SAMEORIGIN", "{path}");
         }

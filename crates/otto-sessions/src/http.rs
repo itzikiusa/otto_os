@@ -154,9 +154,7 @@ pub fn api_router(ctx: Arc<dyn SessionsCtx>) -> Router {
 /// manager's TRANSIENT view of it — whether a PTY is live right now and how
 /// many `/ws/term` viewers are attached. Serialize-only (never persisted); the
 /// UI needs it to say "closing this will kill a running process" truthfully.
-#[derive(serde::Serialize)]
 struct SessionOut {
-    #[serde(flatten)]
     session: Session,
     live: bool,
     viewers: u32,
@@ -164,6 +162,47 @@ struct SessionOut {
     /// daemon restart (deploy) leaves it running. `false` for every other
     /// row — those die with the daemon (deploy.sh's session-loss prompt).
     held: bool,
+}
+
+impl serde::Serialize for SessionOut {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let Session {
+            id,
+            workspace_id,
+            kind,
+            provider,
+            title,
+            status,
+            cwd,
+            provider_session_id,
+            connection_id,
+            created_by,
+            created_at,
+            last_active_at,
+            archived,
+            meta,
+        } = &self.session;
+        let mut s = serializer.serialize_struct("SessionOut", 17)?;
+        s.serialize_field("id", id)?;
+        s.serialize_field("workspace_id", workspace_id)?;
+        s.serialize_field("kind", kind)?;
+        s.serialize_field("provider", provider)?;
+        s.serialize_field("title", title)?;
+        s.serialize_field("status", status)?;
+        s.serialize_field("cwd", cwd)?;
+        s.serialize_field("provider_session_id", provider_session_id)?;
+        s.serialize_field("connection_id", connection_id)?;
+        s.serialize_field("created_by", created_by)?;
+        s.serialize_field("created_at", created_at)?;
+        s.serialize_field("last_active_at", last_active_at)?;
+        s.serialize_field("archived", archived)?;
+        s.serialize_field("meta", meta)?;
+        s.serialize_field("live", &self.live)?;
+        s.serialize_field("viewers", &self.viewers)?;
+        s.serialize_field("held", &self.held)?;
+        s.end()
+    }
 }
 
 /// Optional filters for `GET /workspaces/{id}/sessions` and `GET /sessions`.

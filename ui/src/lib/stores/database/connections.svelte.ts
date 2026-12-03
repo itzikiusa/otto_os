@@ -25,6 +25,14 @@ import type { DatabaseStore } from '../database.svelte';
 import { connectionList } from '../connectionList.svelte';
 import { idleMs } from '../../userIdle';
 import { router } from '../../router.svelte';
+import { cancelInactiveGridCacheEvict, scheduleInactiveGridCacheEvict } from '../db-result-budget';
+
+/** Maximum parked connections whose heavy schema caches stay resident in LRU
+ *  memory; older parked connections trim schema caches (auto-refetched on
+ *  restore) while preserving every unsaved query tab & SQL draft. */
+const MAX_SNAPSHOT_SCHEMAS = 3;
+/** Pause keep-alive `db/test` pings after 5 minutes away from Database/Connections. */
+const AWAY_KEEP_ALIVE_PAUSE_MS = 5 * 60_000;
 
 /**
  * Per-connection open generation — the one stale-response guard every part
@@ -169,6 +177,8 @@ export class DbConnectionsStore {
     // Any debounced tab write still belongs to THIS connection — flush it while
     // the key is still right.
     this.db.persist.flushPersistTabs();
+    for (const t of this.db.tabs) scheduleInactiveGridCacheEvict(t.result?.rows);
+    this.snapshots.delete(id);
     this.snapshots.set(id, {
       capabilities: this.db.capabilities,
       testResult: this.db.testResult,
@@ -200,6 +210,42 @@ export class DbConnectionsStore {
       sideTab: this.db.sideTab === 'connections' ? 'schema' : this.db.sideTab,
       connView: this.db.connView,
     });
+    this.trimOldSnapshotSchemas();
+  }
+
+  /** Keep heavy schema caches for at most MAX_SNAPSHOT_SCHEMAS LRU connections;
+   *  older parked connections drop schema/object caches (re-fetched on restore)
+   *  while keeping unsaved query tab SQL intact. */
+  private trimOldSnapshotSchemas(): void {
+    const heavy: Id[] = [];
+    for (const [cid, snap] of this.snapshots) {
+      if (cid === this.db.selectedConnId) continue;
+      if (
+        snap.schemaRoot.length > 0 ||
+        snap.childrenCache.size > 0 ||
+        snap.builderTablesCache.size > 0 ||
+        snap.objectDetail !== null ||
+        snap.history.length > 0
+      ) {
+        heavy.push(cid);
+      }
+    }
+    const excess = heavy.length - MAX_SNAPSHOT_SCHEMAS;
+    for (let i = 0; i < excess; i++) {
+      const cid = heavy[i];
+      const snap = this.snapshots.get(cid);
+      if (!snap) continue;
+      this.snapshots.set(cid, {
+        ...snap,
+        schemaRoot: [],
+        childrenCache: new Map(),
+        expanded: new Set(),
+        builderTablesCache: new Map(),
+        objectDetail: null,
+        objectSearchHits: null,
+        history: [],
+      });
+    }
   }
 
   /**
@@ -210,6 +256,9 @@ export class DbConnectionsStore {
   private restoreSnapshot(id: Id): boolean {
     const snap = this.snapshots.get(id);
     if (!snap) return false;
+    // Touch LRU recency.
+    this.snapshots.delete(id);
+    this.snapshots.set(id, snap);
     this.db.capabilities = snap.capabilities;
     this.db.testResult = snap.testResult;
     this.db.activeDb = snap.activeDb;
@@ -232,6 +281,7 @@ export class DbConnectionsStore {
     this.db.builderTablesCache = snap.builderTablesCache;
     this.db.tabs = snap.tabs;
     this.db.activeTab = snap.activeTab;
+    cancelInactiveGridCacheEvict(snap.tabs[snap.activeTab]?.result?.rows);
     // Saved queries belong to the workspace, not this connection snapshot.
     this.db.history = snap.history;
     this.db.historyError = null;
@@ -239,9 +289,8 @@ export class DbConnectionsStore {
     this.db.mainTab = snap.mainTab;
     this.db.sideTab = snap.sideTab;
     this.db.connView = snap.connView;
-    // A snapshot captured mid-load (a switch-away made the epoch guards drop
-    // the fetches) has an empty root — re-fetch instead of restoring a
-    // permanently empty tree.
+    // A snapshot captured mid-load (or trimmed by LRU) has an empty root —
+    // re-fetch instead of restoring a permanently empty tree.
     if (snap.schemaRoot.length === 0) {
       void this.loadCapabilities(id);
       void this.db.tree.loadSchemaRoot(id);
@@ -262,8 +311,14 @@ export class DbConnectionsStore {
     // Selecting a DB tab always returns focus to the DB workbench pane, even when
     // the same connection was already selected behind a Kafka/SSH pane.
     this.db.activePane = null;
+    this.leftDbAt = null;
+    const resumedFromPause = this.keepAlivePausedAway;
+    this.keepAlivePausedAway = false;
     connectionList.stampOpened(id);
-    if (id === this.db.selectedConnId) return;
+    if (id === this.db.selectedConnId) {
+      if (resumedFromPause) void this.keepAliveTick();
+      return;
+    }
     this.ensureKeepAlive();
     this.captureSnapshot();
     if (!this.db.openConnIds.includes(id)) {
@@ -273,7 +328,10 @@ export class DbConnectionsStore {
     // Persist the open set + selection now (both the snapshot-restore and
     // fresh-load paths below have already updated them).
     this.db.persist.persistWorkbench();
-    if (this.restoreSnapshot(id)) return;
+    if (this.restoreSnapshot(id)) {
+      if (resumedFromPause) void this.keepAliveTick();
+      return;
+    }
     const epoch = this.db.epochs.of(id);
     await this.loadConnectionFresh(id);
     // Capture an initial snapshot so subsequent switches restore this state —
@@ -366,8 +424,17 @@ export class DbConnectionsStore {
 
   // ── Background warm-up (restore) + keep-alive ───────────────────────────────
 
-  /** In-flight background warm-ups, one per connection (dedupe + cancel). */
-  private warming = new Map<Id, { promise: Promise<void>; ctl: AbortController }>();
+  /** In-flight background warm-ups, one per connection generation (dedupe + promote + cancel). */
+  private warming = new Map<
+    Id,
+    {
+      epoch: number;
+      promise: Promise<void>;
+      fetch: Promise<{ caps: DbCapabilities; root: SchemaNode[]; latencyMs: number }>;
+      ctl: AbortController;
+      promoted: boolean;
+    }
+  >();
 
   /** Whether `id` is being connected in the background right now. */
   isWarming(id: Id): boolean {
@@ -427,29 +494,36 @@ export class DbConnectionsStore {
     }
     const ctl = new AbortController();
     const epoch = this.db.epochs.of(id);
+    this.mergeConnStatus(id, { phase: 'connecting', error: undefined });
+    const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const fetch = Promise.all([
+      api.bg.get<DbCapabilities>(`${this.db.connBase(id)}/capabilities`, ctl.signal),
+      api.bg.get<SchemaNode[]>(`${this.db.connBase(id)}/schema`, ctl.signal),
+    ]).then(([caps, root]) => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      return { caps, root, latencyMs: Math.round(now - started) };
+    });
+    const entry = { epoch, promise: Promise.resolve(), fetch, ctl, promoted: false };
     const run = async (): Promise<void> => {
-      this.mergeConnStatus(id, { phase: 'connecting', error: undefined });
-      const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
       try {
-        const [caps, root] = await Promise.all([
-          api.bg.get<DbCapabilities>(`${this.db.connBase(id)}/capabilities`, ctl.signal),
-          api.bg.get<SchemaNode[]>(`${this.db.connBase(id)}/schema`, ctl.signal),
-        ]);
+        const { caps, root, latencyMs } = await fetch;
         if (!this.db.epochs.live(id, epoch) || ctl.signal.aborted) return;
-        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        if (this.db.selectedConnId !== id) {
+        // If `openConnection` promoted this warm-up into the foreground, it
+        // applies `caps` + `root` directly to the active singletons.
+        if (!entry.promoted && this.db.selectedConnId !== id) {
           const snap = this.snapshots.get(id);
           if (!snap) this.snapshots.set(id, this.freshSnapshot(id, caps, root));
           else if (snap.schemaRoot.length === 0) {
             // Keep the parked tabs/results; only the connection-side data refills.
             this.snapshots.set(id, { ...snap, capabilities: caps, schemaRoot: root });
           }
+          this.trimOldSnapshotSchemas();
         }
         this.touchActivity(id);
         this.mergeConnStatus(id, {
           phase: 'ready',
           error: undefined,
-          latencyMs: Math.round(now - started),
+          latencyMs,
         });
       } catch (e) {
         if (!this.db.epochs.live(id, epoch)) return;
@@ -462,11 +536,11 @@ export class DbConnectionsStore {
         this.setConnStatus(id, { phase: 'error', error: loadErrorText(e) });
       }
     };
-    const promise = run().finally(() => {
+    entry.promise = run().finally(() => {
       if (this.warming.get(id)?.ctl === ctl) this.warming.delete(id);
     });
-    this.warming.set(id, { promise, ctl });
-    return promise;
+    this.warming.set(id, entry);
+    return entry.promise;
   }
 
   /** "Stop connecting" (tab menu): abort a background warm-up. The tab stays
@@ -521,6 +595,10 @@ export class DbConnectionsStore {
 
   private keepAlivePoller: Poller | null = null;
   private keepAliveInFlight = false;
+  /** Epoch ms when the user left Database/Connections (null while on-module). */
+  private leftDbAt: number | null = null;
+  /** True once keep-alive paused after 5 min away; re-tests on return. */
+  private keepAlivePausedAway = false;
 
   /** Start the 10-minute keep-alive when enabled (paused while the app is
    *  hidden — pollWhileVisible runs one tick on return). Idempotent. */
@@ -549,8 +627,18 @@ export class DbConnectionsStore {
     // Nobody here for half an hour: stop pinging (it ran all night).
     // The next query re-dials; the tab shows the last known state.
     if (idleMs() > 30 * 60_000) return;
-    const onDatabaseModule = router.module === 'database';
+    const onDatabaseModule = router.module === 'database' || router.module === 'connections';
     const now = Date.now();
+    if (onDatabaseModule) {
+      this.leftDbAt = null;
+      this.keepAlivePausedAway = false;
+    } else {
+      this.leftDbAt ??= now;
+      if (now - this.leftDbAt >= AWAY_KEEP_ALIVE_PAUSE_MS) {
+        this.keepAlivePausedAway = true;
+        return;
+      }
+    }
     const ids = this.db.openConnIds.filter((id) => {
       if (this.db.connStatus.get(id)?.phase !== 'ready') return false;
       if (!onDatabaseModule && id !== this.db.selectedConnId) return false;
@@ -698,7 +786,40 @@ export class DbConnectionsStore {
     this.db.history = [];
     this.db.historyError = null;
     this.db.historyLimit = 100;
-    await Promise.all([this.loadCapabilities(id), this.db.tree.loadSchemaRoot(id), this.db.loadHistory(id)]);
+    const inflightWarm = this.warming.get(id);
+    if (inflightWarm && inflightWarm.epoch === epoch && !inflightWarm.ctl.signal.aborted) {
+      // Promote the in-flight background warm-up instead of issuing duplicate
+      // cold /capabilities + /schema round-trips.
+      inflightWarm.promoted = true;
+      this.db.schemaLoading = true;
+      const promoteWarm = async (): Promise<void> => {
+        try {
+          const { caps, root, latencyMs } = await inflightWarm.fetch;
+          if (!this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id) return;
+          this.db.capabilities = caps;
+          if (this.db.mainTab === 'builder' && !this.db.supportsBuilder) this.db.mainTab = 'query';
+          this.db.schemaRoot = root;
+          if (!this.db.activeDb) {
+            const ks = root.find((n) => n.kind === 'keyspace');
+            if (ks) this.db.activeDb = ks.id;
+          }
+          this.touchActivity(id);
+          this.mergeConnStatus(id, { phase: 'ready', error: undefined, latencyMs });
+        } catch (e) {
+          if (!this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id) return;
+          if (inflightWarm.ctl.signal.aborted) {
+            await Promise.all([this.loadCapabilities(id), this.db.tree.loadSchemaRoot(id)]);
+          } else {
+            this.setConnStatus(id, { phase: 'error', error: loadErrorText(e) });
+          }
+        } finally {
+          if (this.db.selectedConnId === id) this.db.schemaLoading = false;
+        }
+      };
+      await Promise.all([promoteWarm(), this.db.loadHistory(id)]);
+    } else {
+      await Promise.all([this.loadCapabilities(id), this.db.tree.loadSchemaRoot(id), this.db.loadHistory(id)]);
+    }
     // Closed (or superseded) while the loads were in flight — stop here: no
     // reattach polling, no health probe for a tab that no longer exists.
     if (!this.db.epochs.live(id, epoch)) return;

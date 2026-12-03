@@ -378,55 +378,49 @@ pub async fn postman_sync(
             error: format!("sync fetches at most {POSTMAN_SYNC_MAX} per run"),
         });
     }
-    for item in listed.iter().take(POSTMAN_SYNC_MAX) {
-        let uid = item["uid"].as_str().unwrap_or_default();
-        let name = item["name"].as_str().unwrap_or(uid).to_string();
-        match postman_get(
-            &client,
-            &key,
-            &format!("https://api.getpostman.com/collections/{uid}"),
-        )
-        .await
-        {
-            Ok(mut v) => match v.get_mut("collection") {
-                Some(c) => collections.push(c.take()),
-                None => failed.push(PostmanSyncFailure {
-                    name,
-                    error: "response had no 'collection'".into(),
-                }),
-            },
-            Err(error) => failed.push(PostmanSyncFailure { name, error }),
+    let fetch_batch = |listed: Vec<Value>, kind: &'static str, field: &'static str| {
+        let (client, key) = (client.clone(), key.clone());
+        async move {
+            use futures_util::stream::{self, StreamExt};
+            let mut ok = Vec::new();
+            let mut err = Vec::new();
+            let futs = listed.into_iter().take(POSTMAN_SYNC_MAX).map(|item| {
+                let uid = item["uid"].as_str().unwrap_or_default().to_string();
+                let name = item["name"].as_str().unwrap_or(&uid).to_string();
+                let (client, key) = (client.clone(), key.clone());
+                async move {
+                    let url = format!("https://api.getpostman.com/{kind}/{uid}");
+                    (name, postman_get(&client, &key, &url).await)
+                }
+            });
+            let mut s = stream::iter(futs).buffer_unordered(8);
+            while let Some((name, res)) = s.next().await {
+                match res {
+                    Ok(mut v) => match v.get_mut(field) {
+                        Some(x) => ok.push(x.take()),
+                        None => err.push(PostmanSyncFailure {
+                            name,
+                            error: format!("response had no '{field}'"),
+                        }),
+                    },
+                    Err(error) => err.push(PostmanSyncFailure { name, error }),
+                }
+            }
+            (ok, err)
         }
-    }
-
-    // Environments are optional extras — a failure to LIST them shouldn't sink
-    // the collections that already fetched fine.
+    };
+    let (cols, col_err) = fetch_batch(listed, "collections", "collection").await;
+    collections.extend(cols);
+    failed.extend(col_err);
     match postman_get(&client, &key, "https://api.getpostman.com/environments").await {
         Ok(listing) => {
             let listed = listing["environments"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            for item in listed.iter().take(POSTMAN_SYNC_MAX) {
-                let uid = item["uid"].as_str().unwrap_or_default();
-                let name = item["name"].as_str().unwrap_or(uid).to_string();
-                match postman_get(
-                    &client,
-                    &key,
-                    &format!("https://api.getpostman.com/environments/{uid}"),
-                )
-                .await
-                {
-                    Ok(mut v) => match v.get_mut("environment") {
-                        Some(e) => environments.push(e.take()),
-                        None => failed.push(PostmanSyncFailure {
-                            name,
-                            error: "response had no 'environment'".into(),
-                        }),
-                    },
-                    Err(error) => failed.push(PostmanSyncFailure { name, error }),
-                }
-            }
+            let (envs, env_err) = fetch_batch(listed, "environments", "environment").await;
+            environments.extend(envs);
+            failed.extend(env_err);
         }
         Err(error) => failed.push(PostmanSyncFailure {
             name: "(environments)".into(),

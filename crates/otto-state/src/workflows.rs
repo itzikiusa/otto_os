@@ -355,13 +355,16 @@ impl WorkflowsRepo {
     /// Frozen `input` of the synthetic workflow launch checkpoint (`#review.N`)
     /// that started `review_id` (never the ordinary result checkpoint, which
     /// shares `output.review_id` but lacks `input.config`).
+    /// Predicate matches `idx_wf_checkpoints_review_id` (migration 0247).
     pub async fn review_checkpoint_input(
         &self,
         review_id: &str,
     ) -> Result<Option<serde_json::Value>> {
         let json: Option<String> = sqlx::query_scalar(
             "SELECT checkpoint_json FROM workflow_checkpoints \
-             WHERE json_extract(checkpoint_json, '$.output.review_id') = ? \
+             WHERE json_valid(checkpoint_json) \
+               AND json_extract(checkpoint_json, '$.output.review_id') IS NOT NULL \
+               AND (CASE WHEN json_valid(checkpoint_json) THEN json_extract(checkpoint_json, '$.output.review_id') END) = ? \
                AND (node_id LIKE '%#review.%' OR json_extract(checkpoint_json, '$.input.config') IS NOT NULL) \
              ORDER BY (node_id LIKE '%#review.%') DESC LIMIT 1",
         )
@@ -885,9 +888,19 @@ impl WorkflowsRepo {
         row_to_run(&r)
     }
 
+    /// Recent runs of `workflow_id`. Uses the lightweight `progress_json`
+    /// projection in place of multi-MB `nodes_json` when published (full
+    /// `nodes_json` is loaded by [`Self::get_run`]).
     pub async fn list_runs(&self, workflow_id: &Id) -> Result<Vec<WorkflowRun>> {
         let rows = sqlx::query(
-            "SELECT * FROM workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC LIMIT 50",
+            "SELECT id, workflow_id, workspace_id, status, input_json, \
+                    COALESCE(progress_json, nodes_json) AS nodes_json, \
+                    error, started_at, finished_at, rev, waiting_approval, \
+                    approval_node_id, approved_by, created_by, approval_note, \
+                    approved_at, workflow_version, resume_attempts, \
+                    overview_json, hold_json, limits_json \
+             FROM workflow_runs WHERE workflow_id = ? \
+             ORDER BY started_at DESC, id DESC LIMIT 50",
         )
         .bind(workflow_id)
         .fetch_all(&self.pool)

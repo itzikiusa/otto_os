@@ -19,8 +19,9 @@ import type {
   TrailEvent,
 } from '../api/types';
 
-/** Keep the trail bounded in memory (matches the server's list cap). */
-const TRAIL_CAP = 500;
+/** Keep each session's trail bounded in memory (LRU 12 sessions × 200 events). */
+const TRAIL_CAP = 200;
+const MAX_TRAIL_SESSIONS = 12;
 
 /** Snapshot requests own their deltas and may commit only while still current. */
 interface ActivityRead {
@@ -64,6 +65,8 @@ class ActivityStore {
   loadingBySession: Record<string, boolean> = $state({});
   /** session ids we've already fetched once (avoid refetch churn) */
   private loaded = new Set<string>();
+  /** LRU insertion order for sessions retained in `trailBySession`. */
+  private trailLru = new Set<string>();
   private artifactsLoaded = new Set<string>();
   private reads = new Map<string, ActivityRead>();
   private artifactReads = new Map<string, ArtifactRead>();
@@ -140,6 +143,22 @@ class ActivityStore {
     return sessionId ? (this.summaryBySession[sessionId] ?? null) : null;
   }
 
+  private commitTrail(sessionId: string, entries: TrailEvent[]): void {
+    this.trailLru.delete(sessionId);
+    this.trailLru.add(sessionId);
+    let next: Record<string, TrailEvent[]> = { ...this.trailBySession, [sessionId]: entries };
+    if (this.trailLru.size > MAX_TRAIL_SESSIONS) {
+      for (const oldId of [...this.trailLru]) {
+        if (this.trailLru.size <= MAX_TRAIL_SESSIONS) break;
+        if (oldId === sessionId || this.watched.has(oldId)) continue;
+        this.trailLru.delete(oldId);
+        this.loaded.delete(oldId);
+        delete next[oldId];
+      }
+    }
+    this.trailBySession = next;
+  }
+
   /** Fetch a session's trail + tasks once (subsequent updates arrive via WS). */
   async load(workspaceId: string, sessionId: string, force = false): Promise<void> {
     if (!force && (this.loaded.has(sessionId) || this.reads.get(sessionId)?.token === getToken())) return;
@@ -157,10 +176,10 @@ class ActivityStore {
       if (!current()) return;
       const merged = new Map(trail.map(e => [e.id, e]));
       for (const e of read.trail) merged.set(e.id, e);
-      this.trailBySession = {
-        ...this.trailBySession,
-        [sessionId]: [...merged.values()].sort((a, b) => a.ts.localeCompare(b.ts)).slice(-TRAIL_CAP),
-      };
+      this.commitTrail(
+        sessionId,
+        [...merged.values()].sort((a, b) => a.ts.localeCompare(b.ts)).slice(-TRAIL_CAP),
+      );
       const taskRows = new Map((read.tasks ?? tasks).map(t => [t.id, t]));
       for (const task of read.addedTasks.values()) if (!taskRows.has(task.id)) taskRows.set(task.id, task);
       this.tasksBySession = { ...this.tasksBySession, [sessionId]: [...taskRows.values()] };
@@ -295,10 +314,10 @@ class ActivityStore {
         const list = this.trailBySession[ev.session_id] ?? [];
         if (list.some((e) => e.id === ev.event.id)) return true;
         const next = [...list, ev.event];
-        this.trailBySession = {
-          ...this.trailBySession,
-          [ev.session_id]: next.length > TRAIL_CAP ? next.slice(next.length - TRAIL_CAP) : next,
-        };
+        this.commitTrail(
+          ev.session_id,
+          next.length > TRAIL_CAP ? next.slice(next.length - TRAIL_CAP) : next,
+        );
         // Keep the roll-up's recency fresh.
         this.bumpSummary(ev.session_id, { last_ts: ev.event.ts });
         return true;
@@ -371,11 +390,13 @@ class ActivityStore {
     this.loadErrorBySession = {};
     this.loadingBySession = {};
     this.loaded.clear();
+    this.trailLru.clear();
     this.artifactsLoaded.clear();
   }
 
-  /** Drop a removed session's data. */
+  /** Drop a removed or archived session's cached activity payloads. */
   forget(sessionId: string): void {
+    this.trailLru.delete(sessionId);
     this.removedRevision.set(sessionId, (this.removedRevision.get(sessionId) ?? 0) + 1);
     this.reads.get(sessionId)?.controller.abort();
     this.artifactReads.get(sessionId)?.controller.abort();

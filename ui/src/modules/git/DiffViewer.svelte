@@ -29,7 +29,10 @@
   import { prFeedKey, publishPrFiles } from './prFilesBridge.svelte';
   import { PrefetchScheduler, SEARCH_CAP, neighbours, searchPlan } from './diff-prefetch';
   import { lineWords, markWords, type WordRange } from '../../lib/diff/diff-words';
-  import { fileNavDelta, lineTapRow, revealComposer, stageErrorToast } from './diff-dom';
+  import {
+    composerDraftKey, dispatchDiffKeydown, fileNavDelta, findNextHunkRow, findNextUnresolvedCommentRow,
+    lineTapRow, onComposerKeydown, revealComposer, stageErrorToast,
+  } from './diff-dom';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { PREF_HIDE_TESTS, PREF_SPLIT, PREF_WRAP, fileStatus, readPref, writePref } from './diff-pr';
   const DiffPrToolbarLazy = lazyComponent(() => import('./DiffPrToolbar.svelte'));
@@ -42,6 +45,8 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { focusFirstField } from '../../lib/inlineEdit';
   import { git } from '../../lib/stores/git.svelte';
   import { router } from '../../lib/router.svelte';
   import { buildIdeRoute } from './gitQuickJump';
@@ -256,6 +261,13 @@
 
   let composerText = $state('');
   let composerBusy = $state(false);
+  const composerDrafts = new Map<string, string>();
+  $effect(() => {
+    const c = vs.composer;
+    if (!c) return;
+    const k = composerDraftKey(stateKey, c);
+    if (composerText) composerDrafts.set(k, composerText); else composerDrafts.delete(k);
+  });
 
   // ── Search: one debounced pass per term ──────────────────────────────────
   let rawSearch = $state('');
@@ -812,10 +824,9 @@
     const c = vs.composer;
     const same = c?.path === path && c.oldLine === line.old_line && c.newLine === line.new_line;
     if (same && keepOpen) return;
-    patchVs({
-      composer: same ? null : { path, oldLine: line.old_line, newLine: line.new_line, line: a.line, side: a.side },
-    });
-    if (!keepComposerText) composerText = '';
+    const nextComposer: ComposerAt | null = same ? null : { path, oldLine: line.old_line, newLine: line.new_line, line: a.line, side: a.side };
+    patchVs({ composer: nextComposer });
+    if (!keepComposerText) composerText = nextComposer ? (composerDrafts.get(composerDraftKey(stateKey, nextComposer)) ?? '') : '';
     keepComposerText = false;
   }
   async function submitComment(): Promise<void> {
@@ -824,6 +835,7 @@
     composerBusy = true;
     try {
       await onAddComment(c.path, c.line, composerText.trim(), { side: c.side, oldLine: c.oldLine });
+      composerDrafts.delete(composerDraftKey(stateKey, c));
       // Only close the composer that was posted: the user may have opened
       // another line's composer (and typed into it) while this one posted.
       if (vs.composer === c) {
@@ -1006,10 +1018,17 @@
     if (prMode && viewedStorageKey) saveViewed(viewedStorageKey, diff.files, next, diff.whitespace_ignored === true ? undefined : vs.loaded);
   }
 
+  function setAllViewed(mark: boolean): void {
+    const next = mark ? new Set(visibleFiles.map((f) => f.path)) : new Set<string>();
+    viewedRaw = { for: diff, key: stateKey, v: next };
+    if (prMode) patchVs({ overrides: { ...vs.overrides, ...Object.fromEntries(visibleFiles.map((f) => [f.path, mark])) } });
+    if (prMode && viewedStorageKey) saveViewed(viewedStorageKey, diff.files, next, diff.whitespace_ignored === true ? undefined : vs.loaded);
+  }
+
   /** The file at the top of the view (null = none). */
   const currentPath = $derived(rows[rowAt(layout.offsets, layout.n, view.top + 1)]?.file.path ?? null);
   // The PR workspace's Files panel and the phone's file stepper mirror these files, marks and jumps (prFilesBridge).
-  publishPrFiles(() => (prMode && viewedStorageKey ? { key: prFeedKey(viewedStorageKey), files: visibleFiles, viewed, commentCounts, current: currentPath, jump: scrollToFile, toggleViewed } : null));
+  publishPrFiles(() => (prMode && viewedStorageKey ? { key: prFeedKey(viewedStorageKey), files: visibleFiles, viewed, commentCounts, current: currentPath, jump: scrollToFile, toggleViewed, setAllViewed } : null));
 
   // ── Neighbour prefetch + search loading (diff-prefetch.ts), PR mode ──────
   // Warms the files around the one being read; a search loads the files it
@@ -1035,24 +1054,37 @@
   const totalFiles = $derived(visibleFiles.length);
   const lazyCount = $derived(diff.files.reduce((n, f) => n + (f.hunks_omitted ? 1 : 0), 0));
 
-  // --- Keyboard file navigation: ] / n = next file, [ / N = prev file --------
-  // Tracks which file in the filtered list is the "keyboard cursor" so ][ nav
-  // works predictably when search is active.
   let navFocusIdx = $state(-1);
-
+  async function scrollToRowIndex(idx: number): Promise<void> {
+    const b = bodyEl;
+    if (idx < 0 || idx >= layout.n || !b) return;
+    const sc = activeScroller();
+    const br = b.getBoundingClientRect();
+    if (sc) sc.scrollTop += br.top - sc.getBoundingClientRect().top + layout.offsets[idx] - 24;
+    else window.scrollBy(0, br.top + layout.offsets[idx] - 24);
+    readView();
+    await tick();
+  }
   function navToFile(delta: number): void {
     const files = filteredFiles;
     if (files.length === 0) return;
-    const next = Math.max(0, Math.min(files.length - 1, navFocusIdx + delta));
-    navFocusIdx = next;
-    void scrollToFile(files[next].path);
+    const curIdx = currentPath ? files.findIndex((f) => f.path === currentPath) : -1;
+    navFocusIdx = Math.max(0, Math.min(files.length - 1, (curIdx >= 0 ? curIdx : navFocusIdx) + delta));
+    void scrollToFile(files[navFocusIdx].path);
   }
-
   function onDiffKeydown(e: KeyboardEvent): void {
     const d = fileNavDelta(e);
-    if (d === 0) return;
-    e.preventDefault();
-    navToFile(d);
+    if (d !== 0) { e.preventDefault(); navToFile(d); return; }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const cur = () => rowAt(layout.offsets, layout.n, view.top + 16);
+    dispatchDiffKeydown(e, {
+      prMode, isMobile, canIgnoreWs, currentPath,
+      navFile: navToFile,
+      navHunk: (delta) => void scrollToRowIndex(findNextHunkRow(rows, cur(), delta)),
+      navComment: () => void scrollToRowIndex(findNextUnresolvedCommentRow(rows, cur())),
+      toggleSplit: () => { mode = mode === 'split' ? 'unified' : 'split'; },
+      toggleWrap, toggleWs, toggleViewed,
+    });
   }
 
   const langCache = new Map<string, string | null>();
@@ -1102,9 +1134,9 @@
 
   {#snippet composerBox()}
     <div class="composer">
-      <textarea dir="auto" aria-label="Line comment" class="input" rows="2" bind:value={composerText} onfocus={revealComposer}
-        onkeydown={(e) => { if (isComposerSubmitKey(e)) { e.preventDefault(); void submitComment(); } }}
-        placeholder="Comment on {vs.composer?.side === 'old' ? 'old ' : ''}line {vs.composer?.line}…"></textarea>
+      <textarea dir="auto" aria-label="Line comment" class="input" rows="2" bind:value={composerText} onfocus={revealComposer} use:focusFirstField
+        onkeydown={(e) => onComposerKeydown(e, composerBusy, () => patchVs({ composer: null }), () => void submitComment())}
+        placeholder="Comment on {vs.composer?.side === 'old' ? 'old ' : ''}line {vs.composer?.line}… (⌘↵ to post, Esc to close)"></textarea>
       <div class="composer-actions">
         <span class="composer-hint dim">{prCommentPostHint(commentActions?.postTarget?.(), 'post')}</span>
         <button class="btn small" onclick={() => patchVs({ composer: null })}>Cancel</button>
@@ -1186,6 +1218,8 @@
               <span>Viewed</span>
             </label>
           {/if}
+          <button type="button" class="dfile-tools" data-find-skip title="Copy file path ({r.file.path})" aria-label="Copy path {r.file.path}"
+            onclick={(e) => { e.stopPropagation(); void copyWithToast(r.file.path, 'Path'); }}><Icon name="copy" size={12} /></button>
           {#if repoId}
             {@const repoPath = git.allRepos.find((x) => x.id === repoId)?.path ?? git.repos.find((x) => x.id === repoId)?.path}
             {@const ideRoute = buildIdeRoute(repoPath, r.file.path, r.file.hunks[0]?.lines.find((l) => l.new_line != null)?.new_line)}
@@ -1359,26 +1393,15 @@
       </span>
       <span class="grow"></span>
       <div class="toolbar-search-wrap">
-          <input dir="auto"
-            class="toolbar-search input"
-            type="text"
-            placeholder="Search files & diff…"
-            bind:value={rawSearch}
-            aria-label="Search files and diff content"
-          />
-          {#if search}
-            <span class="toolbar-match-count">{matchCount} match{matchCount === 1 ? '' : 'es'}</span>
-          {/if}
+          <input dir="auto" class="toolbar-search input" type="text" placeholder="Search files & diff…" bind:value={rawSearch} aria-label="Search files and diff content"
+            onkeydown={(e) => { if (e.key === 'Escape' && rawSearch) { e.preventDefault(); rawSearch = ''; search = ''; } }} />
+          {#if search}<span class="toolbar-match-count">{matchCount} match{matchCount === 1 ? '' : 'es'}</span>{/if}
+          {#if rawSearch}<button type="button" class="toolbar-search-clear" aria-label="Clear search" title="Clear search" onclick={() => { rawSearch = ''; search = ''; }}><Icon name="x" size={12} /></button>{/if}
         </div>
       {#if diff.files.length > 1}
-        <button
-          class="btn small ghost"
-          onclick={() => setAllCollapsed(!allCollapsed)}
-          title={allCollapsed ? 'Expand every file (only the rows on screen render)' : 'Collapse every file'}
-        >{allCollapsed ? 'Expand all' : 'Collapse all'}</button>
+        <button class="btn small ghost" onclick={() => setAllCollapsed(!allCollapsed)} title={allCollapsed ? 'Expand every file (only the rows on screen render)' : 'Collapse every file'}>{allCollapsed ? 'Expand all' : 'Collapse all'}</button>
       {/if}
       {#if !isMobile}
-        <!-- Side-by-side is desktop-only; ≤1024 always renders unified. -->
         <div class="segmented" role="group" aria-label="Diff layout">
           <button class:active={mode === 'unified'} aria-pressed={mode === 'unified'} onclick={() => (mode = 'unified')}>Unified</button>
           <button class:active={mode === 'split'} aria-pressed={mode === 'split'} onclick={() => (mode = 'split')}>Side by side</button>
@@ -1389,23 +1412,14 @@
     {/if}
 
     {#if filteredFiles.length === 0}
-      <div class="dim diff-empty">
-        {search ? 'No files match your search.' : hiddenTests > 0 ? 'Only test files changed — they’re hidden.' : 'No changes.'}
-      </div>
+      <div class="dim diff-empty">{search ? 'No files match your search.' : hiddenTests > 0 ? 'Only test files changed — they’re hidden.' : 'No changes.'}</div>
     {:else}
-      <!-- Windowed body: padding stands in for the rows above/below the window;
-           overlay rows (threads, composer) are absolutely placed at their
-           offsets and always mounted. -->
       <div class="diff-body" bind:this={bodyEl} style="padding-block: {pads.top}px {pads.bottom}px" {@attach (el) => { el.addEventListener('click', onBodyTap); return () => el.removeEventListener('click', onBodyTap); }}>
         {#each segs as seg (seg.key)}
           {#if seg.group}
             <div class="dtable" class:split={seg.split} dir="ltr">
               {#each seg.items as it (it.r.key)}
-                {#if isOverlay(it.r)}
-                  <div class="drow-spacer" style="height: {spacerH(it.i)}px"></div>
-                {:else}
-                  {@render rowView(it.r, it.i)}
-                {/if}
+                {#if isOverlay(it.r)}<div class="drow-spacer" style="height: {spacerH(it.i)}px"></div>{:else}{@render rowView(it.r, it.i)}{/if}
               {/each}
             </div>
           {:else if isOverlay(seg.items[0].r)}
@@ -1415,9 +1429,7 @@
           {/if}
         {/each}
         {#each overlays as o (o.r.key)}
-          <div class="drow-overlay" style="top: {o.top}px">
-            {@render rowView(o.r, o.i)}
-          </div>
+          <div class="drow-overlay" style="top: {o.top}px">{@render rowView(o.r, o.i)}</div>
         {/each}
       </div>
     {/if}
@@ -1425,53 +1437,15 @@
 </div>
 
 <style>
-  /* Two-pane layout when nav is shown */
-  .diff-root {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-  }
-  /* ── Toolbar search ── */
-  .toolbar-search-wrap {
-    position: relative;
-    display: flex;
-    align-items: center;
-  }
-  .toolbar-search {
-    font-size: var(--fs-xs);
-    height: 26px;
-    padding: 0 8px;
-    width: 180px;
-  }
-  .toolbar-match-count {
-    position: absolute;
-    inset-inline-end: 8px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    pointer-events: none;
-    white-space: nowrap;
-  }
-
-  /* ── Diff main ── */
-  .diff {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    flex: 1;
-    min-width: 0;
-  }
-  .diff-toolbar {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .diff-stats {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    display: inline-flex;
-    gap: 8px;
-    align-items: center;
-  }
+  .diff-root { display: flex; flex-direction: column; min-height: 0; }
+  .toolbar-search-wrap { position: relative; display: flex; align-items: center; }
+  .toolbar-search { font-size: var(--fs-xs); height: 26px; padding-block: 0; padding-inline: 8px 28px; width: 180px; }
+  .toolbar-match-count { position: absolute; inset-inline-end: 24px; font-size: var(--fs-xs); color: var(--text-dim); pointer-events: none; white-space: nowrap; }
+  .toolbar-search-clear { position: absolute; inset-inline-end: 4px; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; padding: 0; }
+  .toolbar-search-clear:hover { background: var(--hover); color: var(--text); }
+  .diff { display: flex; flex-direction: column; gap: 10px; flex: 1; min-width: 0; }
+  .diff-toolbar { display: flex; align-items: center; gap: 10px; }
+  .diff-stats { font-size: var(--fs-s); color: var(--text-dim); display: inline-flex; gap: 8px; align-items: center; }
   /* The +/− stats only — a diff row also carries `.add` / `.del`, and these
      made added code green and bold over its syntax colours. */
   :is(.diff-stats, .dfile-head) .add {
@@ -1814,6 +1788,9 @@
     /* gut-old | gut-new | sign | code — mirrors the four table columns */
     grid-template-columns: 42px 42px 16px 1fr;
     align-items: start;
+  }
+  .dline {
+    contain: layout style;
   }
   .vrow .gut {
     display: block;

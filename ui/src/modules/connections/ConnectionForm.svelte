@@ -17,6 +17,8 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
+  import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { api } from '../../lib/api/client';
   import type { Connection, ConnectionKind, ConnectionSection,
@@ -81,9 +83,12 @@
   // svelte-ignore state_referenced_locally
   let fIdentity   = $state((existing?.params?.identity_file as string) ?? '');
   let secret      = $state('');
+  let showSecret  = $state(false);
   // svelte-ignore state_referenced_locally
   let firstCommand = $state(existing?.first_command ?? '');
   let busy         = $state(false);
+  let saveError    = $state<string | null>(null);
+  let fieldErrors  = $state<Record<string, string>>({});
 
   // ── Environment + write guardrail ──────────────────────────────────────────
   // `prod` connections (and any read-only profile) refuse writes/DDL in the DB
@@ -325,13 +330,53 @@
   /** What is set under the folded More options, in words. */
   const moreSummary = $derived(
     [
-      environment === 'prod' ? 'Production' : environment === 'staging' ? 'Staging' : '',
       readOnly ? 'read-only' : '',
       tlsKinds.has(kind) && tlsMode !== 'disabled' ? 'TLS' : '',
       tlsKinds.has(kind) && tunnelOpen && tunHost.trim() ? 'SSH tunnel' : '',
       sectionId ? (sections.find((s) => s.id === sectionId)?.name ?? '') : '',
     ].filter(Boolean).join(' · '),
   );
+  // Prod-name heuristic: suggest marking as Production if name/host looks like prod.
+  const PROD_NAME_RE = /(?:^|[\s._/-])(prod|production|prd|live)(?:$|[\s._/-])/i;
+  let dismissedProdSuggest = $state(false);
+  const suggestProd = $derived(
+    auth.isRoot &&
+      environment !== 'prod' &&
+      !dismissedProdSuggest &&
+      PROD_NAME_RE.test(`${name} ${fHost} ${fConnString}`),
+  );
+  // Keep enabled SSH tunnel gated by tunnel host so we never silently test or save direct!
+  const tunnelMissingHost = $derived(tlsKinds.has(kind) && tunnelOpen && !tunHost.trim());
+
+  function onHostPaste(e: ClipboardEvent): void {
+    const pasted = e.clipboardData?.getData('text/plain')?.trim() ?? '';
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(pasted)) return;
+    const err = parseDsn(pasted);
+    if (!err) {
+      e.preventDefault();
+      saveError = null;
+      fieldErrors = {};
+    }
+  }
+
+  function mapSaveError(msg: string): Record<string, string> {
+    const lower = msg.toLowerCase();
+    const out: Record<string, string> = {};
+    if (/\bname\b|already exists|duplicate/.test(lower)) out.name = msg;
+    else if (/\bconn_string\b|connection string|mongodb/.test(lower)) out.connString = msg;
+    else if (/\bcommand_template\b|template/.test(lower)) out.template = msg;
+    else if (/\btunnel\b|bastion/.test(lower)) out.tunnel = msg;
+    else if (/\bport\b/.test(lower)) out.port = msg;
+    else if (/\bhost\b/.test(lower)) out.host = msg;
+    return out;
+  }
+
+  function onFormKeydown(e: KeyboardEvent): void {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && step === 'fields') {
+      e.preventDefault();
+      void save();
+    }
+  }
 
   // ── Test-before-save ────────────────────────────────────────────────────
   // Probes the CURRENT form values (unsaved) — DB kinds via
@@ -341,7 +386,7 @@
   let testing = $state(false);
   /** `detail` is the full outcome line; `hint` says what to change on a
    *  recognised failure; `warn` carries the key-permission warning. */
-  let testResult = $state<{ ok: boolean; detail: string; hint?: string; warn?: string; stderr?: string; argv?: boolean } | null>(null);
+  let testResult = $state<{ ok: boolean; detail: string; latencyMs?: number; hint?: string; warn?: string; stderr?: string; argv?: boolean } | null>(null);
   let testPanel = $state<HTMLElement | null>(null);
   // Password on the client's command line: the last Test's `warn_argv` (the daemon's verdict), else the same rule locally.
   const argvWarn = $derived.by(() => argvWarningFor(kind, testResult?.argv, fConnString, secret !== '' || !!existing?.secret_ref));
@@ -350,11 +395,12 @@
    *  afterwards clears it, so a green "Connected" never vouches for values
    *  that were never tested. */
   let testedSig = '';
-  const formSig = $derived(JSON.stringify([kind, buildParams(), secret]));
+  const formSig = $derived(JSON.stringify([kind, buildParams(), secret, tunnelOpen, tunHost]));
   $effect(() => {
     const sig = formSig;
     untrack(() => {
       if (testResult && !testing && sig !== testedSig) testResult = null;
+      if (saveError) { saveError = null; fieldErrors = {}; }
     });
   });
 
@@ -362,6 +408,12 @@
   $effect(() => () => { testSeq++; });
   async function testUnsaved(): Promise<void> {
     if (testing || !auth.isRoot) return;
+    if (typeof tunnelMissingHost !== 'undefined' && tunnelMissingHost) {
+      moreOpen = true;
+      fieldErrors = { ...fieldErrors, tunnel: 'Enter an SSH tunnel host before testing, or turn off SSH tunnel.' };
+      testResult = { ok: false, detail: 'SSH tunnel is enabled without a tunnel host.' };
+      return;
+    }
     const seq = ++testSeq;
     testing = true; testResult = null; testedSig = formSig;
     try {
@@ -370,7 +422,7 @@
         const res = await api.post<TestConnectionResp>('/connections/unsaved/test', req);
         if (seq !== testSeq) return;
         testResult = {
-          ok: res.ok, detail: res.ok ? `Connected${res.latency_ms != null ? ` (${res.latency_ms}ms)` : ''}` : res.message,
+          ok: res.ok, detail: res.ok ? 'Connected' : res.message, latencyMs: res.ok ? (res.latency_ms ?? undefined) : undefined,
           hint: res.hint ?? undefined, warn: res.warn_key_perms ?? undefined, stderr: res.detail ?? undefined, argv: typeof res.warn_argv === 'boolean' ? res.warn_argv : undefined,
         };
       } else {
@@ -379,8 +431,8 @@
         if (auth.isRoot && secret !== '') body.secret = secret;
         const res = await api.post<{ ok: boolean; latency_ms?: number; message: string; server_version?: string; warn_argv?: boolean }>('/connections/unsaved/db/test', body);
         if (seq !== testSeq) return;
-        const bits = [res.server_version, res.latency_ms != null ? `${res.latency_ms}ms` : null].filter(Boolean).join(' · ');
-        testResult = { ok: res.ok, detail: bits ? `${res.message} (${bits})` : res.message, argv: res.warn_argv };
+        const ver = res.server_version ? ` (${res.server_version})` : '';
+        testResult = { ok: res.ok, detail: res.ok ? `${res.message}${ver}` : res.message, latencyMs: res.ok ? res.latency_ms : undefined, argv: res.warn_argv };
       }
     } catch (e) {
       if (seq === testSeq) testResult = { ok: false, detail: loadErrorText(e) };
@@ -392,8 +444,17 @@
   }
 
   async function save(): Promise<void> {
-    if (busy || (!existing && !auth.isRoot)) return;
+    if (busy || (!existing && !auth.isRoot) || name.trim() === '') return;
+    if (tunnelMissingHost) {
+      moreOpen = true;
+      saveError = 'Enter an SSH tunnel host or turn off SSH tunnel before saving.';
+      fieldErrors = { tunnel: saveError };
+      announce(saveError, { assertive: true });
+      return;
+    }
     busy = true;
+    saveError = null;
+    fieldErrors = {};
     const body: UpsertConnectionReq = {
       name: name.trim(),
       kind: !auth.isRoot && existing ? existing.kind : kind,
@@ -411,6 +472,10 @@
       toasts.success(existing ? 'Connection updated' : 'Connection created', saved.name);
       onsaved(saved);
     } catch (e) {
+      const msg = loadErrorText(e);
+      saveError = msg;
+      fieldErrors = mapSaveError(msg);
+      announce(msg, { assertive: true });
       toastError('Couldn’t save the connection', e);
     } finally {
       busy = false;
@@ -418,7 +483,10 @@
   }
 </script>
 
+<svelte:window onkeydown={onFormKeydown} />
+
 <Modal title={existing ? `Edit ${existing.name}` : 'New connection'} width={500} {onclose}>
+  <div class="cf-body">
   {#if step === 'pick'}
     <!-- Step 1: paste a URI (the fastest path) or pick a kind. -->
     <div class="field">
@@ -456,12 +524,66 @@
   <!-- Name -->
   <div class="field">
     <label for="cf-name">Name</label>
-    <input dir="auto" id="cf-name" class="input" bind:value={name} placeholder="e.g. orders staging" />
+    <input
+      dir="auto"
+      id="cf-name"
+      class="input"
+      bind:value={name}
+      placeholder="e.g. orders staging"
+      aria-invalid={fieldErrors.name ? 'true' : undefined}
+    />
+    {#if fieldErrors.name}<p class="field-error">{fieldErrors.name}</p>{/if}
   </div>
 
   {#if !auth.isRoot}<p class="hint">Owner manages credentials, native connection settings and environment.</p>{/if}
   <fieldset class="native-fields" disabled={!auth.isRoot}>
   {#if argvWarn}<div class="warn-banner" data-testid="argv-warning">{argvWarn}</div>{/if}
+
+  <!-- Environment (hoisted to primary fields with live badge & prod-name suggestion) -->
+  <div class="field">
+    <div class="env-head">
+      <span class="group-label" id="cf-env-label">Environment</span>
+      <EnvBadge env={environment} readOnly={readOnly} />
+    </div>
+    <div class="env-row" role="group" aria-labelledby="cf-env-label">
+      {#each (['dev', 'staging', 'prod'] as Environment[]) as e (e)}
+        <button
+          type="button"
+          class="env-chip"
+          class:selected={environment === e}
+          class:prod={e === 'prod'}
+          aria-pressed={environment === e}
+          onclick={() => (environment = e)}
+        >{e}</button>
+      {/each}
+      {#if suggestProd}
+        <button
+          type="button"
+          class="chip prod-suggest"
+          onclick={() => (environment = 'prod')}
+          title="The name or host looks like production — mark as Production to enable safety guardrails"
+        >Mark as Production?</button>
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Dismiss production suggestion"
+          title="Dismiss production suggestion"
+          onclick={() => (dismissedProdSuggest = true)}
+        ><Icon name="x" size={12} /></button>
+      {/if}
+    </div>
+    {#if environment === 'prod'}
+      <span class="hint danger">
+        {#if kind === 'ssh'}
+          Production — shown with a prod badge; file uploads, renames and deletes ask you to confirm first.
+        {:else if kind === 'custom'}
+          Production — shown with a prod badge so it can’t be mistaken for a dev target.
+        {:else}
+          Production — writes &amp; schema changes are blocked until you type a confirmation.
+        {/if}
+      </span>
+    {/if}
+  </div>
 
   <!-- MongoDB: connection string only -->
   {#if kind === 'mongodb'}
@@ -473,7 +595,9 @@
         bind:value={fConnString}
         placeholder="mongodb://host:27017/db"
         spellcheck="false"
+        aria-invalid={fieldErrors.connString ? 'true' : undefined}
       />
+      {#if fieldErrors.connString}<p class="field-error">{fieldErrors.connString}</p>{/if}
     </div>
 
   <!-- Custom: command template only -->
@@ -486,7 +610,9 @@
         bind:value={fTemplate}
         placeholder="psql -h {'{host}'} -U {'{user}'} {'{db}'}   ({'{secret}'} available)"
         spellcheck="false"
+        aria-invalid={fieldErrors.template ? 'true' : undefined}
       />
+      {#if fieldErrors.template}<p class="field-error">{fieldErrors.template}</p>{/if}
     </div>
 
   <!-- All other kinds: host / port / user / db -->
@@ -497,9 +623,12 @@
         id="cf-host"
         class="input mono"
         bind:value={fHost}
-        placeholder={kind === 'ssh' ? 'server.example.com' : 'db.internal'}
+        onpaste={onHostPaste}
+        placeholder={kind === 'ssh' ? 'server.example.com' : 'db.internal (or paste a URI)'}
         spellcheck="false"
+        aria-invalid={fieldErrors.host ? 'true' : undefined}
       />
+      {#if fieldErrors.host}<p class="field-error">{fieldErrors.host}</p>{/if}
     </div>
 
     <div class="field-row">
@@ -511,7 +640,9 @@
           type="number"
           bind:value={fPort}
           placeholder={kind === 'ssh' ? '22' : kind === 'redis' ? '6379' : kind === 'clickhouse' ? '8123' : kind === 'postgres' ? '5432' : '3306'}
+          aria-invalid={fieldErrors.port ? 'true' : undefined}
         />
+        {#if fieldErrors.port}<p class="field-error">{fieldErrors.port}</p>{/if}
         {#if kind === 'clickhouse'}
           <span class="hint">HTTP: 8123 (plain, default when empty) or 8443 (TLS). Native TCP: 9000 (plain) or 9440 (TLS) — protocol is detected from the port.</span>
         {/if}
@@ -556,14 +687,26 @@
          kind === 'custom'  ? 'Secret ({secret} in template)' : 'Password'}
         <span class="dim">(optional)</span>
       </label>
-      <input
-        id="cf-secret"
-        class="input"
-        type="password"
-        bind:value={secret}
-        placeholder={existing?.secret_ref ? '•••••• (leave blank to keep)' : ''}
-        autocomplete="new-password"
-      />
+      <div class="secret-wrap">
+        <input
+          id="cf-secret"
+          class="input"
+          type={showSecret ? 'text' : 'password'}
+          bind:value={secret}
+          placeholder={existing?.secret_ref ? '•••••• (leave blank to keep)' : ''}
+          autocomplete="new-password"
+        />
+        <button
+          type="button"
+          class="icon-btn secret-toggle"
+          onclick={() => (showSecret = !showSecret)}
+          aria-label={showSecret ? 'Hide password' : 'Show password'}
+          title={showSecret ? 'Hide password' : 'Show password'}
+          aria-pressed={showSecret}
+        >
+          <Icon name={showSecret ? 'eyeOff' : 'eye'} size={14} />
+        </button>
+      </div>
       <span class="hint">Stored in the macOS Keychain — never in the database.</span>
     </div>
   {/if}
@@ -631,32 +774,6 @@
     </div>
   </div>
   {/if}
-  <!-- Environment + write guardrail -->
-  <div class="field">
-    <span class="group-label" id="cf-env-label">Environment</span>
-    <div class="env-row" role="group" aria-labelledby="cf-env-label">
-      {#each (['dev', 'staging', 'prod'] as Environment[]) as e (e)}
-        <button
-          class="env-chip"
-          class:selected={environment === e}
-          class:prod={e === 'prod'}
-          aria-pressed={environment === e}
-          onclick={() => (environment = e)}
-        >{e}</button>
-      {/each}
-    </div>
-    {#if environment === 'prod'}
-      <span class="hint danger">
-        {#if kind === 'ssh'}
-          Production — shown with a prod badge; file uploads, renames and deletes ask you to confirm first.
-        {:else if kind === 'custom'}
-          Production — shown with a prod badge so it can’t be mistaken for a dev target.
-        {:else}
-          Production — writes &amp; schema changes are blocked until you type a confirmation.
-        {/if}
-      </span>
-    {/if}
-  </div>
 
   <div class="field ssh-toggle-row">
     <label class="toggle-label">
@@ -732,6 +849,7 @@
     {#if tunnelOpen}
       <div class="ssh-section">
         <TunnelFields bind:host={tunHost} bind:port={tunPort} bind:user={tunUser} bind:jump={tunJump} bind:identity={tunIdentity} />
+        {#if fieldErrors.tunnel}<p class="field-error">{fieldErrors.tunnel}</p>{/if}
       </div>
     {/if}
   {/if}
@@ -822,6 +940,11 @@
     </div>
   {/if}
 
+  {#if saveError && Object.keys(fieldErrors).length === 0}
+    <p class="field-error save-err">{saveError}</p>
+  {/if}
+  </div>
+
   {#snippet footer()}
     <!-- Always mounted: a live region inserted together with its text is
          usually silent in VoiceOver/WebKit, so this one stays in the DOM and
@@ -831,7 +954,12 @@
         <span class="sr-only">Testing…</span>
       {:else if testResult}
         <Icon name={testResult.ok ? 'check' : 'x'} size={12} />
-        {#if testResult.ok}{testResult.detail}{:else}Test failed<span class="sr-only">: {testResult.detail}</span><span aria-hidden="true"> — see details above</span>{/if}
+        {#if testResult.ok}
+          <span>{testResult.detail}</span>
+          {#if testResult.latencyMs != null}
+            <Badge tone="ok" label={`${Math.round(testResult.latencyMs)} ms`} />
+          {/if}
+        {:else}Test failed<span class="sr-only">: {testResult.detail}</span><span aria-hidden="true"> — see details above</span>{/if}
       {/if}
     </span>
     <button class="btn" onclick={onclose}>Cancel</button>
@@ -839,8 +967,8 @@
     {#if testableKinds.has(kind)}
       <button
         class="btn"
-        disabled={!auth.isRoot || testing || busy}
-        title={!auth.isRoot ? 'Only the owner can test connection settings' : 'Test these settings without saving'}
+        disabled={!auth.isRoot || testing || busy || tunnelMissingHost}
+        title={!auth.isRoot ? 'Only the owner can test connection settings' : tunnelMissingHost ? 'Enter an SSH tunnel host first, or turn off SSH tunnel' : 'Test these settings without saving'}
         onclick={testUnsaved}
       >
         {testing ? 'Testing…' : 'Test'}
@@ -848,11 +976,11 @@
     {/if}
     <button
       class="btn primary"
-      disabled={(!existing && !auth.isRoot) || busy || name.trim() === ''}
-      title={!existing && !auth.isRoot ? 'Only the owner can create connections' : name.trim() === '' ? 'Enter a name first' : undefined}
+      disabled={(!existing && !auth.isRoot) || busy || name.trim() === '' || tunnelMissingHost}
+      title={!existing && !auth.isRoot ? 'Only the owner can create connections' : tunnelMissingHost ? 'Enter an SSH tunnel host first, or turn off SSH tunnel' : name.trim() === '' ? 'Enter a name first' : 'Save (⌘↵)'}
       onclick={save}
     >
-      {busy ? 'Saving…' : existing ? 'Save changes' : 'Create connection'}
+      {busy ? 'Saving…' : existing ? 'Save changes' : 'Create connection'} <span class="kbd">⌘↵</span>
     </button>
     {/if}
   {/snippet}
@@ -946,9 +1074,40 @@
     color: var(--accent-text);
     font-weight: 500;
   }
+  .env-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+  }
   .env-row {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 6px;
+  }
+  .prod-suggest {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+    background: var(--danger-soft);
+  }
+  .secret-wrap {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-1);
+  }
+  .secret-wrap input {
+    flex: 1;
+    min-width: 0;
+  }
+  .secret-toggle {
+    flex-shrink: 0;
+  }
+  .save-err {
+    margin-block-start: var(--sp-2);
+  }
+  .kbd {
+    font-size: var(--fs-xs);
+    opacity: 0.7;
   }
   .env-chip {
     height: 24px;
@@ -1059,8 +1218,11 @@
   }
   /* Inline unsaved-config test outcome (footer, before the buttons). */
   .test-result {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
     font-size: var(--fs-s);
-    max-width: 260px;
+    max-width: 280px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

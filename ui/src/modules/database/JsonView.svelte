@@ -226,10 +226,23 @@
       <button class="vv-tool" onclick={expandAll} title="Open every nested field of the drawn records">Expand all</button>
       <button class="vv-tool" onclick={() => setMode('none')} title="Close every nested field">Collapse all</button>
       <button class="vv-tool" onclick={() => setMode('budget')} title="Back to the default: open what fits the node budget" disabled={!resettable}>Reset</button>
+      <button
+        class="vv-tool"
+        disabled={objRows.length === 0}
+        onclick={() => copyWithToast(prettyJson(objRows.map((r) => r.obj)), ['Copied', `${objRows.length} records copied as JSON`])}
+        title="Copy all drawn records as a JSON array"
+      >Copy all JSON</button>
+    </div>
+  {/if}
+  {#if comparePick !== null}
+    <div class="compare-banner" data-find-skip>
+      <Icon name="split" size={12} />
+      <span>Comparing record #{comparePick + 1} — pick a second record from its ⋯ menu.</span>
+      <button type="button" class="vv-tool" onclick={() => (comparePick = null)}>Cancel</button>
     </div>
   {/if}
   {#if viewTruncated}<div class="alt-note dim" data-find-skip>Showing first {viewCap} of {totalRows} rows.</div>{/if}
-  {#each objRows as { obj, idx }, ri (ri)}
+  {#each objRows as { obj, idx }, ri (idx)}
     <div class="jrec" class:compare-pick={comparePick === idx} data-jrec={ri}>
       <div class="jrec-head mono" data-find-skip>
         <span class="jrec-n">#{ri + 1}</span>
@@ -298,6 +311,23 @@
     border-radius: var(--radius-s);
     margin-bottom: 8px;
     overflow: hidden;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 160px;
+  }
+  .compare-banner {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    margin-block-end: var(--sp-2);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: var(--fs-xs);
+  }
+  .compare-banner .vv-tool {
+    margin-inline-start: auto;
   }
   /* Expand / Collapse / Reset strip above the records (same as VerticalView). */
   .vv-tools {

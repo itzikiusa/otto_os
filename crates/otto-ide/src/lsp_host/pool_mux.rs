@@ -14,10 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::framing;
 use super::pool::{
     Ctl, Data, EvictReason, LspPool, PoolKey, ServerIo, POST_DOC_IDLE_GRACE, SERVER_CAPACITY,
 };
@@ -69,9 +69,36 @@ pub(super) async fn run_actor(
         tokio::spawn(async move {
             let mut writer = writer;
             while let Some(body) = w_rx.recv().await {
-                let res = framing::write_message(&mut writer, &body).await;
+                let mut res =
+                    crate::jsonrpc_framing::write_frame_bytes_no_flush(&mut writer, &body).await;
                 backlog.fetch_sub(body.len(), Ordering::AcqRel);
                 drained.notify_one();
+                if res.is_ok() {
+                    // Drain any already-queued frames into the buffered writer before flushing once.
+                    let mut batch = 1usize;
+                    while batch < 64 {
+                        match w_rx.try_recv() {
+                            Ok(next) => {
+                                let n = next.len();
+                                res = crate::jsonrpc_framing::write_frame_bytes_no_flush(
+                                    &mut writer,
+                                    &next,
+                                )
+                                .await;
+                                backlog.fetch_sub(n, Ordering::AcqRel);
+                                drained.notify_one();
+                                if res.is_err() {
+                                    break;
+                                }
+                                batch += 1;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                if res.is_ok() {
+                    res = writer.flush().await;
+                }
                 if let Err(e) = res {
                     tracing::debug!("lsp: stdin write closed: {e}");
                     break;
@@ -123,7 +150,11 @@ pub(super) async fn run_actor(
         vue_tsdk,
     );
     let write_cap = pool.write_cap;
-    let mut idle_at: Option<Instant> = None;
+    let mut idle_at: Option<Instant> = if _active_clients.load(Ordering::Acquire) == 0 {
+        Some(Instant::now() + pool.idle.min(POST_DOC_IDLE_GRACE))
+    } else {
+        None
+    };
     let mut evicted: Option<EvictReason> = None;
     let mut rss_tick = tokio::time::interval(Duration::from_secs(15));
     rss_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -137,6 +168,7 @@ pub(super) async fn run_actor(
                 Some(Ctl::Attach { client, tx }) => mux.attach(client, tx),
                 Some(Ctl::Detach { client }) => mux.detach(client),
                 Some(Ctl::WatchedFile { uri, change_type }) => mux.on_watched_file(&uri, change_type),
+                Some(Ctl::WatchedFiles(changes)) => mux.on_watched_files(&changes),
                 Some(Ctl::Evict(reason)) => {
                     evicted = Some(reason);
                     break;
@@ -287,6 +319,12 @@ struct Mux {
     /// each `workspace/didChangeConfiguration`): the answer to the server's
     /// `workspace/configuration`, which is how rust-analyzer reads a changed setting.
     rust_settings: Value,
+    /// Last `workspace/didChangeConfiguration` payload sent to the server, used to
+    /// deduplicate identical configuration pushes so `gopls` never reloads snapshots unnecessarily.
+    last_sent_config: Option<Value>,
+    /// Last opened `(version, sha256(text))` per open document URI, used to skip redundant
+    /// synthetic `didClose`+`didOpen` reloads when the same client sends an identical `didOpen`.
+    doc_fingerprints: HashMap<String, (Option<i64>, [u8; 32])>,
     clients: BTreeMap<u64, Client>,
     pending: HashMap<u64, (u64, Value)>,
     server_reqs: HashMap<String, (u64, Value)>,
@@ -335,6 +373,8 @@ impl Mux {
             go_build_tags,
             vue_tsdk,
             rust_settings: Value::Null,
+            last_sent_config: None,
+            doc_fingerprints: HashMap::new(),
             clients: BTreeMap::new(),
             pending: HashMap::new(),
             server_reqs: HashMap::new(),
@@ -440,6 +480,7 @@ impl Mux {
         *n -= 1;
         if *n == 0 {
             self.docs.remove(uri);
+            self.doc_fingerprints.remove(uri);
             self.open_docs.store(self.docs.len(), Ordering::Release);
             self.to_server(&json!({
                 "jsonrpc": "2.0",
@@ -476,6 +517,23 @@ impl Mux {
             "method": "workspace/didChangeWatchedFiles",
             "params": {
                 "changes": [{ "uri": uri, "type": change_type }]
+            }
+        }));
+    }
+
+    fn on_watched_files(&mut self, changes: &[(String, u8)]) {
+        if changes.is_empty() || !matches!(self.init, Init::Done(_)) {
+            return;
+        }
+        let arr: Vec<Value> = changes
+            .iter()
+            .map(|(uri, change_type)| json!({ "uri": uri, "type": change_type }))
+            .collect();
+        self.to_server(&json!({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeWatchedFiles",
+            "params": {
+                "changes": arr
             }
         }));
     }

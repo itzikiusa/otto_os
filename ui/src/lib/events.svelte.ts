@@ -34,180 +34,88 @@ import {
   uiSocketClosed,
 } from './uiCommands';
 
-// ---------------------------------------------------------------------------
-// improvement_updated — simple reactive counter so subscribed pages refresh.
-// ---------------------------------------------------------------------------
-
-/** Incremented each time an `improvement_updated` WS event arrives.
- *  Self-Improvement page subscribes to this value instead of polling. */
 export class ImprovementUpdateBus {
-  /** Tick counter — consumers react to its change, not the value. */
   tick: number = $state(0);
-
-  apply(): void {
-    this.tick += 1;
-  }
+  apply(): void { this.tick += 1; }
 }
-
 export const improvementBus = new ImprovementUpdateBus();
 
-// ---------------------------------------------------------------------------
-// workflow_run_updated / skill_eval_updated — reactive buses for the Workflows
-// and Skill-Eval pages. Both pages subscribe to the relevant bus and trigger a
-// single GET when their run_id matches, replacing fixed-interval polling.
-// ---------------------------------------------------------------------------
-
-/** Incremented each time a `workflow_run_updated` WS event arrives.
- *  WorkflowsPage subscribes and applies the change to the viewed run — in
- *  place when the event carries the changed node + a contiguous `rev`, else
- *  via a rev-guarded refetch of `GET /workflow-runs/{id}`. */
 export class WorkflowRunBus {
   tick: number = $state(0);
   runId: string = $state('');
   workspaceId: string = $state('');
   status: string = $state('');
   nodeId: string | null = $state(null);
-  /** Run revision after this change (0 = unknown → refetch path). */
   rev: number = $state(0);
-  /** The changed node's full state, when the event carried it. */
-  node: NodeRunState | null = $state(null);
+  node: NodeRunState | null = $state.raw(null);
   waitingApproval: boolean = $state(false);
-  /** The run's overview after this change, when the event carried it. */
-  overview: RunOverview | null = $state(null);
-
-  apply(ev: {
-    workspace_id: string;
-    run_id: string;
-    status: string;
-    node_id?: string | null;
-    rev?: number;
-    node?: NodeRunState | null;
-    waiting_approval?: boolean;
-    overview?: RunOverview | null;
-  }): void {
-    this.workspaceId = ev.workspace_id;
-    this.runId = ev.run_id;
-    this.status = ev.status;
-    this.nodeId = ev.node_id ?? null;
-    this.rev = ev.rev ?? 0;
-    this.node = ev.node ?? null;
-    this.waitingApproval = ev.waiting_approval ?? false;
-    this.overview = ev.overview ?? null;
+  overview: RunOverview | null = $state.raw(null);
+  apply(ev: { workspace_id: string; run_id: string; status: string; node_id?: string | null; rev?: number; node?: NodeRunState | null; waiting_approval?: boolean; overview?: RunOverview | null }): void {
+    this.workspaceId = ev.workspace_id; this.runId = ev.run_id; this.status = ev.status;
+    this.nodeId = ev.node_id ?? null; this.rev = ev.rev ?? 0; this.node = ev.node ?? null;
+    this.waitingApproval = ev.waiting_approval ?? false; this.overview = ev.overview ?? null;
     this.tick += 1;
   }
 }
-
 export const workflowRunBus = new WorkflowRunBus();
 
-/** Incremented each time a `skill_eval_updated` WS event arrives.
- *  Skill-Eval pages subscribe and stop polling once a terminal status lands. */
 export class SkillEvalBus {
   tick: number = $state(0);
   runId: string = $state('');
   workspaceId: string = $state('');
   status: string = $state('');
-
   apply(workspaceId: string, runId: string, status: string): void {
-    this.workspaceId = workspaceId;
-    this.runId = runId;
-    this.status = status;
-    this.tick += 1;
+    this.workspaceId = workspaceId; this.runId = runId; this.status = status; this.tick += 1;
   }
 }
-
 export const skillEvalBus = new SkillEvalBus();
 
-/** Incremented each time a `skill_review_updated` WS event arrives. The Skills
- *  Lab Review panel subscribes and re-fetches the matching review on the tick. */
 export class SkillReviewBus {
   tick: number = $state(0);
   reviewId: string = $state('');
   workspaceId: string = $state('');
   status: string = $state('');
-
   apply(workspaceId: string, reviewId: string, status: string): void {
-    this.workspaceId = workspaceId;
-    this.reviewId = reviewId;
-    this.status = status;
-    this.tick += 1;
+    this.workspaceId = workspaceId; this.reviewId = reviewId; this.status = status; this.tick += 1;
   }
 }
-
 export const skillReviewBus = new SkillReviewBus();
 
-// ---------------------------------------------------------------------------
-// review_changed / budget_exceeded — reactive buses for the Review panel and a
-// budget banner. The Review panel subscribes to reviewBus and re-fetches the
-// matching review/findings/merge-readiness on the event instead of polling.
-// ---------------------------------------------------------------------------
-
-/** Incremented each time a `review_changed` WS event arrives. */
 export class ReviewBus {
   tick: number = $state(0);
   reviewId: string = $state('');
   workspaceId: string = $state('');
   status: string = $state('');
-
   apply(workspaceId: string, reviewId: string, status: string): void {
-    this.workspaceId = workspaceId;
-    this.reviewId = reviewId;
-    this.status = status;
-    this.tick += 1;
+    this.workspaceId = workspaceId; this.reviewId = reviewId; this.status = status; this.tick += 1;
   }
 }
-
 export const reviewBus = new ReviewBus();
 
-/** Incremented each time a `finding_updated` / `finding_action_started` WS event
- *  arrives. The Findings board subscribes (keyed by review_id) and refetches the
- *  matching review's findings — the same pattern reviewBus drives the panel. */
 export class FindingBus {
   tick: number = $state(0);
   reviewId: string = $state('');
   workspaceId: string = $state('');
-  /** New status (finding_updated) — empty for finding_action_started. */
   status: string = $state('');
-  /** "fix" | "verify" | "regression_test" (finding_action_started) — empty otherwise. */
   action: string = $state('');
-  /** The spawned agent session id (finding_action_started), if any. */
   sessionId: string | null = $state(null);
-
-  apply(
-    workspaceId: string,
-    reviewId: string,
-    status: string,
-    action: string,
-    sessionId?: string | null,
-  ): void {
-    this.workspaceId = workspaceId;
-    this.reviewId = reviewId;
-    this.status = status;
-    this.action = action;
-    this.sessionId = sessionId ?? null;
-    this.tick += 1;
+  apply(workspaceId: string, reviewId: string, status: string, action: string, sessionId?: string | null): void {
+    this.workspaceId = workspaceId; this.reviewId = reviewId; this.status = status;
+    this.action = action; this.sessionId = sessionId ?? null; this.tick += 1;
   }
 }
-
 export const findingBus = new FindingBus();
 
-/** Incremented each time a `budget_exceeded` WS event arrives. A budget banner
- *  subscribes to surface the most-recent cap crossing (or recovery). */
 export class BudgetBus {
   tick: number = $state(0);
   provider: string = $state('');
   spendUsd: number = $state(0);
   capUsd: number = $state(0);
   direction: string = $state('');
-
   apply(provider: string, spendUsd: number, capUsd: number, direction: string): void {
-    this.provider = provider;
-    this.spendUsd = spendUsd;
-    this.capUsd = capUsd;
-    this.direction = direction;
-    this.tick += 1;
+    this.provider = provider; this.spendUsd = spendUsd; this.capUsd = capUsd; this.direction = direction; this.tick += 1;
   }
 }
-
 export const budgetBus = new BudgetBus();
 
 // ---------------------------------------------------------------------------
@@ -222,7 +130,7 @@ export class CanvasDocBus {
   tick: number = $state(0);
   sceneId: string = $state('');
   /** The opaque canvas doc (`{type:'otto-canvas',format,source,…}`). */
-  doc: unknown = $state(null);
+  doc: unknown = $state.raw(null);
 
   apply(sceneId: string, doc: unknown): void {
     this.sceneId = sceneId;
@@ -452,6 +360,13 @@ class EventsClient {
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
   private presenceWired = false;
   private lastPresence = '';
+  private lastQuickPresence = '';
+  // Deferred resync when a reconnect/lag happens while document.hidden.
+  private pendingHiddenResync = false;
+  // Per-animation-frame coalescing buffer for bursty state-overwrite events
+  // (status / canvas bursts) so rapid frames trigger one reactive pass.
+  private burstQueue = new Map<string, { parsed: OttoEvent; rawBytes: number }>();
+  private burstRaf: number | null = null;
   // The bearer the open socket authenticated with. The daemon binds the
   // identity at upgrade, so after impersonate / stop-impersonating / a
   // re-login the socket kept streaming the OLD user's events until it
@@ -463,6 +378,50 @@ class EventsClient {
   // first-connect path that left the previous identity's notices, needs-you
   // items, activity and proof packs on screen.
   private identityPending = false;
+
+  private quickPresenceKey(): string {
+    const hash = typeof location !== 'undefined' ? location.hash : '';
+    const focused = typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : false;
+    const visible = typeof document !== 'undefined' ? !document.hidden : true;
+    return `${hash}|${focused}|${visible}`;
+  }
+
+  /** Coalescing key for bursty overwrite-style events, or null for ordered stream events. */
+  private burstKey(ev: OttoEvent): string | null {
+    switch (ev.type) {
+      case 'session_status':
+        return `ss:${ev.session_id}`;
+      case 'canvas_updated':
+        return `cv:${ev.scene_id}`;
+      case 'session_meta_updated':
+        return `sm:${ev.session_id}`;
+      default:
+        return null;
+    }
+  }
+
+  private flushBurstQueue = (): void => {
+    this.burstRaf = null;
+    if (this.burstQueue.size === 0) return;
+    const entries = [...this.burstQueue.values()];
+    this.burstQueue.clear();
+    for (const { parsed, rawBytes } of entries) {
+      try {
+        liveEvents.dispatch(parsed as unknown as LiveEvent);
+        dispatchEvent(parsed, rawBytes);
+      } catch (e) {
+        reportHandlerError((parsed as { type?: unknown } | null)?.type, e);
+      }
+    }
+  };
+
+  private clearBurstQueue(): void {
+    if (this.burstRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.burstRaf);
+    }
+    this.burstRaf = null;
+    this.burstQueue.clear();
+  }
 
   /** Send a client frame on the open socket (dropped while disconnected —
    *  the next `hello` carries the current state anyway). */
@@ -478,12 +437,16 @@ class EventsClient {
   private sendHello(): void {
     const hello = helloFrame();
     this.lastPresence = JSON.stringify({ r: hello.route, f: hello.focused, v: hello.visible });
+    this.lastQuickPresence = this.quickPresenceKey();
     this.sendFrame(hello);
   }
 
   /** Route / focus / visibility changed: one `presence` 250 ms later, and only
    *  when something the daemon ranks by actually changed. */
   private schedulePresence = (): void => {
+    const quick = this.quickPresenceKey();
+    if (quick === this.lastQuickPresence) return;
+    this.lastQuickPresence = quick;
     if (this.presenceTimer) clearTimeout(this.presenceTimer);
     this.presenceTimer = setTimeout(() => {
       this.presenceTimer = null;
@@ -500,8 +463,13 @@ class EventsClient {
     this.presenceWired = true;
     const onWake = () => {
       this.schedulePresence();
-      if (!this.stopped && !document.hidden && (!this.sock || this.sock.readyState !== WebSocket.OPEN)) {
-        this.reconnectNow();
+      if (!this.stopped && !document.hidden) {
+        if (!this.sock || this.sock.readyState !== WebSocket.OPEN) {
+          this.reconnectNow();
+        } else if (this.pendingHiddenResync) {
+          this.pendingHiddenResync = false;
+          this.resyncAfterReconnect();
+        }
       }
     };
     window.addEventListener('hashchange', this.schedulePresence);
@@ -556,6 +524,8 @@ class EventsClient {
     this.lagResyncTimer = null;
     if (this.presenceTimer) clearTimeout(this.presenceTimer);
     this.presenceTimer = null;
+    this.pendingHiddenResync = false;
+    this.clearBurstQueue();
     uiSocketClosed();
     // Detach first (as reconnectNow does, S13-08): a quick stop→start would
     // otherwise let this socket's late onclose schedule a SECOND connection,
@@ -604,6 +574,11 @@ class EventsClient {
    *  badges and unread counts, until a full reload. Page-scoped stores reload
    *  on mount; swarm + open transcripts resync themselves. */
   private resyncAfterReconnect(): void {
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.pendingHiddenResync = true;
+      return;
+    }
+    this.pendingHiddenResync = false;
     // Background work by definition (TRANSPORT_PLAN §4): every fetch issued
     // here goes to the bg lane — capped, and on the alias host — instead of
     // a dozen-request burst per document on the six interactive sockets.
@@ -736,6 +711,24 @@ class EventsClient {
         // ui_command_cancel) never reach the event stores.
         if (handleUiFrame(data)) return;
         const parsed = data as OttoEvent;
+        // Coalesce bursty status/canvas events to once per animation frame when
+        // visible; ordered stream/transcript events flush any pending burst
+        // first so causal ordering is preserved.
+        const bKey = this.burstKey(parsed);
+        if (bKey && typeof requestAnimationFrame === 'function' && (typeof document === 'undefined' || !document.hidden)) {
+          this.burstQueue.set(bKey, { parsed, rawBytes: ev.data.length });
+          if (this.burstRaf === null) {
+            this.burstRaf = requestAnimationFrame(this.flushBurstQueue);
+          }
+          return;
+        }
+        if (this.burstQueue.size > 0) {
+          if (this.burstRaf !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(this.burstRaf);
+            this.burstRaf = null;
+          }
+          this.flushBurstQueue();
+        }
         // Generic subscribers first (liveQuery views), then the store route.
         liveEvents.dispatch(parsed as unknown as LiveEvent);
         dispatchEvent(parsed, ev.data.length);
@@ -774,7 +767,9 @@ class EventsClient {
   private scheduleReconnect(): void {
     if (this.stopped) return;
     if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.connect(), this.backoff);
+    // ±25% reconnect jitter to avoid simultaneous reconnect storms across tabs/windows.
+    const delay = Math.round(this.backoff * (0.75 + Math.random() * 0.5));
+    this.timer = setTimeout(() => this.connect(), delay);
     this.backoff = Math.min(this.backoff * 2, 30_000);
   }
 }

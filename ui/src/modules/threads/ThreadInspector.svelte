@@ -24,8 +24,6 @@
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import { DETAIL_PANE } from '../../lib/components/side/paneKeys';
   import { MIN_CONVERSATION_W, SURFACE_W } from './threadsLayout';
-  import ThreadAgentsTasks from './runtime/ThreadAgentsTasks.svelte';
-  import RuntimeSubagentPane from './runtime/RuntimeSubagentPane.svelte';
   import { PrSurfaceView, SideChatView } from './threadLazy.svelte';
   import { branchPrs as threadPrs } from '../../lib/stores/branchPrs.svelte';
   import { threadRepos } from './threadRepos.svelte';
@@ -37,6 +35,8 @@
   const FilesView = lazyComponent(() => import('./ThreadFileTabs.svelte'));
   const ChangesView = lazyComponent(() => import('./ThreadChangesTab.svelte'));
   const ConnectionsView = lazyComponent(() => import('./ThreadConnectionsTab.svelte'));
+  const ThreadAgentsTasksView = lazyComponent(() => import('./runtime/ThreadAgentsTasks.svelte'));
+  const RuntimeSubagentPaneView = lazyComponent(() => import('./runtime/RuntimeSubagentPane.svelte'));
   // The Browser opens HERE, as an inspector tab — never the shell's Side
   // panel, which Threads hides (it would be a second right column).
   const BrowserTab = lazyComponent(loadBrowserView);
@@ -105,8 +105,20 @@
 
   const open = $derived(threadsChrome.surfaces);
   const active = $derived(open.includes(threads.inspectorTab) ? threads.inspectorTab : null);
+  const filesCount = $derived(threads.fileState(wsKey).tabs.length);
+  const changesCount = $derived(repo ? (git.statusById[repo.id]?.changes.length ?? 0) : 0);
+  const connCount = $derived(
+    focusedSession ? threads.mcpActivities.filter((a) => a.session_id === focusedSession.id).length : 0,
+  );
+  const tabCount = (id: ThreadsInspectorTab): number =>
+    id === 'files' ? filesCount : id === 'changes' ? changesCount : id === 'connections' ? connCount : 0;
   const tabs = $derived(
-    open.map((id) => ({ id, label: id === 'subagent' ? (runtimeThreads.get(threadsChrome.subagentId)?.title ?? 'Subagent') : SURFACE_LABEL[id], testid: `threads-tab-${id}` })),
+    open.map((id) => ({
+      id,
+      label: id === 'subagent' ? (runtimeThreads.get(threadsChrome.subagentId)?.title ?? 'Subagent') : SURFACE_LABEL[id],
+      count: tabCount(id),
+      testid: `threads-tab-${id}`,
+    })),
   );
 
   // No Terminal surface: the drawer is the toolbar ⋯ › Terminal drawer, the
@@ -127,8 +139,38 @@
   function paneMenu(): MenuItem[] {
     const items: MenuItem[] = [];
     if (active) items.push({ label: `Close ${SURFACE_LABEL[active]}`, icon: 'x', action: closeActive });
+    if (active && open.length > 1) {
+      items.push({ label: 'Close other panels', icon: 'x', action: () => closeOtherSurfaces(active) });
+    }
+    if (open.length > 1) {
+      items.push({ label: 'Close all panels', icon: 'x', action: closeAllSurfaces });
+    }
     if (!sheet) items.push({ label: threadsChrome.maximized ? 'Restore panel width' : 'Widen panel', icon: threadsChrome.maximized ? 'minimize' : 'maximize', title: 'The conversation stays beside it', action: () => (threadsChrome.maximized = !threadsChrome.maximized) });
     return items;
+  }
+
+  function closeOtherSurfaces(keep: ThreadsInspectorTab): void {
+    if (keep !== 'subagent') threadsChrome.subagentId = null;
+    threadsChrome.closeOtherSurfaces(keep);
+    threads.setInspectorTab(keep);
+  }
+
+  function closeAllSurfaces(): void {
+    threadsChrome.subagentId = null;
+    threadsChrome.closeAllSurfaces();
+  }
+
+  function openTabMenu(e: MouseEvent, id: ThreadsInspectorTab): void {
+    e.preventDefault();
+    ctxMenu.show(e, [
+      { label: `Close ${SURFACE_LABEL[id]}`, icon: 'x', action: () => closeSurface(id) },
+      ...(open.length > 1
+        ? [
+            { label: 'Close other panels', icon: 'x' as const, action: () => closeOtherSurfaces(id) },
+            { label: 'Close all panels', icon: 'x' as const, action: closeAllSurfaces },
+          ]
+        : []),
+    ]);
   }
 
   function launch(s: Surface): void {
@@ -221,9 +263,11 @@
               data-testid={t.testid}
               onclick={() => threads.setInspectorTab(t.id)}
               onkeydown={onTabKey}
+              oncontextmenu={(e) => openTabMenu(e, t.id)}
               onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); closeSurface(t.id); } }}
             >
               <span class="ellipsis">{t.label}</span>
+              {#if t.count > 0}<span class="ti-badge">{t.count}</span>{/if}
             </button>
             <button
               type="button"
@@ -263,7 +307,7 @@
   {#if contextCwd && !(threads.inspectorCompact && active === 'subagent')}
     <div class="ti-card"><ThreadDetailsCard cwd={contextCwd} threadId={focusedSession?.id ?? null} summary={active !== null} /></div>
   {/if}
-  {#if contextThreadId}<ThreadAgentsTasks sessionId={contextThreadId} />{/if}
+  {#if contextThreadId}<LazyMount lazy={ThreadAgentsTasksView} what="background tasks" variant="compact" quiet props={{ sessionId: contextThreadId }} />{/if}
 
   <div class="ti-panel">
     {#if open.length > 0}
@@ -294,7 +338,7 @@
       {/if}
       {#if open.includes('subagent') && threadsChrome.subagentId}
         <div class="ti-surface" hidden={active !== 'subagent'} role="tabpanel" id="threads-insp-panel-subagent" aria-labelledby="threads-insp-tab-subagent">
-          <RuntimeSubagentPane id={threadsChrome.subagentId} />
+          <LazyMount lazy={RuntimeSubagentPaneView} what="subagent" variant="panel" props={{ id: threadsChrome.subagentId }} />
         </div>
       {/if}
       {#if open.includes('browser')}
@@ -393,6 +437,15 @@
   .ti-tab.selected .ti-tab-btn,
   .ti-tab-btn:hover {
     color: var(--text);
+  }
+  .ti-badge {
+    margin-inline-start: 4px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
   }
   .ti-tab-x {
     flex: none;

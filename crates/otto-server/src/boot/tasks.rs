@@ -279,6 +279,7 @@ fn spawn_archived_channel_session_purge(ctx: &ServerCtx) -> tokio::task::JoinHan
     let interval = Duration::from_secs(24 * 60 * 60); // daily
     let max_age = Duration::from_secs(30 * 24 * 60 * 60); // 30 days
     supervise::spawn("channel-purge", manager, move |manager| async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
         loop {
             let n = manager.purge_old_archived_channel_sessions(max_age).await;
             if n > 0 {
@@ -298,6 +299,7 @@ fn spawn_orphan_session_files_sweep(ctx: &ServerCtx) -> tokio::task::JoinHandle<
     let interval = Duration::from_secs(24 * 60 * 60); // daily
     let grace = Duration::from_secs(60 * 60);
     supervise::spawn("orphan-files-sweep", manager, move |manager| async move {
+        tokio::time::sleep(Duration::from_secs(25)).await;
         loop {
             let n = manager.sweep_orphan_session_files(grace).await;
             if n > 0 {
@@ -396,6 +398,7 @@ fn spawn_dead_session_pruner(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
     let manager = Arc::clone(&ctx.manager);
     let interval = Duration::from_secs(6 * 60 * 60); // every 6h
     supervise::spawn("dead-pruner", manager, move |manager| async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
             let n = manager.prune_dead_sessions().await;
             if n > 0 {
@@ -413,6 +416,7 @@ fn spawn_activity_trail_pruner(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
     const KEEP_PER_SESSION: i64 = 1_000;
     let interval = Duration::from_secs(60 * 60); // hourly
     supervise::spawn("trail-pruner", manager, move |manager| async move {
+        tokio::time::sleep(Duration::from_secs(35)).await;
         // First pass checks every session; later passes only the sessions
         // that received trail rows since the previous pass started (with
         // a margin for clock skew between writers), which is all that can
@@ -448,6 +452,7 @@ fn spawn_data_retention(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
         let maint_pool = pool.clone();
         let repo = otto_state::RetentionRepo::new(pool);
         let (mut compaction_logged, mut deferred) = (false, None);
+        tokio::time::sleep(Duration::from_secs(40)).await;
         loop {
             // Over the admission load / memory threshold: retry soon instead.
             if manager.defer_maintenance(&mut deferred).await {
@@ -556,6 +561,7 @@ fn spawn_workflow_run_retention(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> 
     supervise::spawn("run-retention", ctx.clone(), move |ctx| async move {
         let ctx_root = ctx.data_dir.join("workflow-context");
         let repo = otto_state::WorkflowsRepo::new(ctx.pool.clone());
+        tokio::time::sleep(Duration::from_secs(45)).await;
         loop {
             match repo
                 .prune_runs(

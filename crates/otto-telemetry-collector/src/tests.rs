@@ -1101,6 +1101,8 @@ fn self_times_filters_candidate_names_and_skips_empty() {
     )
     .unwrap();
     assert!(sql.contains("AND p.SpanName IN ('http.get.repos','git.fetch [cancelled]')"));
+    assert!(sql.contains("AND TraceId IN (SELECT DISTINCT TraceId FROM otto_telemetry.otel_traces"));
+    assert!(sql.contains("quantileExact(0.99)(toFloat64(p.Duration))/1e6 p99_ms"));
     assert!(!sql.contains("DROP TABLE"));
 }
 

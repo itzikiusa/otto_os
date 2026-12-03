@@ -1,6 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use otto_core::{Error, Result};
@@ -225,6 +228,39 @@ async fn snapshot(
     .map_err(|_| Error::Internal("security snapshot worker stopped".into()))?
 }
 
+const MAX_STAT_HASH_CACHE_ENTRIES: usize = 200_000;
+const RACY_CLEAN_MARGIN: Duration = Duration::from_secs(2);
+
+/// Process-wide stat-first `(mtime_nanos, len) -> sha256` cache so repeated
+/// `snapshot()` calls across Trivy + Opengrep (`plan` + `finish`) don't re-read
+/// and re-hash unchanged files 4x. Follows Git's racy-clean rule: only reuses
+/// entries whose `mtime` is strictly older than `now - 2s`.
+type StatStamp = (u128, u64);
+type StatHashMap = HashMap<PathBuf, (u128, u64, String)>;
+type PendingHashItem = (String, PathBuf, Option<StatStamp>);
+type HashedItem = (String, PathBuf, String, Option<StatStamp>);
+
+fn stat_hash_cache() -> &'static Mutex<StatHashMap> {
+    static CACHE: OnceLock<Mutex<StatHashMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stat_stamp(path: &Path) -> Option<(u128, u64, bool)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let mtime_nanos = modified
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())?;
+    let safe_to_cache = SystemTime::now()
+        .checked_sub(RACY_CLEAN_MARGIN)
+        .is_some_and(|cutoff| modified < cutoff);
+    Some((mtime_nanos, meta.len(), safe_to_cache))
+}
+
 fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option<Snapshot> {
     #[cfg(target_os = "macos")]
     let _background = crate::download::BackgroundThread::enter();
@@ -244,48 +280,138 @@ fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option
                     && !excludes.is_match(path))
         }
     });
+    const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
     let mut total = 0u64;
     let mut files = BTreeMap::new();
     let mut links = Vec::new();
-    let mut buffer = [0; 64 * 1024];
-    for entry in walk.build() {
-        if cancel.is_cancelled() {
-            return None;
-        }
-        let entry = entry.ok()?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            continue;
-        }
-        if files.len() + links.len() >= 100_000 {
-            return None;
-        }
-        let relative = entry.path().strip_prefix(root).ok()?.to_str()?;
-        if kind.is_symlink() {
-            links.push((relative.to_owned(), entry.path().to_owned()));
-            continue;
-        }
-        if !kind.is_file() {
-            return None;
-        }
-        let mut file = open_file(entry.path()).ok()?;
-        let mut hash = Sha256::new();
-        loop {
+    let mut to_hash: Vec<PendingHashItem> = Vec::new();
+
+    {
+        let cache = stat_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for entry in walk.build() {
             if cancel.is_cancelled() {
                 return None;
             }
-            let length = file.read(&mut buffer).ok()?;
-            if length == 0 {
-                break;
+            let entry = entry.ok()?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                continue;
             }
-            total += length as u64;
-            if total > 512 * 1024 * 1024 {
+            if files.len() + to_hash.len() + links.len() >= 100_000 {
                 return None;
             }
-            hash.update(&buffer[..length]);
+            let relative = entry.path().strip_prefix(root).ok()?.to_str()?;
+            if kind.is_symlink() {
+                links.push((relative.to_owned(), entry.path().to_owned()));
+                continue;
+            }
+            if !kind.is_file() {
+                return None;
+            }
+            let abs = entry.path().to_path_buf();
+            if let Some((mtime, len, safe)) = stat_stamp(&abs) {
+                if safe {
+                    if let Some((c_mtime, c_len, c_hash)) = cache.get(&abs) {
+                        if *c_mtime == mtime && *c_len == len {
+                            total = total.saturating_add(len);
+                            if total > MAX_TOTAL_BYTES {
+                                return None;
+                            }
+                            files.insert(relative.to_owned(), c_hash.clone());
+                            continue;
+                        }
+                    }
+                    to_hash.push((relative.to_owned(), abs, Some((mtime, len))));
+                    continue;
+                }
+            }
+            to_hash.push((relative.to_owned(), abs, None));
         }
-        files.insert(relative.to_owned(), hex::encode(hash.finalize()));
     }
+
+    if !to_hash.is_empty() {
+        let total_atomic = AtomicU64::new(total);
+        let failed = AtomicBool::new(false);
+        let next = AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 6)
+            .min(to_hash.len());
+
+        let hashed: Vec<HashedItem> = if workers <= 1 || to_hash.len() < 8 {
+            let mut out = Vec::with_capacity(to_hash.len());
+            let mut buffer = [0u8; 64 * 1024];
+            for (relative, abs, stamp) in to_hash {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let digest =
+                    hash_single_file(&abs, &mut buffer, cancel, &total_atomic, MAX_TOTAL_BYTES)?;
+                out.push((relative, abs, digest, stamp));
+            }
+            out
+        } else {
+            let to_hash_ref = &to_hash;
+            let total_ref = &total_atomic;
+            let failed_ref = &failed;
+            let next_ref = &next;
+            let chunks: Vec<Vec<HashedItem>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        let mut buffer = [0u8; 64 * 1024];
+                        loop {
+                            if failed_ref.load(Ordering::Relaxed) || cancel.is_cancelled() {
+                                break;
+                            }
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some((relative, abs, stamp)) = to_hash_ref.get(idx) else {
+                                break;
+                            };
+                            match hash_single_file(
+                                abs,
+                                &mut buffer,
+                                cancel,
+                                total_ref,
+                                MAX_TOTAL_BYTES,
+                            ) {
+                                Some(digest) => {
+                                    local.push((relative.clone(), abs.clone(), digest, *stamp));
+                                }
+                                None => {
+                                    failed_ref.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            if failed.load(Ordering::Relaxed) || cancel.is_cancelled() {
+                return None;
+            }
+            chunks.into_iter().flatten().collect()
+        };
+
+        let mut cache = stat_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() + hashed.len() > MAX_STAT_HASH_CACHE_ENTRIES {
+            cache.clear();
+        }
+        for (relative, abs, digest, stamp) in hashed {
+            if let Some((mtime, len)) = stamp {
+                cache.insert(abs, (mtime, len, digest.clone()));
+            }
+            files.insert(relative, digest);
+        }
+    }
+
     for (relative, link) in links {
         if cancel.is_cancelled() {
             return None;
@@ -298,6 +424,32 @@ fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option
         files.insert(relative, format!("{LINK_PREFIX}{name}:{hash}"));
     }
     Some(files)
+}
+
+fn hash_single_file(
+    path: &Path,
+    buffer: &mut [u8; 64 * 1024],
+    cancel: &CancellationToken,
+    total: &AtomicU64,
+    max_total: u64,
+) -> Option<String> {
+    let mut file = open_file(path).ok()?;
+    let mut hash = Sha256::new();
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let length = file.read(buffer).ok()?;
+        if length == 0 {
+            break;
+        }
+        let prev = total.fetch_add(length as u64, Ordering::Relaxed);
+        if prev.saturating_add(length as u64) > max_total {
+            return None;
+        }
+        hash.update(&buffer[..length]);
+    }
+    Some(hex::encode(hash.finalize()))
 }
 
 fn open_file(path: &Path) -> io::Result<std::fs::File> {

@@ -33,10 +33,13 @@ export interface CellOpts {
   expandJson: boolean;
   /** The keyboard cell cursor sits here. */
   focused: boolean;
+  /** Pinned column sticky inline-start offset (in ch), or null when not pinned. */
+  pinLeftCh?: number | null;
 }
 
-export function widthStyle(ch: number): string {
-  return `width:${ch}ch; max-width:${ch}ch;`;
+export function widthStyle(ch: number, pinLeftCh?: number | null): string {
+  const base = `width:${ch}ch; max-width:${ch}ch;`;
+  return pinLeftCh != null ? `${base} inset-inline-start:calc(var(--rn-w) + ${pinLeftCh}ch);` : base;
 }
 
 const TITLE_DRAFT = 'Pending change — Review & apply (bar below) writes it; double-click to keep editing';
@@ -53,9 +56,9 @@ function expandButton(): Node {
   return expandProto.cloneNode(false);
 }
 
-function glyph(text: string): HTMLSpanElement {
+function glyph(text: string, cls = 'null-glyph'): HTMLSpanElement {
   const s = document.createElement('span');
-  s.className = 'null-glyph';
+  s.className = cls;
   s.textContent = text;
   return s;
 }
@@ -97,7 +100,11 @@ export function buildCell(v: unknown, idx: number, ci: number, pos: number, o: C
     if (o.editable) cls += ' editable';
     k = 'p';
     const text = cellDisplay(v);
-    if (o.needle) {
+    if (v === '') {
+      cls += ' empty-str';
+      td.title = 'Empty string ("")';
+      td.append(glyph('empty', 'empty-glyph'));
+    } else if (o.needle) {
       for (const part of highlightParts(text, o.needle)) {
         if (part.hit) {
           const m = document.createElement('mark');
@@ -108,9 +115,10 @@ export function buildCell(v: unknown, idx: number, ci: number, pos: number, o: C
     } else td.append(text);
     td.append(expandButton());
   }
+  if (o.pinLeftCh != null) cls += ' pinned';
   if (o.focused) cls += ' kbd-focus';
   td.className = cls;
-  td.setAttribute('style', widthStyle(o.widthCh));
+  td.setAttribute('style', widthStyle(o.widthCh, o.pinLeftCh));
   td.dataset.r = String(idx);
   td.dataset.c = String(ci);
   td.dataset.p = String(pos);

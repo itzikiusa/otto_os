@@ -98,6 +98,7 @@
     get repoId() { return repoId; },
     onstatus: (s) => onstatus(s),
     graphVisible: () => vp.visible(),
+    onresolveconflicts: () => onresolveconflicts?.(),
   });
   const index = createGraphRefIndex({
     get refs() { return data.refs; },
@@ -165,6 +166,7 @@
     mutate: (path, body, okTitle, okDetail) => data.mutate(path, body, okTitle, okDetail),
     holdDiff: () => sel.holdDiff(),
     stashShortMsg,
+    onresolveconflicts: () => onresolveconflicts?.(),
   });
   const menus = createGraphMenus(
     {
@@ -443,6 +445,7 @@
           diffHeld={sel.diffHeld}
           onresume={() => sel.selectedSha && sel.scheduleDiff(sel.selectedSha, 0)}
           onfiletools={fileToolsMenu}
+          oncommitmenu={commitMenu}
           oncommitted={(sha) => { sel.selectWhenLoaded(sha); void data.refreshAfter(); }}
         />
       </div>
@@ -516,7 +519,7 @@
            companion stroke carrying the <title>: the real line is 1.5px, far
            too thin to hover, and a nested SVG <title> wins over the row's own
            title — so pointing at a line names its branch. -->
-      {#each row.lines as line}
+      {#each row.lines as line (`${line.kind}:${line.fromCol}:${line.toCol}:${line.color}`)}
         {@const x1 = line.fromCol * LANE_W + LANE_W / 2}
         {@const x2 = line.toCol * LANE_W + LANE_W / 2}
         {@const d =
@@ -730,26 +733,13 @@
     color: var(--accent-text);
     font-weight: 600;
   }
-  /* Jump-to-ref landing flash: after scrolling hundreds of rows the selection
-     wash alone is easy to lose, so the destination row pulses once. */
-  .row-pulse {
-    animation: row-pulse 1.2s ease-out 1;
-  }
-  /* A one-shot highlight decay on the jumped-to row — not a live pulse. */
+  /* Jump-to-ref landing flash: GPU-composited opacity overlay (no background repaints). */
+  .row-pulse::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: var(--accent-line); opacity: 0; animation: row-pulse 1.2s ease-out 1; }
   @keyframes row-pulse { /* ui-guards: allow */
-    0%,
-    55% {
-      background: var(--accent-line);
-    }
-    100% {
-      background: var(--accent-soft-strong);
-    }
+    0%, 55% { opacity: 1; }
+    100% { opacity: 0; }
   }
-  @media (prefers-reduced-motion: reduce) {
-    .row-pulse {
-      animation: none;
-    }
-  }
+  @media (prefers-reduced-motion: reduce) { .row-pulse::after { animation: none; } }
   /* Invisible hover target for a lane. Transparent + a fat stroke so a 1.5px
      line is actually pointable; `pointer-events: stroke` keeps the hit area on
      the stroke itself (never the curve's implied fill), so neighbouring lanes

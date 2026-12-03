@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Quick switcher (⌘O inside the vault): server-side fuzzy over
+  // Quick switcher (⌘O / ⌘P inside the vault): server-side fuzzy over
   // title/aliases/path; Enter opens, ⌘Enter opens in a new tab, Shift+Enter creates.
   import { onDestroy } from 'svelte';
   import type { VaultSwitchHit } from '../../lib/api/types';
@@ -7,9 +7,11 @@
   import { orderSwitcherWithRecents } from './vaultNavigation';
   import { loadErrorText } from '../../lib/loadError';
   import { announce } from '../../lib/announce.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
 
+  const MAX_SHOWN = 30;
   let query = $state('');
   let hits = $state<VaultSwitchHit[]>([]);
   let sel = $state(0);
@@ -20,7 +22,10 @@
   let resolvedQuery = $state<string | null>(null);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let activeAbort: AbortController | null = null;
+  const recentSet = $derived(new Set(vault.recentPaths));
+  const shownHits = $derived(hits.slice(0, MAX_SHOWN));
   const canCreate = $derived(!loading && !lookupError && resolvedQuery === query && hits.length === 0 && !!query.trim());
+  const emptyVault = $derived(!loading && !lookupError && resolvedQuery === '' && hits.length === 0 && !query.trim());
 
   $effect(() => {
     if (vault.switcherOpen) {
@@ -80,11 +85,10 @@
     vault.switcherOpen = false;
   }
 
-  function pick(h: VaultSwitchHit | undefined, newTab = false): void {
+  async function pick(h: VaultSwitchHit | undefined, newTab = false): Promise<void> {
     if (!h) return;
-    close();
-    if (newTab) void vault.open(h.path, { newTab: true });
-    else void vault.open(h.path);
+    await (newTab ? vault.open(h.path, { newTab: true }) : vault.open(h.path));
+    if (vault.notePath === h.path) close();
   }
 
   function createFromQuery(explicit = false): void {
@@ -106,14 +110,22 @@
       if (typeof document !== 'undefined') document.getElementById(`vs-opt-${sel}`)?.scrollIntoView({ block: 'nearest' });
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      sel = Math.max(sel - 1, 0);
+      sel = visibleCount > 1 && sel <= 0 ? visibleCount - 1 : Math.max(sel - 1, 0);
+      if (typeof document !== 'undefined') document.getElementById(`vs-opt-${sel}`)?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Home' && visibleCount > 0) {
+      e.preventDefault();
+      sel = 0;
+      if (typeof document !== 'undefined') document.getElementById('vs-opt-0')?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'End' && visibleCount > 0) {
+      e.preventDefault();
+      sel = visibleCount - 1;
       if (typeof document !== 'undefined') document.getElementById(`vs-opt-${sel}`)?.scrollIntoView({ block: 'nearest' });
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (e.shiftKey) createFromQuery(true);
       else if (loading || lookupError || resolvedQuery !== query) return;
       else if (visibleCount === 0) createFromQuery();
-      else pick(hits[Math.min(sel, visibleCount - 1)], Boolean(e.metaKey || e.ctrlKey));
+      else void pick(hits[Math.min(sel, visibleCount - 1)], Boolean(e.metaKey || e.ctrlKey));
     }
   }
 </script>
@@ -139,24 +151,32 @@
         <div class="vs-status">Searching notes…</div>
       {:else if lookupError}
         <LoadState what="notes" errorTitle="Couldn’t search notes" variant="compact" error={lookupError} empty onretry={() => scheduleRefresh(query, 0)} />
+      {:else if emptyVault}
+        <div class="vs-empty">No notes in this vault yet. Type a name and press Enter to create one.</div>
       {/if}
       <!-- Combobox + listbox: focus stays in the input, ↑/↓ move the active
            option (aria-activedescendant); options are clickable too. -->
       <div class="hits" class:refreshing={loading && hits.length > 0} id="vs-list" role="listbox" aria-label="Matching notes">
-        {#each hits.slice(0, 30) as h, i (h.path + (h.alias ?? ''))}
-          <button class="hit" class:sel={i === sel} id="vs-opt-{i}" role="option" aria-selected={i === sel} tabindex="-1" onclick={(e) => pick(h, Boolean(e.metaKey || e.ctrlKey))}>
+        {#each shownHits as h, i (h.path + (h.alias ?? ''))}
+          <button type="button" class="hit" class:sel={i === sel} id="vs-opt-{i}" role="option" aria-selected={i === sel} tabindex="-1" onclick={(e) => void pick(h, Boolean(e.metaKey || e.ctrlKey))}>
             <span class="t">{h.alias ?? h.title}</span>
+            {#if !query.trim() && recentSet.has(h.path)}
+              <Badge tone="neutral" label="Recent" />
+            {/if}
             {#if h.alias}<span class="via">→ {h.title}</span>{/if}
             <span class="p" title={h.path}>{h.path}</span>
           </button>
         {/each}
         {#if canCreate}
-          <button class="hit create-btn sel" id="vs-opt-create" role="option" aria-selected="true" tabindex="-1" onclick={() => createFromQuery()}>
+          <button type="button" class="hit create-btn sel" id="vs-opt-create" role="option" aria-selected="true" tabindex="-1" onclick={() => createFromQuery()}>
             <span class="t">Create “{query.trim()}”</span>
             <span class="p">New note · Enter</span>
           </button>
         {/if}
       </div>
+      {#if hits.length > MAX_SHOWN}
+        <div class="vs-foot">Showing {MAX_SHOWN} of {hits.length.toLocaleString()} matches · keep typing to narrow</div>
+      {/if}
     </div>
   </Modal>
 {/if}
@@ -180,10 +200,14 @@
     border-color: var(--accent-text);
     box-shadow: 0 0 0 3px var(--accent-soft-strong);
   }
-  .vs-status {
+  .vs-status, .vs-empty, .vs-foot {
     padding: 6px 2px 0;
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  .vs-foot {
+    border-top: 1px solid var(--border);
+    margin-top: 4px;
   }
   .hits {
     padding: 6px 0 0;

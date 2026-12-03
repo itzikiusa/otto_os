@@ -86,7 +86,7 @@
       </button>
     {/if}
     {#if searchOpen}
-      <div class="search" class:wide={narrowHead} role="search">
+      <div class="search" class:wide={narrowHead} class:no-match={noMatches} role="search">
         <Icon name="search" size={12} />
         <input
           dir="auto"
@@ -99,7 +99,18 @@
           aria-describedby={partialSearch ? 'conv-search-scope' : undefined}
           onkeydown={onsearchkey}
         />
-        <span class="search-n" data-search-hits={hitsCount} aria-live="polite">
+        {#if query}
+          <button
+            class="icon-btn search-clear"
+            title="Clear search"
+            aria-label="Clear search"
+            onclick={() => {
+              onquerychange('');
+              searchEl?.focus();
+            }}
+          ><Icon name="x" size={12} /></button>
+        {/if}
+        <span class="search-n" class:no-match={noMatches} data-search-hits={hitsCount} aria-live="polite">
           {hitsCount ? `${hitIdx + 1}/${hitsCount}` : noMatches && !partialSearch ? 'No matches' : ''}
         </span>
         <button class="icon-btn" title="Previous match" aria-keyshortcuts="Shift+Enter" aria-label="Previous match" disabled={!hitsCount} onclick={onprevhit}><Icon name="chevronUp" size={12} /></button>
@@ -113,7 +124,7 @@
   </header>
 {:else if searchOpen}
   <div class="conv-search-row">
-    <div class="search wide" role="search">
+    <div class="search wide" class:no-match={noMatches} role="search">
       <Icon name="search" size={12} />
       <input
         dir="auto"
@@ -126,7 +137,18 @@
         aria-describedby={partialSearch ? 'conv-search-scope' : undefined}
         onkeydown={onsearchkey}
       />
-      <span class="search-n" data-search-hits={hitsCount} aria-live="polite">
+      {#if query}
+        <button
+          class="icon-btn search-clear"
+          title="Clear search"
+          aria-label="Clear search"
+          onclick={() => {
+            onquerychange('');
+            searchEl?.focus();
+          }}
+        ><Icon name="x" size={12} /></button>
+      {/if}
+      <span class="search-n" class:no-match={noMatches} data-search-hits={hitsCount} aria-live="polite">
         {hitsCount ? `${hitIdx + 1}/${hitsCount}` : noMatches && !partialSearch ? 'No matches' : ''}
       </span>
       <button class="icon-btn" title="Previous match" aria-keyshortcuts="Shift+Enter" aria-label="Previous match" disabled={!hitsCount} onclick={onprevhit}><Icon name="chevronUp" size={12} /></button>
@@ -205,6 +227,19 @@
   .search:focus-within {
     border-color: var(--accent-text);
     box-shadow: 0 0 0 3px var(--accent-soft-strong);
+  }
+  .search.no-match {
+    border-color: var(--danger);
+    background: var(--danger-soft);
+  }
+  .search-clear {
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+  }
+  .search-n.no-match {
+    color: var(--danger);
+    font-weight: 500;
   }
   .search-scope {
     flex: none;

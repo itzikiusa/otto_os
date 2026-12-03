@@ -81,6 +81,31 @@
     let lastValidTop = savedState?.scrollTop ?? 0;
     let lastValidAtBottom = savedState?.atBottom ?? true;
 
+    let saveTimer = 0;
+    const scheduleSave = (top: number, pinned: boolean): void => {
+      if (!sid) return;
+      lastValidTop = top;
+      lastValidAtBottom = pinned;
+      hasValidScroll = true;
+      if (saveTimer) clearTimeout(saveTimer);
+      saveTimer = window.setTimeout(() => {
+        saveTimer = 0;
+        runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom);
+      }, 250);
+    };
+    const flushSave = (): void => {
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = 0;
+      }
+      if (!sid) return;
+      if (el.isConnected && el.clientHeight > 0 && el.scrollHeight > el.clientHeight && pendingRestore === null) {
+        runtimeViews.saveScroll(sid, el.scrollTop, untrack(() => atBottom));
+      } else if (hasValidScroll) {
+        runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom);
+      }
+    };
+
     const applyPendingRestore = (): boolean => {
       if (pendingRestore === null) return false;
       if (!el.isConnected || el.clientHeight === 0 || el.scrollHeight <= el.clientHeight) return false;
@@ -99,10 +124,7 @@
         // Keep armed if content is still expanding toward a deeper saved offset.
         if (maxTop >= pendingRestore) pendingRestore = null;
       }
-      hasValidScroll = true;
-      lastValidTop = el.scrollTop;
-      lastValidAtBottom = untrack(() => atBottom);
-      if (sid) runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom);
+      scheduleSave(el.scrollTop, untrack(() => atBottom));
       return true;
     };
 
@@ -142,10 +164,7 @@
       farUp = gap > el.clientHeight;
       if (gap < END_BAND) unseen = 0;
       if (el.scrollHeight > el.clientHeight) {
-        hasValidScroll = true;
-        lastValidTop = el.scrollTop;
-        lastValidAtBottom = atBottom;
-        if (sid) runtimeViews.saveScroll(sid, el.scrollTop, atBottom);
+        scheduleSave(el.scrollTop, atBottom);
       }
     };
     // Observe both `.rt-scroll` (viewport height changes when `.rt-dock` banners
@@ -153,22 +172,21 @@
     // added after mount) so bottom-following never misses late layout growth.
     const grown = new ResizeObserver(() => {
       if (!el.isConnected || el.clientHeight === 0) return;
-      const changed = el.scrollHeight !== lastScrollHeight || el.clientHeight !== lastClientHeight;
-      lastScrollHeight = el.scrollHeight;
-      lastClientHeight = el.clientHeight;
+      const sh = el.scrollHeight;
+      const ch = el.clientHeight;
+      const changed = sh !== lastScrollHeight || ch !== lastClientHeight;
+      lastScrollHeight = sh;
+      lastClientHeight = ch;
       if (performance.now() - gestureAt < 600) {
         onScroll();
       } else if (pendingRestore !== null && applyPendingRestore()) {
         lastTop = el.scrollTop;
       } else if (changed && untrack(() => atBottom)) {
-        pin();
-        lastTop = el.scrollTop;
-        if (el.scrollHeight > el.clientHeight) {
-          hasValidScroll = true;
-          lastValidTop = el.scrollTop;
-          lastValidAtBottom = true;
-          if (sid) runtimeViews.saveScroll(sid, el.scrollTop, true);
-        }
+        // Single rAF scroll pin without read-after-write synchronous reflow.
+        const nextTop = Math.max(0, sh - ch);
+        lastTop = nextTop;
+        pinNextFrame();
+        if (sh > ch) scheduleSave(nextTop, true);
       }
     });
     grown.observe(el);
@@ -184,17 +202,7 @@
     el.addEventListener('pointerdown', gesture, opts);
     el.addEventListener('keydown', keys);
     return () => {
-      // On unmount, Svelte may detach the element before cleanup runs, resetting
-      // `el.scrollTop` / `el.clientHeight` to 0. Only read live DOM metrics while
-      // laid out; otherwise preserve the last valid position so returning to
-      // Threads never jumps to the top of the conversation.
-      if (sid) {
-        if (el.isConnected && el.clientHeight > 0 && el.scrollHeight > el.clientHeight && pendingRestore === null) {
-          runtimeViews.saveScroll(sid, el.scrollTop, untrack(() => atBottom));
-        } else if (hasValidScroll) {
-          runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom);
-        }
-      }
+      flushSave();
       grown.disconnect();
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', gesture);
@@ -217,7 +225,16 @@
     atBottom = true;
     farUp = false;
     unseen = 0;
-    if (sessionId && scroller) runtimeViews.saveScroll(sessionId, scroller.scrollTop, true);
+    if (scroller) {
+      if (sessionId) runtimeViews.saveScroll(sessionId, scroller.scrollTop, true);
+      if (!scroller.hasAttribute('tabindex')) scroller.setAttribute('tabindex', '-1');
+      scroller.focus({ preventScroll: true });
+    }
+  }
+
+  /** Jump straight to the latest message (⌘↓ shortcut). */
+  export function jumpToLatest(): void {
+    jump();
   }
 
   /** Unpin bottom-following before prepending older history above the viewport. */

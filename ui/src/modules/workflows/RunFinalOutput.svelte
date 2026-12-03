@@ -4,10 +4,31 @@
   // inspector's run view on phone/tablet and in the Context sidebar on desktop.
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import type { WorkflowRun } from '../../lib/api/types';
   import type { RunSync } from './runSync.svelte';
 
   let { mon, run }: { mon: RunSync; run: WorkflowRun } = $props();
+  let expanded = $state(false);
+
+  function copyRaw(e: MouseEvent): void {
+    e.preventDefault();
+    e.stopPropagation();
+    void copyWithToast(mon.finalOutputRaw, 'Final output');
+  }
+
+  function downloadMd(e: MouseEvent): void {
+    e.preventDefault();
+    e.stopPropagation();
+    downloadBlob(new Blob([mon.finalOutputRaw], { type: 'text/markdown;charset=utf-8' }), `${run.id}-final-output.md`);
+  }
+
+  function toggleHeight(e: MouseEvent): void {
+    e.preventDefault();
+    e.stopPropagation();
+    expanded = !expanded;
+  }
 </script>
 
 {#if mon.hasFinalOutput(run)}
@@ -15,8 +36,28 @@
     <summary>
       <Icon name="check" size={13} />
       <span>Final output</span>
+      <span class="fo-actions">
+        {#if mon.finalOutputRaw}
+          <button type="button" class="icon-btn" aria-label="Copy final output" title="Copy final output" onclick={copyRaw}>
+            <Icon name="copy" size={12} />
+          </button>
+          <button type="button" class="icon-btn" aria-label="Download final output (.md)" title="Download final output (.md)" onclick={downloadMd}>
+            <Icon name="download" size={12} />
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label={expanded ? 'Compact height' : 'Expand height'}
+          title={expanded ? 'Compact height' : 'Expand height'}
+          aria-pressed={expanded}
+          onclick={toggleHeight}
+        >
+          <Icon name={expanded ? 'minimize' : 'maximize'} size={12} />
+        </button>
+      </span>
     </summary>
-    <iframe class="final-output-frame" title="Final output" sandbox="" srcdoc={mon.finalOutputSrcdoc}></iframe>
+    <iframe class="final-output-frame" class:tall={expanded} title="Final output" sandbox="" srcdoc={mon.finalOutputSrcdoc}></iframe>
   </details>
 {:else if mon.finalOutputError?.runId === run.id}
   {@const runId = run.id}
@@ -45,12 +86,21 @@
     cursor: pointer;
     user-select: none;
   }
+  .fo-actions {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+  }
   .final-output-frame {
     display: block;
-    width: 100%;
-    height: 320px;
+    inline-size: 100%;
+    block-size: 320px;
     border: none;
-    border-top: 1px solid var(--border);
+    border-block-start: 1px solid var(--border);
     background: var(--surface); /* the srcdoc body is transparent + token-themed */
+  }
+  .final-output-frame.tall {
+    block-size: 70dvh;
   }
 </style>

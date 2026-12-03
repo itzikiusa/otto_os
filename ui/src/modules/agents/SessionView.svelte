@@ -20,7 +20,7 @@
   import { ws, isForeground } from '../../lib/stores/workspace.svelte';
   import { activity } from '../../lib/stores/activity.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { copyText } from '../../lib/clipboard';
+  import { copyText, copyWithToast } from '../../lib/clipboard';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { sessionHandoffItems } from './sessionHandoff';
   import { registry } from '../../lib/commands.svelte';
@@ -34,7 +34,7 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import {
     cwdLabel,
     paneDetails,
@@ -77,17 +77,12 @@
     dragKey?: string;
     /** Drag lifecycle, so the host can arm its drop targets while one is in flight. */
     ondragpane?: (phase: 'start' | 'end') => void;
-    /** Local terminal scrollback depth; unset = PRIMARY_SCROLLBACK (4000 — a
-     *  SessionView is a pane the user works in, while the bare Terminal
-     *  defaults to the 2k embed depth). The tiled grid passes the smaller
-     *  depth — 15 live tiles × 10k lines was 150–360 MB of xterm buffers (SA-05). */
     scrollback?: number;
-    /** Opening the pane resumes a suspended session.
-     *  The tiled grid passes false: a tile shows a session, it does not ask
-     *  for its CLI back — typing into it or Resume does. Default true. */
     resumeOnOpen?: boolean;
+    /** Tiled view: release a pinned live tile back to the auto budget. */
+    onunpin?: () => void;
   }
-  let { sessionId, focused, showClose, onfocus, onclosepane, showZoom = false, showGrip = false, dragKey, ondragpane, closeTitle = 'Close pane (keeps running)', scrollback = PRIMARY_SCROLLBACK, resumeOnOpen = true }: Props = $props();
+  let { sessionId, focused, showClose, onfocus, onclosepane, showZoom = false, showGrip = false, dragKey, ondragpane, onunpin, closeTitle = 'Close pane (keeps running)', scrollback = PRIMARY_SCROLLBACK, resumeOnOpen = true }: Props = $props();
 
   const maximized = $derived(ws.maximizedId === sessionId);
 
@@ -210,13 +205,7 @@
   }
 
   let renaming = $state(false);
-  // Keyboard follows the active pane: when this pane becomes the target one
-  // (new session, tab/tile switch, sidebar navigation) move focus into its
-  // terminal so typing works without a click. `focused` alone won't do — it is
-  // the visual ring, and Splits suppresses it for a lone pane — so also key off
-  // being the active session. Mount-time focus is covered by <Terminal
-  // autoFocus> (the xterm textarea doesn't exist yet on the first run of this
-  // effect). Phones keep tap-to-focus (soft-keyboard gesture rule).
+  let titleBtnEl = $state<HTMLButtonElement | null>(null);
   const kbFocused = $derived(focused || ws.activeSessionId === sessionId);
   let termRef = $state<LazyTerminal | null>(null);
   $effect(() => {
@@ -361,19 +350,25 @@
     draftTitle = session?.title ?? '';
     renaming = true;
   }
-
+  function cancelRename(): void {
+    renaming = false;
+    void tick().then(() => titleBtnEl?.focus());
+  }
   async function commitRename(): Promise<void> {
-    // Enter/Escape unmount the input, and WebKit fires `blur` on the removed
-    // focused node — without this guard Escape COMMITTED the draft (and Enter
-    // sent the rename twice).
     if (!renaming) return;
     renaming = false;
     const next = draftTitle.trim();
-    if (!next || next === session?.title) return;
+    if (!next || next === session?.title) {
+      void tick().then(() => titleBtnEl?.focus());
+      return;
+    }
     try {
       await ws.renameSession(sessionId, next);
+      void tick().then(() => titleBtnEl?.focus());
     } catch (e) {
       toastError('Couldn’t rename the session', e);
+      draftTitle = next;
+      renaming = true;
     }
   }
 
@@ -531,8 +526,9 @@
       ...(view === 'terminal' ? [{ label: findLabel, icon: 'search', hint: '⌘F', action: openSessionFind } as MenuItem] : []),
       ...(foldedMinimal && chatOk ? [{ label: view === 'chat' ? 'Show the terminal' : 'Show the chat', icon: view === 'chat' ? 'terminal' : 'threads', action: () => setView(view === 'chat' ? 'terminal' : 'chat') } as MenuItem] : []),
       ...(foldedMinimal && showZoom
-        ? [{ label: maximized ? 'Restore tiled view' : 'Zoom in on this session', icon: maximized ? 'minimize' : 'maximize', action: () => ws.toggleMaximize(sessionId) } as MenuItem]
+        ? [{ label: maximized ? 'Restore layout' : 'Zoom in on this session', icon: maximized ? 'minimize' : 'maximize', action: () => ws.toggleMaximize(sessionId) } as MenuItem]
         : []),
+      ...(onunpin ? [{ label: 'Release live tile', icon: 'pin', title: 'Unpin from live tiles so memory can be reclaimed off-screen', action: onunpin } as MenuItem] : []),
       ...(readOnly ? [] : [{ label: 'Rename', icon: 'edit', action: startRename } as MenuItem]),
       ...(viewport.isPhone || view !== 'terminal' ? [] : [{ label: 'Redraw terminal', icon: 'refresh', title: 'Rebuild the screen from the session — fixes a garbled or half-drawn pane', action: () => termRef?.redraw() } as MenuItem]),
       ...(!readOnly && isAgent ? [{ label: 'Restart session', icon: 'refresh', title: status === 'working' ? 'Asks first — the agent is working' : undefined, action: () => void restart() } as MenuItem] : []),
@@ -635,13 +631,14 @@
         use:focusOnMount
         onblur={commitRename}
         onkeydown={(e) => {
-          if (e.key === 'Enter') commitRename();
-          else if (e.key === 'Escape') renaming = false;
+          if (e.key === 'Enter') void commitRename();
+          else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
         }}
         onmousedown={(e) => e.stopPropagation()}
       />
     {:else}
       <button use:rowMenu
+        bind:this={titleBtnEl}
         type="button"
         class="pane-title"
         class:draggable={gripOn}
@@ -682,7 +679,7 @@
     {#if handoverPending}
       <span class="handover-pending" title="Preparing the handover brief…"><Icon name="clock" size={12} /><span class="head-lbl">Preparing handover…</span></span>
     {/if}
-    {#if where}<span class="pane-where mono" dir="ltr" title={session?.cwd ?? where}>{where}</span>{/if}
+    {#if where}<button type="button" class="pane-where mono" dir="ltr" title="Copy {session?.cwd ?? where}" onmousedown={(e) => e.stopPropagation()} onclick={() => void copyWithToast(session?.cwd ?? where, 'folder path')}>{where}</button>{/if}
     <span class="grow"></span>
     {#if chatOk}
       <!-- Terminal ⇄ Chat (A2): the transcript view of this session. -->
@@ -977,14 +974,11 @@
   }
   /* Folder or branch, dim after the title; it gives way first. */
   .pane-where {
-    flex: 0 1000 auto;
-    min-width: 0;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex: 0 1000 auto; min-width: 0; padding: 2px 4px; border: 0; border-radius: var(--radius-s);
+    background: transparent; font-size: var(--fs-xs); color: var(--text-dim);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
   }
+  .pane-where:hover { background: var(--hover); color: var(--text); }
   /* Phone / tablet header: ⋯ is finger-sized (44 px). */
   .pane-head.touch > .pane-more {
     inline-size: 44px;

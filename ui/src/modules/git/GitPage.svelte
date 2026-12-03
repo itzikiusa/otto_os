@@ -38,7 +38,7 @@
   // The active repo is driven by the tab store, not the route.
   const activeRepo = $derived(git.allRepos.find((r) => r.id === git.activeRepoId) ?? null);
   const activeStatus = $derived(activeRepo ? (git.statusById[activeRepo.id] ?? null) : null);
-  let repoView = $state<{ moreMenuItems: () => MenuItem[]; selectTab: (id: string) => void; viewState: () => { tab: string; resolving: boolean; conflictFiles: number } } | undefined>();
+  let repoView = $state<{ moreMenuItems: () => MenuItem[]; selectTab: (id: string) => void; openRemotes: () => void; viewState: () => { tab: string; resolving: boolean; conflictFiles: number } } | undefined>();
   let toolbar = $state<{ menuItems: () => MenuItem[] } | undefined>();
   let gitTabs = $state<{ openAddPicker: () => void } | undefined>();
   // The ONE view switch (RepoView owns the views): the page's sections as the
@@ -80,15 +80,31 @@
   let addOpen = $state(false);
   let addMode: 'register' | 'clone' | 'browse' = $state('register');
 
-  // ⌘K: adding a repository (the header no longer carries its own button —
-  // the + tab and the empty state do). The open repo's verbs come from
-  // GitToolbar.
-  $effect(() =>
-    registry.register('git', [
+  function reopenClosedRepoTab(): void {
+    const id = git.reopenLastClosedRepoTab();
+    if (id && router.parts[0] === 'git' && router.parts.length > 1) router.go('git');
+  }
+
+  // ⌘K: adding a repository and reopening closed repo tabs (the open repo's
+  // verbs come from GitToolbar).
+  $effect(() => {
+    const lastClosed = git.lastClosedRepoTab;
+    const closedName = lastClosed ? git.allRepos.find((r) => r.id === lastClosed.repoId)?.name : null;
+    return registry.register('git', [
       { id: 'git.add-local', title: 'Add a local repository…', group: 'Git', keywords: 'register folder repo', run: () => { addMode = 'register'; addOpen = true; } },
       { id: 'git.clone', title: 'Clone a repository…', group: 'Git', keywords: 'remote url github bitbucket gitlab', run: () => { addMode = 'clone'; addOpen = true; } },
-    ]),
-  );
+      ...(lastClosed
+        ? [{
+            id: 'git.reopen-tab',
+            title: closedName ? `Reopen closed repository tab (${closedName})` : 'Reopen closed repository tab',
+            group: 'Git',
+            keywords: 'reopen undo restore closed tab repo',
+            shortcut: '⌘⇧T',
+            run: reopenClosedRepoTab,
+          }]
+        : []),
+    ]);
+  });
 
   // ── Load the GLOBAL repo list + restore open tabs (once, on mount) ─────────
   // Workspace-independent: the page does NOT re-load when the active workspace
@@ -238,6 +254,12 @@
         if (target) openRepo(target);
         return true;
       }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 't') {
+        if (!git.lastClosedRepoTab) return false;
+        e.preventDefault();
+        reopenClosedRepoTab();
+        return true;
+      }
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return false;
       const k = e.key.toLowerCase();
       if (k === 'w') {
@@ -320,6 +342,7 @@
               onstatus={(s) => git.setStatus(repoId, s)}
               onrefresh={() => gitBridge.refreshGraph(repoId)}
               onbrowsestashes={() => (stashesRepo = repoId)}
+              onmanageremotes={() => repoView?.openRemotes()}
             />
           {/if}
         {/if}

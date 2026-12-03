@@ -3,8 +3,9 @@
   // per file while it saves, and a failed save stays as an error row with
   // Retry (same bytes) and Dismiss. A saved file's embed is inserted at the
   // cursor of the note it was dropped into — never into another note.
-  import Icon from '../../lib/components/Icon.svelte';
+  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import { formatBytes } from '../../lib/metric-format';
   import { uploadVaultAttachment } from '../../lib/api/vault';
   import { loadErrorText } from '../../lib/loadError';
   import { announce } from '../../lib/announce.svelte';
@@ -87,13 +88,19 @@
   function dismiss(id: number): void {
     items = items.filter((i) => i.id !== id);
   }
+
+  function iconForFile(file: File): IconName {
+    if (file.type.startsWith('image/')) return 'image';
+    if (file.type.startsWith('text/') || /\.(json|ya?ml|ts|js|rs|go|py|sh|sql|md)$/i.test(file.name)) return 'code';
+    return 'file';
+  }
 </script>
 
 {#if items.length}
   <div class="att">
     {#each items as it (it.id)}
       {#if it.saving}
-        <div class="att-saving"><Icon name="image" size={13} /> Saving {it.label}…</div>
+        <div class="att-saving"><Icon name={iconForFile(it.file)} size={13} /> Saving {it.label} ({formatBytes(it.file.size)})…</div>
       {:else}
         <LoadState
           variant="compact"

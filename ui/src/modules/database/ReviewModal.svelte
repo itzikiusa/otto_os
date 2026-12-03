@@ -8,8 +8,10 @@
   // table so a `$set`/`$unset` on a dotted path or a replaceOne reads as WHAT
   // changes, not as a statement to parse; editing the statement does not
   // update the table (it describes what the builder produced).
+  import { untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
   import type { DiffLine } from './EditFlow.svelte';
 
   /** Rows shown before the table folds the rest into a count. */
@@ -34,6 +36,8 @@
   // The row column only earns its place when the batch spans several rows.
   const multiRow = $derived(new Set(lines.map((d) => d.row)).size > 1);
   const OP_LABEL: Record<DiffLine['op'], string> = { set: '$set', unset: '$unset', rename: '$rename', cell: 'set' };
+  const initialSql = untrack(() => sql);
+  const manuallyEdited = $derived(sql !== initialSql);
 
   // Esc (and the ✕) is the shared Modal's; a running statement can't be
   // dismissed mid-flight.
@@ -94,7 +98,18 @@
           <span class="review-error-text">{error}</span>
         {/if}
       </div>
-      <p class="review-hint">Review and edit the statement before running. This will run against the connection.</p>
+      <div class="review-hint-row">
+        <p class="review-hint">Review and edit the statement before running. This will run against the connection.</p>
+        <button type="button" class="btn small ghost" onclick={() => void copyWithToast(sql, 'SQL statement')} disabled={!sql.trim()} title="Copy statement">
+          <Icon name="copy" size={12} /> Copy SQL
+        </button>
+      </div>
+      {#if manuallyEdited}
+        <div class="review-warn">
+          <Icon name="warning" size={12} />
+          <span>Statement was edited manually{lines.length > 0 ? ' — the change table above reflects the originally generated statement, not your edits' : ''}.</span>
+        </div>
+      {/if}
       <textarea dir="ltr" aria-label="Statement to run"
         class="review-sql mono"
         value={sql}
@@ -144,10 +159,26 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+  .review-hint-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+  }
   .review-hint {
     margin: 0;
     font-size: var(--fs-s);
     color: var(--text-dim);
+  }
+  .review-warn {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--radius-s);
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-size: var(--fs-xs);
   }
   /* ── Change table (path · before → after) ── */
   .review-diff-wrap {

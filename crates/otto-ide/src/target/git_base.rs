@@ -7,15 +7,16 @@
 //! `git ls-files --stage -- <rel_path>` check, propagates real `git cat-file`
 //! errors, and caps blob reads at `MAX_FILE_READ_BYTES`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{Error, Result};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::lsp_host::pool_spawn::kill_process_group_sync;
 use crate::types::IdeGitBaseResp;
@@ -320,7 +321,257 @@ fn decode_head_blob_bytes(mut out_buf: Vec<u8>, cap: usize) -> HeadBlobData {
     }
 }
 
+const CAT_FILE_POOL_CAP: usize = 8;
+const CAT_FILE_IDLE_TTL: Duration = Duration::from_secs(120);
+const CAT_FILE_MAX_DRAIN_BYTES: usize = 4 * 1024 * 1024;
+
+static CAT_FILE_LOCKS: KeyedLocks<PathBuf> = KeyedLocks::new();
+
+struct CatFileBatchWorker {
+    _child: tokio::process::Child,
+    _pg_guard: PgKillGuard,
+    stdin: tokio::process::ChildStdin,
+    stdout: BufReader<tokio::process::ChildStdout>,
+    stderr_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    last_used: Instant,
+}
+
+fn cat_file_pool() -> &'static Mutex<HashMap<PathBuf, CatFileBatchWorker>> {
+    static POOL: OnceLock<Mutex<HashMap<PathBuf, CatFileBatchWorker>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn spawn_cat_file_batch(toplevel: &Path) -> std::io::Result<CatFileBatchWorker> {
+    let mut cmd = hardened_git_ro();
+    cmd.arg("-C")
+        .arg(toplevel)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn()?;
+    let pg_guard = PgKillGuard(child.id());
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing git cat-file --batch stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing git cat-file --batch stdout"))?;
+    let stderr_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    if let Some(mut stderr) = child.stderr.take() {
+        let counter = std::sync::Arc::clone(&stderr_bytes);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                counter.fetch_add(n as u64, std::sync::atomic::Ordering::Release);
+            }
+        });
+    }
+    Ok(CatFileBatchWorker {
+        _child: child,
+        _pg_guard: pg_guard,
+        stdin,
+        stdout: BufReader::with_capacity(64 * 1024, stdout),
+        stderr_bytes,
+        last_used: Instant::now(),
+    })
+}
+
+enum BatchOutcome {
+    Blob { data: HeadBlobData, keep: bool },
+    Missing { keep: bool },
+}
+
+async fn query_cat_file_batch(
+    worker: &mut CatFileBatchWorker,
+    rel_path: &str,
+    cap: usize,
+) -> std::io::Result<BatchOutcome> {
+    let query = format!("HEAD:{rel_path}\n");
+    let stderr_before = worker
+        .stderr_bytes
+        .load(std::sync::atomic::Ordering::Acquire);
+    tokio::time::timeout(GIT_BASE_TIMEOUT, async {
+        worker.stdin.write_all(query.as_bytes()).await?;
+        worker.stdin.flush().await?;
+
+        let mut header = String::new();
+        let n = worker.stdout.read_line(&mut header).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "git cat-file --batch EOF",
+            ));
+        }
+        let trimmed = header.trim_end_matches(['\r', '\n']);
+        if trimmed.ends_with(" missing") || trimmed.ends_with(" ambiguous") {
+            // Corrupt loose/packed objects cause `git cat-file --batch` to write
+            // `error: ...` to stderr BEFORE printing `<ref> missing` on stdout.
+            // Yield once so the stderr drainer observes any bytes already written
+            // to the pipe, and if stderr grew, fall back to oneshot so the real
+            // git error propagates as HTTP 500.
+            tokio::task::yield_now().await;
+            if worker
+                .stderr_bytes
+                .load(std::sync::atomic::Ordering::Acquire)
+                != stderr_before
+            {
+                return Err(std::io::Error::other(
+                    "git cat-file --batch reported stderr on missing object",
+                ));
+            }
+            return Ok(BatchOutcome::Missing { keep: true });
+        }
+        let mut parts = trimmed.split_whitespace();
+        let _oid = parts.next().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed cat-file header")
+        })?;
+        let obj_type = parts.next().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed cat-file type")
+        })?;
+        let size: usize = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed cat-file size")
+        })?;
+
+        if obj_type != "blob" {
+            let drain = size.saturating_add(1);
+            if drain <= CAT_FILE_MAX_DRAIN_BYTES {
+                let mut sink = tokio::io::sink();
+                let copied =
+                    tokio::io::copy(&mut (&mut worker.stdout).take(drain as u64), &mut sink)
+                        .await?;
+                if copied == drain as u64 {
+                    return Ok(BatchOutcome::Missing { keep: true });
+                }
+            }
+            return Ok(BatchOutcome::Missing { keep: false });
+        }
+
+        if size <= cap {
+            let mut out_buf = vec![0u8; size];
+            worker.stdout.read_exact(&mut out_buf).await?;
+            let mut nl = [0u8; 1];
+            worker.stdout.read_exact(&mut nl).await?;
+            return Ok(BatchOutcome::Blob {
+                data: decode_head_blob_bytes(out_buf, cap),
+                keep: true,
+            });
+        }
+
+        let read_len = cap + 1;
+        let mut out_buf = vec![0u8; read_len];
+        worker.stdout.read_exact(&mut out_buf).await?;
+        let rem = size.saturating_sub(read_len).saturating_add(1);
+        let keep = if rem <= CAT_FILE_MAX_DRAIN_BYTES {
+            let mut sink = tokio::io::sink();
+            tokio::io::copy(&mut (&mut worker.stdout).take(rem as u64), &mut sink)
+                .await
+                .is_ok_and(|c| c == rem as u64)
+        } else {
+            false
+        };
+        Ok(BatchOutcome::Blob {
+            data: decode_head_blob_bytes(out_buf, cap),
+            keep,
+        })
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "git cat-file --batch timeout")
+    })?
+}
+
 async fn read_head_blob(toplevel: &Path, rel_path: &str) -> Result<Option<HeadBlobData>> {
+    let cap = MAX_FILE_READ_BYTES as usize;
+    let repo_key = toplevel.to_path_buf();
+    let _repo_lock = CAT_FILE_LOCKS.lock(&repo_key).await;
+
+    let cached_worker = {
+        let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|_, w| w.last_used.elapsed() < CAT_FILE_IDLE_TTL);
+        pool.remove(&repo_key)
+    };
+
+    let (mut worker, was_reused) = match cached_worker {
+        Some(w) => (w, true),
+        None => match spawn_cat_file_batch(toplevel) {
+            Ok(w) => (w, false),
+            Err(_) => return read_head_blob_oneshot(toplevel, rel_path).await,
+        },
+    };
+
+    let first_try = query_cat_file_batch(&mut worker, rel_path, cap).await;
+    let outcome = match first_try {
+        Ok(res) => Ok(res),
+        Err(_) if was_reused => {
+            // Reused worker exited/repacked; restart once cleanly.
+            drop(worker);
+            match spawn_cat_file_batch(toplevel) {
+                Ok(mut fresh) => {
+                    let retry = query_cat_file_batch(&mut fresh, rel_path, cap).await;
+                    worker = fresh;
+                    retry
+                }
+                Err(_) => return read_head_blob_oneshot(toplevel, rel_path).await,
+            }
+        }
+        Err(e) => Err(e),
+    };
+
+    match outcome {
+        Ok(BatchOutcome::Blob { data, keep }) => {
+            if keep {
+                worker.last_used = Instant::now();
+                let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
+                if pool.len() >= CAT_FILE_POOL_CAP && !pool.contains_key(&repo_key) {
+                    if let Some(oldest) = pool
+                        .iter()
+                        .min_by_key(|(_, w)| w.last_used)
+                        .map(|(k, _)| k.clone())
+                    {
+                        pool.remove(&oldest);
+                    }
+                }
+                pool.insert(repo_key, worker);
+            }
+            Ok(Some(data))
+        }
+        Ok(BatchOutcome::Missing { keep }) => {
+            if keep {
+                worker.last_used = Instant::now();
+                let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
+                if pool.len() >= CAT_FILE_POOL_CAP && !pool.contains_key(&repo_key) {
+                    if let Some(oldest) = pool
+                        .iter()
+                        .min_by_key(|(_, w)| w.last_used)
+                        .map(|(k, _)| k.clone())
+                    {
+                        pool.remove(&oldest);
+                    }
+                }
+                pool.insert(repo_key, worker);
+            }
+            Ok(None)
+        }
+        Err(_) => {
+            // Fall back to one-shot `git cat-file blob` so real git stderr errors
+            // (corrupt packfile, permission denied, dubious ownership) propagate verbatim.
+            drop(worker);
+            read_head_blob_oneshot(toplevel, rel_path).await
+        }
+    }
+}
+
+async fn read_head_blob_oneshot(toplevel: &Path, rel_path: &str) -> Result<Option<HeadBlobData>> {
     let spec = format!("HEAD:{rel_path}");
     let mut cmd = hardened_git_ro();
     cmd.arg("-C")

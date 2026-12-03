@@ -18,6 +18,9 @@
   let detail:ChangeDetail|null=$state(null);
   let title=$state(''), description=$state(''), script=$state(''), targetDb=$state('');
   let draftTargets:ChangeTarget[]=$state([]);
+  let nextDraftTargetKey=1;
+  let draftTargetKeys:number[]=$state([]);
+  const sqlConnections=$derived(database.connections.filter(c=>['mysql','postgres'].includes(c.kind)));
   let executors:{id:string;display_name:string;username:string}[]=$state([]);
   let executor=$state(''), note=$state(''), error=$state(''), busy=$state(false), editing=$state(false);
   // `loadError` is the LIST load (inline, with Retry); `error` is the last failed ACTION.
@@ -83,6 +86,7 @@
     detail=null;title='';description='';script='';
     targetDb=child ?? '';executor=auth.me?.id ?? '';
     editing=true;draftTargets=[{connection_id:connectionId,node:child ?? ''}];
+    draftTargetKeys=[nextDraftTargetKey++];
     note='';error='';
   }
   function revise() {
@@ -90,6 +94,7 @@
     title=selected.title;description=selected.description;script=selected.script;
     targetDb=selected.targets[0]?.node.replace(/^db:/,'') ?? '';
     draftTargets=structuredClone($state.snapshot(selected.targets));
+    draftTargetKeys=draftTargets.map(()=>nextDraftTargetKey++);
     editing=true;
   }
   async function perform(key:string,work:()=>Promise<DatabaseChange>) {
@@ -165,20 +170,20 @@
         <label>Description<textarea dir="auto" bind:value={description} rows="2" maxlength="16384"></textarea></label>
         <fieldset>
           <legend>Database targets</legend>
-          {#each draftTargets as target,index}
+          {#each draftTargets as target,index (draftTargetKeys[index] ?? index)}
             <div class="target-row">
               <label>Connection {index+1}
                 <select bind:value={target.connection_id}>
-                  {#each database.connections.filter(c=>['mysql','postgres'].includes(c.kind)) as conn}<option value={conn.id}>{conn.name}</option>{/each}
+                  {#each sqlConnections as conn (conn.id)}<option value={conn.id}>{conn.name}</option>{/each}
                 </select>
               </label>
               <label>Database {index+1}<input dir="auto" bind:value={target.node} placeholder="Exact database name" /></label>
               {#if draftTargets.length>1}
-                <button class="btn" aria-label={`Remove target ${index+1}`} onclick={()=>draftTargets=draftTargets.filter((_,i)=>i!==index)}>Remove</button>
+                <button class="btn" aria-label={`Remove target ${index+1}`} onclick={()=>{draftTargets=draftTargets.filter((_,i)=>i!==index);draftTargetKeys=draftTargetKeys.filter((_,i)=>i!==index);}}>Remove</button>
               {/if}
             </div>
           {/each}
-          <button class="btn" disabled={draftTargets.length>=20} onclick={()=>draftTargets=[...draftTargets,{connection_id:connectionId,node:''}]}>Add target</button>
+          <button class="btn" disabled={draftTargets.length>=20} onclick={()=>{draftTargets=[...draftTargets,{connection_id:connectionId,node:''}];draftTargetKeys=[...draftTargetKeys,nextDraftTargetKey++];}}>Add target</button>
         </fieldset>
         <label>SQL script<textarea dir="ltr" class="script" bind:value={script} rows="14" spellcheck="false" maxlength="262144" placeholder="ALTER TABLE …"></textarea></label>
         <p class="hint">Saving a revision invalidates earlier validation and approval. Scripts run in target order; a rollout is not one transaction.</p>
@@ -191,7 +196,7 @@
         <p>{selected.description}</p>
         <p class="hint">Revision {selected.revision} · Author {selected.author_id}</p>
         <div class="targets">
-          {#each selected.targets as target}<span>{target.node.replace(/^db:/,'')} <small>({target.connection_id})</small></span>{/each}
+          {#each selected.targets as target, ti (`${target.connection_id}:${target.node}:${ti}`)}<span>{target.node.replace(/^db:/,'')} <small>({target.connection_id})</small></span>{/each}
         </div>
         <pre class="approved-script">{selected.script}</pre>
         {#if selected.content_hash}
@@ -206,7 +211,7 @@
           <label>Executor
             <select aria-label="Executor" bind:value={executor}>
               <option value="">Choose an eligible executor</option>
-              {#each executors as user}<option value={user.id}>{user.display_name || user.username}</option>{/each}
+              {#each executors as user (user.id)}<option value={user.id}>{user.display_name || user.username}</option>{/each}
             </select>
           </label>
           <div class="actions">
@@ -239,7 +244,7 @@
         </div>
         {#if detail.attempts.length}
           <h4>Target attempts</h4>
-          {#each detail.attempts as attempt}
+          {#each detail.attempts as attempt (attempt.id)}
             <article>
               <strong>{attempt.node?.replace(/^db:/,'')}</strong><Badge tone={badgeTone(runStatus(attempt.state).tone)} label={runStateLabel(attempt.state)} />
               <p>{attempt.summary}</p>
@@ -257,7 +262,7 @@
         {/if}
         <details>
           <summary>History ({detail.history.length})</summary>
-          {#each detail.history as event}
+          {#each detail.history as event, hi (`${event.created_at}:${event.action}:${event.actor_id}:${hi}`)}
             <p>{new Date(event.created_at).toLocaleString()} · {sentenceCase(event.action)} · {event.actor_id}{event.real_actor_id!==event.actor_id ? ` (via ${event.real_actor_id})` : ''}</p>
           {/each}
         </details>

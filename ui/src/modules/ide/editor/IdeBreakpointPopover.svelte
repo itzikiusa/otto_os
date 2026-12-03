@@ -35,6 +35,7 @@
   );
 
   let enabled = $state(true);
+  let bpMode = $state<'breakpoint' | 'logpoint'>('breakpoint');
   let condition = $state('');
   let hitCondition = $state('');
   let logMessage = $state('');
@@ -49,6 +50,7 @@
     condition = cur?.condition ?? '';
     hitCondition = cur?.hit_condition ?? '';
     logMessage = cur?.log_message ?? '';
+    bpMode = cur?.log_message?.trim() ? 'logpoint' : 'breakpoint';
   });
 
   function closePopover(): void {
@@ -102,7 +104,7 @@
       enabled,
       condition: condition.trim() || null,
       hit_condition: hitCondition.trim() || null,
-      log_message: logMessage.trim() || null,
+      log_message: bpMode === 'logpoint' ? (logMessage.trim() || null) : null,
     });
     closePopover();
   }
@@ -171,21 +173,50 @@
       </p>
     {/if}
     <form class="bp-pop-form" onsubmit={saveAndClose}>
-      <label class="bp-field">
-        <span>Condition (pause when true)</span>
-        <input
-          bind:this={condInputEl}
-          class="input bp-input mono"
-          type="text"
-          dir="ltr"
-          aria-label="Breakpoint condition expression"
-          placeholder="err != nil && count > 10"
-          bind:value={condition}
-          data-testid="ide-bp-condition-input"
-        />
-      </label>
+      <div class="segmented bp-mode-seg" role="group" aria-label="Breakpoint mode">
+        <button
+          type="button"
+          aria-pressed={bpMode === 'breakpoint'}
+          onclick={() => (bpMode = 'breakpoint')}
+          data-testid="ide-bp-mode-breakpoint"
+        >Breakpoint (pauses)</button>
+        <button
+          type="button"
+          aria-pressed={bpMode === 'logpoint'}
+          onclick={() => (bpMode = 'logpoint')}
+          data-testid="ide-bp-mode-logpoint"
+        >Logpoint (logs only)</button>
+      </div>
+
+      {#if bpMode === 'logpoint'}
+        <label class="bp-field">
+          <span>Log message (evaluates {'{'}expr{'}'} without pausing)</span>
+          <input
+            class="input bp-input mono"
+            type="text"
+            dir="ltr"
+            aria-label="Breakpoint logpoint message"
+            placeholder="req={'{'}req.ID{'}'} status={'{'}code{'}'}"
+            bind:value={logMessage}
+            data-testid="ide-bp-log-input"
+          />
+        </label>
+      {/if}
 
       <div class="bp-row-split">
+        <label class="bp-field bp-field-grow">
+          <span>Condition ({bpMode === 'logpoint' ? 'log when true' : 'pause when true'})</span>
+          <input
+            bind:this={condInputEl}
+            class="input bp-input mono"
+            type="text"
+            dir="ltr"
+            aria-label="Breakpoint condition expression"
+            placeholder="err != nil && count > 10"
+            bind:value={condition}
+            data-testid="ide-bp-condition-input"
+          />
+        </label>
         <label class="bp-field">
           <span>Hit count</span>
           <input
@@ -196,18 +227,6 @@
             placeholder=">= 5"
             bind:value={hitCondition}
             data-testid="ide-bp-hit-input"
-          />
-        </label>
-        <label class="bp-field bp-field-grow">
-          <span>Log message (evaluates {'{'}expr{'}'} without pausing)</span>
-          <input
-            class="input bp-input mono"
-            type="text"
-            dir="ltr"
-            aria-label="Breakpoint logpoint message"
-            placeholder="req={'{'}req.ID{'}'} status={'{'}code{'}'}"
-            bind:value={logMessage}
-            data-testid="ide-bp-log-input"
           />
         </label>
       </div>
@@ -288,6 +307,12 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
+  }
+  .bp-mode-seg {
+    align-self: stretch;
+  }
+  .bp-mode-seg button {
+    flex: 1;
   }
   .bp-row-split {
     display: flex;

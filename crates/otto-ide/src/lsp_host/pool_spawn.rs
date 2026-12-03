@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
-use tokio::io::BufReader;
+use tokio::io::{BufReader, BufWriter};
 
 use super::pool::{PoolKey, ServerIo, SpawnLaunch, Spawner};
 use super::servers;
@@ -74,7 +74,7 @@ pub fn build_remote_lsp_script(root: &str, launch: &SpawnLaunch) -> String {
     );
 
     let mem_exports = concat!(
-        "export GOMEMLIMIT=\"${GOMEMLIMIT:-512MiB}\" GOGC=\"${GOGC:-75}\" ",
+        "export GOMEMLIMIT=\"${GOMEMLIMIT:-900MiB}\" GOGC=\"${GOGC:-150}\" ",
         "RA_LRU_CAP=\"${RA_LRU_CAP:-128}\"; ",
         "case \"${NODE_OPTIONS:-}\" in *--max-old-space-size*) ;; ",
         "\"\") export NODE_OPTIONS='--max-old-space-size=384' ;; ",
@@ -300,10 +300,10 @@ pub(crate) fn apply_language_memory_caps(
         }
         "go" => {
             if !inherited.contains_key("GOGC") {
-                command.env("GOGC", "75");
+                command.env("GOGC", "150");
             }
             if !inherited.contains_key("GOMEMLIMIT") {
-                command.env("GOMEMLIMIT", "512MiB");
+                command.env("GOMEMLIMIT", "900MiB");
             }
         }
         "csharp" | "fsharp" => {
@@ -926,8 +926,8 @@ pub(crate) fn build_process_spawner(
             move |line| tracing::debug!(lang = lang.as_str(), "lsp stderr: {line}"),
         );
         Ok(ServerIo {
-            reader: Box::new(BufReader::new(stdout)),
-            writer: Box::new(stdin),
+            reader: Box::new(BufReader::with_capacity(128 * 1024, stdout)),
+            writer: Box::new(BufWriter::with_capacity(64 * 1024, stdin)),
             child: Some(child),
         })
     })
@@ -943,9 +943,117 @@ fn rss_cache() -> &'static Mutex<Option<RssCache>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn sample_macos_single_pid_rss(pid: u32) -> Option<u64> {
+    const PROC_PIDTASKINFO: std::ffi::c_int = 4;
+    #[repr(C)]
+    struct ProcTaskInfo {
+        pti_virtual_size: u64,
+        pti_resident_size: u64,
+        pti_total_user: u64,
+        pti_total_system: u64,
+        pti_threads_user: u64,
+        pti_threads_system: u64,
+        pti_policy: i32,
+        pti_faults: i32,
+        pti_pageins: i32,
+        pti_cow_faults: i32,
+        pti_messages_sent: i32,
+        pti_messages_received: i32,
+        pti_syscalls_mach: i32,
+        pti_syscalls_unix: i32,
+        pti_csw: i32,
+        pti_threadnum: i32,
+        pti_numrunning: i32,
+        pti_priority: i32,
+    }
+    extern "C" {
+        fn proc_pidinfo(
+            pid: std::ffi::c_int,
+            flavor: std::ffi::c_int,
+            arg: u64,
+            buffer: *mut std::ffi::c_void,
+            buffersize: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    let pid_i32 = std::ffi::c_int::try_from(pid).ok()?;
+    if pid_i32 <= 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<ProcTaskInfo>::zeroed();
+    let sz = std::mem::size_of::<ProcTaskInfo>() as std::ffi::c_int;
+    // SAFETY: `info` points to valid writable storage of size `sz` matching `struct proc_taskinfo`.
+    let n = unsafe {
+        proc_pidinfo(
+            pid_i32,
+            PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast::<std::ffi::c_void>(),
+            sz,
+        )
+    };
+    if n < sz {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` wrote the full `ProcTaskInfo` struct (`n >= sz`).
+    let info = unsafe { info.assume_init() };
+    Some(info.pti_resident_size)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn sample_macos_pgrp_rss(pgrp: u32) -> u64 {
+    extern "C" {
+        fn proc_listpgrppids(
+            pgrpid: std::ffi::c_int,
+            buffer: *mut std::ffi::c_void,
+            buffersize: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    let Ok(pgrp_i32) = std::ffi::c_int::try_from(pgrp) else {
+        return 0;
+    };
+    if pgrp_i32 <= 0 {
+        return 0;
+    }
+    let mut members = [0i32; 64];
+    let buf_bytes = (members.len() * std::mem::size_of::<i32>()) as std::ffi::c_int;
+    // SAFETY: `members` is valid writable storage of `buf_bytes` bytes.
+    let ret_bytes = unsafe {
+        proc_listpgrppids(
+            pgrp_i32,
+            members.as_mut_ptr().cast::<std::ffi::c_void>(),
+            buf_bytes,
+        )
+    };
+    let mut total = 0u64;
+    let mut saw_self = false;
+    if ret_bytes > 0 {
+        let count = (ret_bytes as usize / std::mem::size_of::<i32>()).min(members.len());
+        for &mpid in &members[..count] {
+            if mpid <= 0 {
+                continue;
+            }
+            if mpid == pgrp_i32 {
+                saw_self = true;
+            }
+            if let Some(rss) = sample_macos_single_pid_rss(mpid as u32) {
+                total = total.saturating_add(rss);
+            }
+        }
+    }
+    if !saw_self {
+        if let Some(rss) = sample_macos_single_pid_rss(pgrp) {
+            total = total.saturating_add(rss);
+        }
+    }
+    total
+}
+
 /// Sample resident set size (in bytes) for `pids` (summing each server's Unix
 /// process group so wrapper scripts like `jdtls` -> `java` report full JVM RSS),
-/// cached for 5 seconds so status checks and periodic sweeps never hammer `ps`.
+/// cached for 5 seconds so status checks and periodic sweeps never hammer the OS.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn sample_pids_rss_bytes(pids: &[u32]) -> HashMap<u32, u64> {
     if pids.is_empty() {
@@ -966,7 +1074,13 @@ pub(crate) fn sample_pids_rss_bytes(pids: &[u32]) -> HashMap<u32, u64> {
     }
 
     let mut by_pgid: HashMap<u32, u64> = pids.iter().map(|&p| (p, 0u64)).collect();
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        for (&pid, slot) in &mut by_pgid {
+            *slot = sample_macos_pgrp_rss(pid);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Ok(out) = std::process::Command::new("ps")
             .args(["-ax", "-o", "pid=,pgid=,rss="])

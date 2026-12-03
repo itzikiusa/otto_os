@@ -156,10 +156,16 @@ fn scan_single_spring_module(
         has_spring_boot = true;
     }
 
+    // Early return before parent-POM traversal or resource/config directory scans
+    // when neither build manifests nor Java/Kotlin sources indicate Spring Boot.
+    if !has_spring_boot {
+        return None;
+    }
+
     // BUG3-6: If this module is a Maven Spring Boot module, also inherit direct
     // `<dependencies>` (excluding `<dependencyManagement>` BOM entries) from its
     // actual `<parent>` POM chain confined strictly within `allowed_roots`.
-    if has_spring_boot && (!has_devtools || !has_actuator) && root.join("pom.xml").is_file() {
+    if (!has_devtools || !has_actuator) && root.join("pom.xml").is_file() {
         inherit_maven_parent_spring_capabilities(
             root,
             allowed_roots,
@@ -250,10 +256,6 @@ fn scan_single_spring_module(
             }
             config_docs.push((group, file_profile, docs));
         }
-    }
-
-    if !has_spring_boot {
-        return None;
     }
 
     // Profile selectors come from plain documents only; the highest-precedence one wins.

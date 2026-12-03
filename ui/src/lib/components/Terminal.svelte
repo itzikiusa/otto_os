@@ -4,7 +4,7 @@
   // the oldest past that. A tiled grid (15 live tiles) plus the primary pane
   // and a few embeds would cycle contexts forever, so at most this many
   // terminals render on the GPU; the rest use xterm's DOM renderer.
-  export const MAX_WEBGL_TERMINALS = 10;
+  export const MAX_WEBGL_TERMINALS = 4;
   let liveWebgl = 0;
   /** Escape hatch: `localStorage['otto.term.renderer'] = 'dom'` forces the
    *  DOM renderer everywhere (read once per load). */
@@ -67,7 +67,13 @@
   import type { SessionStatus as ParkedStatus } from '../api/types';
   import { type TermFlow as FlowT, type WriteQueue as QueueT } from './termFlow';
   import { applySnapshot, decodeTermFrame, type SnapshotTarget } from './termProtocol';
-  import { PARK_CELL_BYTES, PARK_SCROLLBACK, TermPark } from './termPark';
+  import {
+    RUNTIME_PARK_BUDGET_BYTES,
+    RUNTIME_PARK_CAP,
+    RUNTIME_PARK_CELL_BYTES,
+    RUNTIME_PARK_SCROLLBACK,
+    TermPark,
+  } from './termPark';
   import { CompactQueue } from './termCompactQueue';
 
   /** Resize compacts for every Terminal in this window: one in flight, the
@@ -129,17 +135,26 @@
     }
   }
 
-  /** Estimated heap of a parked xterm (~12 B/cell), for the lot's byte
-   *  budget (perf 01 N2): a full lot of wide 4000-row panes was ~115 MB. */
+  /** Estimated heap of a parked xterm (~48 B/cell), for the lot's byte
+   *  budget so parked terminals stay within 32 MiB total. */
   function parkedBytes(e: ParkedEngine): number {
     try {
-      return e.term.cols * e.term.buffer.active.length * PARK_CELL_BYTES;
+      return e.term.cols * e.term.buffer.active.length * RUNTIME_PARK_CELL_BYTES;
     } catch {
       return 0;
     }
   }
 
-  const termPark = new TermPark<ParkedEngine>(disposeParked, undefined, undefined, undefined, undefined, parkedBytes, undefined, (e) => e.lastFocus);
+  const termPark = new TermPark<ParkedEngine>(
+    disposeParked,
+    RUNTIME_PARK_CAP,
+    undefined,
+    undefined,
+    undefined,
+    parkedBytes,
+    RUNTIME_PARK_BUDGET_BYTES,
+    (e) => e.lastFocus,
+  );
 
   /** While parked the engine keeps up with its session on its own: bytes
    *  parse (the renderer is paused while detached), credit acks flow, snapshots
@@ -167,12 +182,18 @@
       reset: () => e.term.reset(),
       paint: (bytes) => e.writes.push(bytes),
     };
+    let parkedRxBytes = 0;
     e.sock.onmessage = (ev: MessageEvent) => {
       const f = decodeTermFrame(ev, e.sock);
       if (!f) return;
       switch (f.type) {
         case 'output':
           e.writes.push(f.bytes, undefined, e.flow.credit);
+          parkedRxBytes += f.bytes.byteLength;
+          if (parkedRxBytes >= 256 * 1024) {
+            parkedRxBytes = 0;
+            termPark.enforceBudget(key);
+          }
           break;
         case 'snapshot':
           applySnapshot(snapTarget, f.epoch, f.bytes);
@@ -223,7 +244,7 @@
   import type { CompactClient } from './termCompactQueue';
   import { createTerminalTouch } from './termTouch';
   import { TermGridSync, resizeSendStep, shouldDeferLocalResize } from './termGridSync';
-  import { EMBED_SCROLLBACK, QuietRepaint, TermFlow, WriteQueue, hasCursorOrErase, resizeDecision } from './termFlow';
+  import { EMBED_SCROLLBACK, QuietRepaint, TermFlow, WEBGL_HIDE_GRACE_MS, WriteQueue, hasCursorOrErase, inspectPasteSafety, resizeDecision } from './termFlow';
   import { reconnectDelay } from './guestReconnect';
   import { KeyLatency, ProbeClock, fmtMs, fmtPair, loopMonitor, termLatencyEnabled, type EchoStats } from './termLatency';
   import { textToBase64, bytesToBase64 } from '../b64';
@@ -235,7 +256,8 @@
   import { ws } from '../stores/workspace.svelte';
   import { openExternal } from '../external';
   import { terminalLinksForRow, terminalLinkAt, oscTerminalLink, type TerminalLink } from './terminalLinks';
-  import { activatePathLink, hoverPathLink, showPathLinkMenu, type PathLinkTarget } from '../pathLinks/open';
+  import { activatePathLink, getCachedPathLink, hoverPathLink, resolvePathLinksBatch, showPathLinkMenu, type PathLinkTarget } from '../pathLinks/open';
+  import { confirmer } from '../confirm.svelte';
   import { keyContext, registerFindOwner } from '../keys';
   import { parkFind, takeFind } from './termFindMemo';
   import { copyText, copyWithToast } from '../clipboard';
@@ -251,106 +273,34 @@
   interface Props {
     sessionId: string;
     readOnly?: boolean;
-    /** When true a "Resume" button is shown on the exited overlay; clicking it
-     *  reconnects the WS — the daemon's ensure_live will resume the session. */
     resumable?: boolean;
-    /** When true the exited overlay shows a "Reconnect" button even when the
-     *  session isn't WS-resumable (e.g. a plain shell, which is respawned via
-     *  the parent's `onrestart` callback rather than a bare WS re-attach). */
     restartable?: boolean;
-    /** Invoked by the overlay "Reconnect" button (and reused by the header
-     *  restart). When set, takes precedence over the bare WS re-attach so an
-     *  exited shell is actually respawned server-side. */
     onrestart?: () => void;
-    /** Bumped by the parent after a successful restart so the Terminal drops the
-     *  exited overlay and reconnects to the now-live PTY. */
     restartNonce?: number;
-    /** When true, force the xterm palette and host background to dark regardless
-     *  of the app's current light/dark scheme. Use for embedded agent CLIs
-     *  (claude, codex) that render their own dark TUI canvas. */
     forceDark?: boolean;
-    /** The pane hosts a full-screen agent TUI (claude/codex/grok…) that
-     *  rewrites its status bar and prompt in place. (Historical name: it
-     *  used to force xterm's DOM renderer, which cost ~⅓ of a core per
-     *  working pane in WebKit — r3-12-01.) Now it selects TUI handling on
-     *  whichever renderer is active (WebGL when available): one trailing
-     *  full-viewport clean-up repaint per output burst (≤ 1×/s while a
-     *  spinner never stops) mops up cells a TUI rewrote without dirtying,
-     *  and a confirmed resize compacts from a server snapshot. Default
-     *  false (plain shells: redraw only small cursor/erase frames). */
+    /** Full-screen agent TUI pane (claude/codex/grok…). */
     preferDom?: boolean;
-    /** When provided, the WS is opened with `Authorization` via the
-     *  `otto-bearer` Sec-WebSocket-Protocol subprotocol carrying this token
-     *  instead of the stored owner login token. Used by the guest share view
-     *  (SharePage) so the scoped share token never touches localStorage.
-     *  Default = undefined → the stored owner token (via `wsConnect`). */
     shareToken?: string;
-    /** Capability-only room transport; bypasses owner authentication entirely. */
     socketFactory?: () => WebSocket;
     transformFrame?: (frame: unknown) => unknown | null;
-    /** Room transport: store a pasted image (PNG) on the HOST and type its path
-     *  (the room's capability-authenticated upload). Absent = text only. */
     onImagePaste?: (png: Blob) => Promise<void>;
     readOnlyReason?: string;
     onstatus?: (status: SessionStatus) => void;
-    /** The font size actually drawn (px) — below the user's size while the
-     *  pane is too narrow for 80 columns (with an 11px readability floor). */
     onfontfit?: (px: number) => void;
-    /** Called when the server returns a ring-buffer search result frame.
-     *  The parent can surface results in a search-result panel. */
     onsearchresult?: (frame: WsSearchResultFrame) => void;
-    /** When false, the floating zoom/copy toolbar overlay is suppressed —
-     *  used by hosts that surface the same controls in their own header bar
-     *  (SessionView panes) so the overlay never covers terminal content. */
     showToolbar?: boolean;
-    /** Grab keyboard focus as soon as the terminal is created, so a freshly
-     *  opened session is typeable without a click. Read once at init (mount-time
-     *  value); later pane-focus changes go through the exported focus(). Skipped
-     *  on phones — the soft keyboard may only be raised by a user gesture. */
     autoFocus?: boolean;
-    /** Claim PTY size authority as soon as the socket opens — set by the
-     *  PRIMARY session pane (SessionView) only. Until someone types, a session
-     *  has no size owner and the LAST viewer to attach/refit sets the PTY —
-     *  a later tile/preview/phone tab silently pinned the pane's TUI to its
-     *  own smaller grid (content rendering at ~half the pane until a click).
-     *  Claiming on attach makes the real pane own the grid from the start;
-     *  typing elsewhere can still take authority over (server policy).
-     *  Preview/monitor embeds (review agents, share viewers, …) must NOT set
-     *  this. Default false. */
+    /** Claim PTY size authority on attach (primary SessionView panes only). */
     claimOnAttach?: boolean;
-    /** Local xterm scrollback depth (lines). Each line costs ~12 B/cell, so
-     *  4000 lines × 200 cols ≈ 9.6 MB of JS heap per terminal — fine for the
-     *  one primary pane, too much across a 15-tile grid (SA-05). Default
-     *  EMBED_SCROLLBACK (2k): tiles and embedded previews mount many at once.
-     *  PRIMARY hosts (SessionView, the share page, the DB SSH shell) pass
-     *  PRIMARY_SCROLLBACK (4000 = the daemon's own depth, perf 01 N2), so
-     *  maximizing/reconnecting restores everything the daemon has. Also the
-     *  `lines` requested in every `scrollback` snapshot. */
+    /** Local xterm scrollback depth (EMBED_SCROLLBACK default, PRIMARY_SCROLLBACK for main panes). */
     scrollback?: number;
-    /** Park instead of dispose on unmount / session switch (termPark.ts):
-     *  the xterm and its socket stay live off-screen and the next Terminal
-     *  mounted for the same session adopts them — no 4000-row snapshot
-     *  replay when coming back to Agents or switching tabs. Owner sockets
-     *  only (ignored with shareToken/socketFactory). Default false. */
+    /** Park instead of dispose on unmount/session switch (owner sockets only). */
     keepAlive?: boolean;
-    /** Opening this terminal resumes a suspended agent session (the daemon's
-     *  `ensure_live` on attach). False = a VIEW-ONLY attach (`?view=1`, see
-     *  docs/contracts/ws.md §1): looking at the pane never spawns the CLI —
-     *  the first real keystroke or the Resume button does (r3-05-01). Set it
-     *  on panes that show a session rather than work in it (grid tiles,
-     *  embedded agent-output viewers). Automatic reconnects (dropped socket,
-     *  daemon restart, window refocus) are view-only on EVERY terminal: a
-     *  dropped socket is not the user asking for the CLI back. Default true. */
+    /** Resume a suspended agent session on open (false = `?view=1` view-only attach). */
     resumeOnOpen?: boolean;
-    /** Take ⌘F without holding focus (keys.ts routeFind): the active session
-     *  pane passes > 0 so ⌘F opens THIS find bar after a click on its header
-     *  or anywhere off the xterm; the highest rank among visible terminals
-     *  wins (the focused split pane 2 over another view of the session 1).
-     *  Only while the last click / focus was inside its `.pane` (or nothing
-     *  was clicked yet) — a loop timeline or the right panel keeps the page
-     *  find. A focused terminal / editor / text field still wins. Default 0. */
+    /** ⌘F find ownership rank among visible terminals. */
     findRank?: number;
-    onselection?: (text: string) => void; // the selected text on every selection change ('' when cleared)
+    onselection?: (text: string) => void;
   }
   let { sessionId, readOnly = false, resumable = false, restartable = false, onrestart, restartNonce = 0, forceDark = false, preferDom = false, shareToken, socketFactory, transformFrame, onImagePaste, readOnlyReason, onstatus, onfontfit, onsearchresult, onselection, showToolbar = true, autoFocus = false, claimOnAttach = false, keepAlive = false, scrollback = EMBED_SCROLLBACK, resumeOnOpen = true, findRank = 0 }: Props = $props();
   // Scrollback results: a listbox driven from the find input (aria-activedescendant).
@@ -396,26 +346,31 @@
   let term: Terminal | null = null;
   let fit: FitAddon | null = null;
   let search: SearchAddon | null = null;
-  /** Live WebGL addon when the GPU renderer is active — kept so we can clear
-   *  the glyph atlas on font/theme changes (stale atlas tiles leave "ghost"
-   *  cells after TUI redraws). Null when the DOM renderer is in use. */
   let webglAddon: WebglAddon | null = null;
-  /** This terminal should render on the GPU (desktop, no RTL, not forced to
-   *  DOM) — whether it currently does depends on the budget / context. */
   let webglWanted = false;
   let webglRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let webglIdleTimer: ReturnType<typeof setTimeout> | null = null;
   let webglRetries = 0;
-  /** Context-loss recoveries per terminal: 5 s doubling to a 60 s cap (a GPU
-   *  waking from sleep can take longer than the old two 5 s tries). Window
-   *  focus, the page becoming visible, scrolling back into view and focusing
-   *  the pane all start a fresh round (retryWebglNow). */
+  let lastAppliedThemeKey = '';
+  let atBottom = $state(true);
+  let hasUnreadOutput = $state(false);
+  let bellPulse = $state(false);
+  let bellTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectSecsLeft = $state(0);
+  let reconnectCountdownTimer: ReturnType<typeof setTimeout> | null = null;
   const WEBGL_MAX_RETRIES = 8;
   const WEBGL_RETRY_MS = 5000;
   const WEBGL_RETRY_MAX_MS = 60_000;
   const gpuClient: GpuClient = {
     lastFocus: 0,
     hasGpu: () => webglAddon !== null,
-    waiting: () => !!term && webglWanted && !webglAddon && webglRetryTimer === null,
+    waiting: () =>
+      !!term &&
+      webglWanted &&
+      !webglAddon &&
+      webglRetryTimer === null &&
+      onScreen &&
+      (typeof document === 'undefined' || !document.hidden),
     yieldGpu: () => {
       dropWebgl();
       forceViewportRefresh();
@@ -542,6 +497,28 @@
   let guestRefusals = 0;
   let guestFirstRefusalAt: number | null = null;
 
+  function stopReconnectCountdown(): void {
+    if (reconnectCountdownTimer !== null) {
+      clearTimeout(reconnectCountdownTimer);
+      reconnectCountdownTimer = null;
+    }
+    reconnectSecsLeft = 0;
+  }
+
+  function startReconnectCountdown(targetMs: number): void {
+    stopReconnectCountdown();
+    const tick = (): void => {
+      const left = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+      reconnectSecsLeft = left;
+      if (left > 0 && reconnecting && !closedByUs) {
+        reconnectCountdownTimer = setTimeout(tick, 1000);
+      } else {
+        reconnectCountdownTimer = null;
+      }
+    };
+    tick();
+  }
+
   function scheduleReconnect(afterExit = false): void {
     if (closedByUs || reconnectTimer) return;
     if (exitCode !== null && !afterExit) return;
@@ -554,12 +531,15 @@
     });
     if (delay === null) {
       reconnecting = false;
+      stopReconnectCountdown();
       return;
     }
     reconnecting = true;
     reconnectAttempts++;
+    startReconnectCountdown(Date.now() + delay);
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
+      stopReconnectCountdown();
       connect({ view: true });
     }, delay);
   }
@@ -573,25 +553,11 @@
 
   const touchGesture = createTerminalTouch(() => term, () => readOnly, (col, row) => { const hit = term && terminalLinkAt(term.buffer.active, col, row, localFileContext().allowed); if (hit) activateLink(new MouseEvent('click'), hit); return !!hit; });
 
-  // ── Find / ring-search bar ──────────────────────────────────────────────────
-  // Two complementary search modes share the single find bar:
-  //
-  //   1. LOCAL  — xterm's SearchAddon searches the emulator's visible buffer
-  //      (term rows) and highlights matches in the viewport with decorations.
-  //      Active immediately as the user types.
-  //
-  //   2. SERVER — sends a `{"type":"search","query":"…"}` WebSocket frame; the
-  //      daemon greps the persistent ring-buffer (survives reconnects) and replies
-  //      with a `search_result` frame containing up to 200 matching `{line, text}`
-  //      pairs. These are listed below the input and the user can navigate them.
-  //      Because the ring buffer stores raw bytes the matches are ANSI-stripped
-  //      text; xterm.scrollToLine jumps the viewport to each hit.
-  //
-  // The two modes run in parallel — the local search updates on every keystroke
-  // while the server result arrives asynchronously a frame later.
-
+  // Find bar: local xterm SearchAddon + daemon ring-buffer grep (`search` WS frame).
   let findOpen = $state(false);
   let findQuery = $state('');
+  let findCaseSensitive = $state(false);
+  let findRegex = $state(false);
   let findInput: HTMLInputElement | null = $state(null);
   /** Local (SearchAddon) match position / total, from onDidChangeResults.
    *  `localIdx` is −1 past the addon's 1000-highlight cap. */
@@ -666,25 +632,8 @@
     if (frame !== null && sock && sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(frame));
   }
 
-  // ── Flow control (SA-02, docs/contracts/ws.md §1 "Flow control") ─────────
-  // A browser WebSocket drains eagerly into the JS task queue, so the daemon
-  // never feels backpressure from a slow RENDERER: xterm parses 5.5–8 MB/s in
-  // WebKit while `cat`/`yes` produce far more. Unbounded, a flood kept the
-  // whole app saturated for seconds and the screen kept scrolling ~9 s after
-  // ^C. xterm's documented watermark pattern: count bytes handed to
-  // term.write() until its callback fires; above HIGH ask the server to
-  // `pause` this stream, below LOW `resume` it. The server then replaces
-  // whatever it held back with ONE snapshot (the lagging-viewer resync), so a
-  // flood costs a ~1 MB rebuild instead of 20–50 MB of parsing and ^C lands
-  // on screen as soon as the ≤2 MB backlog drains.
-  // Thresholds + keep-alive live in termFlow.ts (HIGH 2 MB / LOW 256 KB).
-  // That watermark scheme is now the FALLBACK: pause's round trip let bytes
-  // keep landing, so a fast producer overshot it (3–14 MB). A daemon that
-  // grants `credit` (offered on open) sends at most CREDIT_WINDOW (1 MB)
-  // unacknowledged bytes instead; `writes` acks as xterm consumes.
-  // Flow + queue belong to the ENGINE (xterm + socket), not the component:
-  // a parked engine takes them along and an adopter re-points their sinks
-  // at itself (setSink / rebind), so the credit stream never restarts.
+  // Flow control & write queue (SA-02 / A3; termFlow.ts). Microtask pump
+  // coalesces consecutive burst chunks into one `term.write()` call per turn.
   const flowSink = (frame: WsTermFlowFrame): void => sendJson(frame);
   const writeSink = (bytes: Uint8Array, done: () => void): void => {
     if (!term) return done();
@@ -692,12 +641,7 @@
   };
   const canSendNow = (): boolean => sock?.readyState === WebSocket.OPEN;
   let flow = new TermFlow(flowSink);
-  // A3: received bytes wait in `writes` and reach xterm ≤ 64 KB at a time
-  // with ≤ 128 KB inside it, so the undroppable part of a backlog is tiny.
-  // A keystroke over a big queue (^C mid-flood) drops the queue and asks for
-  // ONE `resync` snapshot: the interrupt shows up after ≤ 128 KB of parsing
-  // plus one snapshot, not after the whole ≤ 2 MB backlog scrolled past.
-  let writes = new WriteQueue(writeSink, flow, canSendNow);
+  let writes = new WriteQueue(writeSink, flow, canSendNow, queueMicrotask);
   /** A `resync` is in flight: don't ask again until its snapshot lands. */
   let resyncPending = false;
   function resyncOnInput(): void {
@@ -770,6 +714,7 @@
   /** `view`: attach view-only (never resumes a suspended session). Default:
    *  view-only unless `resumeOnOpen`. Explicit user actions pass false. */
   function connect(opts: { view?: boolean } = {}): void {
+    stopReconnectCountdown();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -1030,24 +975,8 @@
     };
   }
 
-  // ── Resize policy (the "base model") ────────────────────────────────────────
-  // The client xterm buffer is the single source of truth for the live display:
-  // it reflows its own scrollback natively on every fit(), exactly like a
-  // desktop terminal. The PTY is told about a new grid exactly ONCE per settled
-  // resize (pure trailing debounce — never mid-drag, never leading), because
-  // every SIGWINCH makes claude/codex reprint their live region and codex
-  // re-emits transcript lines that permanently pollute scrollback. We never
-  // rebuild the buffer from a server snapshot while connected — snapshots are
-  // for (re)attach and the server's own lagged-drop recovery only. Rebuilding
-  // mid-session is what used to smear codex duplicates over the live view and
-  // yank the user's scroll position/prompt state.
+  // Stability-confirmed PTY resize (trailing settle + confirmation step).
   const RESIZE_SETTLE_MS = 200;
-  // A settled grid must additionally re-measure IDENTICAL this much later
-  // before we SIGWINCH. A macOS window/fullscreen animation can pause longer
-  // than the settle window mid-flight — one such pause measured 69×44 for
-  // 0.8s on a 165×48 pane, and claude re-rendered its transcript at 69 cols
-  // into scrollback (permanent narrow block). A mid-animation box keeps
-  // changing, so it never confirms; only the final geometry is ever sent.
   const RESIZE_CONFIRM_MS = 150;
   let resizeSendTimer: ReturnType<typeof setTimeout> | null = null;
   /** Set while a forced (connect/focus) sync is pending confirmation. */
@@ -1110,25 +1039,8 @@
       if (d.send) {
         lastCols = term.cols;
         lastRows = term.rows;
-        // Resize-with-grid compact (perf 01 N6): a widened agent pane that
-        // can compact NOW sends ONE `scrollback` carrying the new grid
-        // through the window-wide queue — the daemon reflows + resizes the
-        // PTY and captures atomically, so there is no separate `resize`, no
-        // RESIZE_COMPACT_MS wait and no second round trip. The TUI's
-        // SIGWINCH repaint then streams in after the snapshot (as on attach).
-        // Viewers that may not resize, panes off-screen / in a hidden window
-        // or with a compact already in flight keep the resize + deferred
-        // compact path.
-        if (d.compact && preferDom && !readOnly && snapshotEpoch !== null && !compactPending && compactEligible()) {
-          compactGrid = { cols: lastCols, rows: lastRows };
-          if (resizeCompactTimer !== null) {
-            clearTimeout(resizeCompactTimer);
-            resizeCompactTimer = null;
-          }
-          compactQueue.request(compactClient);
-          return;
-        }
-        // A grid still waiting in the queue is superseded by this one.
+        // Send PTY resize only — never trigger a 4,000-line scrollback reset on
+        // sidebar toggle or window resize; the live PTY reflows in place.
         compactGrid = null;
         sendJson({ type: 'resize', cols: lastCols, rows: lastRows });
       }
@@ -1139,18 +1051,7 @@
     resizeSendTimer = setTimeout(confirmResizeStep, RESIZE_CONFIRM_MS);
   }
 
-  // One-shot COMPACT after the TUI has repainted at the confirmed grid:
-  // rebuild from the server snapshot, exactly what a manual reconnect did.
-  // A bottom-anchored TUI (claude) repaints its live region at the screen
-  // bottom after a big widen while the rejoined transcript above moved up —
-  // leaving a large blank void between them (the "maximize after a split
-  // looks broken until I reconnect" report). The server emulator holds the
-  // contiguous truth, so one deterministic rebuild closes the gap. Safe now
-  // (unlike the old mid-resize resync): geometry is stability-confirmed
-  // first, codex's 3J keeps the emulator duplicate-free, and the rebuild is
-  // skipped while the user is scrolled up reading (it would yank the
-  // viewport to the bottom). Applies to DOM-rendered panes, including shells
-  // in browser mode; selection guards below protect copy in both cases.
+  // Optional one-shot compact for A→B→A local reflows without a PTY resize.
   const RESIZE_COMPACT_MS = 900;
   let compactPending = false;
   let snapshotEpoch: number | null = null;
@@ -1445,33 +1346,45 @@
    *  ≤ 1 s even under a spinner that never stops. */
   const tuiCleanup = new QuietRepaint(() => scheduleFullRedraw());
 
-  /**
-   * Apply PTY bytes, then REDRAW — not just "draw the dirty cells".
-   *
-   * xterm's normal path: parse → mark dirty cells → renderer paints dirty only.
-   * Agent CLIs (claude/codex/grok) are full-screen TUIs that overwrite the same
-   * rows (status bar, prompt, cursor). When a cell stops being "dirty" but its
-   * previous content should be gone, partial paint leaves ghosts. So after the
-   * buffer has absorbed the frame we force every visible row to repaint.
-   *
-   * - Agent panes (`preferDom`): one trailing full redraw per burst (tuiCleanup).
-   * - Shell panes: next-frame full redraw only on small frames that move the
-   *   cursor or erase (↑ history etc.).
-   * - `alwaysRedraw`: snapshots / forced paths — next-frame full redraw.
-   *
-   * Every write goes through the `writes` queue (≤ 64 KB slices, ≤ 128 KB
-   * inside xterm) and is counted for flow control (`flow`, termFlow.ts).
-   */
+  function updateScrollState(): void {
+    if (!term) return;
+    const buf = term.buffer.active;
+    const nowBottom = buf.baseY - buf.viewportY <= 1;
+    atBottom = nowBottom;
+    if (nowBottom) hasUnreadOutput = false;
+  }
+
+  function jumpToBottom(): void {
+    term?.scrollToBottom();
+    atBottom = true;
+    hasUnreadOutput = false;
+    term?.focus();
+  }
+
+  function triggerBellPulse(): void {
+    bellPulse = false;
+    if (bellTimer !== null) clearTimeout(bellTimer);
+    queueMicrotask(() => {
+      bellPulse = true;
+      bellTimer = setTimeout(() => {
+        bellTimer = null;
+        bellPulse = false;
+      }, 260);
+    });
+  }
+
   function paintPtyBytes(bytes: Uint8Array, alwaysRedraw = false, stream = 0, onParsed?: () => void): void {
-    // No emulator: the queue still settles (and acks) the bytes, or a
-    // credited stream would leak window.
     if (!term) return writes.push(bytes, onParsed, stream);
+    if (!atBottom && bytes.byteLength > 0) hasUnreadOutput = true;
     const n = bytes.byteLength;
+    // Under xterm 6.0 WebGL + DEC Mode 2026 synchronized output, dirty-row
+    // tracking paints cleanly without periodic full-viewport repaints; keep
+    // tuiCleanup strictly for the DOM fallback or explicit full-redraw paths.
     const redraw: (() => void) | null = alwaysRedraw
       ? scheduleFullRedraw
-      : preferDom
+      : preferDom && !webglAddon
         ? pokeTuiCleanup
-        : n < TUI_FRAME_BYTES && hasCursorOrErase(bytes)
+        : !webglAddon && n < TUI_FRAME_BYTES && hasCursorOrErase(bytes)
           ? scheduleFullRedraw
           : null;
     const after = onParsed && redraw ? () => { onParsed(); redraw(); } : (onParsed ?? redraw ?? undefined);
@@ -1532,9 +1445,29 @@
     }
   }
 
+  function cancelWebglIdle(): void {
+    if (webglIdleTimer !== null) {
+      clearTimeout(webglIdleTimer);
+      webglIdleTimer = null;
+    }
+  }
+
+  /** Keep WebGL2 contexts alive across brief Cmd+Tab / tab switches (30 s
+   *  grace timer) so returning never wipes the texture atlas or flashes. */
+  function disposeWebglAfterIdle(): void {
+    if (!webglAddon || webglIdleTimer !== null) return;
+    webglIdleTimer = setTimeout(() => {
+      webglIdleTimer = null;
+      if (webglAddon && (!onScreen || document.visibilityState !== 'visible')) {
+        dropWebgl();
+      }
+    }, WEBGL_HIDE_GRACE_MS);
+  }
+
   /** Dispose the WebGL renderer (xterm falls back to DOM) and release its
    *  slot in the budget. */
   function dropWebgl(which: WebglAddon | null = webglAddon): void {
+    cancelWebglIdle();
     if (!which) return;
     try {
       which.dispose();
@@ -1636,30 +1569,43 @@
       localFindTimer = null;
     }
   }
+  function searchOpts(decorate: boolean) {
+    return {
+      caseSensitive: findCaseSensitive,
+      regex: findRegex,
+      ...(decorate ? { decorations: searchDecorations } : {}),
+    };
+  }
+  function runLocalSearch(q: string, newer: boolean, decorate: boolean): boolean {
+    if (!search || !q) return false;
+    try {
+      return newer ? search.findNext(q, searchOpts(decorate)) : search.findPrevious(q, searchOpts(decorate));
+    } catch {
+      return false; // incomplete regex while typing
+    }
+  }
   function scheduleLocalFind(): void {
     cancelLocalFind();
     if (!findQuery) {
       search?.clearDecorations();
+      localIdx = -1;
+      localCount = 0;
+      localMiss = false;
       return;
     }
     localFindTimer = setTimeout(() => {
       localFindTimer = null;
       const q = findQuery;
       if (!search || !q) return;
-      // Upward from the bottom (or from the current hit, growing it while it
-      // still matches): the newest output is what you're looking for — a
-      // forward pass started at the TOP of the scrollback, the oldest copy.
       let found: boolean;
-      if (q.length >= 2) found = search.findPrevious(q, { decorations: searchDecorations });
+      if (q.length >= 2) found = runLocalSearch(q, false, true);
       else {
         search.clearDecorations();
         localIdx = -1;
         localCount = 0;
-        found = search.findPrevious(q);
+        found = runLocalSearch(q, false, false);
       }
       localMiss = !found;
-      // No local hit: the ring-buffer result (maybe already in) is the only
-      // place it lives — jump there.
       if (!found && serverMatches.length > 0 && serverMatchIdx < 0) goToServerMatch(serverMatches.length - 1);
     }, LOCAL_FIND_DEBOUNCE_MS);
   }
@@ -1729,25 +1675,27 @@
         },
   );
 
-  /** Step through the matches. Terminal order, like VS Code's terminal find:
-   *  ↵ / the up chevron go UP to the older match, ⇧↵ / down to the newer. The
-   *  client buffer is stepped when it has the query; only when it doesn't do
-   *  the ring-buffer hits step instead (stepping both fought over the
-   *  viewport — every ↵ undid the local move). ↑/↓ always walk the list. */
   function findNext(newer = false): void {
     if (findQuery === '') return;
-    // An explicit step supersedes the pending incremental search.
     cancelLocalFind();
-    let found = false;
-    if (search) {
-      found = newer
-        ? search.findNext(findQuery, { decorations: searchDecorations })
-        : search.findPrevious(findQuery, { decorations: searchDecorations });
-    }
+    const found = runLocalSearch(findQuery, newer, true);
     localMiss = !found;
     if (!found && serverMatches.length > 0) {
       goToServerMatch(newer ? serverMatchIdx + 1 : serverMatchIdx < 0 ? serverMatches.length - 1 : serverMatchIdx - 1);
     }
+  }
+
+  function clearFindQuery(): void {
+    findQuery = '';
+    cancelLocalFind();
+    search?.clearDecorations();
+    localIdx = -1;
+    localCount = 0;
+    localMiss = false;
+    serverMatches = [];
+    serverMatchIdx = -1;
+    serverSearchPending = false;
+    findInput?.focus();
   }
 
   function onFindKey(e: KeyboardEvent): void {
@@ -1772,34 +1720,93 @@
     const session = ws.getSession(sessionId);
     return { target: { sessionId, cwd: session?.cwd, workspaceId: session?.workspace_id }, allowed: !shareToken && !socketFactory && session?.kind === 'agent' };
   }
-  let hoveredLink: TerminalLink | null = null; // the right-click target (onLinkMenu)
+  type VerifiedTerminalLink = TerminalLink & { resolvedPath?: string; isDir?: boolean };
+  let hoveredLink: VerifiedTerminalLink | null = null; // the right-click target (onLinkMenu)
   let hoverProbeTimer: ReturnType<typeof setTimeout> | null = null;
+  let provideLinkTimer: ReturnType<typeof setTimeout> | null = null;
+  let provideLinkSeq = 0;
   const cancelHoverProbe = () => { if (hoverProbeTimer !== null) { clearTimeout(hoverProbeTimer); hoverProbeTimer = null; } };
-  function activateLink(event: MouseEvent, link: TerminalLink): void {
+  const cancelProvideLink = () => {
+    provideLinkSeq++;
+    if (provideLinkTimer !== null) { clearTimeout(provideLinkTimer); provideLinkTimer = null; }
+  };
+  function activateLink(event: MouseEvent, link: VerifiedTerminalLink): void {
     event.preventDefault();
-    if (event.button !== 0) return; // ⌃-click opens a URL; a file link leaves it to its menu (onLinkMenu)
+    if (event.button !== 0) return;
     if (link.kind === 'url') {
       if (socketFactory) { void copyWithToast(link.text, 'the link'); return; }
       void openExternal(link.text);
     } else if (!event.ctrlKey && localFileContext().allowed) void activatePathLink(link, localFileContext().target);
   }
-  const onLinkMenu = (e: MouseEvent) => { if (hoveredLink?.kind === 'file' && localFileContext().allowed) showPathLinkMenu(e, hoveredLink, localFileContext().target); else if (hoveredLink?.kind === 'url' && e.ctrlKey) e.preventDefault(); /* ⌃-click opened it */ };
+  const onLinkMenu = (e: MouseEvent) => { if (hoveredLink?.kind === 'file' && localFileContext().allowed) showPathLinkMenu(e, hoveredLink, localFileContext().target); else if (hoveredLink?.kind === 'url' && e.ctrlKey) e.preventDefault(); };
 
   function makeLinkProvider(): LinkProvider {
+    const toXtermLink = (hit: VerifiedTerminalLink & { range: { start: { x: number; y: number }; end: { x: number; y: number } } }, target: PathLinkTarget) => ({
+      text: hit.text,
+      range: hit.range,
+      decorations: { pointerCursor: true, underline: true },
+      activate: (event: MouseEvent) => activateLink(event, hit),
+      hover: () => {
+        hoveredLink = hit;
+        cancelHoverProbe();
+        if (hit.resolvedPath) {
+          term?.element?.setAttribute('title', `${hit.resolvedPath}${hit.isDir ? ' (folder)' : ''} — right-click for more`);
+        } else if (hit.path) {
+          term?.element?.setAttribute('title', hit.path);
+          hoverProbeTimer = setTimeout(() => {
+            hoverProbeTimer = null;
+            if (hoveredLink === hit) hoverPathLink(hit, target, (title) => { if (hoveredLink === hit) term?.element?.setAttribute('title', title); });
+          }, 200);
+        } else term?.element?.setAttribute('title', hit.text);
+      },
+      leave: () => { cancelHoverProbe(); hoveredLink = null; term?.element?.removeAttribute('title'); },
+    });
+
     return {
       provideLinks(row, callback) {
         const buffer = term?.buffer.active;
         if (!buffer) { callback(undefined); return; }
         const context = localFileContext();
         const hits = terminalLinksForRow(buffer, row, context.allowed);
-        callback(hits.map(hit => ({
-          text: hit.text,
-          range: hit.range,
-          decorations: { pointerCursor: true, underline: true },
-          activate: (event: MouseEvent) => activateLink(event, hit),
-          hover: () => { hoveredLink = hit; cancelHoverProbe(); if (hit.path) { term?.element?.setAttribute('title', hit.path); hoverProbeTimer = setTimeout(() => { hoverProbeTimer = null; if (hoveredLink === hit) hoverPathLink(hit, context.target, title => { if (hoveredLink === hit) term?.element?.setAttribute('title', title); }); }, 200); } else term?.element?.setAttribute('title', hit.text); },
-          leave: () => { cancelHoverProbe(); hoveredLink = null; term?.element?.removeAttribute('title'); },
-        })));
+        if (hits.length === 0) { callback(undefined); return; }
+        const fileHits = hits.filter((h) => h.kind === 'file' && h.path);
+        if (fileHits.length === 0) {
+          callback(hits.map((h) => toXtermLink(h, context.target)));
+          return;
+        }
+        // Fast 0 ms path when every file candidate on this row is already cached.
+        const uncached: string[] = [];
+        const cachedMap = new Map<string, { exists: boolean; path?: string; is_dir: boolean }>();
+        for (const h of fileHits) {
+          const cached = getCachedPathLink(h.path!, context.target);
+          if (cached) cachedMap.set(h.path!, cached);
+          else uncached.push(h.path!);
+        }
+        const buildVerified = (lookup: Map<string, { exists: boolean; path?: string; is_dir: boolean }>) => {
+          const out = hits.flatMap((h) => {
+            if (h.kind === 'url') return [toXtermLink(h, context.target)];
+            const res = h.path ? lookup.get(h.path) : undefined;
+            if (!res?.exists || !res.path) return [];
+            return [toXtermLink({ ...h, resolvedPath: res.path, isDir: res.is_dir }, context.target)];
+          });
+          callback(out.length > 0 ? out : undefined);
+        };
+        if (uncached.length === 0) {
+          buildVerified(cachedMap);
+          return;
+        }
+        // Debounce 25 ms so rapid mouse sweeps across rows send zero wasted requests.
+        cancelProvideLink();
+        const seq = provideLinkSeq;
+        provideLinkTimer = setTimeout(() => {
+          provideLinkTimer = null;
+          if (seq !== provideLinkSeq) { callback(undefined); return; }
+          void resolvePathLinksBatch(uncached, context.target).then((fetched) => {
+            if (seq !== provideLinkSeq) { callback(undefined); return; }
+            for (const [k, v] of fetched) cachedMap.set(k, v);
+            buildVerified(cachedMap);
+          });
+        }, 25);
       },
     };
   }
@@ -1825,16 +1832,10 @@
 
   function buildTerm(): void {
     const initFont = initialTermFontSize(); fittedFontSize = initFont;
+    const initThemeKey = `${untrack(() => ui.theme)}:${untrack(() => effScheme)}`;
+    lastAppliedThemeKey = initThemeKey;
     const t = new Terminal({ fontFamily: untrack(() => ui.termFontStack), fontSize: initFont,
-      // Bar cursor (not block): agent TUIs (claude/codex/grok) redraw the prompt
-      // aggressively on ↑ history / multi-line edits. A block cursor is a full
-      // cell paint that WebGL can leave behind as solid "trails" when the TUI
-      // moves the cursor without a clean repaint. A thin bar matches modern
-      // terminal hosts and doesn't leave cell-sized ghosts.
-      cursorStyle: 'bar',
-      cursorWidth: 2,
-      cursorBlink: true,
-      allowProposedApi: true,
+      cursorStyle: 'bar', cursorWidth: 2, cursorBlink: true, allowProposedApi: true,
       linkHandler: {
         allowNonHttpProtocols: true,
         activate(event, target) {
@@ -1843,30 +1844,13 @@
         },
         hover: (_event, target) => { hoveredLink = oscTerminalLink(target, localFileContext().allowed); }, leave: () => { hoveredLink = null; },
       },
-      // Keep fallback-font glyphs (e.g. Hebrew from Cousine) inside their grid
-      // cell when their advance width differs from the primary font's cell.
       rescaleOverlappingGlyphs: true,
-      // Exact grid metrics — non-1 lineHeight/letterSpacing makes cursor paint
-      // and cell clears miss by a sub-pixel and leave residue between rows.
       lineHeight: 1.0,
       letterSpacing: 0,
       scrollback: untrack(() => scrollback),
       theme: untrack(() => terminalTheme(ui.theme, untrack(() => effScheme))),
-      // ⌥ as Meta is a per-device setting (Settings → Appearance → Terminal);
-      // default on. Live changes go through the effect below, no rebuild.
       macOptionIsMeta: untrack(() => ui.termOptionAsMeta),
-      // Screen-reader mode: xterm keeps an aria-live mirror + accessible row
-      // tree. Effect 1 also forces the DOM renderer while it is on.
       screenReaderMode: untrack(() => ui.termScreenReader),
-      // ⌥-drag forces a LOCAL selection even while the running app has mouse
-      // reporting on. Without this there is no way to select at all in a
-      // mouse-reporting TUI (claude, codex, vim, htop…) on macOS: xterm's
-      // mousedown handler hands the drag to the app and cancels it, and
-      // `shouldForceSelection` is `altKey && macOptionClickForcesSelection`,
-      // which is false by default. Selection silently never happened, so every
-      // copy path — ⌘C, right-click ▸ Copy, copy-on-select — had nothing to
-      // copy and Edit ▸ Copy showed up greyed out. Matches iTerm2 / Terminal.app,
-      // where ⌥-drag is the established "select anyway" gesture.
       macOptionClickForcesSelection: true,
     });
     fit = new FitAddon();
@@ -1932,71 +1916,28 @@
       return false; // suppress xterm's default `\r` (which would submit)
     }
 
-    // ── Copy (⌘C / Ctrl+Shift+C) ──────────────────────────────────────────
-    // xterm does NOT make ⌘C work on its own. It syncs the selection into its
-    // hidden textarea in exactly one place — `rightClickHandler`, on
-    // `contextmenu` — so a right-click → Copy works while a plain drag-select
-    // + ⌘C does nothing: the renderer paints the selection, but the document
-    // never gets a real DOM selection, so the browser's copy command stays
-    // disabled and the `copy` listener xterm registers never fires. Handle
-    // the chord ourselves against `getSelection()`, which is always correct.
-    //
-    // Ctrl+Shift+C is the terminal convention on Linux/Windows (bare Ctrl+C
-    // must stay SIGINT); ⌥⌘C counts as ⌘C (⌥ may still be down from the ⌥-drag
-    // and turns e.key into "ç"). Only claimed when there IS a selection.
+    // Copy (⌘C / Ctrl+Shift+C / ⌥⌘C): mirror selection to xterm's hidden textarea
+    // so native copy works without clipboard permissions; fall back to copyText.
     if (e.type === 'keydown' && (e.key === 'c' || e.key === 'C' || (e.altKey && e.code === 'KeyC'))) {
       const chord = (e.metaKey && !e.ctrlKey) || (e.ctrlKey && e.shiftKey && !e.metaKey);
       if (chord && term?.hasSelection()) {
         const sel = term.getSelection();
         if (sel) {
-          // Suppress xterm (never send ^C to the PTY) but do NOT
-          // preventDefault: let the browser run its OWN copy command. The
-          // selection mirror above has given the document a real selection,
-          // so the native path works — and the `copy` listener below fills
-          // the clipboard with the exact terminal text.
-          //
-          // This ordering is the whole point. Calling preventDefault here and
-          // routing through `navigator.clipboard` REPLACES a permission-free
-          // native copy with a permissioned one, which is strictly worse:
-          // on an origin the browser de-privileges (the self-signed
-          // `0.0.0.0` listener) the async API is refused and the copy dies,
-          // even though the native command would have succeeded.
-          // Re-mirror RIGHT HERE, synchronously, before the browser runs its
-          // copy command. `onSelectionChange` normally does this, but if it
-          // was missed for any reason the textarea would be empty and the
-          // native copy would have nothing to take — which is precisely the
-          // greyed-out Edit ▸ Copy symptom.
           const ta = term.textarea;
           if (ta && !composing && ta.value !== sel) {
             ta.value = sel;
             ta.select();
           }
-          // Do NOT preventDefault: the browser's own copy command needs no
-          // permission, and the mirrored textarea gives it something to copy.
-          // (Deliberately NOT gated on `document.getSelection()` — Chromium
-          // does not surface a textarea's internal selection there, so that
-          // check reads empty exactly when the mirror is working and would
-          // send us down the permissioned path the browser is refusing.)
           copySawEvent = false;
           e.stopPropagation();
-          // Ctrl+Shift+C and ⌥⌘C have NO native copy command behind them (the
-          // browser's is ⌘C / Ctrl+C; its own binding for these is the element
-          // inspector, hence preventDefault): no `copy` event would fire and the
-          // fallback below would run outside the gesture on the permissioned
-          // API. Run the permission-free command ourselves, synchronously;
-          // `onCopy` fills the clipboard with the selection, sets `copySawEvent`.
           if (!e.metaKey || e.altKey) {
             e.preventDefault();
             try {
               document.execCommand('copy');
             } catch {
-              /* refused — the async fallback below still gets its turn */
+              /* fall back below */
             }
           }
-          // If the browser never fires `copy`, nothing was copied and the
-          // async API is the only route left. Say so when that is refused
-          // too — a silent failure is indistinguishable from a working copy
-          // until you paste and get the PREVIOUS clipboard entry.
           setTimeout(() => {
             if (copySawEvent) return;
             void copyText(sel).then((ok) => {
@@ -2008,20 +1949,12 @@
               }
             });
           }, 80);
-          return false; // suppress xterm only — never ^C to the PTY
+          return false;
         }
       }
     }
 
-    // ── Paste (Ctrl+Shift+V) ──────────────────────────────────────────────
-    // ⌘V / Ctrl+V need nothing from us: the browser fires a `paste` event and
-    // xterm's own handler reads `clipboardData` — which works on ANY origin,
-    // secure or not. Ctrl+Shift+V has no native paste behind it, so it is the
-    // one chord that must read the clipboard programmatically, and
-    // `readText()` is the single clipboard call with no legacy fallback (it
-    // needs a secure context AND a permission grant). Best-effort: on refusal
-    // we stay silent rather than claim a paste that never happened, and ⌘V
-    // still works.
+    // Paste (Ctrl+Shift+V): programmatic clipboard read (⌘V uses native paste event).
     if (
       e.type === 'keydown' &&
       e.key.toLowerCase() === 'v' &&
@@ -2040,12 +1973,10 @@
         navigator.clipboard
           ?.readText?.()
           .then((t) => {
-            // Clipboard permission can outlive navigation or a reconnect.
-            // Send only to the terminal that requested this clipboard read.
             if (t && !readOnly && term === targetTerminal && sessionId === targetSession &&
                 sock === targetSocket && targetSocket?.readyState === WebSocket.OPEN &&
                 transformFrame === targetTransform) {
-              targetTerminal?.paste(t); // Preserve xterm's bracketed-paste handling.
+              targetTerminal?.paste(t);
             }
           })
           .catch(() => {/* no permission — ⌘V still works */});
@@ -2072,36 +2003,12 @@
     if (findOpen && document.activeElement !== term.textarea) return;
     const text = term.hasSelection() ? term.getSelection() : ''; onselection?.(text);
 
-    // Mirror the selection into xterm's hidden textarea and select it there.
-    //
-    // This is what actually makes ⌘C work, and it is not optional. xterm
-    // paints its selection with the renderer; the DOCUMENT has no selection,
-    // so every "copy" path that asks the document what to copy comes up
-    // empty. In a plain browser that means the copy command stays disabled
-    // and no `copy` event ever fires. In the Tauri app it is worse: the
-    // native Edit ▸ Copy item (`apps/desktop/src-tauri/src/main.rs`,
-    // `PredefinedMenuItem::copy`) owns the ⌘C key equivalent at the AppKit
-    // level, so the keydown never reaches the page at all — WebKit runs
-    // `copy:` against an empty DOM selection and the clipboard silently keeps
-    // whatever it held before. Giving the textarea a real selection fixes
-    // both: the command becomes enabled and operates on the right text.
-    //
-    // Safe to stuff the textarea: xterm's `_inputEvent` sends `e.data` (the
-    // inserted text), never `textarea.value`, which is why xterm's own
-    // `rightClickHandler` already does exactly this on contextmenu. Skipped
-    // mid-IME-composition, where the textarea belongs to the input method.
+    // Mirror selection into xterm's hidden textarea so native ⌘C / Edit ▸ Copy works.
     const ta = term.textarea;
     if (ta && !composing) {
       ta.value = text;
       if (text) ta.select();
     }
-
-    // Copy-on-select: when enabled, any new selection goes straight to the
-    // clipboard so the user never has to press ⌘C. Goes through `copyText`
-    // (never throws, falls back to execCommand): the old
-    // `navigator.clipboard.writeText(...).catch(...)` threw a SYNCHRONOUS
-    // TypeError on any origin without the async API — the `.catch()` never
-    // ran, and the throw landed inside xterm's selection-change emitter.
     if (ui.termCopyOnSelect && text) void copyText(text);
   }
 
@@ -2136,6 +2043,7 @@
     // the least recently focused terminal when the budget is full.
     gpuClient.lastFocus = performance.now();
     flow.hold(false);
+    cancelWebglIdle();
     onCompactWake();
     if (term && webglWanted && !webglAddon) {
       stealGpuSlotFor(gpuClient);
@@ -2155,7 +2063,15 @@
     // is a DOM overlay above the renderer).
     const linkProvider = t.registerLinkProvider(makeLinkProvider());
     t.attachCustomKeyEventHandler(termKeyHandler);
-    const subs = [t.onData(onTermData), t.onSelectionChange(onTermSelection), t.onBinary(onTermBinary), { dispose: guardSelection(t) }];
+    const subs = [
+      t.onData(onTermData),
+      t.onSelectionChange(onTermSelection),
+      t.onBinary(onTermBinary),
+      t.onScroll(updateScrollState),
+      t.onBell(triggerBellPulse),
+      { dispose: guardSelection(t) },
+    ];
+    updateScrollState();
     if (keyLat) subs.push(t.onRender(() => keyLat?.rendered(performance.now())));
     // The find bar's "3/12" (fires only for decorated passes — 2+ chars).
     if (search) {
@@ -2178,7 +2094,7 @@
       keyContext.openFind = openFind;
     }
     termBindings = () => {
-      cancelHoverProbe(); linkProvider.dispose(); t.attachCustomKeyEventHandler(() => true);
+      cancelHoverProbe(); cancelProvideLink(); linkProvider.dispose(); t.attachCustomKeyEventHandler(() => true);
       for (const sub of subs) sub.dispose();
       textarea?.removeEventListener('compositionstart', onCompStart); textarea?.removeEventListener('compositionend', onCompEnd);
       textarea?.removeEventListener('focus', onTermFocus); textarea?.removeEventListener('blur', onTermBlur);
@@ -2209,7 +2125,7 @@
     const t = term!;
     const key = connectedSid!;
     dropWebgl();
-    if ((t.options.scrollback ?? 0) > PARK_SCROLLBACK) t.options.scrollback = PARK_SCROLLBACK;
+    if ((t.options.scrollback ?? 0) > RUNTIME_PARK_SCROLLBACK) t.options.scrollback = RUNTIME_PARK_SCROLLBACK;
     // Park at the PTY's grid, not at whatever passing size the leaving layout
     // measured: a parked engine keeps parsing the TUI's cursor moves for
     // minutes, and at the wrong size they land on the wrong cells (G1).
@@ -2264,7 +2180,7 @@
     connected = false;
     connectedSid = null;
     flow = new TermFlow(flowSink);
-    writes = new WriteQueue(writeSink, flow, canSendNow);
+    writes = new WriteQueue(writeSink, flow, canSendNow, queueMicrotask);
   }
 
   /** Take over the engine parked for `sid`, if any: same socket, same flow
@@ -2313,6 +2229,8 @@
     // Host options may differ from the parker's (tile ↔ pane depth, theme
     // or font changed while parked).
     e.term.options.scrollback = scrollback;
+    const adoptThemeKey = `${ui.theme}:${effScheme}`;
+    lastAppliedThemeKey = adoptThemeKey;
     e.term.options.theme = terminalTheme(ui.theme, effScheme);
     if (e.term.options.fontFamily !== ui.termFontStack) e.term.options.fontFamily = ui.termFontStack;
     e.term.options.macOptionIsMeta = ui.termOptionAsMeta;
@@ -2426,37 +2344,18 @@
       return true;
     });
     if (untrack(() => autoFocus && !readOnly) && !viewport.isPhone) { gpuClient.lastFocus = performance.now(); term?.focus(); }
-    // ── Renderer selection: WebGL (GPU) on desktop, DOM as the fallback ──────
-    // xterm draws to a WebGL canvas when WebglAddon is loaded; with no addon it
-    // falls back to its DOM renderer (per-cell <span>s in `.xterm-rows`). The DOM
-    // renderer is ROBUST (no GPU context to lose) but in WebKit every repaint
-    // rebuilds row spans and pays style + layout + paint on the main thread:
-    // measured ~⅓ of a core per WORKING agent pane even at 2–5 KB/s (r3-12-01),
-    // so 3–4 busy panes saturated the webview. Agent panes therefore use WebGL
-    // too; their ghost clean-up (tuiCleanup) is a cheap GPU redraw there.
-    // Context loss falls back to DOM and retries (attachWebgl), and at most
-    // MAX_WEBGL_TERMINALS per window render on the GPU.
-    //
-    // We skip WebGL when:
-    //   • RTL bidi mode is on — the DOM renderer is required for the `.rtl-bidi`
-    //     reflow (WebGL draws cells in raw logical order with no bidi).
-    //   • on phone — mobile WKWebView/Safari WebGL is the main culprit behind the
-    //     "terminal is a black void" report: a real device frequently fails to
-    //     create the GL context or loses it right after first paint, and the old
-    //     try/catch only caught a *synchronous* failure — an async context loss
-    //     left a permanently black canvas with no fallback. The DOM renderer has
-    //     no GPU dependency, so output is always visible and typing always works.
-    //     (Phone terminals are small + low-throughput, so DOM perf is a non-issue.)
-    //   • `localStorage['otto.term.renderer'] = 'dom'` (FORCE_DOM_RENDERER).
+    // Renderer selection: WebGL2 on desktop (up to MAX_WEBGL_TERMINALS), DOM on phone/RTL/screen-reader.
     webglRetries = 0;
     webglWanted = !rtl && !wantDom;
     gpuClients.add(gpuClient);
     attachWebgl();
-    // GPU recovery (L4): the window regaining focus, the page becoming
-    // visible again (wake from sleep, Space switch) or the pane scrolling
-    // back into view restart the WebGL backoff right away.
     const onGpuWake = (): void => {
-      if (document.visibilityState === 'visible') retryWebglNow();
+      if (document.visibilityState === 'visible') {
+        cancelWebglIdle();
+        if (onScreen) retryWebglNow();
+      } else if (webglAddon) {
+        disposeWebglAfterIdle();
+      }
     };
     const onPageVis = (): void => {
       syncAckHold();
@@ -2471,8 +2370,11 @@
       ? new IntersectionObserver((entries) => {
           onScreen = entries[entries.length - 1].isIntersecting;
           if (onScreen) {
+            cancelWebglIdle();
             retryWebglNow();
             onCompactWake();
+          } else if (webglAddon) {
+            disposeWebglAfterIdle();
           }
         })
       : null;
@@ -2506,62 +2408,85 @@
     };
     container.addEventListener('copy', onCopy, true);
 
-    // ── Image paste ───────────────────────────────────────────────────────────
-    // Agent CLIs take an image as a FILE PATH, and the path has to exist on the
-    // machine the CLI runs on — which is the daemon's machine, not necessarily
-    // the browser's. So a pasted image is uploaded to the daemon first and the
-    // stored path is injected as text. Runs in the CAPTURE phase so we get the
-    // event before xterm's own paste handler (which is text/plain only and
-    // would otherwise swallow the gesture as an empty paste).
-    //
-    // Text pastes are left entirely alone — xterm handles those correctly on
-    // every origin, since `clipboardData` on a real paste event needs neither a
-    // secure context nor a permission grant.
+    // Image paste upload + multi-line paste safety guard (capture phase).
     const onPaste = (e: ClipboardEvent) => {
       if (readOnly) return;
       const items = Array.from(e.clipboardData?.items ?? []);
       const img = items.find((it) => it.kind === 'file' && it.type.startsWith('image/'));
-      if (!img) return; // not an image paste — let xterm do its thing
-      const file = img.getAsFile();
-      if (!file) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (socketFactory) {
-        if (!onImagePaste) { toasts.info('This terminal accepts text only'); return; }
-        void toPngBlob(file).then(onImagePaste).catch((e) => toastError('Couldn’t paste image', e));
+      if (img) {
+        const file = img.getAsFile();
+        if (!file) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (socketFactory) {
+          if (!onImagePaste) { toasts.info('This terminal accepts text only'); return; }
+          void toPngBlob(file).then(onImagePaste).catch((err) => toastError('Couldn’t paste image', err));
+          return;
+        }
+        void uploadPastedImage(file);
         return;
       }
-      void uploadPastedImage(file);
+      const pastedText = e.clipboardData?.getData('text/plain') ?? '';
+      const check = inspectPasteSafety(pastedText);
+      if (!check.needsConfirm) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const targetTerminal = term;
+      const targetSession = sessionId;
+      const targetSocket = sock;
+      void confirmer
+        .ask(check.preview, {
+          title: check.dangerous
+            ? `Paste potentially destructive command (${plural(check.lineCount, 'line')})?`
+            : `Paste ${plural(check.lineCount, 'line')} into terminal?`,
+          confirmLabel: 'Paste',
+          danger: check.dangerous,
+        })
+        .then((ok) => {
+          if (
+            ok &&
+            !readOnly &&
+            term === targetTerminal &&
+            sessionId === targetSession &&
+            sock === targetSocket &&
+            targetSocket?.readyState === WebSocket.OPEN
+          ) {
+            targetTerminal?.paste(pastedText);
+          }
+        });
     };
     container.addEventListener('paste', onPaste, true);
 
-    // The WS is connected lazily on the first *valid* fit so the very first
-    // sendResize(true) in sock.onopen ships a correct grid (covers first open).
-    // An adopted engine is already connected and sized once.
     let didFirstFit = adopted;
     let refitTimer: ReturnType<typeof setTimeout> | null = null;
+    let refitRaf: number | null = null;
     const refit = () => {
+      refitRaf = null;
       const ok = safeFit(!deferLocalResize());
-      if (!ok) return; // 0×0 / not laid out / detached — try again on next RO tick
+      if (!ok) return;
       sendResize();
       if (!didFirstFit) {
         didFirstFit = true;
-        // Initial connect uses the current sessionId prop (read untracked so this
-        // effect doesn't re-run when sessionId changes; Effect 2 owns that).
-        // Set termDidInit first so Effect 2 knows initial setup is underway and
-        // won't race by calling connect() again for the same sessionId.
         termDidInit = true;
         untrack(connect);
       }
     };
-    // Debounce: a single layout change fires the observer many times; coalesce
-    // them so we fit + resize once things settle (prevents SIGWINCH flicker).
-    // The observer ALSO drives the initial fit: it fires as soon as the pane is
-    // assigned a real (non-zero) box — including when we navigate back to a
-    // workspace and the terminal becomes visible/active again.
+    // Defer term.resize() until splitter/window drag settles (rAF + 60 ms
+    // debounce) so continuous drags don't spam 60 SIGWINCH + Grid::set_size/s.
     const ro = new ResizeObserver(() => {
-      if (refitTimer) clearTimeout(refitTimer);
-      refitTimer = setTimeout(refit, didFirstFit ? 90 : 0);
+      if (refitTimer !== null) clearTimeout(refitTimer);
+      if (refitRaf !== null) {
+        cancelAnimationFrame(refitRaf);
+        refitRaf = null;
+      }
+      if (!didFirstFit) {
+        refit();
+        return;
+      }
+      refitTimer = setTimeout(() => {
+        refitTimer = null;
+        refitRaf = requestAnimationFrame(refit);
+      }, 60);
     });
     ro.observe(container);
     // Belt-and-suspenders for environments where the box is already sized at
@@ -2611,6 +2536,7 @@
       ro.disconnect();
       for (const t of verifyTimers) clearTimeout(t);
       if (refitTimer) clearTimeout(refitTimer);
+      if (refitRaf !== null) cancelAnimationFrame(refitRaf);
       cancelResizeTimer();
       resizeForcePending = false;
       if (resizeCompactTimer !== null) {
@@ -2621,12 +2547,18 @@
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      stopReconnectCountdown();
+      if (bellTimer !== null) {
+        clearTimeout(bellTimer);
+        bellTimer = null;
+      }
       if (tuiRefreshRaf !== null) {
         cancelAnimationFrame(tuiRefreshRaf);
         tuiRefreshRaf = null;
       }
       tuiCleanup.cancel();
       cancelWebglRetry();
+      cancelWebglIdle();
       gpuClients.delete(gpuClient);
       document.removeEventListener('visibilitychange', onGpuWake);
       document.removeEventListener('visibilitychange', onPageVis);
@@ -2655,71 +2587,38 @@
     };
   }
 
-  // ── Effect 2: reactive session-switch — retarget the WS when sessionId changes
-  // Runs after Effect 1 (Svelte 5 effects run in declaration order). On the very
-  // first run `termDidInit` is still false (Effect 1's first-fit RAF hasn't fired
-  // yet) so we bail early — Effect 1's initial `untrack(connect)` handles the
-  // first connection. On subsequent runs (real session switches) we:
-  //   1. Stop auto-reconnect and cancel any pending timer.
-  //   2. Close the old socket synchronously (closedByUs suppresses the auto-reconnect
-  //      in sock.onclose that the close event would otherwise trigger).
-  //   3. Reset per-session overlay state (exitCode, disconnected flags, injN counter).
-  //   4. Clear the xterm scrollback so old session output doesn't bleed through.
-  //   5. Open a fresh WS for the new sessionId and request scrollback.
+  // Effect 2: reactive session-switch — retarget the WS when sessionId changes.
   $effect(() => {
-    const _id = sessionId; // tracked: re-runs when sessionId changes
+    const _id = sessionId;
     touchGesture.cancel();
-    // termDidInit is set by Effect 1 once the first fit fires; until then the xterm
-    // canvas isn't ready and Effect 1's initial untrack(connect) handles the first WS.
     if (!termDidInit || !term) return;
-    // No-op when the value is UNCHANGED. Svelte re-runs this effect whenever the
-    // `sessionId` prop source updates — and a churning parent (review panel) passes
-    // a new agent object with the same session_id on every render. Without this
-    // guard each such re-run did a full close+reconnect, storming the WS. A real
-    // session switch still falls through (connectedSid differs).
     if (sessionId === connectedSid) return;
-    // The new session's restart nonce is not a restart of THIS view: the
-    // switch below attaches to its live process anyway.
     seenRestartNonce = untrack(() => restartNonce);
-    // 1. Cancel timers that belong to the old session (reconnect + pending
-    //    trailing resize — a stale send would push the old pane's grid at the
-    //    new session's PTY).
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    stopReconnectCountdown();
     cancelResizeTimer();
     resizeForcePending = false;
     if (resizeCompactTimer !== null) {
       clearTimeout(resizeCompactTimer);
       resizeCompactTimer = null;
     }
-    // keepAlive: park the old session's engine and adopt/build the new one's
-    // (untracked — only `sessionId` drives this effect).
     if (untrack(() => keepAlive && !shareToken && !socketFactory)) {
       const sid = sessionId;
       untrack(() => switchEngine(sid));
       return;
     }
-    // 2. Close the old socket cleanly. Mark closedByUs BEFORE calling close() so
-    //    the synchronous onclose callback (which scheduleReconnect reads) does not
-    //    kick off a reconnect to the old session.
     closedByUs = true;
     sock?.close();
     sock = null;
-    // 3. Reset per-session state.
     connected = false;
     disconnected = false;
     reconnecting = false;
     exitCode = null;
     reconnectAttempts = 0;
-    // 4. Clear the xterm viewport and scrollback so old session output is gone
-    //    before the new scrollback arrives. term.reset() resets the terminal state
-    //    (cursor, attrs, etc.) and clears scrollback while keeping the DOM/WebGL
-    //    context intact — no GPU teardown occurs.
     term.reset();
-    // 5. Connect to the new session. connect() clears closedByUs at its top so
-    //    natural reconnect-on-drop works normally for the new session.
     connect();
   });
 
@@ -2825,12 +2724,13 @@
     });
   });
 
-  // react to theme + light/dark scheme switches (respects forceDark override)
+  // React to real theme/scheme changes only (skip initial mount + no-op re-renders).
   $effect(() => {
+    const key = `${ui.theme}:${effScheme}`;
     const theme = terminalTheme(ui.theme, effScheme);
-    if (term) {
+    if (term && key !== lastAppliedThemeKey) {
+      lastAppliedThemeKey = key;
       term.options.theme = theme;
-      // Palette change invalidates WebGL atlas tiles that baked the old colors.
       clearWebglAtlas();
       forceViewportRefresh();
     }
@@ -2903,7 +2803,7 @@
      On desktop this is just a transparent flex pass-through; on phone it stacks
      the key bar underneath the canvas so the bar doesn't overlap the scrollback. -->
 <div class="term-outer" class:phone={viewport.isPhone}>
-  <div class="term-wrap" class:otto-force-dark={forceDark}>
+  <div class="term-wrap" class:otto-force-dark={forceDark} class:bell-pulse={bellPulse}>
     {#if findOpen}
       <div class="find-bar" role="search" aria-label="Find in terminal">
         <input dir="auto"
@@ -2916,18 +2816,32 @@
           onfocus={onFindFocus}
           onblur={onFindBlur}
           oninput={() => {
-            // Local search: xterm SearchAddon (debounced, client buffer).
             scheduleLocalFind();
-            // Server search: ring-buffer grep (debounced, full scrollback history).
             scheduleServerSearch(findQuery);
           }}
           onkeydown={onFindKey}
         />
-        <!-- Local match position (client buffer), then the scrollback count
-             (spinner while the ring-buffer search is in flight). -->
-        <!-- ONE always-mounted polite region while the bar is open: a live
-             region inserted together with its text ("No results" was always a
-             fresh node) is not reliably announced; a text change in place is. -->
+        {#if findQuery}
+          <button class="icon-btn find-clear" onclick={clearFindQuery} title="Clear search" aria-label="Clear search">
+            <Icon name="x" size={12} />
+          </button>
+        {/if}
+        <button
+          class="btn small ghost find-opt"
+          class:active={findCaseSensitive}
+          aria-pressed={findCaseSensitive}
+          onclick={() => { findCaseSensitive = !findCaseSensitive; scheduleLocalFind(); }}
+          title="Match case"
+          aria-label="Match case"
+        >Aa</button>
+        <button
+          class="btn small ghost find-opt"
+          class:active={findRegex}
+          aria-pressed={findRegex}
+          onclick={() => { findRegex = !findRegex; scheduleLocalFind(); }}
+          title="Use regular expression"
+          aria-label="Use regular expression"
+        >.*</button>
         <span
           class="find-status"
           class:empty={!findLocalStatus}
@@ -3060,7 +2974,7 @@
       </div>
     {:else if reconnecting}
       <div class="term-overlay dim">
-        <span class="ov-status">Reconnecting…</span>
+        <span class="ov-status">{reconnectSecsLeft > 0 ? `Reconnecting in ${reconnectSecsLeft}s…` : 'Reconnecting…'}</span>
         <button class="btn" onclick={() => { resetRetries(); connect({ view: false }); }}>Reconnect now</button>
       </div>
     {:else if disconnected}
@@ -3077,6 +2991,19 @@
         <span class="ov-status warning" title="Another window typed in this session last, so the terminal is sized for it ({foreignGrid.cols}×{foreignGrid.rows}). Output here is laid out for that size.">Sized for another window</span>
         <button class="btn" onclick={() => { gridSync.claim(); term?.focus(); }} title="Size the session to this pane and redraw it">Use this pane</button>
       </div>
+    {/if}
+
+    {#if !atBottom}
+      <button
+        class="jump-bottom"
+        onclick={jumpToBottom}
+        title="Jump to latest output"
+        aria-label="Jump to bottom"
+      >
+        {#if hasUnreadOutput}<span class="jump-unread" aria-hidden="true"></span>{/if}
+        <Icon name="chevronDown" size={12} />
+        <span>Jump to bottom</span>
+      </button>
     {/if}
 
     {#if readOnly}
@@ -3489,5 +3416,54 @@
     height: 12px;
     background: var(--border);
     margin: 0 2px;
+  }
+  .term-wrap.bell-pulse {
+    box-shadow: inset 0 0 0 2px var(--accent-line-strong);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .term-wrap.bell-pulse {
+      box-shadow: none;
+    }
+  }
+  .find-opt {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    padding: 2px 4px;
+    min-width: 22px;
+  }
+  .find-opt.active {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+  .find-clear {
+    opacity: 0.7;
+  }
+  .jump-bottom {
+    position: absolute;
+    bottom: 12px;
+    inset-inline-end: 16px;
+    z-index: 6;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    box-shadow: var(--shadow-card);
+    cursor: pointer;
+    transition: background var(--dur-fast);
+  }
+  .jump-bottom:hover {
+    background: var(--surface-2);
+  }
+  .jump-unread {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
   }
 </style>

@@ -16,7 +16,8 @@
   import { computeSqueezeLevel } from './toolbarFit';
   import { git } from '../../lib/stores/git.svelte';
   import { api } from '../../lib/api/client';
-  import type { PullMode, PullModeResp, RemoteInfo, RepoStatusResp, StashInfo } from '../../lib/api/types';
+  import { gitApi } from '../../lib/api/git';
+  import type { PullMode, PullModeResp, PushTarget, RemoteInfo, RepoStatusResp, StashInfo } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -48,13 +49,15 @@
     /** Opens the stash browser OUTSIDE the toolbar (a dialog mounted in
      *  PageHeader's actions row would be measured and hidden with it). */
     onbrowsestashes?: () => void;
+    /** Opens the Remotes dialog (used by the inline "No remote · Manage remotes…" hint). */
+    onmanageremotes?: () => void;
     /** Header: the repo tabs' floor (PageHeader's tabsMin) — what they can still give up. */
     tabsMin?: number;
     /** sync: false while the card beside it already offers Push (its primary). */
     push?: boolean;
     /** Header: rendered between the state words and the verbs (the view switch). */
   }
-  let { repoId, status, onstatus, onrefresh, variant = 'row', accent = false, tabsMin = 0.5, push = true, onbrowsestashes }: Props = $props();
+  let { repoId, status, onstatus, onrefresh, variant = 'row', accent = false, tabsMin = 0.5, push = true, onbrowsestashes, onmanageremotes }: Props = $props();
 
   let busy = $state('');
   const header = $derived(variant === 'header');
@@ -99,6 +102,52 @@
   const noRemote = $derived(remoteCount === 0);
   const NO_REMOTE = 'Add a remote first (⋯ → Remotes…)';
   const syncWhy = $derived(detached ? 'HEAD is detached — check out a branch first' : noRemote ? NO_REMOTE : undefined);
+
+  // Effective resolved push target (respects branch.<name>.pushRemote,
+  // remote.pushDefault, triangular fork workflows, etc.) so Push's tooltip &
+  // confirmation name the real destination instead of guessing origin/<branch>.
+  let pushTarget = $state.raw<PushTarget | null>(null);
+  $effect(() => {
+    const id = repoId;
+    const branch = status.branch;
+    void status.upstream;
+    void git.refsRev[id];
+    if (detached || noRemote || !branch) {
+      pushTarget = null;
+      return;
+    }
+    let alive = true;
+    gitApi
+      .pushTarget(id)
+      .then((pt) => {
+        if (alive && id === repoId && pt.branch === branch) pushTarget = pt;
+      })
+      .catch(() => {
+        if (alive && id === repoId) pushTarget = null;
+      });
+    return () => { alive = false; };
+  });
+  const effectivePushDest = $derived(
+    pushTarget
+      ? `${pushTarget.remote}/${pushTarget.destination_ref.replace(/^refs\/heads\//, '')}`
+      : (status.upstream ?? `origin/${status.branch}`),
+  );
+  const pushTargetDiffers = $derived(
+    Boolean(pushTarget && status.upstream && effectivePushDest !== status.upstream),
+  );
+  const pushTitle = $derived.by(() => {
+    if (syncWhy) return syncWhy;
+    if (status.upstream) {
+      if (status.ahead > 0) {
+        return pushTargetDiffers
+          ? `Push ${plural(status.ahead, 'commit')} to ${effectivePushDest} (tracks ${status.upstream})`
+          : `Push ${plural(status.ahead, 'commit')} to ${effectivePushDest}`;
+      }
+      return `Nothing to push — ${status.branch} has no commits that ${effectivePushDest} doesn’t`;
+    }
+    return `Publish ${status.branch} to ${effectivePushDest}`;
+  });
+
   // Push is the accent only with something to push and nothing to commit:
   // commits ahead of the upstream, or an unpublished branch with a remote.
   const pushPrimary = $derived(header && accent && clean && !detached && (status.upstream != null ? status.ahead > 0 : (remoteCount ?? 0) > 0));
@@ -227,13 +276,45 @@
   async function doPush(): Promise<void> {
     // No confirm: push is the most routine git action. A REJECTED push asks
     // Pull vs Force-with-lease (runPush) — force is never sent without that pick.
+    // When the effective push target differs from the tracking upstream (fork
+    // workflow), pass it through so confirmations & toasts name the real remote/branch.
     busy = 'push';
     try {
-      await runPush(repoId, { branch: status.branch, upstream: status.upstream }, onstatus);
+      await runPush(repoId, { branch: status.branch, upstream: status.upstream }, onstatus, {
+        target: pushTarget ?? undefined,
+      });
       onrefresh?.();
     } finally {
       busy = '';
     }
+  }
+
+  /** Detached HEAD inline recovery: pick an existing local branch or create a new one. */
+  async function chooseBranchMenu(e: MouseEvent): Promise<void> {
+    const anchor = e.currentTarget as HTMLElement;
+    const { refs } = await git.refs(repoId);
+    const locals = refs?.local ?? [];
+    const items: MenuItem[] = [
+      { label: 'New branch from HEAD…', icon: 'plus', pinned: true, action: () => void doCreateBranch() },
+      ...(locals.length > 0 ? [{ separator: true }] : []),
+      ...locals.map((b) => ({
+        label: b.name,
+        icon: 'branch' as const,
+        action: () => {
+          busy = 'branch';
+          void git
+            .checkout(repoId, { branch: b.name })
+            .then((s) => {
+              onstatus(s);
+              onrefresh?.();
+              toasts.success('Switched branch', b.name);
+            })
+            .catch((err) => toastError('Couldn’t switch branches', err))
+            .finally(() => { busy = ''; });
+        },
+      })),
+    ];
+    ctxMenu.showAt(anchor, items, locals.length > 8 ? { filter: true, filterPlaceholder: 'Filter branches…', maxVisible: 12 } : undefined);
   }
 
   // Same sheet the graph's "Create branch here…" uses.
@@ -356,7 +437,11 @@
       if (squeeze === 0) {
         const stEl = actions.querySelector<HTMLElement>('.git-state');
         const afEl = actions.querySelector<HTMLElement>('.git-autofetch-paused');
-        naturalStepW.state = (stEl?.offsetWidth ? stEl.offsetWidth + 6 : 0) + (afEl?.offsetWidth ? afEl.offsetWidth + 6 : 0);
+        const hintEl = actions.querySelector<HTMLElement>('.git-sync-hint');
+        naturalStepW.state =
+          (stEl?.offsetWidth ? stEl.offsetWidth + 6 : 0) +
+          (afEl?.offsetWidth ? afEl.offsetWidth + 6 : 0) +
+          (hintEl?.offsetWidth ? hintEl.offsetWidth + 6 : 0);
       }
       for (let i = Math.max(1, squeeze); i < SQUEEZE.length; i++) {
         const v = SQUEEZE[i];
@@ -451,12 +536,7 @@
     data-keep
     disabled={busy !== '' || nothingToPush || !!syncWhy}
     onclick={() => void doPush()}
-    title={syncWhy ??
-      (status.upstream
-        ? status.ahead > 0
-          ? `Push ${plural(status.ahead, 'commit')} to ${status.upstream}`
-          : `Nothing to push — ${status.branch} has no commits that ${status.upstream} doesn’t`
-        : `Publish ${status.branch} to origin`)}
+    title={pushTitle}
   >{@render glyph('push', 'arrowUp')}{@render label(busy === 'push' ? (status.upstream ? 'Pushing…' : 'Publishing…') : status.upstream ? 'Push' : 'Publish', status.ahead > 0 && status.upstream ? `↑${status.ahead}` : null, iconOnly('push'))}</button>
   {/if}
 
@@ -513,12 +593,36 @@
   />
 {/if}
 
-{#if header}
+  {#if header}
   <!-- The repo's state in words (its tab names the repo and branch), then the
        verbs; the rare ones are in the header's ⋯ (menuItems). -->
   <span class="git-state" class:squeezed={iconOnly('state')} data-keep title="{status.branch}{status.upstream ? ` · tracks ${status.upstream}` : ''}" data-testid="git-state">
     <span class="git-state-words">{words}</span>
   </span>
+  <!-- Inline sync recovery hints beside disabled Pull/Push (keeps both buttons visible). -->
+  {#if detached}
+    <button
+      type="button"
+      class="btn small ghost git-sync-hint"
+      class:squeezed={iconOnly('state')}
+      data-keep
+      data-testid="git-detached-hint"
+      aria-haspopup="menu"
+      disabled={busy !== ''}
+      onclick={(e) => void chooseBranchMenu(e)}
+      title="HEAD is detached — choose or create a branch to enable Pull and Push"
+    >Detached HEAD · Choose branch…</button>
+  {:else if noRemote && onmanageremotes}
+    <button
+      type="button"
+      class="btn small ghost git-sync-hint"
+      class:squeezed={iconOnly('state')}
+      data-keep
+      data-testid="git-no-remote-hint"
+      onclick={onmanageremotes}
+      title="No remote configured — add a remote to enable Fetch, Pull and Push"
+    >No remote · Manage remotes…</button>
+  {/if}
   <!-- Auto-fetch lives in ⋯; paused is a lasting choice, so it says so here. -->
   {#if !git.autoFetchEnabled}
     <button class="btn small ghost git-autofetch-paused" class:squeezed={iconOnly('state')} data-keep data-testid="git-autofetch-paused" onclick={() => git.setAutoFetch(true)}
@@ -551,7 +655,8 @@
   .squeezed {
     display: none;
   }
-  .git-autofetch-paused {
+  .git-autofetch-paused,
+  .git-sync-hint {
     flex: none;
     color: var(--warning);
     white-space: nowrap;

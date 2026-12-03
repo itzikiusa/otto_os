@@ -17,9 +17,16 @@
   import type { WorkflowTrigger, TriggerKind } from '../../lib/api/types';
   import { buildTriggerSpec, chatBindingHow, defaultTriggerForm, formFromTrigger, EVENT_KINDS } from './triggerForm';
   import { copyTextOrThrow } from '../../lib/clipboard';
-  import { cadenceLabel } from '../../lib/cadence';
+  import { cadenceLabel, cronHuman } from '../../lib/cadence';
   import TriggerStatus from './TriggerStatus.svelte';
   import ScheduledByTasks from './ScheduledByTasks.svelte';
+
+  const CRON_PRESETS = [
+    { label: 'Every 15m', expr: '*/15 * * * *' },
+    { label: 'Hourly', expr: '0 * * * *' },
+    { label: 'Daily 9am', expr: '0 9 * * *' },
+    { label: 'Weekdays 9am', expr: '0 9 * * 1-5' },
+  ] as const;
 
   interface Props {
     workflowId: string;
@@ -92,6 +99,18 @@
     }
   }
 
+  async function copyWebhookCurl(t: WorkflowTrigger): Promise<void> {
+    const url = webhookUrl(t);
+    if (!url) return;
+    const cmd = `curl -sS -X POST '${url.replace(/'/g, `'\\''`)}' -H 'Content-Type: application/json' -d '{}'`;
+    try {
+      await copyTextOrThrow(cmd);
+      toasts.success('Webhook curl copied', 'Anyone with this token can start the workflow — keep it private.');
+    } catch {
+      toasts.error('Couldn’t copy to the clipboard', 'Select the text and copy it manually.');
+    }
+  }
+
   let adding = $state(false);
   let form = $state(defaultTriggerForm());
   let editingId = $state<string | null>(null);
@@ -118,11 +137,48 @@
     finally { previewing = false; }
   }
 
-  // A preview describes the form as it WAS: any later edit hides it, so a stale
-  // "Next fires" list never sits under a changed cadence/timezone.
+  // Auto-debounced preview of the next 3 fires whenever a schedule form changes.
   $effect(() => {
-    JSON.stringify(form);
+    const sig = JSON.stringify({
+      adding,
+      kind: form.kind,
+      cadence: form.cadence,
+      everyMin: form.everyMin,
+      atTime: form.atTime,
+      weekday: form.weekday,
+      cron: form.cron,
+      timezone: form.timezone,
+    });
+    void sig;
     preview = null;
+    if (!adding || form.kind !== 'schedule') return;
+    if (form.cadence === 'cron' && form.cron.trim().split(/\s+/).length !== 5) return;
+    const timezone = form.timezone;
+    let spec: Record<string, unknown>;
+    try {
+      spec = buildSpec();
+    } catch {
+      return;
+    }
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      previewing = true;
+      api
+        .post<{ next_fire_times: string[] }>(`/workflows/${workflowId}/triggers/preview`, { kind: form.kind, spec })
+        .then((result) => {
+          if (ac.signal.aborted || !alive) return;
+          previewTimezone = timezone;
+          preview = result.next_fire_times.slice(0, 3);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!ac.signal.aborted && alive) previewing = false;
+        });
+    }, 450);
+    return () => {
+      clearTimeout(timer);
+      ac.abort();
+    };
   });
 
   let saving = $state(false);
@@ -291,7 +347,7 @@
       const c = s.cadence as string | undefined;
       // The shared label (ux-design-2-04): "Every day", not "every 1440 min".
       if (c && ['interval', 'daily', 'weekly', 'cron', 'once'].includes(c)) {
-        return cadenceLabel(s, typeof s.timezone === 'string' ? s.timezone : 'UTC');
+        return cadenceLabel(s, typeof s.timezone === 'string' ? s.timezone : 'UTC', { cronWords: true });
       }
       return 'Custom schedule';
     }
@@ -359,6 +415,12 @@
           </label>
         {:else if form.cadence === 'cron'}
           <label class="fl"><span>Cron (5 fields)</span><input dir="ltr" bind:value={form.cron} placeholder="0 9 * * 1-5" /></label>
+          <div class="preset-row" role="group" aria-label="Cron presets">
+            {#each CRON_PRESETS as p (p.expr)}
+              <button type="button" class="preset-chip" class:on={form.cron.trim() === p.expr} aria-pressed={form.cron.trim() === p.expr} onclick={() => (form.cron = p.expr)}>{p.label}</button>
+            {/each}
+          </div>
+          {#if cronHuman(form.cron)}<p class="hint">{cronHuman(form.cron)}</p>{/if}
         {:else}
           <label class="fl">
             <span>At (HH:MM, in the timezone below)</span>
@@ -472,6 +534,7 @@
       />
       {#if t.kind === 'webhook' && webhookUrl(t)}
         <button class="icon-btn" title="Copy the webhook URL (POST a JSON body to start a run)" aria-label="Copy webhook URL" onclick={() => copyWebhook(t)}><Icon name="copy" size={12} /></button>
+        <button class="icon-btn" title="Copy webhook curl command" aria-label="Copy webhook curl" onclick={() => copyWebhookCurl(t)}><Icon name="terminal" size={12} /></button>
       {/if}
       <button class="icon-btn" title="Edit trigger" aria-label="Edit trigger" onclick={() => edit(t)}><Icon name="edit" size={12} /></button>
       <button class="row-del" title="Delete trigger…" aria-label="Delete trigger…" onclick={() => remove(t)}>
@@ -615,6 +678,19 @@
     color: var(--text-dim);
     margin: 0;
   }
+  .preset-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .preset-chip {
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .preset-chip:hover { color: var(--text); border-color: var(--border-strong); }
+  .preset-chip.on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
   code {
     font-family: var(--font-mono);
     font-size: var(--fs-xs);

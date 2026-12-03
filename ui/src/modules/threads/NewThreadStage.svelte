@@ -30,6 +30,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { announceShown } from '../../lib/announce.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
   import { threadRepos } from './threadRepos.svelte';
@@ -54,7 +55,14 @@
   let newWt = $state<{ repo: Repo; base: string | null; branch: string | null } | null>(null);
   let wtProgress = $state<string | null>(null);
   let wtError = $state<string | null>(null);
-  let composer = $state<{ retry(): Promise<void>; draftText(): string } | null>(null);
+  let liveDraft = $state('');
+  let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string): void } | null>(null);
+
+  const PROMPT_TEMPLATES = [
+    { label: 'Review changes', text: 'Review the uncommitted changes and point out bugs, regressions, or missing tests.' },
+    { label: 'Explain codebase', text: 'Give a concise architecture overview of this project and where the main entry points live.' },
+    { label: 'Fix failing tests', text: 'Run the test suite, diagnose any failures, and propose a minimal fix.' },
+  ] as const;
 
   const homePath = $derived(ws.scratch?.root_path ?? '~');
   const scratchActive = $derived(useScratch || ws.current === null);
@@ -91,6 +99,27 @@
   const checkoutRoot = $derived(onWorktree ? worktree!.path : (repo?.path ?? cleanCwd));
   const busyHere = $derived(isHome ? [] : threadsInCheckout(runtimeThreads.live(), checkoutRoot));
   const threadsHere = (path: string): number => threadsInCheckout(runtimeThreads.live(), path).length;
+  const wtPreviewBranch = $derived(
+    newWt
+      ? (newWt.branch ??
+          (liveDraft.trim()
+            ? worktreeBranch({ prompt: liveDraft, branches: [], defaultBranch: newWt.base, now: new Date() })
+            : null))
+      : null,
+  );
+  const recentProjectChips = $derived.by(() => {
+    const seen = new Set<string>([canonicalPath(cleanCwd), canonicalPath(homePath)]);
+    const out: { path: string; label: string }[] = [];
+    for (const raw of recentCwds) {
+      const p = raw.trim().replace(/\/+$/, '');
+      const key = canonicalPath(p);
+      if (!p || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ path: p, label: folderLabel(p, { homePath, repos: wsRepos, workspaces: ws.workspaces }) });
+      if (out.length >= 3) break;
+    }
+    return out;
+  });
 
   onMount(() => threadAccessDefault.ensure());
 
@@ -307,6 +336,17 @@
 </script>
 
 <div class="nt-stage" data-testid="new-thread-stage">
+  {#if threads.paneIds.length > 0}
+    <button
+      type="button"
+      class="btn small ghost nt-back"
+      title="Return to your open thread (Esc)"
+      data-testid="new-thread-back"
+      onclick={() => (threads.newDraftMode = false)}
+    >
+      <Icon name="chevronLeft" size={13} />Back to thread
+    </button>
+  {/if}
   <div class="nt-inner">
     <h1 class="nt-title">
       {#if projectName}
@@ -337,6 +377,7 @@
       onescape={escape}
       prefill={threads.draftText}
       onprefilled={() => (threads.draftText = null)}
+      onpromptchange={(t) => (liveDraft = t)}
     >
       {#snippet below(m)}
         <NewThreadMetaRow
@@ -352,7 +393,7 @@
           planSupported={m.planSupported}
           interactionMode={m.interactionMode}
           onPickWorktree={pickWorktree}
-          newWorktree={newWt ? { base: newWt.base, branch: newWt.branch } : null}
+          newWorktree={newWt ? { base: newWt.base, branch: wtPreviewBranch } : null}
           onNewWorktree={(base) => repo && chooseNewWorktree(repo, base)}
           onNameBranch={() => void nameBranch()}
           onOpenProjectMenu={openProjectMenu}
@@ -378,6 +419,20 @@
         {/if}
       {/snippet}
     </RuntimeStartComposer>
+    {#if !liveDraft.trim()}
+      <div class="nt-starters" data-testid="new-thread-starters">
+        {#each PROMPT_TEMPLATES as tpl (tpl.label)}
+          <button type="button" class="nt-chip" onclick={() => composer?.setDraft(tpl.text)}>
+            <Icon name="sparkle" size={12} />{tpl.label}
+          </button>
+        {/each}
+        {#each recentProjectChips as proj (proj.path)}
+          <button type="button" class="nt-chip nt-chip-proj" title="Switch folder to {proj.path}" onclick={() => setCwd(proj.path)}>
+            <Icon name="folder" size={12} /><span class="ellipsis">{proj.label}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
   </div>
 </div>
 
@@ -406,6 +461,40 @@
     justify-content: center;
     padding: 24px 16px;
     background: var(--bg);
+  }
+  .nt-back {
+    position: absolute;
+    inset-block-start: 12px;
+    inset-inline-start: 12px;
+  }
+  .nt-starters {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+  .nt-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-inline-size: 200px;
+    block-size: 26px;
+    padding-inline: 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .nt-chip:hover {
+    background: var(--hover);
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
+  .nt-chip-proj {
+    border-style: dashed;
   }
   .nt-inner {
     inline-size: 100%;

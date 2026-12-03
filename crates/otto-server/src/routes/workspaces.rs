@@ -55,16 +55,14 @@ pub async fn list(
     } else {
         repo.list_user_for_user(&user.id).await?
     };
-    // `DELETE` archives (soft delete); the UI lists every row it gets, so an
-    // archived workspace left in the default list came straight back on the
-    // next reload. Archived rows are opt-in.
     let include_archived = q.include_archived.unwrap_or(false);
-    Ok(Json(
-        rows.into_iter()
-            .filter(|(w, _)| include_archived || !w.archived)
-            .map(|(workspace, my_role)| WorkspaceWithRole { workspace, my_role })
-            .collect(),
-    ))
+    let mut out = Vec::with_capacity(rows.len());
+    for (workspace, my_role) in rows {
+        if include_archived || !workspace.archived {
+            out.push(WorkspaceWithRole { workspace, my_role });
+        }
+    }
+    Ok(Json(out))
 }
 
 /// `GET /api/v1/workspaces/scratch` — the daemon's system-owned scratch

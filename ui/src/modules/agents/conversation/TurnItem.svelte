@@ -1,3 +1,12 @@
+<script lang="ts" module>
+  const FULL_TIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+  function fmtFullTime(ts: string | null | undefined): string {
+    if (!ts) return '';
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? '' : FULL_TIME_FMT.format(d);
+  }
+</script>
+
 <script lang="ts">
   // One render item of the chat — two speakers, told apart at a glance:
   //   • You: a right-aligned BLUE bubble (accent tint) with the time, Copy and
@@ -65,9 +74,19 @@
     showModel = true,
   }: Props = $props();
 
-  // Copy: the turn's prose as markdown; tool steps as one-line summaries so a
-  // pasted response still reads. Images/chips are skipped.
-  const copyText = $derived.by(() => {
+  // Copy: built on click so long chats don't allocate/join strings per turn on every delta.
+  const hasCopyText = $derived(
+    item.blocks.some(
+      (b) =>
+        (b.kind === 'text' && b.md.trim().length > 0) ||
+        b.kind === 'tool_call' ||
+        (b.kind === 'queued' && b.op === 'enqueue'),
+    ),
+  );
+  const hasPromptText = $derived(
+    item.role === 'user' && item.blocks.some((b) => b.kind === 'text' && b.md.trim().length > 0),
+  );
+  function buildCopyText(): string {
     const parts: string[] = [];
     for (const b of item.blocks) {
       if (b.kind === 'text') parts.push(b.md.trim());
@@ -75,11 +94,12 @@
       else if (b.kind === 'queued' && b.op === 'enqueue') parts.push(`Queued: ${b.text}`);
     }
     return parts.filter(Boolean).join('\n\n');
-  });
-  /** Your message's own words (Edit & resend puts them back in the composer). */
-  const promptText = $derived(
-    item.role === 'user' ? item.blocks.flatMap((b) => (b.kind === 'text' ? [b.md] : [])).join('\n\n').trim() : '',
-  );
+  }
+  function buildPromptText(): string {
+    return item.role === 'user'
+      ? item.blocks.flatMap((b) => (b.kind === 'text' ? [b.md] : [])).join('\n\n').trim()
+      : '';
+  }
   // The composer sends attached images as `[Image: <path>]` lines after the
   // text; standalone `file:///.../img.png` lines also render as inline image
   // thumbnails with click-to-zoom Modal lightbox.
@@ -136,8 +156,10 @@
     router.go(router.module === 'threads' ? `threads/${encodeURIComponent(id)}` : `agents/${encodeURIComponent(id)}`);
   }
   async function copyTurn(): Promise<void> {
+    const text = buildCopyText();
+    if (!text) return;
     try {
-      await copyTextOrThrow(copyText);
+      await copyTextOrThrow(text);
       toasts.info('Copied', item.role === 'user' ? 'Your message' : 'The response');
     } catch (e) {
       toastError('Couldn’t copy to the clipboard', e);
@@ -172,14 +194,16 @@
   }
   const stats = $derived(fold ? foldStats(fold.body) : null);
   const firstStepsIdx = $derived(visibleBlocks.findIndex((s) => s.kind === 'steps'));
+  const lastTextIdx = $derived(visibleBlocks.findLastIndex((s) => s.kind === 'block' && s.block.kind === 'text'));
   // Only the response's LAST plan snapshot starts open; earlier ones fold.
   const lastTasks = $derived(visibleBlocks.findLast((s) => s.kind === 'block' && s.block.kind === 'tasks') ?? null);
   // The first thinking marker carries the response's thinking-token count.
   const firstThink = $derived(visibleBlocks.find((s) => s.kind === 'steps' && s.steps.every((b) => b.kind === 'thinking')) ?? null);
   const changed = $derived(item.role === 'assistant' && !nested && !live ? changedFiles(item.blocks) : []);
   const clock = $derived(fmtClock(item.ts));
-  const fullTime = $derived(item.ts ? new Date(item.ts).toLocaleString() : '');
+  const fullTime = $derived(fmtFullTime(item.ts));
   const workedFor = $derived(item.duration_ms != null ? `Worked for ${fmtDuration(item.duration_ms)}` : 'Worked');
+  const revealMatch = $derived(current || ctx.revealId === item.id);
 
   function artifactIcon(a: Artifact): IconName {
     return a.kind === 'pr' ? 'pr' : a.kind === 'image' ? 'image' : a.kind === 'url' ? 'link' : a.kind === 'report' ? 'note' : 'file';
@@ -216,10 +240,10 @@
         {agentName}
       />
     {:else}
-      <WorkSteps steps={s.steps} durationMs={!fold && i === firstStepsIdx ? item.duration_ms : null} {live} {active} {waiting} />
+      <WorkSteps steps={s.steps} durationMs={!fold && i === firstStepsIdx ? item.duration_ms : null} {live} {active} {waiting} forceOpen={revealMatch} />
     {/if}
   {:else if s.block.kind === 'text'}
-    <Markdown md={s.block.md} />
+    <Markdown md={s.block.md} streaming={live && !fold && i === lastTextIdx} />
   {:else if s.block.kind === 'tasks'}
     <TasksBlock tasks={s.block.tasks} folded={s !== lastTasks} />
   {:else if s.block.kind === 'image'}
@@ -243,6 +267,7 @@
 <article
   class="turn {item.role}"
   class:nested
+  class:live
   class:hit
   class:current
   class:quiet
@@ -295,10 +320,10 @@
     </div>
     <div class="meta">
       {@render sysChip()}
-      {#if ctx.reusePrompt && promptText}
-        <button class="act-btn" onclick={() => ctx.reusePrompt?.(promptText)} title="Edit & resend — put this message back in the composer" aria-label="Edit and resend"><Icon name="edit" size={12} /></button>
+      {#if ctx.reusePrompt && hasPromptText}
+        <button class="act-btn" onclick={() => ctx.reusePrompt?.(buildPromptText())} title="Edit & resend — put this message back in the composer" aria-label="Edit and resend"><Icon name="edit" size={12} /></button>
       {/if}
-      {#if copyText}
+      {#if hasCopyText}
         <button class="act-btn copy-btn" onclick={() => void copyTurn()} title="Copy message" aria-label="Copy message"><Icon name="copy" size={12} /></button>
       {/if}
       {#if clock}<time class="ts" datetime={item.ts ?? undefined} title={fullTime}>{clock}</time>{/if}
@@ -350,7 +375,7 @@
       <span class="meta-grow"></span>
       {@render sysChip()}
       {#if nested && clock}<time class="ts" datetime={item.ts ?? undefined} title={fullTime}>{clock}</time>{/if}
-      {#if copyText}
+      {#if hasCopyText}
         <button class="act-btn copy-btn" onclick={() => void copyTurn()} title="Copy response" aria-label="Copy response"><Icon name="copy" size={12} /></button>
       {/if}
     </footer>
@@ -375,6 +400,11 @@
     padding: 10px 0;
     min-width: 0;
     scroll-margin-block: 16px;
+  }
+  .turn:not(.current):not(.live) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 180px;
+    contain: layout style;
   }
   .turn.nested {
     padding: 4px 6px;

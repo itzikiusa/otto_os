@@ -5,6 +5,7 @@
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { renderPrMarkdown } from './prMarkdown';
+  import { copyWithToast } from '../../lib/clipboard';
   import { plural } from '../../lib/plural';
   import { rel } from '../../lib/stores/now.svelte';
   import { buildTimeline, type TimelineEvent } from './prTimeline';
@@ -13,8 +14,8 @@
     pr: PrDetail;
     commits: PrCommit[] | null;
     commitsError: string | null;
-    /** An inline comment's file link: go to the Code tab. */
-    onopencode: () => void;
+    /** An inline comment's file link: go to the Code tab (and jump to path). */
+    onopencode: (path?: string | null) => void;
     /** A commit sha: show that commit's changes. */
     onpickcommit: (sha: string) => void;
   }
@@ -47,7 +48,7 @@
               {#if ev.who}<strong>{ev.who}</strong>{/if}
               {#if ev.kind === 'opened'} opened this pull request
               {:else if ev.kind === 'commits'} pushed {plural(ev.commits.length, 'commit')}
-              {:else if ev.kind === 'comment'} commented{#if ev.comment.path}{' '}on <button class="link mono" onclick={onopencode}>{ev.comment.path.split('/').pop()}{ev.comment.line != null ? `:${ev.comment.line}` : ''}</button>{/if}{#if ev.replies > 0}<span class="dim">{' · '}{plural(ev.replies, 'reply', 'replies')}</span>{/if}{#if ev.comment.resolved}<span class="chip ok chip-gap">Resolved</span>{/if}
+              {:else if ev.kind === 'comment'} commented{#if ev.comment.path}{' '}on <button class="link mono" onclick={() => onopencode(ev.comment.path)}>{ev.comment.path.split('/').pop()}{ev.comment.line != null ? `:${ev.comment.line}` : ''}</button>{/if}{#if ev.replies > 0}<span class="dim">{' · '}{plural(ev.replies, 'reply', 'replies')}</span>{/if}{#if ev.comment.resolved}<span class="chip ok chip-gap">Resolved</span>{/if}
               {:else if ev.kind === 'approved'} approved these changes
               {:else if ev.kind === 'changes'} requested changes
               {:else if ev.kind === 'closed'}{ev.state === 'merged' ? 'Merged' : 'Closed without merging'}
@@ -58,7 +59,14 @@
               <ul class="commits">
                 {#each ev.commits as c (c.sha)}
                   <li>
-                    <button class="link mono sha" onclick={() => onpickcommit(c.sha)} title="Show this commit’s changes">{c.short_sha}</button>
+                    <button type="button" class="link mono sha" onclick={() => onpickcommit(c.sha)} title="Show this commit’s changes">{c.short_sha}</button>
+                    <button
+                      type="button"
+                      class="icon-btn tl-copy"
+                      aria-label="Copy SHA {c.short_sha}"
+                      title="Copy {c.short_sha} (Shift-click for full SHA)"
+                      onclick={(e) => void copyWithToast(e.shiftKey ? c.sha : c.short_sha, e.shiftKey ? 'Full commit SHA' : 'Commit SHA')}
+                    ><Icon name="copy" size={12} /></button>
                     <span class="ell">{c.subject}</span>
                   </li>
                 {/each}
@@ -108,8 +116,10 @@
   .at { margin-inline-start: 6px; font-size: var(--fs-xs); }
   .chip-gap { margin-inline-start: 6px; }
   .commits { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-s); }
-  .commits li { display: flex; gap: 10px; min-width: 0; }
+  .commits li { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .sha { flex: none; font-size: var(--fs-xs); }
+  .tl-copy { flex: none; color: var(--text-dim); opacity: 0.7; }
+  .tl-copy:hover { opacity: 1; color: var(--text); }
   .ell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .comment {
     margin-top: 6px;

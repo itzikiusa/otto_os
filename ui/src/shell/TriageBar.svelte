@@ -19,17 +19,26 @@
   import { triageKeyIntent, type TriageItem } from './triageModel';
 
   let selected = $state(0);
+  let filter = $state<'all' | 'approvals' | 'waiting'>('all');
   let denyingApproval = $state<McpApproval | null>(null);
   let listEl = $state<HTMLUListElement | null>(null);
 
-  const items = $derived(triage.items);
-  const approvalCount = $derived(items.filter((i) => i.kind === 'approval').length);
-  const waitingCount = $derived(items.length - approvalCount);
+  const allItems = $derived(triage.items);
+  const approvalCount = $derived(allItems.filter((i) => i.kind === 'approval').length);
+  const waitingCount = $derived(allItems.length - approvalCount);
+  const items = $derived(
+    filter === 'approvals'
+      ? allItems.filter((i) => i.kind === 'approval')
+      : filter === 'waiting'
+        ? allItems.filter((i) => i.kind !== 'approval')
+        : allItems,
+  );
 
   $effect(() => {
     if (!triage.open) return;
     untrack(() => {
       selected = 0;
+      filter = 'all';
     });
     const q = liveQuery({
       run: () => triage.refresh(),
@@ -96,13 +105,42 @@
   <div class="triage" role="region" aria-label="Pending items across workspaces">
     <div class="triage-bar">
       <div class="triage-counts">
-        {#if approvalCount > 0}
-          <Badge tone="warn" label={plural(approvalCount, 'approval')} />
-        {/if}
-        {#if waitingCount > 0}
-          <Badge tone="accent" label={`${waitingCount} waiting`} />
-        {/if}
-        {#if items.length === 0 && !triage.loading}
+        <div class="segmented triage-filter" role="group" aria-label="Filter triage items">
+          <button
+            type="button"
+            class:active={filter === 'all'}
+            aria-pressed={filter === 'all'}
+            onclick={() => {
+              filter = 'all';
+              selected = 0;
+            }}
+          >
+            All{#if allItems.length > 0}<span class="triage-pill-count">{allItems.length}</span>{/if}
+          </button>
+          <button
+            type="button"
+            class:active={filter === 'approvals'}
+            aria-pressed={filter === 'approvals'}
+            onclick={() => {
+              filter = 'approvals';
+              selected = 0;
+            }}
+          >
+            Approvals{#if approvalCount > 0}<span class="triage-pill-count">{approvalCount}</span>{/if}
+          </button>
+          <button
+            type="button"
+            class:active={filter === 'waiting'}
+            aria-pressed={filter === 'waiting'}
+            onclick={() => {
+              filter = 'waiting';
+              selected = 0;
+            }}
+          >
+            Waiting{#if waitingCount > 0}<span class="triage-pill-count">{waitingCount}</span>{/if}
+          </button>
+        </div>
+        {#if allItems.length === 0 && !triage.loading}
           <span class="triage-quiet">All clear across workspaces</span>
         {/if}
       </div>
@@ -127,7 +165,7 @@
     <LoadState
       what="triage items"
       variant="compact"
-      loading={triage.loading && items.length === 0}
+      loading={triage.loading && allItems.length === 0}
       error={triage.error}
       empty={items.length === 0}
       onretry={() => void triage.refresh()}
@@ -135,8 +173,10 @@
       {#snippet emptyView()}
         <EmptyState
           icon="check"
-          title="Nothing needs you"
-          body="Pending MCP approvals and waiting sessions across all your workspaces appear here."
+          title={allItems.length > 0 ? `No ${filter} items` : 'Nothing needs you'}
+          body={allItems.length > 0
+            ? 'Switch to All to see the other pending items.'
+            : 'Pending MCP approvals and waiting sessions across all your workspaces appear here.'}
         />
       {/snippet}
 
@@ -235,7 +275,12 @@
     flex-direction: column;
     gap: 12px;
     min-height: 220px;
-    max-height: 70vh;
+  }
+  .triage-pill-count {
+    margin-inline-start: 4px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
   }
   .triage-bar {
     display: flex;

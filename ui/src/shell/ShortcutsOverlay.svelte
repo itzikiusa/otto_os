@@ -5,6 +5,8 @@
   // it). The binding list is derived from the KEYMAP in lib/keys.ts so it
   // stays in lockstep with the actual chords.
   import Modal from '../lib/components/Modal.svelte';
+  import Icon from '../lib/components/Icon.svelte';
+  import { announceShown } from '../lib/announce.svelte';
   import { KEYMAP } from '../lib/keys';
   import { shortcutChips } from '../lib/shortcutChips';
 
@@ -13,31 +15,116 @@
     onclose: () => void;
   }
   let { open, onclose }: Props = $props();
+
+  let query = $state('');
+  let searchEl: HTMLInputElement | null = $state(null);
+
+  $effect(() => {
+    if (!open) query = '';
+  });
+
+  const filteredGroups = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return KEYMAP;
+    return KEYMAP.map((group) => {
+      if (group.category.toLowerCase().includes(q)) return group;
+      const bindings = group.bindings.filter(
+        (b) => b.label.toLowerCase().includes(q) || b.keys.toLowerCase().includes(q),
+      );
+      return { ...group, bindings };
+    }).filter((g) => g.bindings.length > 0);
+  });
 </script>
 
 {#if open}
   <Modal title="Keyboard shortcuts" width={720} {onclose}>
-    <div class="sc-grid">
-      {#each KEYMAP as group (group.category)}
-        <section class="sc-group">
-          <h3 class="sc-cat">{group.category}</h3>
-          {#each group.bindings as b (b.keys + b.label)}
-            <div class="sc-row">
-              <span class="sc-label">{b.label}</span>
-              <span class="sc-keys">
-                {#each shortcutChips(b.keys) as c, i (i)}{#if c.kind === 'sep'}<span
-                      class="sc-sep">{c.text}</span
-                    >{:else}<kbd>{c.text}</kbd>{/if}{/each}
-              </span>
-            </div>
-          {/each}
-        </section>
-      {/each}
+    <div class="sc-search">
+      <Icon name="search" size={13} />
+      <input
+        dir="auto"
+        bind:this={searchEl}
+        bind:value={query}
+        class="sc-search-input"
+        type="text"
+        placeholder="Filter shortcuts by action, category, or key…"
+        aria-label="Filter keyboard shortcuts"
+        data-autofocus
+        spellcheck="false"
+      />
+      {#if query}
+        <button
+          type="button"
+          class="icon-btn sc-clear"
+          aria-label="Clear filter"
+          title="Clear filter"
+          onclick={() => {
+            query = '';
+            searchEl?.focus();
+          }}
+        >
+          <Icon name="x" size={12} />
+        </button>
+      {/if}
     </div>
+    {#if filteredGroups.length === 0}
+      {@const emptyMsg = `No matching shortcuts for “${query.trim()}”.`}
+      <p class="sc-empty" use:announceShown={emptyMsg}>{emptyMsg}</p>
+    {:else}
+      <div class="sc-grid">
+        {#each filteredGroups as group (group.category)}
+          <section class="sc-group">
+            <h3 class="sc-cat">{group.category}</h3>
+            {#each group.bindings as b (b.keys + b.label)}
+              <div class="sc-row">
+                <span class="sc-label">{b.label}</span>
+                <span class="sc-keys">
+                  {#each shortcutChips(b.keys) as c, i (i)}{#if c.kind === 'sep'}<span
+                        class="sc-sep">{c.text}</span
+                      >{:else}<kbd>{c.text}</kbd>{/if}{/each}
+                </span>
+              </div>
+            {/each}
+          </section>
+        {/each}
+      </div>
+    {/if}
   </Modal>
 {/if}
 
 <style>
+  .sc-search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    margin-bottom: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-m);
+    background: var(--surface-2);
+    color: var(--text-dim);
+  }
+  .sc-search:focus-within {
+    border-color: var(--accent-text);
+    box-shadow: 0 0 0 3px var(--accent-soft-strong);
+  }
+  .sc-search-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    font-size: var(--fs-m);
+    outline: none;
+  }
+  .sc-clear {
+    flex-shrink: 0;
+  }
+  .sc-empty {
+    margin: 24px 0;
+    text-align: center;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
   .sc-grid {
     padding-top: 6px;
     display: grid;

@@ -15,9 +15,14 @@ interface Persisted {
   terminalIds?: string[];
   terminalSplit?: boolean;
   lastProjectByWs?: Record<string, string>;
+  gridColRatio?: number;
+  gridRowRatio?: number;
+  closedFolders?: Record<string, boolean>;
   /** Moved to threadPrefs.subagentIn (read once, then dropped). */
   subagentsIn?: 'panel' | 'main';
 }
+
+const clampGridRatio = (pct: number): number => Math.max(25, Math.min(75, Math.round(pct)));
 
 const SURFACES: readonly ThreadsInspectorTab[] = ['files', 'changes', 'pr', 'side', 'connections', 'browser'];
 
@@ -51,6 +56,17 @@ class ThreadsChrome {
   lastProjectByWs = $state<Record<string, string>>({});
   /** The subagent open as the right panel's tab (not remembered). */
   subagentId = $state<string | null>(null);
+  /** Pane temporarily zoomed to fill the multi-pane canvas (not persisted). */
+  zoomedPaneId = $state<string | null>(null);
+  /** Sync scroll across council panes (session-only). */
+  syncScroll = $state(false);
+  /** Resizable 4-up Grid split ratios (25..75, persisted). */
+  gridColRatio = $state(50);
+  gridRowRatio = $state(50);
+  /** Collapsed project folders in Group-by-project sidebar view (persisted). */
+  closedFolders = $state<Record<string, boolean>>({});
+  /** Sidebar quick filter: show only threads waiting on you (session-only). */
+  onlyNeedsYou = $state(false);
 
   constructor() {
     const p = read();
@@ -60,6 +76,13 @@ class ThreadsChrome {
     if (Array.isArray(p.terminalIds)) this.terminalIds = p.terminalIds.filter((x) => typeof x === 'string');
     if (typeof p.terminalSplit === 'boolean') this.terminalSplit = p.terminalSplit;
     if (p.lastProjectByWs && typeof p.lastProjectByWs === 'object') this.lastProjectByWs = p.lastProjectByWs;
+    if (typeof p.gridColRatio === 'number' && Number.isFinite(p.gridColRatio)) this.gridColRatio = clampGridRatio(p.gridColRatio);
+    if (typeof p.gridRowRatio === 'number' && Number.isFinite(p.gridRowRatio)) this.gridRowRatio = clampGridRatio(p.gridRowRatio);
+    if (p.closedFolders && typeof p.closedFolders === 'object') {
+      const clean: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(p.closedFolders)) if (typeof v === 'boolean') clean[k] = v;
+      this.closedFolders = clean;
+    }
     this.terminalActive = this.terminalIds[0] ?? null;
     // Where a subagent opens moved to Settings ▸ Threads (threadPrefs): carry
     // an old pick over once, unless that pref was already set.
@@ -83,11 +106,43 @@ class ThreadsChrome {
         terminalIds: this.terminalIds,
         terminalSplit: this.terminalSplit,
         lastProjectByWs: this.lastProjectByWs,
+        gridColRatio: this.gridColRatio,
+        gridRowRatio: this.gridRowRatio,
+        closedFolders: this.closedFolders,
       };
       localStorage.setItem(KEY, JSON.stringify(v));
     } catch {
       /* private mode */
     }
+  }
+
+  toggleZoomPane(id: string): void {
+    this.zoomedPaneId = this.zoomedPaneId === id ? null : id;
+  }
+
+  setGridColRatio(pct: number): void {
+    this.gridColRatio = clampGridRatio(pct);
+    this.save();
+  }
+
+  setGridRowRatio(pct: number): void {
+    this.gridRowRatio = clampGridRatio(pct);
+    this.save();
+  }
+
+  toggleFolder(key: string): void {
+    this.closedFolders = { ...this.closedFolders, [key]: !this.closedFolders[key] };
+    this.save();
+  }
+
+  closeOtherSurfaces(keep: ThreadsInspectorTab): void {
+    this.surfaces = this.surfaces.includes(keep) ? [keep] : [];
+    this.save();
+  }
+
+  closeAllSurfaces(): void {
+    this.surfaces = [];
+    this.save();
   }
 
   rememberProject(wsKey: string, path: string | null): void {

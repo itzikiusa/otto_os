@@ -7,19 +7,23 @@ multi-agent code review, Jira/Confluence product workflows, SSH/database
 connections, an HTTP API client, real token-usage tracking, and Slack/Telegram
 bridges so an agent can work a ticket from a chat thread.
 
-**Version 0.7.3** · macOS (Apple Silicon; Intel from source) · actively developed, so
+**Version 0.7.4** · macOS (Apple Silicon; Intel from source) · actively developed, so
 expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 🎬 **[Watch the product tour](https://github.com/itzikiusa/otto_os/releases/download/walkthroughs/otto-tour-20261128.mp4)**
-(3 minutes, Otto 0.7.0; also in the app under **Help → Walkthroughs**).
+(3 minutes; also in the app under **Help → Walkthroughs**).
 
 ## Latest release
 
-**0.7.3** — download it from
-[Releases](https://github.com/itzikiusa/otto_os/releases). Built with the optimized
-`dist` release profile (compact LZMA DMG, stripped dead symbols, fast cold-start
-IDE/LSP, in-process `git2` plumbing, SQLite PRAGMAs + 20+ additive indexes, and
-zero-copy PTY/transcript hot paths). What changed in this and every earlier
+**0.7.4** — download it from
+[Releases](https://github.com/itzikiusa/otto_os/releases). Delivers a deep
+performance, memory, and redraw overhaul across IDE/LSP (`gopls` cold inlays
+2.1× faster, cold tree up to 6.3× faster, cold git-base 5.6× faster, 16-way
+burst 3.5× faster, 38% fewer daemon threads), long-session terminal & chat
+redraws, core SQLite/ClickHouse/WebView infrastructure, verified file-path
+linkification (`POST /api/v1/fs/resolve`), superseded-version auto-updater UX,
+overhauled Left & Right Sidebars, `otto_update_pr` MCP support, and hundreds of
+UI/UX upgrades across all 7 favorites. What changed in this and every earlier
 version: **[CHANGELOG.md](./CHANGELOG.md)**.
 
 ## Walkthroughs

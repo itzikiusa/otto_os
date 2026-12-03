@@ -73,19 +73,34 @@
     const rect = el.getBoundingClientRect();
     const { key, axis } = node;
     const rtl = getComputedStyle(el).direction === 'rtl';
-    const move = (ev: PointerEvent): void => {
+    let raf = 0;
+    let pendingEv: PointerEvent | null = null;
+    const apply = (): void => {
+      raf = 0;
+      const ev = pendingEv;
+      if (!ev) return;
       const size = axis === 'col' ? rect.width : rect.height;
       if (size <= 0) return;
       const along =
         axis === 'col' ? (rtl ? rect.right - ev.clientX : ev.clientX - rect.left) : ev.clientY - rect.top;
       let frac = along / size;
+      // Magnetic 50% snap (hold ⌥ to disable).
+      if (!ev.altKey && Math.abs(frac - 0.5) < 0.025) frac = 0.5;
       if (size >= 2 * MIN_PANE_PX) {
         frac = Math.min(1 - MIN_PANE_PX / size, Math.max(MIN_PANE_PX / size, frac));
       }
       layout.setFrac(key, frac);
     };
+    const move = (ev: PointerEvent): void => {
+      pendingEv = ev;
+      if (!raf) raf = requestAnimationFrame(apply);
+    };
     let stopDrag: (() => void) | null = null;
     const up = (): void => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        apply();
+      }
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
@@ -268,6 +283,7 @@
         threadId: id,
         focused: ws.focusedPane === idx && paneCount > 1,
         showClose: paneCount > 1,
+        showZoom: paneCount > 1,
         showGrip: paneCount > 1,
         dragKey: node.key,
         ondragpane: (phase: 'start' | 'end') => (layout.dragKey = phase === 'start' ? node.key : null),
@@ -279,6 +295,7 @@
         sessionId={node.ref.id}
         focused={ws.focusedPane === idx && paneCount > 1}
         showClose={paneCount > 1}
+        showZoom={paneCount > 1}
         showGrip={paneCount > 1}
         dragKey={node.key}
         ondragpane={(phase) => (layout.dragKey = phase === 'start' ? node.key : null)}
@@ -457,7 +474,9 @@
     cursor: row-resize;
   }
   .gutter:focus-visible {
-    outline: none;
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
+    border-radius: 2px;
   }
   /* Always drawn, faintly, so the resize handle is discoverable without
      hovering; hover / focus brighten it. */

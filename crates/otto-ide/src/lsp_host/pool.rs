@@ -33,8 +33,10 @@ use crate::types::{IdeProjectEnvironment, IdeSshSpec};
 
 /// How long an unused server outlives its last socket when documents remain open.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-/// Fast grace period after a server has 0 attached sockets and 0 open documents.
-pub(super) const POST_DOC_IDLE_GRACE: Duration = Duration::from_millis(450);
+/// Grace period after a server has 0 attached sockets and 0 open documents
+/// (long enough that tab switches, reloads, and brief pauses never kill warm `gopls` / LSPs;
+/// memory stays bounded by `LSP_RSS_BUDGET_BYTES` and `MAX_SERVERS_PER_OWNER`).
+pub(super) const POST_DOC_IDLE_GRACE: Duration = Duration::from_secs(60);
 /// Maximum concurrent pooled language servers per user (`<= 3` LRU).
 pub const MAX_SERVERS_PER_OWNER: usize = 3;
 /// Maximum concurrent pooled language servers across the entire daemon (`<= 3` LRU).
@@ -80,6 +82,9 @@ pub struct SpawnLaunch {
     pub zig_home: Option<String>,
     /// Verified TypeScript `tsdk` (`typescript/lib`) path on the target host for standalone Vue LSP (RED-2).
     pub vue_tsdk: Option<String>,
+    /// True when `PoolKey::root` was already resolved to the module root by the caller
+    /// (e.g. `prepare_lsp_ws_session`), avoiding a duplicate filesystem root walk on attach.
+    pub root_resolved: bool,
 }
 
 impl SpawnLaunch {
@@ -92,6 +97,7 @@ impl SpawnLaunch {
             project_root: None,
             zig_home: None,
             vue_tsdk: None,
+            root_resolved: false,
         }
     }
 }
@@ -134,6 +140,7 @@ pub(super) enum Ctl {
         uri: String,
         change_type: u8,
     },
+    WatchedFiles(Vec<(String, u8)>),
     /// Stop the server; attached sockets get an `otto/lspEvicted` notice with
     /// this reason (see [`EvictReason`]) before they close.
     Evict(EvictReason),
@@ -491,7 +498,7 @@ impl LspPool {
             ));
         }
         key.lang = servers::normalize_lsp_lang(&key.lang).to_string();
-        if key.ssh.is_none() {
+        if key.ssh.is_none() && !launch.root_resolved {
             key.root = servers::resolve_lsp_module_root(&key.lang, &key.root, file_hint, &[])?;
         }
         let go_tags = if key.lang == "go" && key.ssh.is_none() {
@@ -559,7 +566,9 @@ impl LspPool {
             };
         };
 
-        self.enforce_rss_budget(Some(&key));
+        if self.rss_probe_override.is_some() {
+            self.enforce_rss_budget(Some(&key));
+        }
         let evicted_pre = {
             let mut entries = self.lock();
             Self::evict_count_excess(&mut entries, &key.owner, &key, 1)
@@ -599,7 +608,15 @@ impl LspPool {
         };
         Self::finish_evicted_entries(evicted_post, EvictReason::ServerCap);
         drop(_inflight_guard);
-        self.enforce_rss_budget(Some(&key));
+        if self.rss_probe_override.is_some() {
+            self.enforce_rss_budget(Some(&key));
+        } else {
+            let pool_bg = Arc::clone(self);
+            let protect_bg = key.clone();
+            tokio::task::spawn_blocking(move || {
+                pool_bg.enforce_rss_budget(Some(&protect_bg));
+            });
+        }
 
         let resolved_root = key.root.clone();
         let resolved_lang = key.lang.clone();
@@ -626,6 +643,125 @@ impl LspPool {
             data,
             active_clients,
         })
+    }
+
+    /// Pre-warm a pooled language server in the background without attaching a WebSocket
+    /// client. Returns `Ok(true)` if the server is now live (already warm or freshly spawned).
+    pub fn warm_launch(
+        self: &Arc<Self>,
+        mut key: PoolKey,
+        launch: &SpawnLaunch,
+        file_hint: Option<&str>,
+    ) -> std::io::Result<bool> {
+        if servers::is_lightweight_non_lsp_lang(&key.lang) {
+            return Ok(false);
+        }
+        key.lang = servers::normalize_lsp_lang(&key.lang).to_string();
+        if key.ssh.is_none() && !launch.root_resolved {
+            key.root = servers::resolve_lsp_module_root(&key.lang, &key.root, file_hint, &[])?;
+        }
+        let go_tags = if key.lang == "go" && key.ssh.is_none() {
+            let resolved = if key.go_build_tags.is_empty() {
+                self.go_build_tags(&key.root)
+            } else {
+                key.go_build_tags.clone()
+            };
+            key.go_build_tags = crate::go_build_tags::canonicalize_go_build_tags(&resolved);
+            resolved
+        } else {
+            key.go_build_tags.clear();
+            Vec::new()
+        };
+
+        let _inflight_guard = {
+            if self.lock().contains_key(&key) {
+                return Ok(true);
+            }
+            let mut set = self.inflight.0.lock().unwrap_or_else(|e| e.into_inner());
+            if set.contains(&key) {
+                return Ok(true);
+            }
+            set.insert(key.clone());
+            InflightGuard {
+                inflight: &self.inflight,
+                key: key.clone(),
+            }
+        };
+
+        // Re-check after acquiring inflight guard.
+        if self.lock().contains_key(&key) {
+            return Ok(true);
+        }
+
+        // Never evict an active server just to speculatively pre-warm another.
+        {
+            let entries = self.lock();
+            if entries.len() >= MAX_GLOBAL_SERVERS
+                && Self::pick_victim(&entries, Some(&key), None, None, true).is_none()
+            {
+                return Ok(false);
+            }
+        }
+
+        let evicted_pre = {
+            let mut entries = self.lock();
+            Self::evict_count_excess(&mut entries, &key.owner, &key, 1)
+        };
+        Self::finish_evicted_entries(evicted_pre, EvictReason::ServerCap);
+
+        let owner_is_root = self.owner_is_root(&key.owner);
+        let io = (self.spawner)(&key, launch)?;
+        let child_pid = io.child.as_ref().and_then(tokio::process::Child::id);
+        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let init_tick = self.activity_seq.fetch_add(1, Ordering::Relaxed);
+        let open_docs = Arc::new(AtomicUsize::new(0));
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let last_active = Arc::new(AtomicU64::new(init_tick));
+        let (ctl, ctl_rx) = mpsc::unbounded_channel();
+        let (data, data_rx) = mpsc::channel(DATA_CAPACITY);
+
+        let evicted_post = {
+            let mut entries = self.lock();
+            let ev = Self::evict_count_excess(&mut entries, &key.owner, &key, 1);
+            entries.insert(
+                key.clone(),
+                Entry {
+                    gen,
+                    child_pid,
+                    ctl,
+                    data,
+                    open_docs: Arc::clone(&open_docs),
+                    active_clients: Arc::clone(&active_clients),
+                    last_active: Arc::clone(&last_active),
+                    go_build_tags: go_tags.clone(),
+                },
+            );
+            ev
+        };
+        Self::finish_evicted_entries(evicted_post, EvictReason::ServerCap);
+        drop(_inflight_guard);
+
+        let pool_bg = Arc::clone(self);
+        let protect_bg = key.clone();
+        tokio::task::spawn_blocking(move || {
+            pool_bg.enforce_rss_budget(Some(&protect_bg));
+        });
+
+        tokio::spawn(run_actor(
+            Arc::clone(self),
+            key,
+            gen,
+            io,
+            ctl_rx,
+            data_rx,
+            open_docs,
+            active_clients,
+            last_active,
+            owner_is_root,
+            go_tags,
+            launch.vue_tsdk.clone(),
+        ));
+        Ok(true)
     }
 
     pub(super) fn remove_if(&self, key: &PoolKey, gen: u64) {

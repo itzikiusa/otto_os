@@ -604,7 +604,7 @@
         query = '';
         editing = false;
       }).then((fn) => (offHidden = fn));
-      queueMicrotask(() => inputEl?.focus());
+      void openBar();
       return () => {
         offShown?.();
         offHidden?.();

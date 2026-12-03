@@ -126,8 +126,7 @@ async fn trust_token_write_grant(ctx: &ServerCtx) -> bool {
 /// the approval prompt for a capability already granted. Calls remain audited
 /// (`auto_approved`, naming the rule).
 async fn approval_exempt_tools(ctx: &ServerCtx) -> Vec<String> {
-    let rules = otto_state::McpAutoApproveRepo::new(ctx.pool.clone())
-        .list()
+    let rules = crate::mcp_auto_approve::cached_rules(ctx)
         .await
         .unwrap_or_default();
     let mut out: Vec<String> = Vec::new();
@@ -1598,8 +1597,7 @@ pub async fn otto_server_status(
     let enabled = outward_enabled(&ctx).await;
     let on = enabled_tools(&ctx).await;
     let exempt = approval_exempt_tools(&ctx).await;
-    let rules = otto_state::McpAutoApproveRepo::new(ctx.pool.clone())
-        .list()
+    let rules = crate::mcp_auto_approve::cached_rules(&ctx)
         .await
         .map_err(ApiError)?;
     let tools: Vec<Value> = otto_tool_specs_cached()

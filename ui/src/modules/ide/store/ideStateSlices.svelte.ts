@@ -79,8 +79,8 @@ export class IdeTargetEnvState {
   envFullLoaded = false;
   envLoading = $state(false);
   envError = $state<string | null>(null);
-  activeRun = $state<IdeRunState | null>(null);
-  runsHistory = $state<IdeRunState[]>([]);
+  activeRun = $state.raw<IdeRunState | null>(null);
+  runsHistory = $state.raw<IdeRunState[]>([]);
   lastRunLaunch: IdeRunLaunchMemo | null = null;
   runLaunchById: Record<string, IdeRunLaunchMemo> = {};
 
@@ -127,8 +127,8 @@ export class IdeDebugState {
   breakpointsByPath = $state<Record<string, IdeBreakpoint[]>>({});
   breakpointsMuted = $state(false);
   breakOnExceptions = $state(false);
-  activeDebug = $state<IdeDebugSessionSnapshot | null>(null);
-  expandedVariables = $state<Record<number, IdeVariable[]>>({});
+  activeDebug = $state.raw<IdeDebugSessionSnapshot | null>(null);
+  expandedVariables = $state.raw<Record<number, IdeVariable[]>>({});
   watches = $state<IdeWatch[]>([]);
   replEntries = $state<IdeReplEntry[]>([]);
   debugLoading = $state(false);
@@ -240,6 +240,7 @@ import { disambiguateLabels } from '../shell/ideProjectRecents.svelte';
 import { ideProjectHealth } from './ideProjectHealth.svelte';
 import { enterIdeTarget, leaveIdeTarget } from './ideProjectSwitch';
 import { ideTreeDirErrors } from './ideTreeDirErrors.svelte';
+import { noteIdeTreeDirListed } from './ideTreeLive';
 import {
   ideBasename,
   ideTargetKey,
@@ -475,6 +476,8 @@ export async function fetchIdeWorkspaceTree(
       }
       const entries = canon(resp.entries);
       const rootKey = normalizeRootPath(host.target.root);
+      noteIdeTreeDirListed(rootKey);
+      for (const l of resp.listings ?? []) noteIdeTreeDirListed(abs(l.path));
       host.treeRootEntries = same(host.treeRootEntries, entries);
       if (live) {
         const next = { ...host.childrenByDir, [rootKey]: host.treeRootEntries };
@@ -510,6 +513,7 @@ export async function fetchIdeWorkspaceTree(
       if (!opts.deferTabRestore) void restoreWorkspaceTabsOrInitial(host);
     } else if (normDir) {
       const entries = canon(resp.entries);
+      noteIdeTreeDirListed(normDir);
       if (live && sameListing(host.childrenByDir[normDir], entries)) return;
       host.childrenByDir = { ...host.childrenByDir, [normDir]: entries };
       ideTreeDirErrors.clear(normDir);

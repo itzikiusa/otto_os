@@ -39,12 +39,49 @@ export function ideParentFolderHint(relPath: string): string | undefined {
 
 interface SymbolLike { name: string; line: number; end_line: number; children?: SymbolLike[] }
 
-/** The symbols enclosing `line`, outermost first. */
+/** The symbols enclosing `line`, outermost first (O(log N) binary search per sorted level). */
 export function ideSymbolChainAt<T extends SymbolLike>(symbols: readonly T[], line: number): T[] {
   const chain: T[] = [];
   let level: readonly T[] = symbols;
   for (;;) {
-    const hit = level.find((s) => line >= s.line && line <= Math.max(s.line, s.end_line));
+    let hit: T | undefined;
+    const n = level.length;
+    if (n === 0) return chain;
+    if (n < 16) {
+      hit = level.find((s) => line >= s.line && line <= Math.max(s.line, s.end_line));
+    } else {
+      // Binary search for the rightmost symbol starting at or before `line`.
+      let lo = 0;
+      let hi = n - 1;
+      let idx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (level[mid].line <= line) {
+          idx = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (idx >= 0) {
+        const cand = level[idx];
+        if (line >= cand.line && line <= Math.max(cand.line, cand.end_line)) {
+          hit = cand;
+        } else {
+          // Handle overlapping outer ranges or mildly unsorted lists near `idx`.
+          for (let i = idx - 1; i >= 0; i--) {
+            const s = level[i];
+            if (line >= s.line && line <= Math.max(s.line, s.end_line)) {
+              hit = s;
+              break;
+            }
+          }
+        }
+      }
+      if (!hit && level[0].line > level[n - 1].line) {
+        hit = level.find((s) => line >= s.line && line <= Math.max(s.line, s.end_line));
+      }
+    }
     if (!hit) return chain;
     chain.push(hit);
     if (!hit.children?.length) return chain;

@@ -19,8 +19,26 @@
   let dirsBusy = $state(false);
   // The dialog edits a copy taken when it opens.
   const seed = untrack(() => session?.meta?.extra_dirs);
-  let extraDirs = $state<string[]>(Array.isArray(seed) ? seed.filter((d): d is string => typeof d === 'string') : []);
+  const initialDirs = Array.isArray(seed) ? seed.filter((d): d is string => typeof d === 'string') : [];
+  let extraDirs = $state<string[]>([...initialDirs]);
   let dirDraft = $state('');
+  const dirty = $derived.by(() => {
+    const next = collectDirs();
+    return next.length !== initialDirs.length || next.some((d, i) => d !== initialDirs[i]);
+  });
+  async function requestClose(): Promise<boolean> {
+    if (dirsBusy) return false;
+    if (dirty) {
+      const ok = await confirmer.ask('Discard unsaved directory changes?', {
+        confirmLabel: 'Discard',
+        cancelLabel: 'Keep editing',
+        danger: true,
+      });
+      if (!ok) return false;
+    }
+    onclose();
+    return true;
+  }
 
   /** Collect the list, folding any typed-but-unadded draft, trimming + de-duping. */
   function collectDirs(): string[] {
@@ -64,7 +82,7 @@
   }
 </script>
 
-  <Modal title="Additional directories" {onclose}>
+  <Modal title="Additional directories" onclose={requestClose} dismissable={!dirsBusy}>
     <div class="field">
       <label for="sv-extra-dir">Folders the agent may access <span class="dim">(beyond its working folder)</span></label>
       {#snippet pathField(inner: import('svelte').Snippet)}<PathField bind:value={dirDraft}>{@render inner()}</PathField>{/snippet}
@@ -73,7 +91,7 @@
     </div>
 
     {#snippet footer()}
-      <button class="btn" onclick={onclose}>Cancel</button>
+      <button class="btn" disabled={dirsBusy} onclick={() => void requestClose()}>Cancel</button>
       <button class="btn" disabled={dirsBusy} onclick={() => saveDirs(false)}>
         {dirsBusy ? 'Saving…' : 'Save'}
       </button>

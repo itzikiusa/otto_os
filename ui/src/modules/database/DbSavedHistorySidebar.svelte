@@ -217,11 +217,11 @@
           </button>
         </div>
       {/each}
-      {#if database.canLoadMoreHistory}
-        <button class="load-more" onclick={() => database.loadMoreHistory()} disabled={database.historyLoadingMore}>
-          {database.historyLoadingMore ? 'Loading more history…' : 'Load more'}
-        </button>
-      {/if}
+    {/if}
+    {#if database.canLoadMoreHistory && database.history.length > 0}
+      <button class="load-more" onclick={() => database.loadMoreHistory()} disabled={database.historyLoadingMore}>
+        {database.historyLoadingMore ? 'Loading more history…' : 'Load more'}
+      </button>
     {/if}
   {/if}
 {/if}
@@ -248,8 +248,9 @@
     margin: 0 2px;
     font-size: var(--fs-s);
   }
-  .rename-input:focus {
-    outline: none;
+  .rename-input:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
   }
   .load-more {
     width: 100%;

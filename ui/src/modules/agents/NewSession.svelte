@@ -111,6 +111,19 @@
   let pendingSpawns = $state<PendingSpawn[]>([]);
   let batchFailures = $state<string[]>([]);
   let batchSuccesses = $state<string[]>([]);
+  let batchProgress = $state<{ done: number; total: number } | null>(null);
+  let savedTerminalCounts: Record<string, number> | null = null;
+  function switchKind(next: 'terminal' | 'chat'): void {
+    if (kind === next) return;
+    if (next === 'chat') {
+      savedTerminalCounts = { ...counts };
+      counts = provider ? { [provider]: 1 } : {};
+    } else if (savedTerminalCounts) {
+      counts = { ...savedTerminalCounts };
+      savedTerminalCounts = null;
+    }
+    kind = next;
+  }
   // Daemon-side folder picker for the working directory (and the extra-dirs
   // field): pointing a session at a folder outside the workspace should not
   // require creating a workspace for it, or typing an absolute path by hand.
@@ -366,6 +379,7 @@
     if (total === 0) return;
     const unavailable = chosen.find((p) => !providerReadiness(p).available);
     if (unavailable) { toasts.error(`Couldn’t start ${unavailable}`, providerReadiness(unavailable).message); return; }
+    // Snapshot form fields BEFORE async folder check so edits during checkFolder cannot race.
     const dirs = [...extraDirs];
     const pending = dirDraft.trim();
     if (pending !== '' && !dirs.includes(pending)) dirs.push(pending);
@@ -373,8 +387,14 @@
     let dir = cwd.trim();
     const home = ws.scratch?.root_path;
     if (home && (dir === '~' || dir.startsWith('~/'))) dir = home + dir.slice(1);
-    // A typo must not start an agent in a fresh, empty stray folder (the
-    // daemon creates a missing cwd): check it exists first, like onboarding.
+    const snapScratch = scratchMode;
+    const snapWsId = ws.currentId;
+    const snapModel = supportsModel && model.trim() !== '' ? model.trim() : null;
+    const snapAccounts = { ...accountIds };
+    const snapNet = networkProfileId;
+    const snapBrowser = browser;
+    const snapMcp = [...mcpProfileIds];
+    const spawns = chosen.flatMap((p) => Array.from({ length: counts[p] }, () => p));
     if (dir !== '') {
       if (checkingCwd) return;
       checkingCwd = true;
@@ -389,27 +409,23 @@
         checkingCwd = false;
       }
     }
-    const options = {scratch: scratchMode};
-    const workspaceId = ws.currentId;
-    const sessionModel = supportsModel && model.trim() !== '' ? model.trim() : null;
-    const spawns = chosen.flatMap((p) => Array.from({length: counts[p]}, () => p));
+    const options = { scratch: snapScratch };
     pendingSpawns = spawns.map((p, i) => {
       const meta: Record<string, unknown> = {};
-      if (accountIds[p]) meta.account_id = accountIds[p];
-      if (networkProfileId) meta.network_profile_id = networkProfileId;
-      if (browser && BROWSER_PROVIDERS.includes(inferProviderFamily(p, auth.meta))) meta.browser = true;
+      if (snapAccounts[p]) meta.account_id = snapAccounts[p];
+      if (snapNet) meta.network_profile_id = snapNet;
+      if (snapBrowser && BROWSER_PROVIDERS.includes(inferProviderFamily(p, auth.meta))) meta.browser = true;
       if (dirs.length > 0) meta.extra_dirs = [...dirs];
-      if (mcpProfileIds.length && p !== 'shell') meta.mcp_profiles = [...mcpProfileIds];
+      if (snapMcp.length && p !== 'shell') meta.mcp_profiles = [...snapMcp];
       const sessionTitle = base === '' ? null : spawns.length > 1 ? `${base} ${i + 1}` : base;
-      const request = {provider: p, title: sessionTitle, cwd: dir === '' ? null : dir, model: sessionModel};
-      return {provider: p, title: sessionTitle ?? p, cwd: dir, run: async () => {
-        // A workspace change must not redirect a retained failed request.
-        if (!options.scratch && ws.currentId !== workspaceId) throw new Error('Return to the original workspace to retry this session.');
+      const request = { provider: p, title: sessionTitle, cwd: dir === '' ? null : dir, model: snapModel };
+      return { provider: p, title: sessionTitle ?? p, cwd: dir, run: async () => {
+        if (!options.scratch && ws.currentId !== snapWsId) throw new Error('Return to the original workspace to retry this session.');
         if (!providerReadiness(p).available) throw new Error(providerReadiness(p).message);
         return firstMessage !== '' && p !== 'shell'
-          ? ws.openSessionWithPrompt({...request, prompt: firstMessage, meta}, options)
-          : ws.createSessionQuiet({...request, kind: 'agent', meta: Object.keys(meta).length ? meta : null}, options);
-      }};
+          ? ws.openSessionWithPrompt({ ...request, prompt: firstMessage, meta }, options)
+          : ws.createSessionQuiet({ ...request, kind: 'agent', meta: Object.keys(meta).length ? meta : null }, options);
+      } };
     });
     batchSuccesses = [];
     await retryFailed();
@@ -420,6 +436,7 @@
     busy = true;
     const submitted = pendingSpawns;
     const failed: PendingSpawn[] = [], failures: string[] = [], created: string[] = [];
+    batchProgress = submitted.length > 1 ? { done: 0, total: submitted.length } : null;
     try {
       for (const spawn of submitted) {
         try {
@@ -429,12 +446,12 @@
           failed.push(spawn);
           failures.push(`${spawn.title} (${spawn.provider}): ${loadErrorText(error)}`);
         }
+        if (batchProgress) batchProgress = { done: created.length + failed.length, total: submitted.length };
       }
-      // Commit outcome before navigation; successful members can never enter a retry.
       pendingSpawns = failed;
       batchFailures = failures;
       batchSuccesses = [...batchSuccesses, ...created];
-      if (created.length > 0) savePrefs({provider, browser});
+      if (created.length > 0) savePrefs({ provider, browser });
       if (batchSuccesses.length > 1) ws.setViewMode('tiled');
       for (const id of created.slice(0, -1)) ws.openSession(id);
       if (created.length > 0) ws.navigateToSession(created[created.length - 1]);
@@ -447,6 +464,7 @@
       toastError('Couldn’t create session', error);
     } finally {
       busy = false;
+      batchProgress = null;
     }
   }
 
@@ -474,7 +492,7 @@
   <!-- Terminal (the agent's own CLI, here) or Chat (a structured thread in Threads: ONE, so no batch counts). -->
   <div class="seg kind-seg" role="radiogroup" aria-label="Session kind" data-testid="ns-kind">
     {#each [['terminal', 'Terminal'], ['chat', 'Chat']] as [k, label] (k)}
-      <button type="button" class="seg-btn" class:active={kind === k} role="radio" aria-checked={kind === k} tabindex={kind === k ? 0 : -1} onkeydown={radioKey} onclick={() => { kind = k as 'terminal' | 'chat'; if (kind === 'chat') counts = { [provider]: 1 }; }}>{label}</button>
+      <button type="button" class="seg-btn" class:active={kind === k} role="radio" aria-checked={kind === k} tabindex={kind === k ? 0 : -1} onkeydown={radioKey} onclick={() => switchKind(k as 'terminal' | 'chat')}>{label}</button>
     {/each}
   </div>
   <div class="field">
@@ -557,24 +575,21 @@
         placeholder={noPrompt ? 'A plain shell takes no first message.' : 'What should the agent start on? Sent once it is ready.'}
       ></textarea>
       <span class="hint">
-        {total > 1 ? 'Sent to every agent in this batch. ' : ''}{viewport.isPhone ? '' : `⌘↩ ${total > 1 ? 'creates the sessions' : 'creates the session'}.`}
+        {total > 1 ? 'Sent to every agent in this batch. ' : ''}{viewport.isPhone ? '' : '⏎ starts · ⇧⏎ new line · ⌘↩ from anywhere.'}
       </span>
     </div>
 
 
-  <!-- Everything else keeps its default until asked for: Options (Terminal's), with a chip
-       for each choice that is not the default (A4) — in Chat, those it still uses. -->
-  {#if kind === 'terminal' || optionChips.length > 0}
+  <!-- Everything else keeps its default until asked for: Options (Terminal + Chat model/folder/title). -->
   <div class="opts-row">
-    {#if kind === 'terminal'}<button type="button" class="btn small ghost" aria-expanded={optionsOpen} data-testid="ns-options" onclick={() => (optionsOpen = !optionsOpen)}>
+    <button type="button" class="btn small ghost" aria-expanded={optionsOpen} data-testid="ns-options" onclick={() => (optionsOpen = !optionsOpen)}>
       <Icon name={optionsOpen ? 'chevronDown' : 'chevronRight'} size={12} /> Options
-    </button>{/if}
-    {#if !optionsOpen || kind === 'chat'}
+    </button>
+    {#if !optionsOpen}
       {#each optionChips as chip (chip)}<span class="opt-chip">{chip}</span>{/each}
     {/if}
   </div>
-  {/if}
-  {#if kind === 'terminal' && optionsOpen}
+  {#if optionsOpen}
   <!-- Workspace: the current one, or none (a workspace-less session in the daemon's hidden scratch workspace); with no workspace only "No workspace", pre-selected. -->
   <div class="field">
     <div id="ns-ws-label" class="provider-label">Workspace</div>
@@ -609,18 +624,18 @@
     {/if}
   </div>
 
-  <!-- Hidden entirely when the provider's spec has no model-flag template, and
-       for a mixed batch (model ids are provider-specific). -->
+  {#if kind === 'terminal'}
     {#each chosen.filter((p) => p === 'claude' || p === 'codex') as accountProvider (accountProvider)}
       <AccountPicker provider={accountProvider} value={accountIds[accountProvider] || ''}
         workspaceId={scratchMode ? SCRATCH_WORKSPACE_ID : ws.current!.id}
         onchange={(id) => (accountIds[accountProvider] = id)} />
     {/each}
+  {/if}
   {#if supportsModel}
     <ModelPicker {provider} value={model} onchange={(m) => (model = m)} />
   {/if}
 
-  {#if auth.can('connections', 'view')}
+  {#if kind === 'terminal' && auth.can('connections', 'view')}
     <NetworkProfilePicker workspaceId={networkWorkspace} value={networkProfileId} onchange={(id) => networkProfileId = id} editable={auth.can('connections', 'edit') && (scratchMode || ws.myRole !== 'viewer')} disabled={busy} />
   {/if}
 
@@ -666,6 +681,7 @@
     {/if}
   </div>
 
+  {#if kind === 'terminal'}
   <div class="field">
     <label for="ns-extra-dir">Additional directories <span class="dim">(optional)</span></label>
     <DirList bind:dirs={extraDirs} bind:draft={dirDraft} inputId="ns-extra-dir" onbrowse={() => (browsing = 'extra')} />
@@ -684,8 +700,6 @@
 
   {#if chosen.some((p) => p !== 'shell') && auth.can('mcp', 'view')}<McpProfilePicker value={mcpProfileIds} onchange={(ids) => (mcpProfileIds = ids)} />{/if}
 
-  <!-- The context preview is workspace-scoped (skills/soul/context of a
-       workspace), so a workspace-less session has nothing to preview. -->
   {#if supportsContext && ws.currentId && !scratchMode}
     <div class="field">
       <button
@@ -709,21 +723,24 @@
       {/if}
     </div>
   {/if}
+  {/if}
 
   {/if}
   <div role="status"><!-- always mounted: VoiceOver only speaks a live region that exists before its text -->
     {#if batchFailures.length}
-      <p>{batchSuccesses.length} started; {pendingSpawns.length} still need to start. Retry uses the submitted settings.</p>
-      {#each batchFailures as failure, i}
-        <p>{failure}<br /><span class="hint">{pendingSpawns[i]?.cwd}</span></p>
-      {/each}
+      <div class="batch-fail-card">
+        <p class="batch-fail-head"><Icon name="warning" size={13} /> {batchSuccesses.length} started; {pendingSpawns.length} failed. Retry uses the submitted settings.</p>
+        {#each batchFailures as failure, i (i)}
+          <p class="batch-fail-row">{failure}{#if pendingSpawns[i]?.cwd}<br /><span class="hint">{pendingSpawns[i]?.cwd}</span>{/if}</p>
+        {/each}
+      </div>
     {/if}
   </div>
 
   {#snippet footer()}
     <button class="btn" onclick={requestClose}>Cancel</button>
     <button class="btn primary" disabled={busy || (kind === 'terminal' && pendingSpawns.length === 0 && total === 0)} onclick={create}>
-      {busy ? 'Starting…' : kind === 'chat' ? 'Start chat' : pendingSpawns.length ? `Retry ${pendingSpawns.length} failed` : total > 1 ? `Start ${total} sessions` : 'Start session'}
+      {busy ? (batchProgress ? `${batchProgress.done} of ${batchProgress.total} started…` : 'Starting…') : kind === 'chat' ? 'Start chat' : pendingSpawns.length ? `Retry ${pendingSpawns.length} failed` : total > 1 ? `Start ${total} sessions` : 'Start session'}
     </button>
   {/snippet}
 </Modal>
@@ -968,44 +985,14 @@
     min-width: 0;
   }
 
-  .preview-toggle {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    background: none;
-    border: none;
-    padding: 2px 0;
-    cursor: pointer;
-    font: inherit;
-    font-size: var(--fs-m);
-    font-weight: 600;
-    color: var(--text);
-    text-align: start;
-  }
-  .preview-toggle .hint {
-    font-weight: 400;
-  }
-  .preview-toggle .chevron {
-    display: inline-flex;
-    color: var(--text-dim);
-    transition: transform var(--dur-fast) ease-out;
-  }
-  .preview-toggle .chevron.open {
-    transform: rotate(90deg);
-  }
-  .preview-box {
-    margin-top: 8px;
-    padding: 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface-2);
-    max-height: 360px;
-    overflow: auto;
-  }
-  .cwd-err {
-    color: var(--danger);
-  }
-  .cwd-err:empty {
-    display: none;
-  }
+  .preview-toggle { display: flex; align-items: center; gap: 6px; background: none; border: none; padding: 2px 0; cursor: pointer; font: inherit; font-size: var(--fs-m); font-weight: 600; color: var(--text); text-align: start; }
+  .preview-toggle .hint { font-weight: 400; }
+  .preview-toggle .chevron { display: inline-flex; color: var(--text-dim); transition: transform var(--dur-fast) ease-out; }
+  .preview-toggle .chevron.open { transform: rotate(90deg); }
+  .preview-box { margin-top: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); max-height: 360px; overflow: auto; }
+  .batch-fail-card { margin-top: 8px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border)); border-radius: var(--radius-m); background: var(--danger-soft); color: var(--danger); font-size: var(--fs-s); display: flex; flex-direction: column; gap: 4px; }
+  .batch-fail-head { margin: 0; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .batch-fail-row { margin: 0; font-size: var(--fs-xs); color: var(--text); }
+  .cwd-err { color: var(--danger); }
+  .cwd-err:empty { display: none; }
 </style>

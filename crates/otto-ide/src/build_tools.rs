@@ -8,10 +8,11 @@ mod gradle;
 #[path = "build_tools/mobile.rs"]
 pub(crate) mod mobile;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use regex::Regex;
 
@@ -28,6 +29,85 @@ use crate::types::{
 const MAVEN_LIFECYCLE: &[&str] = &[
     "clean", "validate", "compile", "test", "package", "verify", "install", "deploy",
 ];
+
+const BUILD_TOOLS_CACHE_TTL: Duration = Duration::from_secs(15);
+const BUILD_TOOLS_CACHE_MAX_ENTRIES: usize = 32;
+
+type PathFingerprint = Option<(u64, u128)>;
+
+struct CachedBuildToolsModel {
+    inserted_at: Instant,
+    watched: Vec<(PathBuf, PathFingerprint)>,
+    resp: IdeBuildToolsModelResp,
+}
+
+type BuildToolsCacheMap = HashMap<(Vec<PathBuf>, bool), CachedBuildToolsModel>;
+
+fn build_tools_cache() -> &'static Mutex<BuildToolsCacheMap> {
+    static CACHE: OnceLock<Mutex<BuildToolsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn path_fingerprint(path: &Path) -> PathFingerprint {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_nanos))
+}
+
+fn collect_watched_manifest_paths(
+    canon_roots: &[PathBuf],
+    resp: &IdeBuildToolsModelResp,
+) -> Vec<(PathBuf, PathFingerprint)> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut watched: Vec<(PathBuf, PathFingerprint)> = Vec::new();
+    let mut push_path = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            let fp = path_fingerprint(&p);
+            watched.push((p, fp));
+        }
+    };
+    const ROOT_MARKERS: &[&str] = &[
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "package.json",
+        "pubspec.yaml",
+        "capacitor.config.ts",
+        "capacitor.config.json",
+        "src/main/resources",
+    ];
+    for root in canon_roots {
+        push_path(root.clone());
+        for marker in ROOT_MARKERS {
+            push_path(root.join(marker));
+        }
+    }
+    fn collect_proj_paths(projects: &[IdeBuildToolProject], push: &mut impl FnMut(PathBuf)) {
+        for p in projects {
+            if !p.root_dir.is_empty() {
+                push(PathBuf::from(&p.root_dir));
+            }
+            if !p.manifest_path.is_empty() {
+                push(PathBuf::from(&p.manifest_path));
+            }
+            collect_proj_paths(&p.modules, push);
+        }
+    }
+    collect_proj_paths(&resp.projects, &mut push_path);
+    if let Some(sb) = &resp.spring_boot {
+        for cf in &sb.config_files {
+            push_path(PathBuf::from(cf));
+        }
+    }
+    watched
+}
 
 struct BuildScanState<'a> {
     canon_roots: &'a [PathBuf],
@@ -79,6 +159,20 @@ pub fn build_tools_model(
         if let Ok(c) = canonicalize_local_root_dir(trimmed, is_root_user) {
             if !canon_roots.contains(&c) {
                 canon_roots.push(c);
+            }
+        }
+    }
+
+    let cache_key = (canon_roots.clone(), is_root_user);
+    if let Ok(cache) = build_tools_cache().lock() {
+        if let Some(entry) = cache.get(&cache_key) {
+            if entry.inserted_at.elapsed() < BUILD_TOOLS_CACHE_TTL
+                && entry
+                    .watched
+                    .iter()
+                    .all(|(p, fp)| path_fingerprint(p) == *fp)
+            {
+                return entry.resp.clone();
             }
         }
     }
@@ -201,7 +295,7 @@ pub fn build_tools_model(
         is_root_user,
     );
 
-    IdeBuildToolsModelResp {
+    let resp = IdeBuildToolsModelResp {
         has_maven,
         has_gradle,
         has_xcode: mobile.has_xcode,
@@ -213,7 +307,29 @@ pub fn build_tools_model(
         projects,
         mobile_projects: mobile.projects,
         spring_boot,
+    };
+
+    let watched = collect_watched_manifest_paths(&canon_roots, &resp);
+    if let Ok(mut cache) = build_tools_cache().lock() {
+        if cache.len() >= BUILD_TOOLS_CACHE_MAX_ENTRIES && !cache.contains_key(&cache_key) {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.inserted_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(
+            cache_key,
+            CachedBuildToolsModel {
+                inserted_at: Instant::now(),
+                watched,
+                resp: resp.clone(),
+            },
+        );
     }
+    resp
 }
 
 fn scan_maven_tree(

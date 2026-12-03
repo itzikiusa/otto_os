@@ -6,3 +6,7 @@ export const GraphLazy = lazyComponent(() => import('./GraphView.svelte'));
 export const DocsAgentsLazy = lazyComponent(() => import('./DocsAgentsView.svelte'));
 export const RecoveryLazy = lazyComponent(() => import('./RecoveryView.svelte'));
 export const FileViewerLazy = lazyComponent(() => import('./FileViewer.svelte'));
+export const NewNoteDialogLazy = lazyComponent(() => import('./NewNoteDialog.svelte'));
+export const SwitcherLazy = lazyComponent(() => import('./Switcher.svelte'));
+export const SearchPanelLazy = lazyComponent(() => import('./SearchPanel.svelte'));
+export const TagsPanelLazy = lazyComponent(() => import('./TagsPanel.svelte'));

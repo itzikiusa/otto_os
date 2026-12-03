@@ -429,18 +429,27 @@ pub(super) async fn handle_stopped_event(
         .unwrap_or_else(|e| e.into_inner())
         .target
         .clone();
-    let mut threads = fetch_threads(&conn.wire).await.unwrap_or_default();
-    let active_tid = stopped_tid
-        .or_else(|| threads.first().map(|t| t.id))
-        .unwrap_or(1);
+    // When the stopped event already identifies the thread, fetch threads and
+    // top stack frames concurrently instead of two serial DAP round-trips.
+    let (mut threads, active_tid, frames, top_ip) = if let Some(tid) = stopped_tid {
+        let (threads_res, frames_res) = tokio::join!(
+            fetch_threads(&conn.wire),
+            fetch_stack_frames(&conn.wire, &target, tid)
+        );
+        let (frames, top_ip) = frames_res.unwrap_or_default();
+        (threads_res.unwrap_or_default(), tid, frames, top_ip)
+    } else {
+        let threads = fetch_threads(&conn.wire).await.unwrap_or_default();
+        let active_tid = threads.first().map(|t| t.id).unwrap_or(1);
+        let (frames, top_ip) = fetch_stack_frames(&conn.wire, &target, active_tid)
+            .await
+            .unwrap_or_default();
+        (threads, active_tid, frames, top_ip)
+    };
     // The stopped thread leads the list: Delve lists parked runtime goroutines first.
     if let Some(i) = threads.iter().position(|t| t.id == active_tid) {
         threads[..=i].rotate_right(1);
     }
-
-    let (frames, top_ip) = fetch_stack_frames(&conn.wire, &target, active_tid)
-        .await
-        .unwrap_or_default();
     let key = frames
         .first()
         .map(|f| (active_tid, frames.len(), f.path.clone(), f.line));

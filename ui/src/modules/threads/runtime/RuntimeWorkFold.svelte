@@ -28,6 +28,26 @@
   });
   let prevFold: boolean | null = null;
 
+  // ⌥-click any work fold summary toggles every fold in this stream at once.
+  $effect(() => {
+    const stream = anchorEl?.closest<HTMLElement>('[data-runtime-stream]');
+    if (!stream) return;
+    const onAll = (e: Event): void => {
+      const next = (e as CustomEvent<{ open: boolean }>).detail?.open;
+      if (typeof next === 'boolean') userOpen = next;
+    };
+    stream.addEventListener('otto:fold-all', onAll);
+    return () => stream.removeEventListener('otto:fold-all', onAll);
+  });
+  function onSummaryClick(e: MouseEvent): void {
+    if (!e.altKey) return;
+    e.preventDefault();
+    const next = !userOpen;
+    const stream = anchorEl?.closest<HTMLElement>('[data-runtime-stream]');
+    if (stream) stream.dispatchEvent(new CustomEvent('otto:fold-all', { detail: { open: next } }));
+    else userOpen = next;
+  }
+
   // When a running work block auto-collapses (`false -> true`) while the reader
   // is scrolled up reading, compensate `scrollTop` so text below shifts 0 px.
   $effect.pre(() => {
@@ -58,10 +78,10 @@
   });
 </script>
 
-<div class="rf-wrap" bind:this={anchorEl}>
+<div class="rf-wrap" class:folded={fold} bind:this={anchorEl}>
   {#if fold}
     <details class="rf" bind:open={userOpen} data-testid="runtime-fold-{id}">
-      <summary>
+      <summary onclick={onSummaryClick} title="Click to toggle · ⌥-click to expand or collapse all work in this thread">
         <span class="ellipsis">{foldLine(entries)}{tokens ? ` · ${tokens}` : ''}</span>
         <Icon name="chevronRight" size={12} />
       </summary>
@@ -106,8 +126,16 @@
   .rf > summary .ellipsis {
     min-width: 0;
   }
-  .rf-wrap:has(> .rf) {
+  .rf-wrap.folded {
     margin-block-end: var(--sp-3);
+  }
+  .rf > summary > :global(svg:last-child) {
+    transition: transform var(--dur-fast) ease;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .rf > summary > :global(svg:last-child) {
+      transition: none;
+    }
   }
   .rf[open] > summary > :global(svg:last-child) {
     transform: rotate(90deg);

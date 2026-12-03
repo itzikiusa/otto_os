@@ -60,7 +60,14 @@ impl WorkspacesRepo {
         .await
         .map_err(dberr("create workspace"))?;
         self.set_member(&id, creator, WorkspaceRole::Admin).await?;
-        self.get(&id).await
+        Ok(Workspace {
+            id,
+            name: name.to_string(),
+            root_path: root_path.to_string(),
+            settings: serde_json::json!({}),
+            archived: false,
+            created_at: ts(&now)?,
+        })
     }
 
     pub async fn get(&self, id: &Id) -> Result<Workspace> {
@@ -191,6 +198,76 @@ impl WorkspacesRepo {
         .await
         .map_err(dberr("workspaces"))?;
         rows.iter().map(row_to_workspace_with_role).collect()
+    }
+
+    /// Unarchived workspaces (root view, SQL-filtered using
+    /// `idx_workspaces_archived_created`), ordered by `created_at`.
+    pub async fn list_active(&self, include_archived: bool) -> Result<Vec<Workspace>> {
+        if include_archived {
+            return self.list_all().await;
+        }
+        let rows = sqlx::query(
+            "SELECT * FROM workspaces WHERE archived = 0 ORDER BY archived, created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("workspaces"))?;
+        rows.iter().map(row_to_workspace).collect()
+    }
+
+    /// User-facing active workspaces (excludes scratch; filters `archived = 0`
+    /// in SQL when `include_archived == false`).
+    pub async fn list_user_active(&self, include_archived: bool) -> Result<Vec<Workspace>> {
+        if include_archived {
+            return self.list_user_all().await;
+        }
+        let rows = sqlx::query(
+            "SELECT * FROM workspaces WHERE archived = 0 AND id <> ? ORDER BY archived, created_at",
+        )
+        .bind(SCRATCH_WORKSPACE_ID)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("workspaces"))?;
+        rows.iter().map(row_to_workspace).collect()
+    }
+
+    /// User-facing workspaces for `user_id` with SQL-level `archived = 0` filter
+    /// when `include_archived == false`.
+    pub async fn list_user_active_for_user(
+        &self,
+        user_id: &Id,
+        include_archived: bool,
+    ) -> Result<Vec<(Workspace, WorkspaceRole)>> {
+        if include_archived {
+            return self.list_user_for_user(user_id).await;
+        }
+        let rows = sqlx::query(
+            "SELECT w.*, m.role AS my_role FROM workspaces w
+             JOIN workspace_members m ON m.workspace_id = w.id
+             WHERE m.user_id = ? AND w.archived = 0 AND w.id <> ? ORDER BY w.archived, w.created_at",
+        )
+        .bind(user_id)
+        .bind(SCRATCH_WORKSPACE_ID)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("workspaces"))?;
+        rows.iter().map(row_to_workspace_with_role).collect()
+    }
+
+    /// Fast scalar projection of `settings_json`'s `api_client.allow_local`
+    /// flag without deserializing the entire workspace settings JSON document.
+    pub async fn api_client_allow_local(&self, id: &Id) -> Result<bool> {
+        let flag: Option<i64> = sqlx::query_scalar(
+            "SELECT CASE WHEN json_valid(settings_json)
+                          AND json_type(settings_json, '$.api_client.allow_local') = 'true'
+                         THEN 1 ELSE 0 END
+               FROM workspaces WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("workspace api_client.allow_local"))?;
+        Ok(flag.unwrap_or(0) != 0)
     }
 
     pub async fn update(

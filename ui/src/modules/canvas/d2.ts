@@ -29,6 +29,33 @@ export type D2Api = {
 
 let _d2: D2Api | null = null;
 let _loading: Promise<D2Api> | null = null;
+const D2_IDLE_DISPOSE_MS = 45_000;
+let _inFlight = 0;
+let _idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearIdleTimer(): void {
+  if (_idleTimer !== null) {
+    clearTimeout(_idleTimer);
+    _idleTimer = null;
+  }
+}
+
+function disposeD2(): void {
+  clearIdleTimer();
+  _d2?.dispose?.();
+  _d2?.worker?.terminate();
+  _d2 = null;
+  _loading = null;
+}
+
+function scheduleIdleDispose(): void {
+  clearIdleTimer();
+  if (_inFlight > 0 || (!_d2 && !_loading)) return;
+  _idleTimer = setTimeout(() => {
+    _idleTimer = null;
+    if (_inFlight === 0) disposeD2();
+  }, D2_IDLE_DISPOSE_MS);
+}
 
 /** Resolve (and one-time-construct) the D2 module. Lazy + memoized. A FAILED
  *  load (flaky network / chunk-load error on the 7.8MB WASM import) must not
@@ -70,13 +97,23 @@ async function load(): Promise<D2Api> {
  *  compile is pure jank. */
 const _queue = createRenderQueue();
 function enqueue<T>(job: () => Promise<T>, isStale?: () => boolean): Promise<T | Stale> {
-  return _queue.run(job, isStale);
+  clearIdleTimer();
+  _inFlight++;
+  return _queue.run(job, isStale).finally(() => {
+    _inFlight = Math.max(0, _inFlight - 1);
+    if (_inFlight === 0) scheduleIdleDispose();
+  });
 }
 
 function invalidateTransport(api: D2Api, error: unknown): void {
   if (!(error instanceof Error) || error.name !== 'D2TransportError') return;
   api.dispose?.();
-  if (_d2 === api) { _d2 = null; _loading = null; }
+  api.worker?.terminate();
+  if (_d2 === api) {
+    clearIdleTimer();
+    _d2 = null;
+    _loading = null;
+  }
 }
 
 /** A compile error's `.message` is a JSON array of `{errmsg}` — flatten it into
@@ -154,6 +191,6 @@ if (typeof window !== 'undefined') {
     // The browser suspends and resumes bfcache pages, including queued renders.
     // Terminating their worker here would leave that queue waiting forever.
     if (event.persisted) return;
-    _d2?.dispose?.(); _d2?.worker?.terminate(); _d2 = null; _loading = null;
+    disposeD2();
   });
 }

@@ -1,13 +1,19 @@
 <script lang="ts">
   // Appearance, Keymap, Editor (Font, Color Scheme, Rainbow Brackets, Inlay Hints,
   // Inspections), and Version Control (Git & Local History) sections.
+  import { copyWithToast } from '../../../lib/clipboard';
   import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import Switch from '../../../lib/components/Switch.svelte';
   import { ui } from '../../../lib/stores/ui.svelte';
   import { ide } from '../ideStore.svelte';
   import { EDITOR_SCHEMES, ideSettings } from './ideSettingsStore.svelte';
-  import { IDE_SHORTCUTS, ideShortcutLabels } from '../shell/ideShortcuts';
+  import {
+    IDE_SHORTCUTS,
+    ideChordLabel,
+    ideShortcutLabels,
+    type IdeShortcutCategory,
+  } from '../shell/ideShortcuts';
 
   interface Props {
     section: string;
@@ -15,15 +21,86 @@
 
   let { section }: Props = $props();
 
+  function expandChordWords(label: string): string {
+    return label
+      .replace(/⌘/g, ' cmd command meta ')
+      .replace(/⇧/g, ' shift ')
+      .replace(/⌥/g, ' alt option opt ')
+      .replace(/⌃/g, ' ctrl control ')
+      .replace(/⏎/g, ' enter return ')
+      .replace(/⌫/g, ' backspace delete ')
+      .replace(/⎋/g, ' esc escape ')
+      .replace(/⇥/g, ' tab ')
+      .replace(/↑/g, ' up ')
+      .replace(/↓/g, ' down ')
+      .replace(/←/g, ' left ')
+      .replace(/→/g, ' right ')
+      .toLowerCase();
+  }
+
+  const KEYMAP_CATEGORIES: readonly ('All' | IdeShortcutCategory)[] = [
+    'All', 'IDE', 'Navigate', 'Code', 'Editor', 'Tabs', 'Windows', 'Agent', 'Run', 'Debugger',
+  ];
+
   // Generated from the one shortcut table the key handler also reads
   // (shell/ideShortcuts.ts), so a row can never list a key that does nothing.
-  const KEYMAP_ROWS = IDE_SHORTCUTS.map((r) => ({
-    id: r.id,
-    action: r.title,
-    category: r.category,
-    jetbrains: ideShortcutLabels(r.id, 'jetbrains'),
-    standard: ideShortcutLabels(r.id, 'standard'),
-  }));
+  const KEYMAP_ROWS = IDE_SHORTCUTS.map((r) => {
+    const jb = ideShortcutLabels(r.id, 'jetbrains');
+    const st = ideShortcutLabels(r.id, 'standard');
+    return {
+      id: r.id,
+      action: r.title,
+      category: r.category,
+      jetbrains: jb,
+      standard: st,
+      jbChords: r.jetbrains.map(ideChordLabel),
+      stChords: r.standard.map(ideChordLabel),
+      searchHay: `${r.title} ${r.category} ${jb} ${st} ${expandChordWords(jb)} ${expandChordWords(st)}`.toLowerCase(),
+    };
+  });
+
+  let keymapQuery = $state('');
+  let keymapCategory = $state<'All' | IdeShortcutCategory>('All');
+
+  const conflictIds = $derived.by(() => {
+    const useStd = ideSettings.draft.keymapPreset === 'standard';
+    const seen = new Map<string, string[]>();
+    for (const r of KEYMAP_ROWS) {
+      for (const ch of useStd ? r.stChords : r.jbChords) {
+        const list = seen.get(ch);
+        if (list) list.push(r.id);
+        else seen.set(ch, [r.id]);
+      }
+    }
+    const conflicts = new Set<string>();
+    for (const ids of seen.values()) {
+      if (ids.length > 1) for (const id of ids) conflicts.add(id);
+    }
+    return conflicts;
+  });
+
+  const filteredKeymap = $derived.by(() => {
+    const raw = keymapQuery.trim().toLowerCase();
+    const terms = raw ? raw.split(/\s+/).filter(Boolean) : [];
+    return KEYMAP_ROWS.filter((r) => {
+      if (keymapCategory !== 'All' && r.category !== keymapCategory) return false;
+      if (terms.length === 0) return true;
+      return terms.every((t) => r.searchHay.includes(t));
+    });
+  });
+
+  function copyKeymapCheatsheet(): void {
+    const useStd = ideSettings.draft.keymapPreset === 'standard';
+    const presetName = useStd ? 'VS Code / Standard' : ideSettings.draft.keymapPreset === 'vim' ? 'Vim (JetBrains)' : 'JetBrains';
+    const lines = [
+      `# Otto IDE Keymap (${presetName})`,
+      '',
+      '| Action | Category | Shortcut |',
+      '| --- | --- | --- |',
+      ...filteredKeymap.map((r) => `| ${r.action} | ${r.category} | \`${useStd ? r.standard : r.jetbrains}\` |`),
+    ];
+    void copyWithToast(lines.join('\n'), 'keymap cheatsheet');
+  }
 
   interface PreviewPalette {
     bg: string; fg: string; kw: string; fn: string; ty: string; str: string; num: string; fld: string;
@@ -57,20 +134,6 @@
       rb1: '#0431FA', rb2: '#319331', rb3: '#7B3814', rb4: '#001080',
     },
   };
-
-  let keymapQuery = $state('');
-
-  const filteredKeymap = $derived.by(() => {
-    const q = keymapQuery.trim().toLowerCase();
-    if (!q) return KEYMAP_ROWS;
-    return KEYMAP_ROWS.filter(
-      (r) =>
-        r.action.toLowerCase().includes(q) ||
-        r.category.toLowerCase().includes(q) ||
-        r.jetbrains.toLowerCase().includes(q) ||
-        r.standard.toLowerCase().includes(q),
-    );
-  });
 
   const previewScheme = $derived(
     ideSettings.draft.colorScheme === 'auto'
@@ -230,11 +293,27 @@
           class="input"
           type="search"
           dir="ltr"
-          placeholder="Search action or key (e.g. F8, rename, git)…"
+          placeholder="Search action or key (e.g. cmd shift p, F8, rename)…"
           bind:value={keymapQuery}
+          onkeydown={(e) => { if (e.key === 'Escape' && keymapQuery) { e.preventDefault(); keymapQuery = ''; } }}
           data-testid="ide-keymap-search"
         />
       </div>
+      <button type="button" class="btn small ghost" onclick={copyKeymapCheatsheet} title="Copy filtered keymap as Markdown cheatsheet">
+        <Icon name="copy" size={12} />
+        Copy cheatsheet
+      </button>
+    </div>
+
+    <div class="km-cat-row" role="group" aria-label="Filter shortcuts by category">
+      {#each KEYMAP_CATEGORIES as cat (cat)}
+        <button
+          type="button"
+          class="chip"
+          aria-pressed={keymapCategory === cat}
+          onclick={() => (keymapCategory = cat)}
+        >{cat}</button>
+      {/each}
     </div>
 
     <div class="km-table-wrap">
@@ -250,7 +329,12 @@
         <tbody>
           {#each filteredKeymap as row (row.id)}
             <tr data-testid="ide-keymap-row" data-shortcut={row.id}>
-              <td class="km-act">{row.action}</td>
+              <td class="km-act">
+                {row.action}
+                {#if conflictIds.has(row.id)}
+                  <Badge tone="warn" variant="outline" label="Context-shared" title="Chord shared with a live-session or alternate command" />
+                {/if}
+              </td>
               <td><Badge tone="neutral" variant="outline" label={row.category} /></td>
               <td><code class="km-kbd" class:is-selected={ideSettings.draft.keymapPreset !== 'standard'}>{row.jetbrains}</code></td>
               <td><code class="km-kbd" class:is-selected={ideSettings.draft.keymapPreset === 'standard'}>{row.standard}</code></td>
@@ -451,6 +535,7 @@
   .ea-title { font-size: var(--fs-s); font-weight: 500; color: var(--text); }
   .ea-sub { margin: 0; font-size: var(--fs-xs); color: var(--text-dim); }
   .ea-sw-row { display: flex; align-items: center; gap: 10px; }
+  .km-cat-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
   .km-table-wrap { max-block-size: 360px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface); }
   .km-table { inline-size: 100%; border-collapse: collapse; font-size: var(--fs-xs); }
   .km-table th { position: sticky; top: 0; background: var(--surface-2); padding: 8px 10px; text-align: start; font-weight: 600; color: var(--text-dim); border-block-end: 1px solid var(--border); }

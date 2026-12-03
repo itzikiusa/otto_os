@@ -7,7 +7,6 @@
   import { LIST_DETAIL, type ListDetailCtx } from '../../../lib/components/side/context';
   import { getContext, untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
-  import JsonTree from '../../../lib/components/JsonTree.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Tabs from '../../../lib/components/Tabs.svelte';
   import { authedBlobUrl } from '../../../lib/api/client';
@@ -25,7 +24,9 @@
   import GoalCard from './GoalCard.svelte';
   import { cardKind } from './StateCards.svelte';
   import StepConversation from './StepConversation.svelte';
+  import StepDataView from './StepDataView.svelte';
   import StepFiles from './StepFiles.svelte';
+  import StepLogView from './StepLogView.svelte';
   import { openReview, retryStep, skipStep } from './runActions';
   import { reviewIds } from '../reviewAgents';
   import { runReviews } from '../runReviews.svelte';
@@ -64,8 +65,13 @@
     cardNode?: string | null;
     /** Select a sub-thread row (or null to return to the parent step). */
     onselectchild?: (childId: string | null) => void;
+    /** Navigate to the previous / next step in execution order. */
+    onprev?: () => void;
+    onnext?: () => void;
+    hasPrev?: boolean;
+    hasNext?: boolean;
   }
-  let { run, sync, workspaceId, runState, step, childId, stepNo = null, stepCount, now, tab: asked = null, criteria = [], cardNode = null, onselectchild }: Props = $props();
+  let { run, sync, workspaceId, runState, step, childId, stepNo = null, stepCount, now, tab: asked = null, criteria = [], cardNode = null, onselectchild, onprev, onnext, hasPrev = false, hasNext = false }: Props = $props();
   // Maximize hides the run column (the list pane); "Show Run" / ⌘B bring it back.
   const listDetail = getContext<ListDetailCtx | undefined>(LIST_DETAIL);
 
@@ -284,6 +290,23 @@
       {#if word?.word}<span class="word {word.tone}" title={child?.retried_reason || undefined}>{word.word}</span>{/if}
       <span class="grow"></span>
       {#if modelChip && !showingThread}<span class="chip" title="What ran">{modelChip}</span>{/if}
+      {#if onprev || onnext}
+        <div class="step-nav">
+          <button type="button" class="icon-btn" aria-label="Previous step" title="Previous step" disabled={!hasPrev} onclick={onprev}><Icon name="chevronLeft" size={13} /></button>
+          <button type="button" class="icon-btn" aria-label="Next step" title="Next step" disabled={!hasNext} onclick={onnext}><Icon name="chevronRight" size={13} /></button>
+        </div>
+      {/if}
+      {#if output != null && !child}
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Copy step output"
+          title="Copy step output"
+          onclick={() => void copyWithToast(typeof output === 'string' ? output : JSON.stringify(output, null, 2), 'Step output')}
+        >
+          <Icon name="copy" size={13} />
+        </button>
+      {/if}
       {#if listDetail?.canHide}
         <button type="button" class="icon-btn" aria-label="Maximize conversation" title="Maximize conversation (⌘B)" onclick={() => listDetail.hide()}><Icon name="maximize" size={13} /></button>
       {/if}
@@ -294,7 +317,10 @@
     {#if segs.length}
       <div class="phases" aria-label="Where the step’s time went">
         <div class="pbar">{#each segs as sg, i (i)}<span class="seg {sg.phase}" class:failed={node?.status === 'error' && i === segs.length - 1} style:flex-grow={sg.ms / segTotal} title={sg.note ?? sg.label}></span>{/each}</div>
-        <div class="plabels">{#each segs as sg, i (i)}<span>{sg.label} {stepDuration(sg.ms)}{sg.note && sg.phase === 'waiting' && sg.ms > 10_000 ? ` — ${sg.note}` : ''}</span>{/each}</div>
+        <div class="plabels">
+          {#each segs as sg, i (i)}<span>{sg.label} {stepDuration(sg.ms)}{sg.note && sg.phase === 'waiting' && sg.ms > 10_000 ? ` — ${sg.note}` : ''}</span>{/each}
+          <span class="plegend" aria-hidden="true"><i class="dot work"></i>Work · <i class="dot wait"></i>Waiting</span>
+        </div>
       </div>
     {:else if node?.wait && node.phase === 'waiting'}
       <p class="wait">{node.wait.text}</p>
@@ -432,7 +458,7 @@
           {/each}
         </ul>
       {/if}
-      <div class="json"><JsonTree value={run.input} /></div>
+      <StepDataView value={run.input} label="Run input" />
     {:else}
       <LoadState what="the step" loading={!body && !detailError} error={detailError} empty={!body} onretry={() => retry++}>
         {#if tab === 'summary'}
@@ -441,21 +467,20 @@
           <p class="dim">{reviewOut.blocking?.length ?? 0} must-fix · {reviewOut.advisory?.length ?? 0} advisory · {reviewOut.findings?.length ?? 0} findings</p>
           {#if node?.children?.length}
             <h4>Reviewers</h4>
-            <ul class="kids">{#each node.children as c (c.id)}{@const w = childWord(c, now)}<li><span class="ellipsis" dir="auto">{c.label}</span><span class="word {w.tone}">{w.word}</span></li>{/each}</ul>
+            <ul class="kids">{#each node.children as c (c.id)}{@const w = childWord(c, c.status === 'running' ? now : 0)}<li><span class="ellipsis" dir="auto">{c.label}</span><span class="word {w.tone}">{w.word}</span></li>{/each}</ul>
           {/if}
           {#if reviews.length}
             <button type="button" class="btn small" onclick={() => void openReview(reviews[0], repoOf(output))}><Icon name="eye" size={12} /> Open review</button>
           {/if}
           {#if body?.logs.length}<h4>Log</h4><pre class="log">{body.logs.slice(-4).join('\n')}</pre>{/if}
         {:else if tab === 'log'}
-          {#if body?.logs.length}<pre class="log">{body.logs.slice(-500).join('\n')}</pre>{:else}<p class="none">No log lines.</p>{/if}
+          <StepLogView logs={body?.logs ?? []} live={node?.status === 'running'} />
         {:else if tab === 'preview'}
           {#if node?.attention?.text}<p class="lead" dir="auto">{node.attention.text}</p>{/if}
           {#if sync.approvalBody}<pre class="log" dir="auto">{sync.approvalBody}</pre>{/if}
-          {#if output != null}<div class="json"><JsonTree value={output} /></div>{/if}
+          {#if output != null}<StepDataView value={output} label="Preview output" />{/if}
         {:else if tab === 'output'}
-          {#if typeof output === 'string'}<pre class="log" dir="auto">{output}</pre>
-          {:else if output != null}<div class="json"><JsonTree value={output} /></div>
+          {#if output != null}<StepDataView value={output} label="Step output" />
           {:else}<p class="none">This step has no output{node?.status === 'running' ? ' yet' : ''}.</p>{/if}
         {/if}
       </LoadState>
@@ -517,62 +542,40 @@
     font-size: var(--fs-l);
     font-weight: 600;
   }
-  .grow {
-    flex: 1;
-  }
-  .word {
-    flex: none;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .word.danger {
-    color: var(--danger);
-  }
-  .word.warning {
-    color: var(--warning);
-  }
-  .word.success {
-    color: var(--success);
-  }
-  .phases {
-    margin-block-start: var(--sp-4);
-  }
-  .pbar {
-    display: flex;
-    gap: var(--sp-1);
-    block-size: 4px;
-  }
-  .seg {
-    flex-basis: 0;
-    min-inline-size: 4px;
-    border-radius: var(--radius-s);
-    background: var(--text-dim);
-  }
-  .seg.working {
-    background: var(--accent);
-  }
-  .seg.waiting,
-  .seg.queued {
-    background: var(--border-strong);
-  }
-  .seg.needs_you {
-    background: var(--warning);
-  }
-  .seg.finishing {
-    background: var(--success);
-  }
-  .seg.failed {
-    background: var(--danger);
-  }
+  .grow { flex: 1; }
+  .step-nav { display: inline-flex; align-items: center; gap: 2px; }
+  .word { flex: none; font-size: var(--fs-s); color: var(--text-dim); }
+  .word.danger { color: var(--danger); }
+  .word.warning { color: var(--warning); }
+  .word.success { color: var(--success); }
+  .phases { margin-block-start: var(--sp-4); }
+  .pbar { display: flex; gap: var(--sp-1); block-size: 4px; }
+  .seg { flex-basis: 0; min-inline-size: 4px; border-radius: var(--radius-s); background: var(--text-dim); }
+  .seg.working { background: var(--accent); }
+  .seg.waiting, .seg.queued { background: var(--border-strong); }
+  .seg.needs_you { background: var(--warning); }
+  .seg.finishing { background: var(--success); }
+  .seg.failed { background: var(--danger); }
   .plabels {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: var(--sp-1) var(--sp-5);
     margin-block-start: var(--sp-3);
     font-size: var(--fs-s);
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
   }
+  .plegend {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    font-size: var(--fs-xs);
+  }
+  .dot { display: inline-block; inline-size: 7px; block-size: 7px; border-radius: 50%; }
+  .dot.work { background: var(--accent); }
+  .dot.wait { background: var(--border-strong); }
   .wait {
     margin: 0;
     margin-block-start: var(--sp-3);
@@ -670,10 +673,6 @@
     font-size: var(--fs-s);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-  }
-  .json {
-    overflow: auto;
-    font-size: var(--fs-s);
   }
   .kids,
   .att {

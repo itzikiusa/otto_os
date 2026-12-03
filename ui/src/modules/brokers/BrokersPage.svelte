@@ -2,7 +2,7 @@
   import { rowMenu } from '../../lib/rowMenu';
   import Badge from '../../lib/components/Badge.svelte';
   import { toastError } from '../../lib/toastError';
-  import { CLUSTER_VIEWS, type ClusterView, type ReplayPrefill } from './types';
+  import { CLUSTER_VIEWS, type ClusterView, type ReplayPrefill, type TopicJumpTarget } from './types';
   import Icon from '../../lib/components/Icon.svelte';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
@@ -38,6 +38,8 @@
   let tab = $state<Tab>(untrack(() => (brokers.selectedId ? brokers.tabFor(brokers.selectedId) : 'overview')));
   let replayPrefill = $state<ReplayPrefill | null>(null);
   let replayPrefillSeq = 0;
+  let topicJump = $state<TopicJumpTarget | null>(null);
+  let topicJumpSeq = 0;
   let formOpen = $state(false);
   let editTarget = $state<BrokerCluster | null>(null);
   let testing = $state(false), topicOpen = $state(false); // reading a topic: cluster actions move to ⋯
@@ -50,6 +52,11 @@
   function openReplayFrom(prefill: ReplayPrefill) {
     replayPrefill = { ...prefill, seq: ++replayPrefillSeq };
     setTab('replay');
+  }
+
+  function jumpToTopic(target: Omit<TopicJumpTarget, 'seq'>) {
+    topicJump = { ...target, seq: ++topicJumpSeq };
+    setTab('topics');
   }
 
   // Phone: the cluster list is the page; a picked cluster is pushed over it
@@ -81,6 +88,7 @@
     const id = brokers.selectedId;
     tab = id ? brokers.tabFor(id) : 'overview';
     replayPrefill = null;
+    topicJump = null;
   });
   // Agent UI control (lib/uiCommands/brokers.ts) switches the sub-tab here.
   $effect(() => brokersPagePort.bind({ setTab }));
@@ -455,11 +463,11 @@
         <div class="tab-body" role="tabpanel" id="brokers-view-panel-{tab}" aria-labelledby="brokers-view-tab-{tab}">
           {#key selected.id}
             {#if tab === 'overview'}
-              <OverviewTab clusterId={selected.id} />
+              <OverviewTab clusterId={selected.id} onselecttab={setTab} />
             {:else if tab === 'topics'}
-              <LazyMount lazy={TopicsTabLazy} what="topics" variant="panel" props={{ cluster: selected, onreplayfrom: openReplayFrom, ontopic: (open: boolean) => (topicOpen = open) }} />
+              <LazyMount lazy={TopicsTabLazy} what="topics" variant="panel" props={{ cluster: selected, onreplayfrom: openReplayFrom, ontopic: (open: boolean) => (topicOpen = open), jumpTarget: topicJump }} />
             {:else if tab === 'groups'}
-              <LazyMount lazy={GroupsTabLazy} what="consumer groups" variant="panel" props={{ cluster: selected }} />
+              <LazyMount lazy={GroupsTabLazy} what="consumer groups" variant="panel" props={{ cluster: selected, onjumptopic: jumpToTopic }} />
             {:else if tab === 'schema'}
               <LazyMount lazy={SchemaTabLazy} what="schemas" variant="panel" props={{ cluster: selected }} />
             {:else if tab === 'replay'}

@@ -39,35 +39,166 @@
   const bytes = $derived(flow.viewer?.binary ? binaryCellBytes(flow.viewer.raw) : null);
   const HEX_MAX_BYTES = 64 * 1024;
   const hexShown = $derived(bytes ? bytesToHex(clipped ? bytes.subarray(0, HEX_MAX_BYTES) : bytes) : '');
+
+  const modalTitle = $derived.by(() => {
+    const v = flow.viewer;
+    if (!v) return 'Cell value';
+    const parts: string[] = [];
+    if (v.colName) parts.push(v.colName);
+    if (v.rowIdx != null && v.rowIdx >= 0) parts.push(`Row #${v.rowIdx + 1}`);
+    return parts.length > 0 ? parts.join(' · ') : 'Cell value';
+  });
+
+  const byteLen = $derived.by(() => {
+    const v = flow.viewer;
+    if (!v) return 0;
+    if (bytes) return bytes.length;
+    if (v.isNull) return 0;
+    return new TextEncoder().encode(v.raw).length;
+  });
+
+  // JSON Pretty/Minify toggle (for both complex objects and JSON strings).
+  let jsonMinified = $state(false);
+  $effect(() => {
+    void flow.viewer;
+    jsonMinified = false;
+  });
+  const parsedJson = $derived.by<unknown | undefined>(() => {
+    const v = flow.viewer;
+    if (!v || v.binary || v.isNull || v.sql) return undefined;
+    const trimmed = v.raw.trim();
+    if (!((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']')))) return undefined;
+    if (trimmed.length > 512 * 1024) return undefined;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+  });
+  const displayText = $derived.by(() => {
+    if (parsedJson !== undefined) {
+      const full = jsonMinified ? JSON.stringify(parsedJson) : JSON.stringify(parsedJson, null, 2);
+      return flow.viewer && expandedFor !== flow.viewer && full.length > VIEW_MAX ? full.slice(0, VIEW_MAX) : full;
+    }
+    return shownText;
+  });
+  const copyValue = $derived(
+    parsedJson !== undefined
+      ? (jsonMinified ? JSON.stringify(parsedJson) : JSON.stringify(parsedJson, null, 2))
+      : flow.viewerText,
+  );
+
+  // Smart value decode strip: Unix epoch (sec/ms), ISO-8601 timestamp, UUID (incl. v7 timestamp).
+  const smartDecode = $derived.by<{ label: string; items: { k: string; v: string }[] } | null>(() => {
+    const v = flow.viewer;
+    if (!v || v.binary || v.isNull) return null;
+    const raw = v.raw.trim();
+    if (!raw || raw.length > 64) return null;
+    // UUID
+    const uuidMatch = /^([0-9a-f]{8})-([0-9a-f]{4})-([1-8])([0-9a-f]{3})-([89ab][0-9a-f]{3})-([0-9a-f]{12})$/i.exec(raw);
+    if (uuidMatch) {
+      const ver = Number(uuidMatch[3]);
+      const items: { k: string; v: string }[] = [{ k: 'Version', v: `UUID v${ver}` }];
+      if (ver === 7) {
+        const hexMs = uuidMatch[1] + uuidMatch[2];
+        const ms = Number.parseInt(hexMs, 16);
+        if (Number.isFinite(ms)) {
+          const d = new Date(ms);
+          if (!Number.isNaN(d.getTime())) items.push({ k: 'Timestamp (UTC)', v: d.toISOString() }, { k: 'Local', v: d.toLocaleString() });
+        }
+      }
+      return { label: 'UUID', items };
+    }
+    // Unix epoch seconds (10 digits) or milliseconds (13 digits)
+    if (/^\d{10}$/.test(raw) || /^\d{13}$/.test(raw)) {
+      const num = Number(raw);
+      const ms = raw.length === 10 ? num * 1000 : num;
+      const d = new Date(ms);
+      if (!Number.isNaN(d.getTime()) && d.getUTCFullYear() >= 1970 && d.getUTCFullYear() <= 2200) {
+        return {
+          label: raw.length === 10 ? 'Unix epoch (s)' : 'Unix epoch (ms)',
+          items: [
+            { k: 'UTC', v: d.toISOString() },
+            { k: 'Local', v: d.toLocaleString() },
+          ],
+        };
+      }
+    }
+    // ISO-8601 date/time
+    if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(raw)) {
+      const d = new Date(raw.includes('T') || raw.endsWith('Z') ? raw : raw.replace(' ', 'T'));
+      if (!Number.isNaN(d.getTime())) {
+        return {
+          label: 'Timestamp',
+          items: [
+            { k: 'Local', v: d.toLocaleString() },
+            { k: 'UTC', v: d.toISOString() },
+            { k: 'Epoch ms', v: String(d.getTime()) },
+          ],
+        };
+      }
+    }
+    return null;
+  });
 </script>
 
 {#if flow.viewer}
-  <Modal title="Cell value" width={720} onclose={() => (flow.viewer = null)}>
+  <Modal title={modalTitle} width={720} onclose={() => (flow.viewer = null)}>
     <div class="cell-viewer">
-      <div class="cv-tools">
-        {#if flow.viewer.sql}
-          <button
-            class="btn small cv-toggle"
-            class:active={flow.viewer.formatted}
-            aria-pressed={!!flow.viewer.formatted}
-            onclick={() => (flow.viewer && (flow.viewer.formatted = !flow.viewer.formatted))}
-            title="Toggle SQL formatting"
-          >
-            <Icon name="grid" size={12} />{flow.viewer.formatted ? 'Formatted' : 'Raw'}
-          </button>
-        {/if}
-        {#if flow.viewer.edit && !flow.viewerEditing}
-          <button class="btn small" onclick={() => flow.startViewerEdit()} title="Edit this cell value">
-            <Icon name="edit" size={12} />Edit
-          </button>
-        {/if}
-        {#if bytes}
-          <button class="btn small" onclick={() => bytes && copyWithToast(bytesToHexCompact(bytes), ['Copied', 'Bytes copied as hex'])} title="Copy the bytes as hex"><Icon name="file" size={12} />Copy as hex</button>
-          <button class="btn small" onclick={() => copyWithToast(flow.viewerText, ['Copied', 'Bytes copied as base64'])} title="Copy the bytes as base64"><Icon name="file" size={12} />Copy as base64</button>
-        {:else}
-          <button class="btn small" onclick={() => copyWithToast(flow.viewerText, ['Copied', 'Full cell value copied'])} title="Copy full value"><Icon name="file" size={12} />Copy</button>
-        {/if}
+      <div class="cv-head">
+        <span class="cv-sub mono">
+          {#if flow.viewer.typeHint}{flow.viewer.typeHint} · {/if}{flow.viewer.isNull ? 'NULL' : formatBytes(byteLen)}
+        </span>
+        <div class="cv-tools">
+          {#if flow.viewer.sql}
+            <button
+              class="btn small cv-toggle"
+              class:active={flow.viewer.formatted}
+              aria-pressed={!!flow.viewer.formatted}
+              onclick={() => (flow.viewer && (flow.viewer.formatted = !flow.viewer.formatted))}
+              title="Toggle SQL formatting"
+            >
+              <Icon name="grid" size={12} />{flow.viewer.formatted ? 'Formatted' : 'Raw'}
+            </button>
+          {/if}
+          {#if parsedJson !== undefined}
+            <button
+              class="btn small cv-toggle"
+              class:active={!jsonMinified}
+              aria-pressed={!jsonMinified}
+              onclick={() => (jsonMinified = !jsonMinified)}
+              title="Toggle Pretty / Minified JSON"
+            >
+              <Icon name="format" size={12} />{jsonMinified ? 'Minified' : 'Pretty JSON'}
+            </button>
+          {/if}
+          {#if flow.viewer.edit && !flow.viewerEditing}
+            <button class="btn small" onclick={() => flow.startViewerEdit()} title="Edit this cell value">
+              <Icon name="edit" size={12} />Edit
+            </button>
+          {/if}
+          {#if bytes}
+            <button class="btn small" onclick={() => bytes && copyWithToast(bytesToHexCompact(bytes), ['Copied', 'Bytes copied as hex'])} title="Copy the bytes as hex"><Icon name="file" size={12} />Copy as hex</button>
+            <button class="btn small" onclick={() => copyWithToast(flow.viewerText, ['Copied', 'Bytes copied as base64'])} title="Copy the bytes as base64"><Icon name="file" size={12} />Copy as base64</button>
+          {:else if flow.viewer.isNull}
+            <button class="btn small" onclick={() => copyWithToast('NULL', ['Copied', 'SQL NULL copied'])} title="Copy SQL NULL literal"><Icon name="copy" size={12} />Copy SQL NULL</button>
+            <button class="btn small" onclick={() => copyWithToast('null', ['Copied', 'JSON null copied'])} title="Copy JSON null literal"><Icon name="copy" size={12} />Copy JSON null</button>
+          {:else}
+            <button class="btn small" onclick={() => copyWithToast(copyValue, ['Copied', 'Full cell value copied'])} title="Copy full value"><Icon name="file" size={12} />Copy</button>
+          {/if}
+        </div>
       </div>
+      {#if smartDecode}
+        <div class="cv-decode" data-testid="cv-smart-decode">
+          <span class="cv-decode-tag">{smartDecode.label}</span>
+          {#each smartDecode.items as item (item.k)}
+            <span class="cv-decode-item">
+              <span class="cv-decode-k">{item.k}:</span>
+              <code class="mono">{item.v}</code>
+            </span>
+          {/each}
+        </div>
+      {/if}
       {#if bytes}
         <div class="cv-binary">Binary · {bytes.length.toLocaleString()} {bytes.length === 1 ? 'byte' : 'bytes'} — shown as hex. Read-only here: the grid can’t edit raw bytes as text.</div>
       {/if}
@@ -92,7 +223,7 @@
           <button class="btn small primary" onclick={() => flow.saveViewerEdit()} title="Validate and review the update (⌘⏎)">Save…</button>
         </div>
       {:else}
-        <pre class="cv-body mono">{bytes ? hexShown : shownText}</pre>
+        <pre class="cv-body mono">{bytes ? hexShown : displayText}</pre>
         {#if clipped}
           <div class="cv-more">
             <span>Showing the first {formatBytes(VIEW_MAX)} of {formatBytes(flow.viewerText.length)} — Copy copies the full value.</span>
@@ -117,11 +248,46 @@
     gap: 8px;
     min-height: 0;
   }
+  .cv-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+  }
+  .cv-sub {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
   .cv-tools {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: flex-end;
     gap: 6px;
+  }
+  .cv-decode {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: var(--fs-xs);
+  }
+  .cv-decode-tag {
+    font-weight: 600;
+    color: var(--accent-text);
+  }
+  .cv-decode-item {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+  }
+  .cv-decode-k {
+    color: var(--text-dim);
   }
   .cv-body {
     margin: 0;

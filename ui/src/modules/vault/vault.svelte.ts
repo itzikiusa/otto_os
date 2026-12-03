@@ -2,7 +2,7 @@ import { refreshVisibleTree } from './treeRefresh';
 import { appendBacklinks, toBacklinkPage } from './backlinkPaging';
 import {
   ancestorFoldersOf, buildDirAgentPrefill, buildGroupAgentPrefill, buildReviewFixBundlePrefill,
-  buildReviewFixNotePrompt, closeOtherVaultTabs, closeRightVaultTabs, parseVaultViewMode,
+  buildReviewFixNotePrompt, closeOtherVaultTabs, closeRightVaultTabs, jumpNavStack, parseVaultViewMode,
   pushNavHistory, recordRecentPath, stepNavBack, stepNavForward, type VaultNoteViewMode,
 } from './vaultNavigation';
 // Vault module store — the docs home. One class instance holds the vault
@@ -14,7 +14,7 @@ import {
   listVaults, okfIndexes, okfValidate, patchVault, renameVaultPath, rescanVault,
   vaultBacklinks, vaultDir, vaultNote, vaultSearch, vaultStatus, vaultSwitcher, vaultTags, writeVaultNote,
 } from '../../lib/api/vault';
-import { ApiError, authedBlobUrl } from '../../lib/api/client';
+import { ApiError, authedBlobUrl, authedResponse } from '../../lib/api/client';
 import type {
   OkfReport, Vault, VaultBacklink, VaultDirEntry, VaultDocsRun, VaultNote,
   VaultSearchHit, VaultStatus, VaultSwitchHit, VaultTagCount,
@@ -40,8 +40,8 @@ export interface VaultTab {
 /** Text files bigger than this lose the rich views (pretty JSON, OpenAPI,
  * syntax highlight) and render in the virtualized plain-text viewer instead. */
 export const RICH_TEXT_MAX = 2_000_000;
-/** Absolute ceiling for loading a text file into the webview at all. */
-const MAX_TEXT_FILE = 200_000_000;
+/** Absolute ceiling for loading a text file into the webview at all (10 MB). */
+const MAX_TEXT_FILE = 10_000_000;
 
 /** A row of the flattened, lazily-loaded file tree. */
 export interface TreeNode {
@@ -70,10 +70,18 @@ const VIEW_MODE_KEY = 'otto_vault_view';
 const TABS_KEY = 'otto_vault_tabs';
 const RECENTS_KEY = 'otto_vault_recents';
 
+// Unit-test shim: `vaultStore.test.ts` runs this file in a VM with a plain
+// `$state = (v) => v` stub (no `.raw`). In Vite/Svelte builds `$state.raw` is
+// compiled away before runtime and `globalThis['$state']` is undefined.
+const _vaultGlobal = globalThis as Record<string, unknown>;
+if (typeof _vaultGlobal['$state'] === 'function' && !('raw' in _vaultGlobal['$state'])) {
+  (_vaultGlobal['$state'] as { raw?: <T>(v: T) => T }).raw = (v) => v;
+}
+
 class VaultStore {
-  vaults = $state<Vault[]>([]);
-  current = $state<Vault | null>(null);
-  status = $state<VaultStatus | null>(null);
+  vaults = $state.raw<Vault[]>([]);
+  current = $state.raw<Vault | null>(null);
+  status = $state.raw<VaultStatus | null>(null);
   loading = $state(false);
   /** Why listing the vaults failed — the page shows it inline with Retry
    *  (a failed list must never look like "no vaults yet"). */
@@ -91,29 +99,38 @@ class VaultStore {
   treeError = $state('');
 
   // Open note.
-  note = $state<VaultNote | null>(null);
+  note = $state.raw<VaultNote | null>(null);
   notePath = $state<string | null>(null);
   noteOpenError = $state<{ path: string; message: string; opts: { edit?: boolean; newTab?: boolean } } | null>(null);
   editing = $state(false);
   viewMode = $state<VaultNoteViewMode>('read');
-  backStack = $state<string[]>([]);
-  forwardStack = $state<string[]>([]);
-  recentPaths = $state<string[]>([]);
+  backStack = $state.raw<string[]>([]);
+  forwardStack = $state.raw<string[]>([]);
+  recentPaths = $state.raw<string[]>([]);
   pendingMatch = $state<{ path: string; text: string; seq: number } | null>(null);
   revealRequest = $state<{ path: string; seq: number } | null>(null);
+  headingScrollRequest = $state<{ text: string; seq: number } | null>(null);
+  detailSectionRequest = $state<{ section: string; seq: number } | null>(null);
+  activeHeadingId = $state('');
   searchFocusSeq = $state(0);
   private matchSeq = 0;
   private revealSeq = 0;
+  private headingSeq = 0;
+  private detailSecSeq = 0;
   private searchAbort: AbortController | null = null;
   get canGoBack(): boolean { return this.backStack.length > 0; }
   get canGoForward(): boolean { return this.forwardStack.length > 0; }
   draft = $state('');
   dirty = $state(false);
   saving = $state(false);
+  /** Non-conflict failure from the latest save attempt — shown inline with Retry. */
+  saveError = $state<string | null>(null);
+  /** Epoch-ms of the latest completed save (drives brief "Saved" feedback). */
+  lastSavedAt = $state(0);
   /** 409 conflict from autosave — the banner offers Reload / Overwrite. */
   conflict = $state(false);
   /** The loaded pages of backlinks; `backlinksTotal` counts every one. */
-  backlinks = $state<VaultBacklink[]>([]);
+  backlinks = $state.raw<VaultBacklink[]>([]);
   backlinksTotal = $state(0);
   backlinksLoading = $state(false);
   backlinksError = $state('');
@@ -135,14 +152,14 @@ class VaultStore {
 
   // Search / tags panels.
   searchQuery = $state('');
-  searchHits = $state<VaultSearchHit[]>([]);
+  searchHits = $state.raw<VaultSearchHit[]>([]);
   searching = $state(false);
   /** Why the last search failed (inline in the panel with Retry, not a toast). */
   searchError = $state<string | null>(null);
   /** The query the current `searchHits` answer — lets the panel tell "no
    *  results" apart from "typed but not run yet" (search runs on Enter). */
   searchedQuery = $state('');
-  tags = $state<VaultTagCount[]>([]);
+  tags = $state.raw<VaultTagCount[]>([]);
   tagsLoading = $state(false);
   tagsError = $state('');
   lookupGeneration = $state(0);
@@ -156,8 +173,8 @@ class VaultStore {
   // back doesn't lose it. `docsRuns` is the server-persisted list (docs +
   // refine, newest-first) — the durable source the view refetches on mount,
   // which is what makes runs survive tab switches AND app restarts.
-  docsRun = $state<VaultDocsRun | null>(null);
-  docsRuns = $state<VaultDocsRun[]>([]);
+  docsRun = $state.raw<VaultDocsRun | null>(null);
+  docsRuns = $state.raw<VaultDocsRun[]>([]);
   /** Target-folder prefill for the docs-agent form ("Docs agent here"). */
   docsAgentsDir = $state('');
   /** One-shot prompt/skills prefill for the docs-agent form ("Review + fix
@@ -202,8 +219,10 @@ class VaultStore {
       const runs = await listDocsRuns(this.wsId, vaultId);
       // Async guard: drop the result if the vault changed under us.
       if (this.current?.id !== vaultId) return;
-      // Polled every 5 s: an identical list must not re-render every consumer.
-      const sig = JSON.stringify(runs);
+      // Polled every 5 s: compare lightweight run signatures instead of full JSON.stringify.
+      const sig = runs
+        .map((r) => `${r.id}\0${r.state}\0${r.finished_at ?? r.started_at}\0${r.written.length}\0${r.error ?? ''}\0${r.review?.state ?? ''}\0${r.review?.current_iteration ?? 0}\0${r.agents.length}`)
+        .join('\n');
       if (sig !== this.docsRunsSig) {
         this.docsRunsSig = sig;
         this.docsRuns = runs;
@@ -223,7 +242,7 @@ class VaultStore {
   }
 
   // OKF.
-  okfReport = $state<OkfReport | null>(null);
+  okfReport = $state.raw<OkfReport | null>(null);
   okfBusy = $state(false);
 
   private noteLoadSeq = 0;
@@ -290,43 +309,16 @@ class VaultStore {
     this.noteLoadSeq += 1;
     this.noteOpenError = null;
     this.current = v;
-    this.lookupGeneration++;
-    this.tagsSequence++;
-    this.tags = [];
-    this.tagsError = '';
-    this.tagsLoading = false;
-    this.status = null;
-    this.dirty = false;
-    this.conflict = false;
-    this.note = null;
-    this.notePath = null;
-    this.backlinks = []; this.backlinksTotal = 0;
-    this.backlinksGeneration++;
-    this.backlinksLoading = false;
-    this.backlinksError = '';
-    this.loadingMoreBacklinks = false;
-    this.searchSeq++;
-    this.searchHits = [];
-    this.searchedQuery = '';
-    this.searching = false;
-    this.searchError = null;
-    this.okfReport = null;
-    this.okfBusy = false;
-    this.roots = [];
-    this.treeLoading = false;
-    this.treeError = '';
-    this.docsRun = null;
-    this.docsRuns = [];
-    this.docsRunsSig = '';
-    this.docsAgentsDir = '';
-    this.tabs = [];
-    this.activeTab = -1;
-    this.backStack = [];
-    this.forwardStack = [];
-    this.pendingMatch = null;
-    this.recentPaths = [];
-    this.clearFileView();
-    this.centerMode = 'empty';
+    this.lookupGeneration++; this.tagsSequence++; this.tags = []; this.tagsError = ''; this.tagsLoading = false;
+    this.status = null; this.dirty = false; this.conflict = false; this.saveError = null; this.lastSavedAt = 0;
+    this.activeHeadingId = ''; this.note = null; this.notePath = null;
+    this.backlinks = []; this.backlinksTotal = 0; this.backlinksGeneration++;
+    this.backlinksLoading = false; this.backlinksError = ''; this.loadingMoreBacklinks = false;
+    this.searchSeq++; this.searchHits = []; this.searchedQuery = ''; this.searching = false; this.searchError = null;
+    this.okfReport = null; this.okfBusy = false; this.roots = []; this.treeLoading = false; this.treeError = '';
+    this.docsRun = null; this.docsRuns = []; this.docsRunsSig = ''; this.docsAgentsDir = '';
+    this.tabs = []; this.activeTab = -1; this.backStack = []; this.forwardStack = [];
+    this.pendingMatch = null; this.recentPaths = []; this.clearFileView(); this.centerMode = 'empty';
     if (!v) return;
     lsSet(LAST_VAULT_KEY, String(v.id));
     this.viewMode = parseVaultViewMode(lsGet(`${VIEW_MODE_KEY}:${v.id}`));
@@ -335,9 +327,10 @@ class VaultStore {
       const saved = JSON.parse(lsGet(`${RECENTS_KEY}:${v.id}`) ?? '[]');
       if (Array.isArray(saved)) this.recentPaths = saved.filter((x): x is string => typeof x === 'string');
     } catch { /* ignore corrupt recents */ }
-    await Promise.all([this.loadRoot(), this.refreshStatus(), this.refreshDocsRuns()]);
+    void this.refreshStatus();
+    void this.refreshDocsRuns();
     void this.loadTags();
-    await this.restoreView();
+    await Promise.all([this.loadRoot(), this.restoreView()]);
   }
 
   startPolling(): void {
@@ -546,6 +539,12 @@ class VaultStore {
     visit(this.roots);
   }
 
+  async expandAll(): Promise<void> {
+    if (!this.current) return;
+    const dirs = this.roots.filter((n) => n.entry.kind === 'dir');
+    await Promise.all(dirs.map((d) => (d.open ? Promise.resolve() : this.toggleDir(d))));
+  }
+
   /** Depth-first flatten of the open tree for the virtualized list. */
   flatTree(): TreeNode[] {
     const out: TreeNode[] = [];
@@ -652,6 +651,23 @@ class VaultStore {
     await this.open(step.target, { fromHistory: true });
   }
 
+  async navigateBackTo(index: number): Promise<void> {
+    const step = jumpNavStack(this.backStack, this.forwardStack, this.notePath, index);
+    if (!step) return;
+    this.backStack = step.sourceStack; this.forwardStack = step.otherStack;
+    await this.open(step.target, { fromHistory: true });
+  }
+
+  async navigateForwardTo(index: number): Promise<void> {
+    const step = jumpNavStack(this.forwardStack, this.backStack, this.notePath, index);
+    if (!step) return;
+    this.forwardStack = step.sourceStack; this.backStack = step.otherStack;
+    await this.open(step.target, { fromHistory: true });
+  }
+
+  scrollToHeading(text: string): void { this.headingScrollRequest = { text, seq: ++this.headingSeq }; }
+  openDetailSection(section: string): void { this.detailSectionRequest = { section, seq: ++this.detailSecSeq }; }
+
   /** Open / Rename / Trash / tab switches all pass through here. A refusal
    *  says why (S18-21) — a silent no-op read as a dead click. */
   private async canLeaveNote(): Promise<boolean> {
@@ -703,11 +719,16 @@ class VaultStore {
         this.backlinksLoading = false;
         this.loadingMoreBacklinks = false;
       }
+      if (this.filePath !== null || this.fileBlobUrl !== null || this.fileText !== null) {
+        this.clearFileView();
+      }
       this.note = n;
       this.notePath = path;
       this.draft = n.raw;
       this.dirty = false;
       this.conflict = false;
+      this.saveError = null;
+      this.activeHeadingId = '';
       try {
         this.flushDraft(); // a debounced draft of this note must be on disk first
         const saved = JSON.parse(lsGet(this.draftKey(id, path)) ?? 'null');
@@ -862,45 +883,26 @@ class VaultStore {
   private async restoreView(): Promise<void> {
     if (!this.current) return;
     let saved: { tabs?: unknown; active?: unknown; mode?: unknown; graphLocal?: unknown; historyPath?: unknown; historySince?: unknown } = {};
-    try {
-      saved = JSON.parse(lsGet(this.viewKey()) ?? '{}');
-    } catch {
-      /* corrupt blob — start clean */
-    }
-    const tabs = (Array.isArray(saved.tabs) ? saved.tabs : []).filter(
-      (t): t is VaultTab =>
-        !!t &&
-        typeof t === 'object' &&
-        ((t as VaultTab).kind === 'note' || (t as VaultTab).kind === 'file') &&
-        typeof (t as VaultTab).path === 'string',
-    );
+    try { saved = JSON.parse(lsGet(this.viewKey()) ?? '{}'); } catch { /* start clean */ }
+    const tabs = (Array.isArray(saved.tabs) ? saved.tabs : []).filter((t): t is VaultTab =>
+      !!t && typeof t === 'object' && ((t as VaultTab).kind === 'note' || (t as VaultTab).kind === 'file') && typeof (t as VaultTab).path === 'string');
     this.tabs = tabs;
     const active = typeof saved.active === 'number' ? saved.active : tabs.length - 1;
     this.activeTab = Math.min(Math.max(active, -1), tabs.length - 1);
     this.graphLocal = saved.graphLocal === true;
     this.historyPath = typeof saved.historyPath === 'string' ? saved.historyPath : '';
     this.historySince = typeof saved.historySince === 'string' ? saved.historySince : '';
-    if (saved.mode === 'graph') {
-      if (this.graphLocal && this.activeTab >= 0) await this.activateTab(this.activeTab);
-      this.centerMode = 'graph';
-    } else if (saved.mode === 'trash' || saved.mode === 'history') {
-      this.centerMode = saved.mode;
-    } else if (saved.mode === 'docs-agents') {
-      this.centerMode = 'docs-agents';
-    } else if (this.activeTab >= 0) {
-      await this.activateTab(this.activeTab);
-    }
+    if (saved.mode === 'graph') { if (this.graphLocal && this.activeTab >= 0) await this.activateTab(this.activeTab); this.centerMode = 'graph'; }
+    else if (saved.mode === 'trash' || saved.mode === 'history') this.centerMode = saved.mode;
+    else if (saved.mode === 'docs-agents') this.centerMode = 'docs-agents';
+    else if (this.activeTab >= 0) await this.activateTab(this.activeTab);
   }
 
   // -- non-markdown file viewer ---------------------------------------------------
 
   async openFile(path: string, opts: { newTab?: boolean } = {}): Promise<void> {
-    if (!this.current) return;
-    // Leaving a dirty note for a file view must not lose the edit.
-    if (!(await this.canLeaveNote())) return;
-    // Supersede any note load still in flight so it cannot replace this file.
-    this.noteLoadSeq += 1;
-    this.noteOpenError = null;
+    if (!this.current || !(await this.canLeaveNote())) return;
+    this.noteLoadSeq += 1; this.noteOpenError = null;
     this.claimTab({ kind: 'file', path }, opts.newTab);
     await this.loadFile(path);
     this.persistView();
@@ -908,48 +910,37 @@ class VaultStore {
 
   private clearFileView(): void {
     if (this.fileBlobUrl) URL.revokeObjectURL(this.fileBlobUrl);
-    this.filePath = null;
-    this.fileText = null;
-    this.fileBlobUrl = null;
-    this.fileSize = 0;
-    this.fileError = '';
-    this.fileLoading = false;
+    this.filePath = null; this.fileText = null; this.fileBlobUrl = null;
+    this.fileSize = 0; this.fileError = ''; this.fileLoading = false;
   }
 
   private async loadFile(path: string): Promise<void> {
     if (!this.current) return;
     const vaultId = this.current.id;
     this.clearFileView();
-    this.filePath = path;
-    this.fileLoading = true;
-    this.centerMode = 'file';
+    this.filePath = path; this.fileLoading = true; this.centerMode = 'file';
     try {
-      const url = await authedBlobUrl(assetPath(this.wsId, vaultId, path));
-      // Async guards: user may have switched files/vaults while fetching.
-      if (this.filePath !== path || this.current?.id !== vaultId) {
-        URL.revokeObjectURL(url);
-        return;
-      }
+      const asset = assetPath(this.wsId, vaultId, path);
       if (/\.(png|jpe?g|gif|webp|svg|avif|bmp|ico|pdf)$/i.test(path)) {
+        const url = await authedBlobUrl(asset);
+        if (this.filePath !== path || this.current?.id !== vaultId) { URL.revokeObjectURL(url); return; }
         this.fileBlobUrl = url;
       } else {
-        // Text files never use the blob URL — read the body and drop the URL so
-        // a 100 MB JSON isn't held in memory twice (blob + string).
-        const blob = await (await fetch(url)).blob();
-        URL.revokeObjectURL(url);
-        if (this.filePath !== path) return;
-        this.fileSize = blob.size;
-        if (blob.size > MAX_TEXT_FILE) {
-          this.fileError = `File is too large to display (${(blob.size / 1024 / 1024).toFixed(1)} MB)`;
-        } else {
-          this.fileText = await blob.text();
+        const resp = await authedResponse(asset);
+        if (this.filePath !== path || this.current?.id !== vaultId) { void resp.body?.cancel(); return; }
+        const contentLen = Number(resp.headers.get('content-length') ?? 0);
+        if (Number.isFinite(contentLen) && contentLen > MAX_TEXT_FILE) {
+          this.fileSize = contentLen; this.fileError = `File is too large to display (${(contentLen / 1024 / 1024).toFixed(1)} MB)`;
+          void resp.body?.cancel(); return;
         }
+        const text = await resp.text();
+        if (this.filePath !== path || this.current?.id !== vaultId) return;
+        this.fileSize = text.length;
+        if (text.length > MAX_TEXT_FILE) this.fileError = `File is too large to display (${(text.length / 1024 / 1024).toFixed(1)} MB)`;
+        else this.fileText = text;
       }
-    } catch (e) {
-      if (this.filePath === path) this.fileError = msg(e);
-    } finally {
-      if (this.filePath === path) this.fileLoading = false;
-    }
+    } catch (e) { if (this.filePath === path) this.fileError = msg(e); }
+    finally { if (this.filePath === path) this.fileLoading = false; }
   }
 
   async reloadBacklinks(): Promise<void> {
@@ -1008,6 +999,7 @@ class VaultStore {
   onDraftChange(content: string): void {
     this.draft = content;
     this.dirty = content !== (this.note?.raw ?? '');
+    this.saveError = null;
     this.persistDraft(true);
     if (this.saveTimer) clearTimeout(this.saveTimer);
     if (this.dirty && !this.conflict && !this.holdAutosave) {
@@ -1027,6 +1019,7 @@ class VaultStore {
     const id = this.current.id, path = this.notePath, wsId = this.wsId;
     const before = this.note;
     this.saving = true;
+    this.saveError = null;
     this.savePromise = (async () => {
       try {
         // Drain changes typed during a slow save as well as the initial draft.
@@ -1043,17 +1036,23 @@ class VaultStore {
           this.note = { ...this.note!, raw: savedDraft, meta };
           this.dirty = this.draft !== savedDraft;
           this.conflict = false;
+          this.saveError = null;
           this.persistDraft();
         } while (this.dirty);
         this.busyRetries = 0;
         this.saveEpoch += 1;
+        this.lastSavedAt = Date.now();
         // No backlinks reload: saving X cannot change X's INCOMING links.
         return true;
       } catch (e) {
         const kind = vaultConflictKind(e);
         if (kind === 'disk') this.conflict = true;
         else if (kind === 'busy') this.retryBusySave(id, path);
-        else toasts.error('Couldn’t save the note', msg(e));
+        else {
+          const errText = msg(e);
+          this.saveError = errText;
+          toasts.error('Couldn’t save the note', errText);
+        }
         return false;
       } finally {
         this.saving = false;
@@ -1104,6 +1103,7 @@ class VaultStore {
       }
       this.dirty = false;
       this.conflict = false;
+      this.saveError = null;
       await this.open(this.notePath);
     }
   }
@@ -1197,7 +1197,7 @@ class VaultStore {
       const active = this.tabs[this.activeTab];
       this.tabs = this.tabs.filter(t => !removed(t.path));
       if (this.notePath && removed(this.notePath)) {
-        this.note = null; this.notePath = null; this.draft = ''; this.dirty = false; this.conflict = false;
+        this.note = null; this.notePath = null; this.draft = ''; this.dirty = false; this.conflict = false; this.saveError = null;
       }
       if (active && removed(active.path)) {
         this.activeTab = -1;
@@ -1211,6 +1211,29 @@ class VaultStore {
       toasts.error('Couldn’t move it to trash', msg(e));
     }
   }
+
+  async trashMany(paths: string[]): Promise<void> {
+    if (!this.current || paths.length === 0) return;
+    const current = this.selectionOwner();
+    if (!(await this.canLeaveNote()) || !current()) return;
+    const wsId = this.wsId, vaultId = this.current.id;
+    let moved = 0; const failed: string[] = []; const removedSet = new Set<string>();
+    for (const p of paths) {
+      if (!current()) return;
+      try { await deleteVaultNote(wsId, vaultId, p); removedSet.add(p); moved += 1; } catch { failed.push(p); }
+    }
+    if (!current()) return;
+    if (moved === 0) { if (failed.length) toasts.error('Couldn’t move items to trash', failed.slice(0, 3).join(', ')); return; }
+    const removed = (p: string) => [...removedSet].some((r) => p === r || p.startsWith(`${r}/`));
+    const active = this.tabs[this.activeTab];
+    this.tabs = this.tabs.filter((t) => !removed(t.path));
+    if (this.notePath && removed(this.notePath)) { this.note = null; this.notePath = null; this.draft = ''; this.dirty = false; this.conflict = false; this.saveError = null; }
+    if (active && removed(active.path)) { this.activeTab = -1; this.centerMode = 'empty'; if (this.tabs.length) await this.activateTab(0); }
+    else this.activeTab = active ? this.tabs.findIndex((t) => t.path === active.path) : -1;
+    this.persistView(); await this.refreshTree(); void this.refreshStatus();
+    toasts.push('success', moved === 1 ? 'Moved 1 item to trash' : `Moved ${moved} items to trash`, failed.length ? `${failed.length} couldn’t be moved` : undefined, 6000, { action: { label: 'Show trash', run: () => this.openTrash() } });
+  }
+  searchInFolder(dir: string): void { this.leftMode = 'search'; const p = dir.replace(/\/+$/, ''); this.searchQuery = p ? `path:${p}/ ` : ''; this.searchFocusSeq += 1; }
 
   async openHistory(path = '', since = ''): Promise<void> {
     if (!(await this.canLeaveNote())) return;
@@ -1290,19 +1313,12 @@ class VaultStore {
 
   async loadTags(): Promise<void> {
     if (!this.current) return;
-    const id = this.current.id, workspace = this.wsId, generation = this.lookupGeneration;
-    const sequence = ++this.tagsSequence;
+    const id = this.current.id, workspace = this.wsId, generation = this.lookupGeneration, sequence = ++this.tagsSequence;
     const current = () => this.current?.id === id && this.wsId === workspace && this.lookupGeneration === generation && this.tagsSequence === sequence;
-    this.tagsLoading = true;
-    this.tagsError = '';
-    try {
-      const next = await vaultTags(workspace, id);
-      if (current()) this.tags = next;
-    } catch (e) {
-      if (current()) this.tagsError = msg(e);
-    } finally {
-      if (current()) this.tagsLoading = false;
-    }
+    this.tagsLoading = true; this.tagsError = '';
+    try { const next = await vaultTags(workspace, id); if (current()) this.tags = next; }
+    catch (e) { if (current()) this.tagsError = msg(e); }
+    finally { if (current()) this.tagsLoading = false; }
   }
 
   async switcherQuery(q: string, signal?: AbortSignal): Promise<VaultSwitchHit[]> {
@@ -1315,33 +1331,23 @@ class VaultStore {
 
   async validateOkf(): Promise<void> {
     if (!this.current) return;
-    const current = this.selectionOwner();
-    this.okfBusy = true;
-    try {
-      const report = await okfValidate(this.wsId, this.current.id);
-      if (current()) this.okfReport = report;
-    } catch (e) {
-      if (current()) toasts.error('Couldn’t validate OKF', msg(e));
-    } finally {
-      if (current()) this.okfBusy = false;
-    }
+    const current = this.selectionOwner(); this.okfBusy = true;
+    try { const report = await okfValidate(this.wsId, this.current.id); if (current()) this.okfReport = report; }
+    catch (e) { if (current()) toasts.error('Couldn’t validate OKF', msg(e)); }
+    finally { if (current()) this.okfBusy = false; }
   }
 
   async generateIndexes(): Promise<void> {
     if (!this.current) return;
-    const current = this.selectionOwner();
-    this.okfBusy = true;
+    const current = this.selectionOwner(); this.okfBusy = true;
     try {
       const r = await okfIndexes(this.wsId, this.current.id);
       toasts.success(`${r.written} index.md files written`);
       if (!current()) return;
       await this.refreshTree();
       if (current()) await this.validateOkf();
-    } catch (e) {
-      if (current()) toasts.error('Couldn’t generate OKF indexes', msg(e));
-    } finally {
-      if (current()) this.okfBusy = false;
-    }
+    } catch (e) { if (current()) toasts.error('Couldn’t generate OKF indexes', msg(e)); }
+    finally { if (current()) this.okfBusy = false; }
   }
 }
 
@@ -1350,21 +1356,12 @@ function mergeLevel(prev: TreeNode[], entries: VaultDirEntry[], depth: number): 
   const old = new Map(prev.map((n) => [n.entry.path, n]));
   return entries.map((e) => {
     const ex = old.get(e.path);
-    if (ex) {
-      ex.entry = e;
-      ex.depth = depth;
-      return ex;
-    }
+    if (ex) { ex.entry = e; ex.depth = depth; return ex; }
     return { entry: e, depth, open: false, loaded: false, loading: false, children: [] };
   });
 }
 
-/** Every vault failure (tree, save, rescan, OKF) is described the one way:
- *  `loadErrorText` — a human cause, never WebKit's bare "Load failed". */
-function msg(e: unknown): string {
-  return loadErrorText(e);
-}
-
+function msg(e: unknown): string { return loadErrorText(e); }
 export const vault = new VaultStore();
 
 /** Field-wise equality of two status snapshots (assign only on change). */

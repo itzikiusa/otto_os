@@ -4,6 +4,7 @@
 // open in the Split / Grid panes, and every follow-up is typed in a seat.
 
 import { api } from '../../../lib/api/client';
+import { copyWithToast } from '../../../lib/clipboard';
 import type { MenuItem } from '../../../lib/contextmenu.svelte';
 import { withQuote } from '../../../lib/quote/quote';
 import { pluralNoun } from '../../../lib/plural';
@@ -248,11 +249,34 @@ async function sendAnswer(id: string, target: string): Promise<void> {
   await messageThread(id, target, withQuote('', text));
 }
 
+/** Copy a seat's or synthesis's last answer to the clipboard. */
+export async function copyAnswer(id: string): Promise<void> {
+  const { text, error } = await answerFor(id);
+  if (error) {
+    toasts.error('Couldn’t load the answer', error);
+    return;
+  }
+  if (!text.trim()) {
+    toasts.info('No answer to copy yet', 'Wait for it to answer, then try again.');
+    return;
+  }
+  await copyWithToast(text, 'Copied answer');
+}
+
+/** Keep this seat as the sole focused thread (closes the other panes from Split/Grid). */
+export function keepSeat(id: string): void {
+  const label = paneSeatLabel(id) ?? runtimeThreads.get(id)?.title ?? 'seat';
+  threads.openGroup([id]);
+  toasts.info('Kept this seat', label);
+}
+
 /** A seat's or the synthesis's result actions (its chip menu, its ⋯). */
 export function answerItems(id: string): MenuItem[] {
   const own = new Set([id, ...(membersOf(id)?.seats ?? []).map((s) => s.id)]);
   const targets = relayTargets(id).filter((t) => !own.has(t.id)).slice(0, 12);
   return [
+    { label: 'Copy answer', icon: 'copy', action: () => void copyAnswer(id) },
+    { label: 'Keep this seat', icon: 'check', action: () => keepSeat(id) },
     { label: 'Continue with this answer', icon: 'edit', action: () => void continueWithAnswer(id) },
     {
       label: 'Send to a thread',

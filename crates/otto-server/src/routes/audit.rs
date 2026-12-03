@@ -27,25 +27,72 @@ pub async fn list(
 ) -> ApiResult<Json<AuditLogResp>> {
     require_root(&user)?;
     let repo = AuditRepo::new(ctx.pool.clone());
-    let entries = repo.list(&q).await?;
-    let total = repo.count(&q).await?;
+    let (entries, total) = tokio::try_join!(repo.list(&q), repo.count(&q))?;
     Ok(Json(AuditLogResp { entries, total }))
 }
 
-/// `GET /api/v1/security-posture` (root only) — a snapshot the Trust & Safety
-/// Center renders: network-listener state + bind port, loopback-only status,
-/// and the count of active API tokens. Saved settings identify pending restarts.
 pub async fn posture(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SecurityPostureResp>> {
     require_root(&user)?;
-
-    // The network listener is stored as `{ "enabled": bool, "port": u16 }` (see
-    // ottod's boot). These are desired settings, not proof of a live socket.
-    let listener = SettingsRepo::new(ctx.pool.clone())
-        .get("network_listener")
-        .await?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let settings = SettingsRepo::new(ctx.pool.clone());
+    let auth_repo = AuthRepo::new(ctx.pool.clone());
+    let plugins_repo = ctx.plugins.repo();
+    let (
+        listener,
+        active_api_tokens,
+        active_shares,
+        active_phone_devices,
+        page_count,
+        freelist_count,
+        journal_mode,
+        enabled_plugins,
+    ) = tokio::join!(
+        settings.get("network_listener"),
+        auth_repo.count_active_api_tokens(),
+        async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM auth_sessions WHERE kind = 'share' AND expires_at > ?",
+            )
+            .bind(&now)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap_or(0)
+        },
+        async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM phone_devices WHERE expires_at > ? AND idle_expires_at > ?",
+            )
+            .bind(&now)
+            .bind(&now)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap_or(0)
+        },
+        async {
+            sqlx::query_scalar::<_, i64>("PRAGMA page_count")
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap_or(0)
+        },
+        async {
+            sqlx::query_scalar::<_, i64>("PRAGMA freelist_count")
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap_or(0)
+        },
+        async {
+            sqlx::query_scalar::<_, String>("PRAGMA journal_mode")
+                .fetch_one(&ctx.pool)
+                .await
+                .ok()
+        },
+        async { plugins_repo.list_enabled().await.unwrap_or_default() },
+    );
+    let listener = listener?;
+    let active_api_tokens = active_api_tokens?;
     let configured_enabled = listener
         .as_ref()
         .and_then(|v| v.get("enabled").and_then(Value::as_bool))
@@ -59,40 +106,6 @@ pub async fn posture(
     let desired_port = configured_port.or_else(|| ctx.base_url.rsplit(':').next()?.parse().ok());
     let network_listener_restart_required = configured_enabled != network_listener
         || (configured_enabled && desired_port != network_listener_port);
-
-    let active_api_tokens = AuthRepo::new(ctx.pool.clone())
-        .count_active_api_tokens()
-        .await?;
-
-    let now = chrono::Utc::now().to_rfc3339();
-    let active_shares: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM auth_sessions WHERE kind = 'share' AND expires_at > ?",
-    )
-    .bind(&now)
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap_or(0);
-    let active_phone_devices: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM phone_devices WHERE expires_at > ? AND idle_expires_at > ?",
-    )
-    .bind(&now)
-    .bind(&now)
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap_or(0);
-    let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap_or(0);
-    let freelist_count: i64 = sqlx::query_scalar("PRAGMA freelist_count")
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap_or(0);
-    let journal_mode: Option<String> = sqlx::query_scalar("PRAGMA journal_mode")
-        .fetch_one(&ctx.pool)
-        .await
-        .ok();
-    let enabled_plugins = ctx.plugins.repo().list_enabled().await.unwrap_or_default();
     let plugin_sources: Vec<(String, String)> = enabled_plugins
         .iter()
         .map(|p| (p.slug.clone(), p.source.clone()))

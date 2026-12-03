@@ -7,7 +7,9 @@
   // before this change" re-blames the file at the commit's parent (following
   // renames via porcelain `previous`), with Back to return.
   import type { BlameLine, BlameResp } from '../api/types';
+  import { tick } from 'svelte';
   import { api, isAbortError } from '../api/client';
+  import { copyWithToast } from '../clipboard';
   import { gitBridge } from './gitBridge.svelte';
   import Icon from '../components/Icon.svelte';
   import LoadState from '../components/LoadState.svelte';
@@ -29,14 +31,19 @@
   let { repoId, path, rev, onclose, onfocuscommit }: Props = $props();
 
   /** "Blame before this change" hops, newest last; empty = the props target. */
-  let hops = $state<{ rev: string; path: string }[]>([]);
+  let hops = $state<{ rev: string; path: string; fromLine: number }[]>([]);
+  let wrapLines = $state(false);
+  /** Line number to restore after a blame hop / Back / Reset loads. */
+  let pendingLine: number | null = null;
   // A new file/rev from the parent starts a fresh trail.
   $effect(() => {
     void path;
     void rev;
     hops = [];
+    pendingLine = null;
   });
   const target = $derived(hops.at(-1) ?? { rev: rev ?? 'HEAD', path });
+  const rootRevLabel = $derived(rev ? (rev.length === 40 ? rev.slice(0, 8) : rev) : 'HEAD');
 
   const hl = new DeferredHighlighter();
   let hlReady = $state(false);
@@ -92,14 +99,15 @@
     run: BlameLine;
     first: boolean;
     n: string;
+    lineNum: number;
     code: string | null;
   }
   const rows = $derived.by((): Row[] => {
     const out: Row[] = [];
     for (const run of lines) {
       const text = run.text ?? [];
-      if (text.length === 0) out.push({ run, first: true, n: range(run.line_start, run.count), code: null });
-      else text.forEach((t, k) => out.push({ run, first: k === 0, n: String(run.line_start + k), code: t }));
+      if (text.length === 0) out.push({ run, first: true, n: range(run.line_start, run.count), lineNum: run.line_start, code: null });
+      else text.forEach((t, k) => out.push({ run, first: k === 0, n: String(run.line_start + k), lineNum: run.line_start + k, code: t }));
     }
     return out;
   });
@@ -116,10 +124,25 @@
       (r) => [r.n, r.first ? `${r.run.author}\n${r.run.short_sha}\n${day(r.run.at)}` : '', r.code ?? r.run.summary].join('\n'),
     ),
   );
-  // A new blame starts at the top.
+  // A new blame starts at the preserved hop line (if any) or the top.
   $effect(() => {
-    void blame;
-    tw.reset(bodyEl);
+    const currentBlame = blame;
+    if (!currentBlame) return;
+    const anchor = pendingLine;
+    pendingLine = null;
+    if (anchor !== null && rows.length > 0) {
+      const found = rows.findIndex((r) => r.lineNum >= anchor);
+      const idx = found >= 0 ? found : rows.length - 1;
+      const top = Math.max(0, idx * tw.rowH - Math.round((bodyEl?.clientHeight ?? 300) / 3));
+      tw.scrollTop = top;
+      if (bodyEl) bodyEl.scrollTop = top;
+      const targetLine = rows[idx].lineNum;
+      void tick().then(() => {
+        bodyEl?.querySelector<HTMLElement>(`tr[data-blame-line="${targetLine}"]`)?.scrollIntoView({ block: 'center' });
+      });
+    } else {
+      tw.reset(bodyEl);
+    }
   });
   /** Widest line range, so the gutter keeps one width while rows window in
    *  and out (auto table layout sizes columns from the MOUNTED rows only). */
@@ -135,9 +158,29 @@
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString();
   }
 
-  function blameBefore(l: BlameLine): void {
+  function blameBefore(l: BlameLine, lineNum: number): void {
     if (!l.previous) return;
-    hops = [...hops, { rev: l.previous.sha, path: l.previous.path }];
+    pendingLine = lineNum;
+    hops = [...hops, { rev: l.previous.sha, path: l.previous.path, fromLine: lineNum }];
+  }
+
+  function hopBack(): void {
+    const last = hops.at(-1);
+    if (!last) return;
+    pendingLine = last.fromLine;
+    hops = hops.slice(0, -1);
+  }
+
+  function resetToHead(): void {
+    if (hops.length === 0) return;
+    pendingLine = hops[0].fromLine;
+    hops = [];
+  }
+
+  function copySha(e: MouseEvent, l: BlameLine): void {
+    e.stopPropagation();
+    const val = e.shiftKey ? l.sha : l.short_sha;
+    void copyWithToast(val, e.shiftKey ? 'full commit SHA' : 'commit SHA');
   }
 
   function focusCommit(sha: string): void {
@@ -156,18 +199,40 @@
     <Icon name="user" size={13} />
     <span class="bl-title mono" title={target.path}>{target.path}</span>
     {#if blame}<span class="chip mono">{blame.rev.length === 40 ? blame.rev.slice(0, 8) : blame.rev}</span>{/if}
+    {#if hops.length > 0}
+      <span class="chip" title="Blame history depth ({hops.length} {hops.length === 1 ? 'hop' : 'hops'} back)">Hop {hops.length}</span>
+    {/if}
     <span class="grow"></span>
     {#if hops.length > 0}
       <button
         type="button"
         class="btn small ghost"
-        onclick={() => (hops = hops.slice(0, -1))}
-        title="Back to the previous blame"
-        aria-label="Back to the previous blame"
+        onclick={hopBack}
+        title="Back to the previous blame revision"
+        aria-label="Back to the previous blame revision"
       >
         <Icon name="undo" size={12} /> Back
       </button>
+      <button
+        type="button"
+        class="btn small ghost"
+        onclick={resetToHead}
+        title="Reset blame back to {rootRevLabel}"
+        aria-label="Reset blame back to {rootRevLabel}"
+      >
+        Reset to {rootRevLabel}
+      </button>
     {/if}
+    <button
+      type="button"
+      class="icon-btn bl-wrap"
+      aria-pressed={wrapLines}
+      onclick={() => (wrapLines = !wrapLines)}
+      title={wrapLines ? 'Long lines wrap — click to scroll horizontally' : 'Long lines scroll horizontally — click to wrap'}
+      aria-label={wrapLines ? 'Disable line wrapping' : 'Wrap long lines'}
+    >
+      <Icon name="wrap" size={13} />
+    </button>
     {#if onclose}
       <button type="button" class="icon-btn" onclick={onclose} aria-label="Close blame" title="Close blame">
         <Icon name="x" size={14} />
@@ -183,12 +248,12 @@
     {:else if !blame || lines.length === 0}
       <p class="bl-msg">Nothing to blame — the file is empty at this revision.</p>
     {:else}
-      <table class="bl-table" style="--bl-gutter:{gutterCh}ch">
+      <table class="bl-table" class:wrap={wrapLines} style="--bl-gutter:{gutterCh}ch">
         <tbody>
           {#if win.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style="height:{win.top}px"></td></tr>{/if}
           {#each rows.slice(win.start, win.end) as r, j (`${r.run.sha}-${r.n}-${win.start + j}`)}
             {@const l = r.run}
-            <tr class:bl-run-start={r.first}>
+            <tr class:bl-run-start={r.first} data-blame-line={r.lineNum}>
               <td class="bl-gutter mono">{r.n}</td>
               <td class="bl-who">
                 {#if r.first}
@@ -205,16 +270,29 @@
                 {/if}
               </td>
               <td class="bl-act">
-                {#if r.first && l.previous}
-                  <button
-                    type="button"
-                    class="icon-btn bl-before"
-                    onclick={() => blameBefore(l)}
-                    title="Blame before this change ({l.short_sha}^)"
-                    aria-label="Blame before this change ({l.short_sha})"
-                  >
-                    <Icon name="clock" size={12} />
-                  </button>
+                {#if r.first}
+                  <span class="bl-act-row">
+                    <button
+                      type="button"
+                      class="icon-btn bl-before"
+                      onclick={(e) => copySha(e, l)}
+                      title="Copy SHA ({l.short_sha}) — Shift-click for full SHA"
+                      aria-label="Copy commit SHA {l.short_sha}"
+                    >
+                      <Icon name="copy" size={12} />
+                    </button>
+                    {#if l.previous}
+                      <button
+                        type="button"
+                        class="icon-btn bl-before"
+                        onclick={() => blameBefore(l, r.lineNum)}
+                        title="Blame before this change ({l.short_sha}^)"
+                        aria-label="Blame before this change ({l.short_sha})"
+                      >
+                        <Icon name="clock" size={12} />
+                      </button>
+                    {/if}
+                  </span>
                 {/if}
               </td>
               {#if r.code === null}
@@ -253,6 +331,10 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .bl-wrap[aria-pressed='true'] {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
   .grow {
     flex: 1;
   }
@@ -271,9 +353,14 @@
     color: var(--text-dim);
   }
   .bl-table {
-    width: 100%;
+    width: max-content;
+    min-width: 100%;
     border-collapse: collapse;
     font-size: var(--fs-xs);
+  }
+  .bl-table.wrap {
+    width: 100%;
+    table-layout: auto;
   }
   .bl-table tr:hover {
     background: var(--hover);
@@ -323,8 +410,14 @@
   }
   .bl-act {
     width: 1%;
+    white-space: nowrap;
     padding: 1px 2px;
     vertical-align: top;
+  }
+  .bl-act-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
   }
   .bl-before {
     opacity: 0.6;
@@ -336,11 +429,13 @@
   .bl-code {
     padding: 1px 8px;
     vertical-align: top;
-    overflow: hidden;
-    max-width: 0;
     color: var(--text);
     white-space: pre;
-    text-overflow: ellipsis;
+  }
+  .bl-table.wrap .bl-code {
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-wrap: anywhere;
   }
   .bl-summary {
     color: var(--text-dim);

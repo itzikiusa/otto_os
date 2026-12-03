@@ -35,9 +35,9 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg.into())
 }
 
-/// Write a single `Content-Length` framed payload to `writer`, enforcing the
-/// 16 MiB outgoing cap.
-pub async fn write_frame_bytes<W>(writer: &mut W, payload: &[u8]) -> io::Result<()>
+/// Write a single `Content-Length` framed payload to `writer` without flushing,
+/// formatting the header on the stack to avoid heap allocation.
+pub async fn write_frame_bytes_no_flush<W>(writer: &mut W, payload: &[u8]) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
@@ -47,9 +47,24 @@ where
             payload.len()
         )));
     }
-    let header = format!("Content-Length: {}\r\n\r\n", payload.len());
-    writer.write_all(header.as_bytes()).await?;
-    writer.write_all(payload).await?;
+    let mut hdr_buf = [0u8; 64];
+    let hdr_len = {
+        use std::io::Write;
+        let mut cursor = io::Cursor::new(&mut hdr_buf[..]);
+        let _ = write!(cursor, "Content-Length: {}\r\n\r\n", payload.len());
+        cursor.position() as usize
+    };
+    writer.write_all(&hdr_buf[..hdr_len]).await?;
+    writer.write_all(payload).await
+}
+
+/// Write a single `Content-Length` framed payload to `writer`, enforcing the
+/// 16 MiB outgoing cap.
+pub async fn write_frame_bytes<W>(writer: &mut W, payload: &[u8]) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    write_frame_bytes_no_flush(writer, payload).await?;
     writer.flush().await
 }
 

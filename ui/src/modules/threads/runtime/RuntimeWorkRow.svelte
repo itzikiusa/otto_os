@@ -11,9 +11,10 @@
   // (ComposerPendingApprovalActions.tsx).
   import { getContext } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
+  import { copyWithToast } from '../../../lib/clipboard';
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import type { ApprovalDecision, TurnItem } from '../../../lib/api/types';
-  import InlineDiff from '../../agents/conversation/InlineDiff.svelte'; // ui-guards: allow — shared chat diff
+  import { inlineDiff } from '../../agents/conversation/inlineDiffLazy'; // ui-guards: allow — shared chat diff
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import { lastLine, patchToDiff } from '../../agents/conversation/format'; // ui-guards: allow — shared chat helpers
   import RuntimeApprovalRow from './RuntimeApprovalRow.svelte';
@@ -47,8 +48,10 @@
     cwd?: string | null;
     /** Opened from the start (Agents & tasks' drill-in). */
     startOpen?: boolean;
+    /** Open the thread's Changes surface on a modified file. */
+    onopendiff?: (path: string) => void;
   }
-  let { sessionId = '', item, output = '', pending, note = null, onrespond, agentId = null, cwd = null, startOpen = false }: Props = $props();
+  let { sessionId = '', item, output = '', pending, note = null, onrespond, agentId = null, cwd = null, startOpen = false, onopendiff }: Props = $props();
   const runNotice = $derived(item.type === 'system_notice' ? runNoticeOf(item.message) : null);
   /** Threads opened from this one: their live cards / "finished" line. */
   const childNotice = $derived(item.type === 'system_notice' ? threadNoticeOf(item.message) : null);
@@ -59,7 +62,7 @@
   const open = $derived(choices.get(item.id) ?? startOpen);
   const toggle = (): void => void choices.set(item.id, !open);
   let outEl = $state<HTMLPreElement | null>(null);
-  let follow = true;
+  let follow = $state(true);
 
   const ICONS: Partial<Record<TurnItem['type'], IconName>> = {
     reasoning: 'sparkle',
@@ -77,15 +80,15 @@
   const failed = $derived(item.status === 'failed' || item.type === 'error');
   const stopped = $derived(item.status === 'cancelled' || item.status === 'interrupted');
   const label = $derived(rowLabel(item, cwd));
-  const liveReasoningElapsed = $derived.by(() => {
-    if (!running || item.type !== 'reasoning' || !item.started_at) return null;
+  const liveElapsed = $derived.by(() => {
+    if (!running || !item.started_at) return null;
     const startMs = Date.parse(item.started_at);
     if (!Number.isFinite(startMs)) return null;
     const elapsed = Math.max(0, now() - startMs);
     return elapsed >= 1000 ? formatDuration(elapsed) : null;
   });
   // An error has no meaningful duration ("Provider error · 0ms" read as noise).
-  const took = $derived(item.type === 'error' ? null : (itemDuration(item) ?? liveReasoningElapsed));
+  const took = $derived(item.type === 'error' ? null : (itemDuration(item) ?? liveElapsed));
   function hasAtLeastNewlines(raw: string, minCount: number): boolean {
     let found = 0;
     for (let i = 0; i < raw.length; i++) {
@@ -169,21 +172,45 @@
               : false,
   );
 
+  // Gated behind `open` so closed rows never allocate DiffResp or stringify inputs.
+  const fileDiff = $derived(open && patch && item.type === 'file_change' ? patchToDiff(patch, item.file_name) : null);
+  const toolInputJson = $derived.by(() => {
+    if (!open || item.type !== 'dynamic_tool') return '';
+    return typeof item.input === 'string' ? item.input : JSON.stringify(item.input, null, 2);
+  });
+
   $effect(() => {
     if (open && item.detail_omitted && sessionId) {
       void runtimeViews.ensureItemDetail(sessionId, item.id);
     }
   });
 
-  // Pin the output to its bottom while the reader follows it.
+  // Pin command output to bottom via single rAF (no sync layout thrash per delta).
+  let outRaf = 0;
   $effect(() => {
     void commandOut;
-    if (outEl && follow) outEl.scrollTop = outEl.scrollHeight;
+    const el = outEl;
+    if (!el || !follow) return;
+    if (!outRaf) {
+      outRaf = requestAnimationFrame(() => {
+        outRaf = 0;
+        if (outEl && follow) outEl.scrollTop = outEl.scrollHeight;
+      });
+    }
+    return () => {
+      if (outRaf) {
+        cancelAnimationFrame(outRaf);
+        outRaf = 0;
+      }
+    };
   });
   function onOutScroll(): void {
     if (outEl) follow = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight <= 8;
   }
-  const json = (v: unknown): string => (typeof v === 'string' ? v : JSON.stringify(v, null, 2));
+  function resumeFollow(): void {
+    follow = true;
+    if (outEl) outEl.scrollTop = outEl.scrollHeight;
+  }
 </script>
 
 {#if runNotice}
@@ -264,15 +291,40 @@
           <p class="rw-tail" data-testid="runtime-item-loading">{detailLoading ? 'Loading details…' : 'Details unavailable.'}</p>
         {/if}
       {:else if item.type === 'command_execution'}
+        <div class="rw-acts">
+          {#if item.input}
+            <button type="button" class="rw-act" onclick={() => void copyWithToast(item.input, 'command')} title="Copy command"><Icon name="copy" size={12} /> Copy command</button>
+          {/if}
+          {#if commandOut}
+            <button type="button" class="rw-act" onclick={() => void copyWithToast(commandOut, 'output')} title="Copy output"><Icon name="copy" size={12} /> Copy output</button>
+          {/if}
+          {#if running && !follow}
+            <button type="button" class="rw-act follow" onclick={resumeFollow} title="Follow live output"><Icon name="arrowDown" size={12} /> Follow output</button>
+          {/if}
+        </div>
         <pre class="rw-pre" bind:this={outEl} onscroll={onOutScroll}><span class="rw-cmd">$ {item.input}</span>
 {commandOut || (running ? '' : 'No output.')}</pre>
         {#if item.exit_code != null && item.exit_code !== 0}
           <p class="rw-error">exit {item.exit_code}</p>
         {/if}
-      {:else if item.type === 'file_change' && patch}
-        <InlineDiff diff={patchToDiff(patch, item.file_name)} />
+      {:else if item.type === 'file_change' && fileDiff}
+        <div class="rw-acts">
+          <button type="button" class="rw-act" onclick={() => void copyWithToast(item.file_name, 'file path')} title="Copy file path"><Icon name="copy" size={12} /> Copy path</button>
+          {#if onopendiff}
+            <button type="button" class="rw-act" onclick={() => onopendiff?.(item.file_name)} title="Open in Changes"><Icon name="split" size={12} /> Open in Changes</button>
+          {/if}
+        </div>
+        {#if inlineDiff.component}{@const DiffView = inlineDiff.component}<DiffView diff={fileDiff} />{/if}
       {:else if item.type === 'dynamic_tool'}
-        <pre class="rw-pre">{json(item.input)}</pre>
+        <div class="rw-acts">
+          {#if toolInputJson}
+            <button type="button" class="rw-act" onclick={() => void copyWithToast(toolInputJson, 'tool input')} title="Copy input"><Icon name="copy" size={12} /> Copy input</button>
+          {/if}
+          {#if item.output}
+            <button type="button" class="rw-act" onclick={() => void copyWithToast(item.output ?? '', 'tool output')} title="Copy output"><Icon name="copy" size={12} /> Copy output</button>
+          {/if}
+        </div>
+        <pre class="rw-pre">{toolInputJson}</pre>
         {#if item.output}<pre class="rw-pre">{item.output}</pre>{/if}
         {#if item.images?.length || item.image_files?.length}
           <LazyMount lazy={RuntimeToolImages} what="the tool images" variant="compact" props={{ images: item.images ?? [], files: item.image_files ?? [], itemId: item.id }} />
@@ -383,6 +435,38 @@
     margin: 4px 0 6px;
     padding-inline-start: 28px;
     min-width: 0;
+  }
+  .rw-acts {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .rw-act {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .rw-act:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+  .rw-act.follow {
+    color: var(--accent-text);
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+  }
+  .rw-act:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
   }
   .rw-pre {
     margin: 0;

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { api } from '../../lib/api/client';
+  import { copyWithToast } from '../../lib/clipboard';
+  import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -17,6 +19,7 @@
 
   // Raw: a registry can hold thousands of subjects, each carrying its schema.
   let subjects = $state.raw<SchemaSubject[]>([]);
+  let subjectQuery = $state('');
   let loading = $state(true);
   let error = $state<string | null>(null);
   let selected = $state.raw<SchemaSubject | null>(null);
@@ -30,18 +33,30 @@
     phoneOpen = true;
   }
 
+  const filteredSubjects = $derived.by(() => {
+    const q = subjectQuery.trim().toLowerCase();
+    if (!q) return subjects;
+    return subjects.filter(
+      (s) => s.subject.toLowerCase().includes(q) || s.schema_type.toLowerCase().includes(q),
+    );
+  });
+
   // Window the subject list (SC-03): thousands of subjects mount only the
   // visible slice between two spacers.
   const tw = new TableWindow();
-  const win = $derived(tw.range(subjects.length));
+  const win = $derived(tw.range(filteredSubjects.length));
   let listEl = $state<HTMLDivElement>();
   $effect(() => {
     void win;
     tw.measure(listEl, '.srow');
   });
+  $effect(() => {
+    void subjectQuery;
+    tw.reset(listEl);
+  });
   // ⌘F over every subject, not just the mounted slice.
   $effect(() =>
-    tw.findRows(() => listEl, () => subjects, (s) => `${s.subject}\nv${s.version} · ${s.schema_type} · #${s.id}`, '.srow'),
+    tw.findRows(() => listEl, () => filteredSubjects, (s) => `${s.subject}\nv${s.version} · ${s.schema_type} · #${s.id}`, '.srow'),
   );
 
   function prettySchema(s: SchemaSubject): string {
@@ -50,6 +65,19 @@
     } catch {
       return s.schema;
     }
+  }
+
+  function downloadSchema(s: SchemaSubject): void {
+    const kind = s.schema_type.toUpperCase();
+    const ext = kind === 'AVRO' ? 'avsc' : kind === 'PROTOBUF' ? 'proto' : 'json';
+    const content = prettySchema(s);
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${s.subject.replace(/[^a-zA-Z0-9._-]/g, '_')}-v${s.version}.${ext}`;
+    a.click();
+    URL.revokeObjectURL(url);
   }
 
   function load(): void {
@@ -72,6 +100,7 @@
 
   $effect(() => {
     void cluster.id;
+    subjectQuery = '';
     load();
   });
 </script>
@@ -92,34 +121,71 @@
   {:else}
     <ListDetail module="brokers" pane="subjects" name="Subjects" open={phoneOpen && !!selected} onback={() => (phoneOpen = false)} empty={!loading && subjects.length === 0}>
       {#snippet list()}
-        <ListPane count={subjects.length} {loading} menu={() => [{ label: 'Refresh', icon: 'refresh', action: load }]} testid="brokers-subjects-list">
+        <ListPane count={filteredSubjects.length} {loading} menu={() => [{ label: 'Refresh', icon: 'refresh', action: load }]} testid="brokers-subjects-list">
+          {#if subjects.length > 0}
+            <div class="filter-bar">
+              <input
+                dir="ltr"
+                class="filter-input"
+                type="search"
+                bind:value={subjectQuery}
+                placeholder="Filter subjects…"
+                aria-label="Filter schema subjects"
+              />
+            </div>
+          {/if}
           <div
             class="list"
-            class:windowed={tw.active(subjects.length)}
+            class:windowed={tw.active(filteredSubjects.length)}
             bind:this={listEl}
             bind:clientHeight={tw.viewH}
             onscroll={tw.onscroll}
           >
-            {#if win.top}<div class="tw-spacer" aria-hidden="true" style="height:{win.top}px"></div>{/if}
-            {#each subjects.slice(win.start, win.end) as s (s.subject)}
-              {@const sel = selected?.subject === s.subject}
-              <div class="side-row two-line" class:selected={sel}>
-                <button type="button" class="side-row-main srow" data-side-row aria-current={sel ? 'true' : undefined} onclick={() => pick(s)}>
-                  <span class="side-row-text">
-                    <span class="side-row-title sn" title={s.subject}>{s.subject}</span>
-                    <span class="side-row-meta">v{s.version} · {s.schema_type} · #{s.id}</span>
-                  </span>
-                </button>
-              </div>
-            {/each}
-            {#if win.bottom}<div class="tw-spacer" aria-hidden="true" style="height:{win.bottom}px"></div>{/if}
+            {#if filteredSubjects.length === 0 && subjectQuery.trim()}
+              <p class="muted small pad-sm">No matching subjects.</p>
+            {:else}
+              {#if win.top}<div class="tw-spacer" aria-hidden="true" style="height:{win.top}px"></div>{/if}
+              {#each filteredSubjects.slice(win.start, win.end) as s (s.subject)}
+                {@const sel = selected?.subject === s.subject}
+                <div class="side-row two-line" class:selected={sel}>
+                  <button type="button" class="side-row-main srow" data-side-row aria-current={sel ? 'true' : undefined} onclick={() => pick(s)}>
+                    <span class="side-row-text">
+                      <span class="side-row-title sn" title={s.subject}>{s.subject}</span>
+                      <span class="side-row-meta">v{s.version} · {s.schema_type} · #{s.id}</span>
+                    </span>
+                  </button>
+                </div>
+              {/each}
+              {#if win.bottom}<div class="tw-spacer" aria-hidden="true" style="height:{win.bottom}px"></div>{/if}
+            {/if}
           </div>
         </ListPane>
       {/snippet}
       <div class="view">
         {#if selected}
+          {@const activeSchema = selected}
           <div class="view-head">
-            <span class="sn-big">{selected.subject}</span>
+            <span class="sn-big">{activeSchema.subject}</span>
+            <div class="view-actions">
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => void copyWithToast(prettySchema(activeSchema), 'schema')}
+                aria-label="Copy schema"
+                title="Copy schema"
+              >
+                <Icon name="copy" size={13} />
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => downloadSchema(activeSchema)}
+                aria-label="Download schema"
+                title="Download schema"
+              >
+                <Icon name="download" size={13} />
+              </button>
+            </div>
             <div class="view-tabs">
               <Tabs
                 label="Subject views"
@@ -131,9 +197,9 @@
             </div>
           </div>
           {#if showVersions}
-            <SchemaVersionsPanel cluster={cluster} subject={selected.subject} />
+            <SchemaVersionsPanel cluster={cluster} subject={activeSchema.subject} />
           {:else}
-            <pre class="payload" dir="ltr">{prettySchema(selected)}</pre>
+            <pre class="payload" dir="ltr">{prettySchema(activeSchema)}</pre>
           {/if}
         {:else if !loading && subjects.length === 0}
           <EmptyState icon="file" title="No subjects in this registry" body="Subjects appear here once producers register a schema." />
@@ -145,6 +211,24 @@
 
 <style>
   .schema-host { display: flex; height: 100%; min-height: 0; min-width: 0; }
+  .filter-bar {
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .filter-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    color: var(--text);
+    font-size: var(--fs-s);
+  }
+  .pad-sm {
+    padding: 10px 12px;
+    margin: 0;
+  }
   /* The windowed scroller fills the list pane's body. */
   .list {
     block-size: 100%;
@@ -164,10 +248,15 @@
   .view-head {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     padding: 8px 14px 0;
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
+  }
+  .view-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
   .sn-big {
     font-family: var(--font-mono);

@@ -1,8 +1,8 @@
 //! The assistant bar: a floating glass pill summoned over any app by the
 //! `assistant` global shortcut (⌥Space by default).
 //!
-//! One hidden window (`otto-bar`) is built at startup so the first summon is
-//! instant. It loads the SPA's chromeless `#/bar` route (FloatingBar.svelte),
+//! One hidden window (`otto-bar`) is built lazily on first summon so cold boot
+//! never spawns a spare WebContent process. It loads the SPA's chromeless `#/bar` route (FloatingBar.svelte),
 //! is transparent + undecorated + always on top, converted to a
 //! non-activating `NSPanel` (panel.rs) with native HUD vibrancy behind the
 //! page, and joins every Space. Geometry is owned HERE, not by CSS:
@@ -70,28 +70,6 @@ static STATE: Mutex<State> = Mutex::new(State {
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// Defer pre-warming the hidden bar window past cold startup so the main
-/// window's first paint and daemon boot don't contend with a second WebContent
-/// process. Summoning the bar earlier (⌥Space / tray) still builds it on
-/// demand via `show` → `build`.
-pub const PREWARM_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Schedule deferred pre-warming of the hidden bar window (startup). Failure is
-/// non-fatal: the shortcut then just logs, and every in-app entry point still
-/// works.
-pub fn init(app: &AppHandle) {
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(PREWARM_DELAY).await;
-        if handle.get_webview_window(LABEL).is_some() {
-            return;
-        }
-        if let Err(e) = build(&handle) {
-            eprintln!("assistant bar unavailable: {e}");
-        }
-    });
 }
 
 fn build(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
@@ -415,11 +393,5 @@ mod tests {
         };
         let (x, _, w, _) = fit(&a, DEFAULT_W, PILL_H);
         assert!(x >= 0.0 && x + w <= 400.0);
-    }
-
-    #[test]
-    fn prewarm_delay_defers_past_cold_boot() {
-        assert!(PREWARM_DELAY >= std::time::Duration::from_secs(1));
-        assert!(PREWARM_DELAY <= std::time::Duration::from_secs(5));
     }
 }

@@ -55,79 +55,112 @@ function fire(node: HTMLElement, x: number, y: number): void {
   node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 2 }));
 }
 
-export function rowMenu(node: HTMLElement): { destroy(): void } {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let start: { x: number; y: number } | null = null;
-  let nativeSeen = false;
-  let swallowClick = false;
+let activeCount = 0;
+let timer: ReturnType<typeof setTimeout> | null = null;
+let start: { x: number; y: number } | null = null;
+let activeNode: HTMLElement | null = null;
+let nativeSeen = false;
+let swallowNode: HTMLElement | null = null;
 
-  const cancel = (): void => {
-    if (timer) clearTimeout(timer);
+function cancelPress(): void {
+  if (timer) clearTimeout(timer);
+  timer = null;
+  start = null;
+  activeNode = null;
+}
+
+function onDocKeydown(e: KeyboardEvent): void {
+  if (!isMenuKey(e)) return;
+  const target = e.target instanceof Element ? e.target : null;
+  const host = target?.closest<HTMLElement>('[data-row-menu]') ?? null;
+  if (!host || !ownsMenuKey(host, target)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const rtl = getComputedStyle(host).direction === 'rtl';
+  const p = keyboardMenuPoint(host.getBoundingClientRect(), rtl);
+  fire(host, p.x, p.y);
+}
+
+function onDocPointerDown(e: PointerEvent): void {
+  if (e.pointerType === 'mouse' || !e.isPrimary) return;
+  cancelPress();
+  swallowNode = null;
+  const host = e.target instanceof Element ? e.target.closest<HTMLElement>('[data-row-menu]') : null;
+  if (!host) return;
+  activeNode = host;
+  nativeSeen = false;
+  start = { x: e.clientX, y: e.clientY };
+  timer = setTimeout(() => {
     timer = null;
+    if (!start || !activeNode || nativeSeen) return;
+    const node = activeNode;
+    const pos = start;
+    swallowNode = node;
     start = null;
-  };
+    activeNode = null;
+    fire(node, pos.x, pos.y);
+  }, LONG_PRESS_MS);
+}
 
-  function onKeydown(e: KeyboardEvent): void {
-    if (!isMenuKey(e) || !ownsMenuKey(node, e.target as Element | null)) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const rtl = getComputedStyle(node).direction === 'rtl';
-    const p = keyboardMenuPoint(node.getBoundingClientRect(), rtl);
-    fire(node, p.x, p.y);
+function onDocPointerMove(e: PointerEvent): void {
+  if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > SLOP_PX) cancelPress();
+}
+
+function onDocNativeMenu(e: Event): void {
+  // A real (trusted) contextmenu during the press: the platform handles it.
+  if (e.isTrusted && timer) {
+    nativeSeen = true;
+    cancelPress();
   }
+}
 
-  function onPointerDown(e: PointerEvent): void {
-    if (e.pointerType === 'mouse' || !e.isPrimary) return;
-    cancel();
-    nativeSeen = false;
-    swallowClick = false;
-    start = { x: e.clientX, y: e.clientY };
-    timer = setTimeout(() => {
-      timer = null;
-      if (!start || nativeSeen) return;
-      swallowClick = true;
-      fire(node, start.x, start.y);
-      start = null;
-    }, LONG_PRESS_MS);
-  }
+function onDocClickCapture(e: MouseEvent): void {
+  if (!swallowNode) return;
+  const target = e.target instanceof Node ? e.target : null;
+  const hit = !!target && swallowNode.contains(target);
+  swallowNode = null;
+  if (!hit) return;
+  e.preventDefault();
+  e.stopPropagation();
+}
 
-  function onPointerMove(e: PointerEvent): void {
-    if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > SLOP_PX) cancel();
-  }
+function installDelegated(): void {
+  if (typeof document === 'undefined') return;
+  document.addEventListener('keydown', onDocKeydown);
+  document.addEventListener('pointerdown', onDocPointerDown);
+  document.addEventListener('pointermove', onDocPointerMove);
+  document.addEventListener('pointerup', cancelPress);
+  document.addEventListener('pointercancel', cancelPress);
+  document.addEventListener('contextmenu', onDocNativeMenu, true);
+  document.addEventListener('click', onDocClickCapture, true);
+}
 
-  function onNativeMenu(e: Event): void {
-    // A real (trusted) contextmenu during the press: the platform handles it.
-    if (e.isTrusted && timer) {
-      nativeSeen = true;
-      cancel();
-    }
-  }
+function uninstallDelegated(): void {
+  if (typeof document === 'undefined') return;
+  document.removeEventListener('keydown', onDocKeydown);
+  document.removeEventListener('pointerdown', onDocPointerDown);
+  document.removeEventListener('pointermove', onDocPointerMove);
+  document.removeEventListener('pointerup', cancelPress);
+  document.removeEventListener('pointercancel', cancelPress);
+  document.removeEventListener('contextmenu', onDocNativeMenu, true);
+  document.removeEventListener('click', onDocClickCapture, true);
+}
 
-  function onClickCapture(e: MouseEvent): void {
-    if (!swallowClick) return;
-    swallowClick = false;
-    e.preventDefault();
-    e.stopPropagation();
-  }
-
+export function rowMenu(node: HTMLElement): { destroy(): void } {
   node.dataset.rowMenu = '';
-  node.addEventListener('keydown', onKeydown);
-  node.addEventListener('pointerdown', onPointerDown);
-  node.addEventListener('pointermove', onPointerMove);
-  node.addEventListener('pointerup', cancel);
-  node.addEventListener('pointercancel', cancel);
-  node.addEventListener('contextmenu', onNativeMenu, true);
-  node.addEventListener('click', onClickCapture, true);
+  if (activeCount === 0) installDelegated();
+  activeCount++;
   return {
     destroy() {
-      cancel();
-      node.removeEventListener('keydown', onKeydown);
-      node.removeEventListener('pointerdown', onPointerDown);
-      node.removeEventListener('pointermove', onPointerMove);
-      node.removeEventListener('pointerup', cancel);
-      node.removeEventListener('pointercancel', cancel);
-      node.removeEventListener('contextmenu', onNativeMenu, true);
-      node.removeEventListener('click', onClickCapture, true);
+      if (activeNode === node) cancelPress();
+      if (swallowNode === node) swallowNode = null;
+      delete node.dataset.rowMenu;
+      activeCount = Math.max(0, activeCount - 1);
+      if (activeCount === 0) {
+        cancelPress();
+        swallowNode = null;
+        uninstallDelegated();
+      }
     },
   };
 }

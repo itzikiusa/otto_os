@@ -16,9 +16,11 @@
   import { events } from '../../../lib/events.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
+  import { downloadBlob } from '../../../lib/downloadBlob';
   import { loadErrorText } from '../../../lib/loadError';
   import { loadIdeRuntimeSessionPort, type RuntimeSessionPort } from '../../../lib/runtimeThreadPort';
-  import { now as clockNow } from '../../../lib/stores/now.svelte';
+  import { now as clockNow, nowMinute } from '../../../lib/stores/now.svelte';
+  import { elapsed } from '../../../lib/statusWords';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import type { NodeRunState, Workflow, WorkflowGraph, WorkflowRun, WorkflowVersion } from '../../../lib/api/types';
   import { runDeepLink } from '../runRoute';
@@ -30,7 +32,7 @@
   import StepList from './StepList.svelte';
   import StepPane from './StepPane.svelte';
   import { cancelQueued, pauseRun, rereview, resumeRun, retryStep, steerRun, stopRun } from './runActions';
-  import { fallbackState, runTitle, runWord } from './runWords';
+  import { fallbackState, runTitle, runWord, stepDuration } from './runWords';
   import { annotateRetriedChildren, defaultSelection, entrySteps, loopChildren, mergeStepChildren, orderSteps, RESULT, reuseMergedNode, settledNodes, stepNumber, type MergedNodeCacheEntry, type StepChild } from './stepOrder';
   import { markRunOpened } from './seenRuns';
   import { registry } from '../../../lib/commands.svelte';
@@ -56,6 +58,7 @@
 
   let graph = $state<WorkflowGraph>({ nodes: [], edges: [] });
   let workflowName = $state('');
+  let fellBackToCurrentDef = $state(false);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let missing = $state(false);
@@ -102,16 +105,21 @@
         ]);
         const matchedWf = prefetchedWf && prefetchedWf.id === run.workflow_id ? prefetchedWf : null;
         let g: Pick<Workflow, 'graph' | 'name'> | null = matchedWf;
+        let fellBack = false;
         if (run.workflow_version && matchedWf?.version !== run.workflow_version) {
           g = await api
             .get<WorkflowVersion>(`/workflows/${encodeURIComponent(run.workflow_id)}/versions/${run.workflow_version}`)
-            .catch(() => matchedWf ?? api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`).catch(() => null));
+            .catch(() => {
+              fellBack = true;
+              return matchedWf ?? api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`).catch(() => null);
+            });
         } else if (!g) {
           g = await api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`).catch(() => null);
         }
         if (id !== currentRunId) return;
         graph = g?.graph ?? { nodes: [], edges: [] };
         workflowName = g?.name ?? '';
+        fellBackToCurrentDef = fellBack && !!g;
         sync.run = run;
       } catch (e) {
         if (e instanceof ApiError && e.status === 404) missing = true;
@@ -124,9 +132,9 @@
 
   const run = $derived(sync.run?.id === runId ? sync.run : null);
   const checkpoints = $derived(sync.run?.id === runId ? sync.checkpoints : []);
-  const now = $derived(clockNow());
-  const runState = $derived(run ? (run.overview?.state ?? fallbackState(run.status, run.waiting_approval)) : 'unknown');
   const live = $derived(run?.status === 'pending' || run?.status === 'running');
+  const now = $derived(live ? clockNow() : nowMinute());
+  const runState = $derived(run ? (run.overview?.state ?? fallbackState(run.status, run.waiting_approval)) : 'unknown');
   // The socket is reconnecting: what the page shows may be behind (ux.md §4.6).
   const word = $derived(
     !run ? { word: '', tone: '' as const }
@@ -227,6 +235,19 @@
   const steps = $derived(entries.flatMap(entrySteps));
   const selected = $derived(nodeId ? { node: nodeId, child: childId } : defaultSelection(runState, entries, run?.overview?.failed_step?.node_id));
   const openStep = $derived(selected.node === RESULT ? null : (steps.find((s) => s.id === selected.node) ?? null));
+  const navOrder = $derived<string[]>([
+    ...(run?.status === 'success' || run?.status === 'canceled' ? [RESULT] : []),
+    ...steps.map((s) => s.id),
+  ]);
+  const navIndex = $derived(navOrder.indexOf(selected.node));
+  const hasPrevStep = $derived(navIndex > 0);
+  const hasNextStep = $derived(navIndex >= 0 && navIndex < navOrder.length - 1);
+  function goPrevStep(): void {
+    if (navIndex > 0) select(navOrder[navIndex - 1], null);
+  }
+  function goNextStep(): void {
+    if (navIndex >= 0 && navIndex < navOrder.length - 1) select(navOrder[navIndex + 1], null);
+  }
   // Phone: a step (or the Result) is pushed over the run ("‹ Run").
   const pushed = $derived(viewport.navDrawer && !!nodeId);
   const nodeName = (id: string) => steps.find((s) => s.id === id)?.name ?? id;
@@ -249,12 +270,48 @@
   type Primary = { action: 'retry' | 'run-again' | 'resume'; label: string; icon: 'refresh' | 'play'; go: () => void } | null;
   const primary = $derived.by((): Primary => {
     if (!run) return null;
-    if (runState === 'failed' && failedNode) return { action: 'retry', label: 'Retry step', icon: 'refresh', go: () => void retryStep(run.id, failedNode) };
+    if (runState === 'failed' && failedNode) return { action: 'retry', label: 'Retry from this step…', icon: 'refresh', go: () => void retryStep(run.id, failedNode) };
     if (runState === 'paused') return { action: 'resume', label: 'Resume', icon: 'play', go: () => void resumeRun(run.id) };
     if ((runState === 'succeeded' || runState === 'canceled') && onrunagain) return { action: 'run-again', label: 'Run again…', icon: 'play', go: () => onrunagain(run) };
     return null;
   });
   const showStop = $derived(runState === 'running' || runState === 'waiting');
+
+  function exportMarkdownReport(r: WorkflowRun): void {
+    const durMs = (r.finished_at ? Date.parse(r.finished_at) : Date.now()) - Date.parse(r.started_at);
+    const lines: string[] = [
+      `# ${title}`,
+      '',
+      `- **Workflow**: ${workflowName || r.workflow_id}`,
+      `- **Run ID**: \`${r.id}\``,
+      `- **Status**: ${word.word || r.status}`,
+      `- **Started**: ${r.started_at}`,
+      ...(r.finished_at ? [`- **Finished**: ${r.finished_at}`] : []),
+      `- **Duration**: ${elapsed(Math.max(0, durMs))}`,
+      ...(r.error ? ['', '## Error', '', '```', r.error, '```'] : []),
+      '',
+      '## Steps',
+      '',
+      '| # | Step | Status | Duration |',
+      '|---|------|--------|----------|',
+      ...steps.map((s, idx) => `| ${idx + 1} | ${s.name.replace(/\|/g, '\\|')} | ${s.node.status} | ${s.node.duration_ms != null ? stepDuration(s.node.duration_ms) : '—'} |`),
+    ];
+    if (sync.hasFinalOutput(r) && sync.finalOutputRaw) {
+      lines.push('', '## Final Output', '', sync.finalOutputRaw);
+    }
+    downloadBlob(new Blob([lines.join('\n') + '\n'], { type: 'text/markdown;charset=utf-8' }), `run-${r.id}-report.md`);
+  }
+
+  function exportTraceJson(r: WorkflowRun): void {
+    downloadBlob(new Blob([JSON.stringify(r, null, 2)], { type: 'application/json;charset=utf-8' }), `run-${r.id}-trace.json`);
+  }
+
+  function copyRunCurl(r: WorkflowRun): void {
+    const payload = JSON.stringify({ input: r.input ?? {} }).replace(/'/g, `'\\''`);
+    const origin = window.location.origin.startsWith('http') ? window.location.origin : 'http://127.0.0.1:7700';
+    const cmd = `curl -sS -X POST '${origin}/workflows/${encodeURIComponent(r.workflow_id)}/run' -H 'Content-Type: application/json' -d '${payload}'`;
+    void copyWithToast(cmd, 'curl command');
+  }
 
   // ⌘K while the run is on screen (ux.md §14.5). Approve stays on the card:
   // a publish gate needs its preview read first.
@@ -280,17 +337,23 @@
     // A phone has no leading Back to runs (its header row holds ☰ or ‹ Run).
     if (viewport.navDrawer) items.unshift({ label: 'All runs', icon: 'chevronLeft', action: onback });
     if (onopenworkflow) items.push({ label: 'Open workflow', icon: 'workbench', action: onopenworkflow });
-    if (onrunagain && primary?.action !== 'run-again') items.push({ label: 'Run again with these inputs…', icon: 'play', action: () => onrunagain(r) });
-    if (runState === 'failed' && failedNode) items.push({ label: 'Retry only this step', icon: 'refresh', action: () => void retryStep(r.id, failedNode, false) });
+    if (onrunagain && primary?.action !== 'run-again') items.push({ label: 'Edit inputs & re-run…', icon: 'play', action: () => onrunagain(r) });
+    if (runState === 'failed' && failedNode) items.push({ label: 'Retry this step only', icon: 'refresh', action: () => void retryStep(r.id, failedNode, false) });
     if (runState === 'canceled' && steps.some((s) => s.start !== null)) {
       const last = [...steps].reverse().find((s) => s.start !== null)!;
-      items.push({ label: 'Retry step', icon: 'refresh', action: () => void retryStep(r.id, last.id) });
+      items.push({ label: 'Retry from this step…', icon: 'refresh', action: () => void retryStep(r.id, last.id) });
     }
     if (runState === 'succeeded' && graph.nodes.some((n) => n.kind === 'review_run')) items.push({ label: 'Re-review', icon: 'refresh', action: () => void rereview(r.id) });
     if (runState === 'running' || runState === 'waiting') {
       items.push({ label: 'Pause', icon: 'pause', action: () => void pauseRun(r.id) });
       items.push({ label: 'Add a note for the next step…', icon: 'note', action: () => void steerRun(r.id) });
     }
+    items.push(
+      { separator: true },
+      { label: 'Export report (Markdown)', icon: 'download', action: () => exportMarkdownReport(r) },
+      { label: 'Export trace (JSON)', icon: 'file', action: () => exportTraceJson(r) },
+      { label: 'Copy curl', icon: 'terminal', action: () => copyRunCurl(r) },
+    );
     if (['needs_you', 'paused', 'blocked', 'exhausted'].includes(runState)) items.push({ separator: true }, { label: 'Stop run…', icon: 'stop', danger: true, action: () => void stopRun(r.id) });
     return items;
   }
@@ -313,6 +376,9 @@
       {:else if showStop}
         <button type="button" class="btn danger" data-testid="wf-run-stop" data-label="Stop run…" onclick={() => void stopRun(run.id)}><Icon name="stop" size={13} />Stop run…</button>
       {/if}
+      {#if runState === 'failed' && onrunagain && !viewport.isPhone}
+        <button type="button" class="btn" data-testid="wf-run-edit-rerun" onclick={() => onrunagain(run)}>Edit inputs &amp; re-run…</button>
+      {/if}
       {#if primary}
         <button type="button" class="btn primary" data-testid="wf-run-primary" data-action={primary.action} onclick={primary.go}><Icon name={primary.icon} size={13} />{primary.label}</button>
       {/if}
@@ -333,7 +399,7 @@
         {#snippet list()}
           <ListPane testid="wf-run-column">
             <div class="col">
-              <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} />
+              <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} />
               <StepList
                 {entries}
                 {runState}
@@ -353,7 +419,7 @@
           </ListPane>
         {/snippet}
         <div class="pane-col">
-          <StepPane {run} {sync} {workspaceId} {runState} cardNode={pushed || runState !== 'failed' ? null : failedNode} step={openStep} childId={selected.child} stepNo={openStep ? stepNumber(steps, openStep) : null} stepCount={steps.length} {now} tab={askedTab} {criteria} onselectchild={openStep ? selectChild : undefined} />
+          <StepPane {run} {sync} {workspaceId} {runState} cardNode={pushed || runState !== 'failed' ? null : failedNode} step={openStep} childId={selected.child} stepNo={openStep ? stepNumber(steps, openStep) : null} stepCount={steps.length} {now} tab={askedTab} {criteria} onselectchild={openStep ? selectChild : undefined} onprev={goPrevStep} onnext={goNextStep} hasPrev={hasPrevStep} hasNext={hasNextStep} />
         </div>
       </ListDetail>
     {/if}

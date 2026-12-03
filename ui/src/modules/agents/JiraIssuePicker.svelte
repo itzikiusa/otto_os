@@ -118,23 +118,24 @@
     }
   }
 
-  // --- reset results when project changes ---
+  // --- re-search with preserved query when project changes ---
+  let prevProjectKey = '';
   $effect(() => {
-    void selectedProjectKey;
-    resetSearch();
+    const pk = selectedProjectKey;
+    if (pk === prevProjectKey) return;
+    prevProjectKey = pk;
+    const q = untrack(() => query.trim());
+    resetSearch(true);
+    if (q && untrack(() => selectedAccountId)) void search(q);
   });
 
-  /** Drop the results AND anything still on its way for them: a search (or a
-   *  pending debounce) started under the previous account/project would land
-   *  after the switch — and picking from it attached that issue key under the
-   *  newly selected account. */
-  function resetSearch(): void {
+  function resetSearch(keepQuery = false): void {
     ++searchSeq;
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     searching = false;
     searchError = null;
     results = [];
-    query = '';
+    if (!keepQuery) query = '';
   }
 
   // --- search ---

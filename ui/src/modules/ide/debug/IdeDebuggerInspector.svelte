@@ -56,10 +56,50 @@
   let openScopes = $state<Record<string, boolean>>({});
   let openPaths = $state<Record<string, boolean>>({});
   let loadingRefs = $state<Record<number, boolean>>({});
-  let previousValues = $state<Record<string, string>>({});
+  let previousValues = $state.raw<Record<string, string>>({});
   let watchDraft = $state('');
   let watchFormOpen = $state(false);
   let watchInputEl = $state<HTMLInputElement>();
+  let myCodeOnly = $state(false);
+  let varFilter = $state('');
+  let editingWatchId = $state<string | null>(null);
+  let editingWatchDraft = $state('');
+
+  const projectRootPrefixes = $derived(
+    ide.projectRoots.map((r) => {
+      const clean = r.path.replace(/\/+$/, '');
+      return clean ? `${clean}/` : '/';
+    }),
+  );
+
+  function isMyCodeFrame(frame: IdeStackFrame): boolean {
+    if (!frame.path) return false;
+    const p = frame.path;
+    if (p.includes('/node_modules/') || p.includes('/site-packages/') || p.includes('/.cargo/') || p.includes('/go/pkg/mod/')) return false;
+    if (projectRootPrefixes.length === 0) return true;
+    for (let i = 0; i < projectRootPrefixes.length; i++) {
+      if (p.startsWith(projectRootPrefixes[i])) return true;
+    }
+    return false;
+  }
+
+  const visibleFrames = $derived(
+    myCodeOnly ? dbg.stack_frames.filter(isMyCodeFrame) : dbg.stack_frames,
+  );
+  const hiddenFrameCount = $derived(dbg.stack_frames.length - visibleFrames.length);
+
+  function startEditWatch(w: (typeof ide.watches)[number]): void {
+    editingWatchId = w.id;
+    editingWatchDraft = w.expression;
+  }
+
+  function commitEditWatch(w: (typeof ide.watches)[number]): void {
+    const next = editingWatchDraft.trim();
+    editingWatchId = null;
+    if (!next || next === w.expression) return;
+    ide.removeWatch(w.id);
+    ide.addWatch(next);
+  }
 
   const phone = $derived(viewport.navDrawer);
   const isPaused = $derived(dbg.state === 'paused');
@@ -91,6 +131,7 @@
 
   // Values by `frame|path`, rotated into "previous" when the stop changes.
   const tracker = new VarChangeTracker();
+  let lastTrackedStop = '';
   const visibleValues = $derived(collectValues(dbg.scopes, openScopes, openPaths, known));
   $effect(() => {
     const key = stopKey;
@@ -101,7 +142,10 @@
       const prefixed: Record<string, string> = {};
       for (const [p, v] of Object.entries(vals)) prefixed[`${fn}|${p}`] = v;
       tracker.observe(key, prefixed);
-      previousValues = tracker.previous;
+      if (lastTrackedStop !== key) {
+        lastTrackedStop = key;
+        previousValues = tracker.previous;
+      }
     });
   });
 
@@ -178,16 +222,29 @@
      explorer); a phone pushes: the frames are the list; a tapped frame shows
      the variables (and the console after them) with "‹ Frames". -->
 {#snippet framesList()}
-    <ListPane name="Frames" count={dbg.stack_frames.length}>
+    <ListPane name="Frames" count={visibleFrames.length}>
       {#snippet filterRow()}
-        {#if dbg.threads.length > 1}
-          {@const cur = dbg.threads.find((th) => th.id === (dbg.active_thread_id ?? dbg.threads[0]?.id)) ?? dbg.threads[0]}
-          <button type="button" class="btn small ghost dbg-thread-select" dir="ltr" aria-haspopup="menu" aria-label="Active thread: {cur.name}" title={activeThreadTitle(dbg.threads, { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })} onclick={pickThread} data-testid="ide-debug-thread-select">
-            <span class="ellipsis">{threadOptionLabel(cur, { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })}</span><Icon name="chevronDown" size={12} />
-          </button>
-        {:else if dbg.threads.length === 1}
-          <span class="dbg-thread-one mono dim" dir="ltr" title={threadOptionLabel(dbg.threads[0], { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })}>{dbg.threads[0].name}</span>
-        {/if}
+        <div class="dbg-frames-tools">
+          {#if dbg.threads.length > 1}
+            {@const cur = dbg.threads.find((th) => th.id === (dbg.active_thread_id ?? dbg.threads[0]?.id)) ?? dbg.threads[0]}
+            <button type="button" class="btn small ghost dbg-thread-select" dir="ltr" aria-haspopup="menu" aria-label="Active thread: {cur.name}" title={activeThreadTitle(dbg.threads, { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })} onclick={pickThread} data-testid="ide-debug-thread-select">
+              <span class="ellipsis">{threadOptionLabel(cur, { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })}</span><Icon name="chevronDown" size={12} />
+            </button>
+          {:else if dbg.threads.length === 1}
+            <span class="dbg-thread-one mono dim" dir="ltr" title={threadOptionLabel(dbg.threads[0], { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })}>{dbg.threads[0].name}</span>
+          {/if}
+          {#if dbg.stack_frames.length > 0}
+            <button
+              type="button"
+              class="dbg-mini-toggle"
+              class:is-on={myCodeOnly}
+              aria-pressed={myCodeOnly}
+              title="Show only frames from this project"
+              onclick={() => (myCodeOnly = !myCodeOnly)}
+              data-testid="ide-debug-my-code-toggle"
+            >My code</button>
+          {/if}
+        </div>
       {/snippet}
       {#if dbg.targets?.length}
         <SideSection title="Processes" count={dbg.targets.length} testid="ide-debug-targets">
@@ -203,8 +260,13 @@
       {/if}
       {#if dbg.stack_frames.length === 0}
         <p class="dbg-muted">{isPaused ? 'No stack frames reported.' : 'Pause execution or hit a breakpoint to inspect stack frames.'}</p>
+      {:else if visibleFrames.length === 0}
+        <div class="dbg-muted-box">
+          <p class="dbg-muted">No project frames ({hiddenFrameCount} library hidden).</p>
+          <button type="button" class="btn small ghost" onclick={() => (myCodeOnly = false)}>Show all frames</button>
+        </div>
       {:else}
-        {#each dbg.stack_frames as frame (frame.id)}
+        {#each visibleFrames as frame (frame.id)}
           {@const sel = dbg.active_frame_id === frame.id}
           <div class="side-row" class:two-line={!!frame.path} class:selected={sel}>
             <button
@@ -222,11 +284,34 @@
             </button>
           </div>
         {/each}
+        {#if myCodeOnly && hiddenFrameCount > 0}
+          <div class="dbg-hidden-frames">
+            <button type="button" class="btn small ghost" onclick={() => (myCodeOnly = false)}>
+              Show {hiddenFrameCount} library {hiddenFrameCount === 1 ? 'frame' : 'frames'}
+            </button>
+          </div>
+        {/if}
       {/if}
     </ListPane>
 {/snippet}
 {#snippet varsList()}
     <ListPane name="Variables" menu={variablesMenu}>
+      {#snippet searchRow()}
+        {#if dbg.scopes.length > 0}
+          <div class="input-group dbg-var-filter">
+            <Icon name="search" size={12} />
+            <input
+              type="search"
+              dir="ltr"
+              aria-label="Filter variables"
+              placeholder="Filter variables…"
+              bind:value={varFilter}
+              onkeydown={(e) => { if (e.key === 'Escape' && varFilter) { e.preventDefault(); varFilter = ''; } }}
+              data-testid="ide-debug-var-filter"
+            />
+          </div>
+        {/if}
+      {/snippet}
       <div role="list" aria-label="Variables">
         {#if dbg.scopes.length === 0}
           <p class="dbg-muted">{isPaused ? 'No variable scopes in this frame.' : 'Variables populate when paused at a breakpoint.'}</p>
@@ -245,7 +330,7 @@
                   <div class="dbg-var-empty dim">No variables in {scope.name}</div>
                 {:else}
                   <div role="list" aria-label={`${scope.name} variables`}>
-                    <IdeVarRows vars={vars} root={scope.name} parentRef={scope.variables_reference} {openPaths} onsetopen={setOpen} changed={isChanged} depth={1} />
+                    <IdeVarRows vars={vars} root={scope.name} parentRef={scope.variables_reference} {openPaths} onsetopen={setOpen} changed={isChanged} filter={varFilter} depth={1} />
                   </div>
                 {/if}
               {/if}
@@ -271,28 +356,53 @@
                 </form>
               {/if}
               {#each ide.watches as w (w.id)}
-                <div class="side-row">
-                  <button
-                    type="button"
-                    class="side-row-main dbg-watch-main"
-                    data-side-row
-                    title={w.error || w.value}
-                    onclick={(e) => ctxMenu.showAt(e.currentTarget as HTMLElement, watchMenu(w))}
-                    oncontextmenu={(e) => { e.preventDefault(); ctxMenu.show(e, watchMenu(w)); }}
-                    use:rowMenu
-                  >
-                    <span class="dbg-var-name mono" dir="ltr">{w.expression}</span>
-                    <span class="dim">=</span>
-                    {#if w.error}
-                      <span class="dbg-watch-err mono ellipsis" dir="ltr">{w.error}</span>
-                    {:else}
-                      <span class="dbg-var-val mono ellipsis" dir="ltr">{w.value}</span>
-                    {/if}
-                    {#if w.var_type}<span class="side-row-trailing mono" dir="ltr">{w.var_type}</span>{/if}
-                  </button>
-                  <button type="button" class="icon-btn side-row-more" tabindex="-1" aria-label={`Watch ${w.expression} actions`} title="More" onclick={(e) => ctxMenu.showAt(e.currentTarget as HTMLElement, watchMenu(w), { align: 'end' })}>
-                    <Icon name="more" size={14} />
-                  </button>
+                <div class="side-row reveal-host">
+                  {#if editingWatchId === w.id}
+                    <form class="dbg-inline-form dbg-watch-edit-form" onsubmit={(e) => { e.preventDefault(); commitEditWatch(w); }}>
+                      <input
+                        class="input dbg-inline-input mono"
+                        type="text"
+                        dir="ltr"
+                        aria-label="Edit watch expression"
+                        bind:value={editingWatchDraft}
+                        onkeydown={(e) => { if (e.key === 'Escape') { e.preventDefault(); editingWatchId = null; } }}
+                        onblur={() => commitEditWatch(w)}
+                      />
+                    </form>
+                  {:else}
+                    <button
+                      type="button"
+                      class="side-row-main dbg-watch-main"
+                      data-side-row
+                      title={`${w.error || w.value} (double-click to edit)`}
+                      onclick={(e) => ctxMenu.showAt(e.currentTarget as HTMLElement, watchMenu(w))}
+                      ondblclick={() => startEditWatch(w)}
+                      oncontextmenu={(e) => { e.preventDefault(); ctxMenu.show(e, watchMenu(w)); }}
+                      use:rowMenu
+                    >
+                      <span class="dbg-var-name mono" dir="ltr">{w.expression}</span>
+                      <span class="dim">=</span>
+                      {#if w.error}
+                        <span class="dbg-watch-err mono ellipsis" dir="ltr">{w.error}</span>
+                      {:else}
+                        <span class="dbg-var-val mono ellipsis" dir="ltr">{w.value}</span>
+                      {/if}
+                      {#if w.var_type}<span class="side-row-trailing mono" dir="ltr">{w.var_type}</span>{/if}
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn reveal-on-hover"
+                      tabindex="-1"
+                      aria-label={`Remove watch ${w.expression}`}
+                      title="Remove watch"
+                      onclick={() => ide.removeWatch(w.id)}
+                    >
+                      <Icon name="x" size={12} />
+                    </button>
+                    <button type="button" class="icon-btn side-row-more" tabindex="-1" aria-label={`Watch ${w.expression} actions`} title="More" onclick={(e) => ctxMenu.showAt(e.currentTarget as HTMLElement, watchMenu(w), { align: 'end' })}>
+                      <Icon name="more" size={14} />
+                    </button>
+                  {/if}
                 </div>
               {/each}
             </SideSection>
@@ -341,7 +451,19 @@
   .dbg-col.is-fill { flex: 1; flex-shrink: 1; }
   .dbg-col.is-stacked { flex: 1 0 auto; inline-size: 100%; min-block-size: 50%; }
   .dbg-col :global(.side-list) { flex: 1; block-size: auto; }
-  .dbg-thread-select { max-inline-size: 100%; }
+  .dbg-thread-select { max-inline-size: 100%; flex: 1; min-inline-size: 0; }
+  .dbg-frames-tools { display: flex; align-items: center; gap: 4px; inline-size: 100%; min-inline-size: 0; }
+  .dbg-mini-toggle {
+    display: inline-flex; align-items: center; block-size: 20px; padding-inline: 6px;
+    border: 1px solid var(--border); border-radius: var(--radius-s);
+    background: var(--surface); color: var(--text-dim); font-size: var(--fs-xs); cursor: pointer; white-space: nowrap; flex-shrink: 0;
+  }
+  .dbg-mini-toggle:hover { background: var(--hover); color: var(--text); }
+  .dbg-mini-toggle.is-on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
+  .dbg-muted-box { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px; }
+  .dbg-hidden-frames { padding: 4px 8px; }
+  .dbg-var-filter { block-size: 24px; inline-size: 100%; font-size: var(--fs-xs); }
+  .dbg-watch-edit-form { flex: 1; padding: 2px 4px; }
   .dbg-thread-one { display: block; font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-inline: 8px; }
   .dbg-muted { margin: 0; padding: 12px 8px; font-size: var(--fs-s); color: var(--text-dim); }
   .dbg-target .side-row-main { cursor: default; }

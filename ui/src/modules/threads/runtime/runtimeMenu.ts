@@ -7,11 +7,13 @@
 // "Closing a session tab" is "Always delete" (the same rule as a terminal
 // session's Delete). Closing a thread with open child threads asks whether
 // they close too (threadClosePlan.ts).
+import { copyWithToast } from '../../../lib/clipboard';
 import { confirmer } from '../../../lib/confirm.svelte';
 import type { MenuItem } from '../../../lib/contextmenu.svelte';
 import { auth } from '../../../lib/stores/auth.svelte';
 import { ui } from '../../../lib/stores/ui.svelte';
 import { uiControl } from '../../../lib/stores/uiControl.svelte';
+import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import { closeWithChildrenDialog, openDescendants } from '../threadClosePlan';
 import { threads } from '../threadsStore.svelte';
@@ -20,21 +22,56 @@ import { openProjectInIde } from '../ideProjects.svelte';
 import { councilMenuItems } from './councilStore.svelte';
 import { mcpServersSheet } from './mcpServersSheet.svelte';
 import { runtimeThreads } from './runtimeThreads.svelte';
+import { runtimeViews } from './runtimeView.svelte';
 
 /** The toolbar ⋯ leaves out what the sidebar row keeps (threadsPageMenu.ts). */
 export const MOVE_TO_HISTORY = 'Move to History';
 export const MOVE_TO_ACTIVE = 'Move back to Active';
+
+async function copyRuntimeTranscript(id: string): Promise<void> {
+  const r = runtimeThreads.get(id);
+  const had = !!runtimeViews.projections[id];
+  const release = had ? null : runtimeViews.open(id);
+  try {
+    for (let i = 0; i < 40 && !runtimeViews.projections[id] && !runtimeViews.loadError[id]; i++) {
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    const proj = runtimeViews.projections[id];
+    if (!proj || !proj.items.length) {
+      toasts.info('Nothing to copy yet', 'This thread has no messages yet.');
+      return;
+    }
+    const lines: string[] = [`# ${r?.title ?? 'Thread'}`, ''];
+    for (const item of proj.items) {
+      if (item.type === 'user_message' && item.text?.trim()) lines.push('## User', '', item.text.trim(), '');
+      else if (item.type === 'assistant_message' && item.text?.trim()) lines.push('## Assistant', '', item.text.trim(), '');
+    }
+    if (lines.length <= 2) {
+      toasts.info('Nothing to copy yet', 'This thread has no messages yet.');
+      return;
+    }
+    await copyWithToast(lines.join('\n').trim(), 'Copied transcript');
+  } catch (e) {
+    toastError('Couldn’t copy transcript', e);
+  } finally {
+    release?.();
+  }
+}
 
 export function runtimeThreadMenu(id: string): MenuItem[] {
   const r = runtimeThreads.get(id);
   const cwd = (r?.cwd ?? '').trim().replace(/\/+$/, '');
   const status = r?.status ?? '';
   return [
-    { label: threads.isPinned(id) ? 'Unpin thread' : 'Pin thread', icon: 'pin', action: () => threads.togglePin(id) },
+    { label: threads.isPinned(id) ? 'Unpin thread' : 'Pin thread', icon: 'star', action: () => threads.togglePin(id) },
     { label: 'Open beside', icon: 'split', action: () => threads.openBeside(id) },
     ...(cwd && cwd !== '~'
-      ? [{ label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, id) }]
+      ? [
+          { label: 'Start another in same folder', icon: 'plus' as const, action: () => threads.startNewThread({ workspaceId: r?.workspace_id ?? null, cwd }) },
+          { label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, id) },
+        ]
       : []),
+    { label: 'Copy transcript', icon: 'copy', action: () => void copyRuntimeTranscript(id) },
     { label: 'Rename…', icon: 'edit', action: () => void renameThread(id) },
     {
       label: 'Terminal drawer',

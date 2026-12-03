@@ -23,6 +23,11 @@ pub fn validate_ui_batch(spans: &[SpanRecord]) -> Result<()> {
                 | "ui.thread.open"
                 | "ui.thread.send"
                 | "ui.highlight"
+                | "ui.ide.open"
+                | "ui.ide.inlay"
+                | "ui.ide.semantic_tokens"
+                | "ui.ide.lsp_connect"
+                | "ui.ide.tab_switch"
         ) || !matches!(span.kind.as_str(), "client" | "internal")
             || !UI_COMPONENTS.contains(&span.component.as_str())
             || span.attributes.contains_key("http.route")
@@ -90,6 +95,11 @@ mod tests {
             SpanRecord::new("ui.thread.open", "threads", 24.0),
             SpanRecord::new("ui.thread.send", "threads", 3.0),
             SpanRecord::new("ui.highlight", "ide", 4.0),
+            SpanRecord::new("ui.ide.open", "ide", 18.0),
+            SpanRecord::new("ui.ide.inlay", "ide", 22.0),
+            SpanRecord::new("ui.ide.semantic_tokens", "ide", 11.0),
+            SpanRecord::new("ui.ide.lsp_connect", "ide", 35.0),
+            SpanRecord::new("ui.ide.tab_switch", "ide", 5.0),
         ];
         for request in fixture["requests"].as_array().unwrap() {
             let mut span = SpanRecord::new(

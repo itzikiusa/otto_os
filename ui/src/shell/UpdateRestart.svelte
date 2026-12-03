@@ -13,8 +13,18 @@
 
   let { rail = false }: { rail?: boolean } = $props();
   const v = $derived(isTauri && auth.isRoot ? readyVersion(updates.state) : null);
-  const busy = $derived(updates.restarting || updates.state?.phase === 'restarting');
-  const label = $derived(busy ? 'Restarting…' : `Restart to update to ${v}`);
+  const newer = $derived(updates.state?.phase === 'staged' ? updates.state.newer ?? null : null);
+  const restarting = $derived(updates.restarting || updates.state?.phase === 'restarting');
+  const busy = $derived(restarting || updates.checkingBeforeRestart);
+  const label = $derived(
+    restarting
+      ? 'Restarting…'
+      : updates.checkingBeforeRestart
+        ? 'Checking for a newer update…'
+        : newer
+          ? `Otto ${newer.version} is available (Otto ${v} ready to install)`
+          : `Restart to update to ${v}`,
+  );
 </script>
 
 {#if v}

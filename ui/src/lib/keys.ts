@@ -276,13 +276,18 @@ export type KeyDispatcher = (action: KeyAction, e: KeyboardEvent, index?: number
 
 /** Install the global key map. Returns an uninstall fn. */
 export function installKeyMap(dispatch: KeyDispatcher): () => void {
+  const mac = isMacPlatform();
   const handler = (e: KeyboardEvent) => {
+    // O(1) fast-path: skip ordinary unmodified keystrokes without DOM queries.
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key !== 'Backspace' && e.key !== 'Escape' && e.key !== '?') {
+      return;
+    }
     // Ask the DOM too: a Terminal that focuses itself on mount does so before
     // its focus listener exists, so the flag alone can miss a focused xterm.
     const term =
       keyContext.terminalFocused ||
       !!(document.activeElement as HTMLElement | null)?.closest?.('.xterm');
-    const mod = appModifier(e, term, isMacPlatform());
+    const mod = appModifier(e, term, mac);
 
     // Bare Backspace outside an editable element: WKWebView's legacy default
     // is "navigate back", which silently loses page state when the user just

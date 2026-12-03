@@ -615,6 +615,29 @@ fn db_query_call(args: &Value, write: bool) -> Result<SelfCall, Error> {
     ))
 }
 
+fn update_pr_call(args: &Value) -> Result<SelfCall, Error> {
+    let repo = arg_str(args, "repo_id")?;
+    let n = arg_i64(args, "number")?;
+    let title = args.get("title").and_then(Value::as_str);
+    let description = args.get("description").and_then(Value::as_str);
+    if title.is_none() && description.is_none() {
+        return Err(Error::Invalid(
+            "update_pr requires at least one of 'title' or 'description'".into(),
+        ));
+    }
+    let mut body = json!({});
+    if let Some(t) = title {
+        body["title"] = json!(t);
+    }
+    if let Some(d) = description {
+        body["description"] = json!(d);
+    }
+    Ok(SelfCall::patch(
+        format!("/api/v1/repos/{}/prs/{}", seg(&repo), n),
+        body,
+    ))
+}
+
 /// The Slack slice of [`route_for`] — `/workspaces/{id}/integrations/slack/…`
 /// (otto-channels `slack_tools`). `None` = not a Slack tool.
 fn slack_route(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
@@ -1481,6 +1504,7 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
             }
             SelfCall::post(format!("/api/v1/repos/{}/prs", seg(&repo)), body)
         }
+        "update_pr" => update_pr_call(args)?,
         "comment_pr" => {
             let repo = arg_str(args, "repo_id")?;
             let n = arg_i64(args, "number")?;

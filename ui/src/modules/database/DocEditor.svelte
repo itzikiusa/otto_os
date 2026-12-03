@@ -13,6 +13,9 @@
   import type { EditFlow } from './EditFlow.svelte';
   import { claimFind, editorEscGuard } from './doc-modal';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { loadErrorText } from '../../lib/loadError';
+  import { toastError } from '../../lib/toastError';
+  import { toasts } from '../../lib/toast.svelte';
 
   interface Props {
     flow: EditFlow;
@@ -23,8 +26,45 @@
   let editor = $state<ReturnType<typeof CodeEditor> | null>(null);
   let wrap = $state(false);
   // The editor seeds from the draft once; later `draft` writes are its own
-  // edits echoing back (a reopen remounts this component).
+  // edits echoing back (a reopen remounts this component). `editorContent`
+  // updates explicitly only when Format JSON rewrites the buffer.
   const initial = untrack(() => flow.docEditor?.draft ?? '');
+  let editorContent = $state(initial);
+  let formatSeq = $state(0);
+
+  const jsonCheck = $derived.by<{ ok: boolean; err?: string }>(() => {
+    const raw = flow.docEditor?.draft ?? '';
+    if (!raw.trim()) return { ok: false, err: 'Empty JSON' };
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, err: 'Document must be a JSON object' };
+      }
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, err: loadErrorText(e) };
+    }
+  });
+
+  function formatJson(): void {
+    const doc = flow.docEditor;
+    if (!doc) return;
+    try {
+      const formatted = JSON.stringify(JSON.parse(doc.draft), null, 2);
+      doc.draft = formatted;
+      editorContent = formatted;
+      formatSeq++;
+    } catch (e) {
+      toastError('Invalid JSON', e);
+    }
+  }
+
+  function onDocKeydown(e: KeyboardEvent): void {
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.code === 'KeyF') {
+      e.preventDefault();
+      formatJson();
+    }
+  }
 
   // Esc / ✕ / backdrop / Cancel all land here: an edited draft asks first, so
   // a stray Esc (or a misclick on the backdrop) never silently drops the edit.
@@ -59,7 +99,7 @@
 
 {#if flow.docEditor}
   <Modal title={inserting ? 'Insert document' : 'Edit document'} width={720} onclose={close}>
-    <div class="cell-viewer">
+    <div class="cell-viewer" role="presentation" onkeydown={onDocKeydown}>
       <div class="cv-tools">
         <p class="cv-hint">
           {#if inserting}
@@ -69,6 +109,17 @@
           {/if}
         </p>
         <span class="grow"></span>
+        <span
+          class="json-pill"
+          class:is-ok={jsonCheck.ok}
+          class:is-err={!jsonCheck.ok}
+          title={jsonCheck.err ?? 'Valid JSON object'}
+        >
+          {jsonCheck.ok ? 'Valid JSON' : 'Invalid JSON'}
+        </span>
+        <button class="btn small ghost" onclick={formatJson} disabled={!jsonCheck.ok} title="Format JSON (⇧⌘F)">
+          <Icon name="format" size={12} /> Format
+        </button>
         <button class="icon-btn" onclick={() => editor?.openSearch()} aria-label="Find in document" title="Find in document (⌘F)">
           <Icon name="search" size={13} />
         </button>
@@ -77,18 +128,20 @@
         </button>
       </div>
       <div class="cv-edit" use:editorEscGuard>
+        {#key formatSeq}
         <CodeEditor
           bind:this={editor}
           findOwner={false}
           path="document.json"
           root=""
-          content={initial}
+          content={editorContent}
           readOnly={false}
           {wrap}
           highlightLineLimit={20000}
           onchange={(v) => { if (flow.docEditor) flow.docEditor.draft = v; }}
           onsubmit={() => flow.saveDocEdit()}
         />
+        {/key}
       </div>
       <div class="cv-foot">
         {#if flow.docEditor.err}<span class="cv-err">{flow.docEditor.err}</span>{/if}
@@ -121,6 +174,21 @@
   .wrap-toggle[aria-pressed='true'] {
     color: var(--accent-text);
     background: var(--accent-soft);
+  }
+  .json-pill {
+    padding: 1px var(--sp-2);
+    border-radius: 999px;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .json-pill.is-ok {
+    background: var(--success-soft);
+    color: var(--success);
+  }
+  .json-pill.is-err {
+    background: var(--danger-soft);
+    color: var(--danger);
   }
   /* The editor band: a fixed height (CodeMirror virtualizes inside it), capped
      so the sheet's own max-height still leaves the footer on screen. */

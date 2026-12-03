@@ -6,6 +6,8 @@
   // the reason the flag exists. Clicking a commit selects it in the graph.
   import type { CommitInfo } from '../../lib/api/types';
   import { api } from '../../lib/api/client';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { rel } from '../../lib/stores/now.svelte';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -19,6 +21,7 @@
   let { repoId, path }: Props = $props();
 
   let commits = $state.raw<CommitInfo[]>([]);
+  let filter = $state('');
   let loading = $state(true);
   let error = $state<string | null>(null);
   let retryRev = $state(0);
@@ -31,10 +34,23 @@
   const logUrl = (id: string, p: string, skip: number): string =>
     `/repos/${id}/log?all=true&limit=${PAGE}&skip=${skip}&follow=true&path=${encodeURIComponent(p)}`;
 
+  const filteredCommits = $derived.by(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return commits;
+    return commits.filter(
+      (c) =>
+        c.subject.toLowerCase().includes(q) ||
+        c.author.toLowerCase().includes(q) ||
+        c.short_sha.toLowerCase().includes(q) ||
+        c.sha.toLowerCase().includes(q),
+    );
+  });
+
   $effect(() => {
     void retryRev;
     const id = repoId;
     const p = path;
+    filter = '';
     loading = true;
     error = null;
     hasMore = false;
@@ -82,13 +98,42 @@
     const d = new Date(date);
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
   }
+
+  function copySha(e: MouseEvent, c: CommitInfo): void {
+    e.stopPropagation();
+    const val = e.shiftKey ? c.sha : c.short_sha;
+    void copyWithToast(val, e.shiftKey ? 'full commit SHA' : 'commit SHA');
+  }
 </script>
 
 <section class="fh" aria-label="File history">
   <header class="fh-head">
     <Icon name="clock" size={13} />
     <span class="fh-title mono" title={path}>{path}</span>
+    <span class="grow"></span>
+    <button
+      type="button"
+      class="btn small ghost"
+      onclick={() => gitBridge.openFileTool({ kind: 'blame', repoId, path })}
+      title="Open git blame for {path}"
+      aria-label="Open git blame for {path}"
+    >
+      <Icon name="user" size={12} /> Blame
+    </button>
   </header>
+
+  {#if !loading && !error && commits.length > 0}
+    <div class="fh-filter-bar">
+      <input
+        type="search"
+        class="fh-filter"
+        dir="auto"
+        placeholder="Filter commits by message, author, or SHA…"
+        aria-label="Filter file history"
+        bind:value={filter}
+      />
+    </div>
+  {/if}
 
   <div class="fh-body">
     {#if loading}
@@ -97,16 +142,27 @@
       <div class="fh-pad"><LoadState what="this file’s history" {error} empty onretry={() => retryRev++} variant="compact" /></div>
     {:else if commits.length === 0}
       <p class="fh-msg">No commits touch this file.</p>
+    {:else if filteredCommits.length === 0}
+      <p class="fh-msg">No commits match “{filter}”.</p>
     {:else}
       <ul class="fh-list">
-        {#each commits as c (c.sha)}
-          <li>
-            <button class="fh-row" onclick={() => gitBridge.focusCommit(repoId, c.sha)}>
+        {#each filteredCommits as c (c.sha)}
+          <li class="fh-item">
+            <button type="button" class="fh-row" onclick={() => gitBridge.focusCommit(repoId, c.sha)}>
               <span class="fh-subject" title={c.subject}>{c.subject}</span>
               <span class="fh-meta">
                 <span class="mono">{c.short_sha}</span>
-                · {c.author} · {when(c.date)}
+                · {c.author} · <span title={when(c.date)}>{rel(c.date, { compact: true })}</span>
               </span>
+            </button>
+            <button
+              type="button"
+              class="icon-btn fh-copy"
+              onclick={(e) => copySha(e, c)}
+              title="Copy SHA ({c.short_sha}) — Shift-click for full SHA"
+              aria-label="Copy commit SHA {c.short_sha}"
+            >
+              <Icon name="copy" size={12} />
             </button>
           </li>
         {/each}
@@ -154,6 +210,23 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .grow {
+    flex: 1;
+  }
+  .fh-filter-bar {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .fh-filter {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 4px 8px;
+    font-size: var(--fs-xs);
+    color: var(--text);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+  }
   .fh-body {
     flex: 1;
     min-height: 0;
@@ -173,11 +246,21 @@
     margin: 0;
     padding: 4px;
   }
+  .fh-item {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: var(--radius-s);
+  }
+  .fh-item:hover {
+    background: var(--hover);
+  }
   .fh-row {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     padding: 6px 8px;
     border: none;
     border-radius: var(--radius-s);
@@ -186,8 +269,14 @@
     text-align: start;
     cursor: pointer;
   }
-  .fh-row:hover {
-    background: var(--hover);
+  .fh-copy {
+    flex-shrink: 0;
+    margin-inline-end: 4px;
+    opacity: 0.65;
+  }
+  .fh-item:hover .fh-copy,
+  .fh-copy:focus-visible {
+    opacity: 1;
   }
   .fh-subject {
     font-size: var(--fs-s);

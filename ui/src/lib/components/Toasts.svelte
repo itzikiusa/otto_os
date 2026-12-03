@@ -1,5 +1,6 @@
 <script lang="ts">
   import { toasts, type Toast } from '../toast.svelte';
+  import { copyText } from '../clipboard';
   import Icon, { type IconName } from './Icon.svelte';
 
   // The stripe carries the tone, and the glyph repeats it (colour is never
@@ -10,6 +11,25 @@
     warn: 'warning',
     error: 'warning',
   };
+
+  let copiedId = $state<number | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function copyToast(t: Toast): Promise<void> {
+    const text = t.body ? `${t.title}\n${t.body}` : t.title;
+    const ok = await copyText(text);
+    if (!ok) return;
+    copiedId = t.id;
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
+      copiedTimer = null;
+      if (copiedId === t.id) copiedId = null;
+    }, 1500);
+  }
+
+  $effect(() => () => {
+    if (copiedTimer) clearTimeout(copiedTimer);
+  });
 </script>
 
 <!-- The container is the live region, and it is ALWAYS mounted (empty or
@@ -22,6 +42,19 @@
      the container, so it isn't a second "status" landmark.
      The lift is set HERE, not on :root — see FloatingBar's toast-lift effect. -->
 <div class="toasts" aria-live="polite" aria-relevant="additions text" style:--toast-lift="{toasts.lift}px" style:--toast-lift-page="{toasts.pageLift}px" style:--toast-lift-phone="{toasts.phoneLift}px">
+  {#if toasts.toasts.length >= 3}
+    <div class="toasts-bar">
+      <button
+        type="button"
+        class="clear-all-pill"
+        onclick={() => toasts.dismissAll()}
+        aria-label="Clear all {toasts.toasts.length} notifications"
+        title="Clear all notifications"
+      >
+        Clear all ({toasts.toasts.length})
+      </button>
+    </div>
+  {/if}
   {#each toasts.toasts as t (t.id)}
     <!-- An error interrupts (assertive); everything else waits its turn in
          the container's polite region. The timer holds while the pointer or
@@ -30,10 +63,12 @@
       class="toast {t.level}"
       role={t.level === 'error' ? 'alert' : undefined}
       aria-atomic="true"
-      onmouseenter={() => toasts.pause(t.id)}
-      onmouseleave={() => toasts.resume(t.id)}
-      onfocusin={() => toasts.pause(t.id)}
-      onfocusout={() => toasts.resume(t.id)}
+      onmouseenter={() => toasts.pause(t.id, 'hover')}
+      onmouseleave={() => toasts.resume(t.id, 'hover')}
+      onfocusin={() => toasts.pause(t.id, 'focus')}
+      onfocusout={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) toasts.resume(t.id, 'focus');
+      }}
     >
       <div class="toast-stripe"></div>
       <span class="toast-icon" aria-hidden="true"><Icon name={ICON[t.level]} size={14} /></span>
@@ -47,9 +82,22 @@
           <button class="btn small toast-action" onclick={() => void toasts.runAction(t.id)}>{t.action.label}</button>
         {/if}
       </div>
-      <button class="icon-btn" onclick={() => toasts.dismiss(t.id)} aria-label="Dismiss" title="Dismiss">
-        <Icon name="x" size={12} />
-      </button>
+      <div class="toast-controls">
+        {#if t.level === 'error' || (t.level === 'warn' && t.body)}
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => void copyToast(t)}
+            aria-label={copiedId === t.id ? 'Copied' : 'Copy error'}
+            title={copiedId === t.id ? 'Copied' : 'Copy error'}
+          >
+            <Icon name={copiedId === t.id ? 'check' : 'copy'} size={12} />
+          </button>
+        {/if}
+        <button type="button" class="icon-btn" onclick={() => toasts.dismiss(t.id)} aria-label="Dismiss" title="Dismiss">
+          <Icon name="x" size={12} />
+        </button>
+      </div>
     </div>
   {/each}
 </div>
@@ -59,8 +107,10 @@
     position: fixed;
     inset-inline-end: 16px;
     /* --toast-lift: the floating command bar raises the stack while its pill
-       floats over the content column, so a toast never covers it. */
-    bottom: calc(38px + var(--toast-lift) + var(--toast-lift-page));
+       floats over the content column, so a toast never covers it. GPU-composited
+       via translateY instead of animating layout `bottom`. */
+    bottom: 38px;
+    transform: translateY(calc(-1 * (var(--toast-lift) + var(--toast-lift-page))));
     z-index: var(--z-toast);
     display: flex;
     flex-direction: column;
@@ -73,7 +123,32 @@
     max-height: calc(100% - 54px - var(--toast-lift));
     overflow-y: auto;
     overscroll-behavior: contain;
-    transition: bottom var(--dur-enter) var(--ease-out);
+    transition: transform var(--dur-enter) var(--ease-out);
+  }
+  .toasts-bar {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .clear-all-pill {
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: var(--surface);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    cursor: pointer;
+    box-shadow: var(--shadow-card);
+  }
+  .clear-all-pill:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .toast-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
   }
   .toast {
     display: flex;
@@ -167,7 +242,8 @@
     .toasts {
       /* --toast-lift-phone: a page with a composer at the bottom (an agent
          chat) raises the stack above it. */
-      bottom: calc(var(--mobile-bottomnav-h) + env(safe-area-inset-bottom, 0px) + 8px + var(--toast-lift-phone, 0px));
+      bottom: calc(var(--mobile-bottomnav-h) + env(safe-area-inset-bottom, 0px) + 8px);
+      transform: translateY(calc(-1 * var(--toast-lift-phone, 0px)));
       inset-inline: 12px;
       width: auto;
     }

@@ -79,7 +79,7 @@ export class LiveRegistry implements LiveSource {
   dispatch(ev: LiveEvent): void {
     const set = this.byType.get(ev.type);
     if (!set) return;
-    for (const fn of [...set]) {
+    for (const fn of set) {
       try {
         fn(ev);
       } catch {
@@ -89,7 +89,7 @@ export class LiveRegistry implements LiveSource {
   }
 
   resync(): void {
-    for (const fn of [...this.resyncFns]) {
+    for (const fn of this.resyncFns) {
       try {
         fn();
       } catch {
@@ -101,7 +101,7 @@ export class LiveRegistry implements LiveSource {
   setConnected(up: boolean): void {
     if (up === this.up) return;
     this.up = up;
-    for (const fn of [...this.connFns]) {
+    for (const fn of this.connFns) {
       try {
         fn(up);
       } catch {
@@ -239,15 +239,35 @@ export function liveQuery(opts: LiveQueryOptions, source: LiveSource | null = ap
     offs.push(() => {
       if (resyncTimer !== undefined) clearTimeout(resyncTimer);
     });
-    // Socket lost → catch up now and continue at the fallback cadence; the
+    // Socket lost → catch up (staggered when jitter is enabled so all queries
+    // don't stampede simultaneously) and continue at the fallback cadence; the
     // reconnect's resync then refreshes once more. Socket up → the pending
     // fallback tick is pushed out to the safety net (no fetch).
+    const disconnectSpread = opts.jitter === 0 ? 0 : Math.min(spread, 1000);
+    let disconnectTimer: ReturnType<typeof setTimeout> | undefined;
     offs.push(
       source.onConnection((up) => {
-        if (up) poller.reschedule?.();
-        else bump();
+        if (up) {
+          if (disconnectTimer !== undefined) {
+            clearTimeout(disconnectTimer);
+            disconnectTimer = undefined;
+          }
+          poller.reschedule?.();
+        } else if (disconnectSpread > 0) {
+          if (disconnectTimer === undefined) {
+            disconnectTimer = setTimeout(() => {
+              disconnectTimer = undefined;
+              bump();
+            }, Math.round(Math.random() * disconnectSpread));
+          }
+        } else {
+          bump();
+        }
       }),
     );
+    offs.push(() => {
+      if (disconnectTimer !== undefined) clearTimeout(disconnectTimer);
+    });
   }
 
   const stop = (): void => {

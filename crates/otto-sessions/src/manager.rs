@@ -1491,7 +1491,10 @@ impl SessionManager {
     pub async fn session_persistence_enabled(&self) -> bool {
         match &self.settings {
             Some(sr) => sr
-                .get(SESSION_PERSISTENCE_SETTING)
+                .get_cached(
+                    SESSION_PERSISTENCE_SETTING,
+                    std::time::Duration::from_secs(30),
+                )
                 .await
                 .ok()
                 .flatten()

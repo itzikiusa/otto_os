@@ -1,5 +1,45 @@
 //! Aggregation operator/stage and SQL-on-Mongo completion catalogs.
 
+use mongodb::bson::{doc, Document};
+
+/// Append `{$limit: max_rows+1}` (the truncation probe) to a run-path
+/// aggregate so the server stops producing rows we'd discard — unless the
+/// pipeline ends in a write stage (`$out`/`$merge` must stay last, and they
+/// return no rows anyway).
+pub(super) fn bound_pipeline(mut pipeline: Vec<Document>, max_rows: usize) -> Vec<Document> {
+    let ends_in_write = pipeline
+        .last()
+        .and_then(|stage| stage.keys().next())
+        .is_some_and(|k| k == "$out" || k == "$merge");
+    if !ends_in_write {
+        let probe = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
+        pipeline.push(doc! { "$limit": probe });
+    }
+    pipeline
+}
+
+/// Cursor batch size for a run-path aggregate: the whole capped page in one
+/// batch (the +1 probe included), clamped to what the server accepts.
+pub(super) fn agg_batch_size(max_rows: usize) -> u32 {
+    u32::try_from(max_rows.saturating_add(1)).unwrap_or(u32::MAX)
+}
+
+/// Mongo's default index name for a key spec, e.g. `{a:1,b:-1}` → `a_1_b_-1`.
+pub(super) fn index_name_for(keys: &Document) -> String {
+    keys.iter()
+        .map(|(k, v)| {
+            let dir = v
+                .as_i32()
+                .map(|i| i.to_string())
+                .or_else(|| v.as_i64().map(|i| i.to_string()))
+                .or_else(|| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| "1".to_string());
+            format!("{k}_{dir}")
+        })
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
 /// Resolve which collection a SQL column slot refers to, for field completion.
 /// Resolution order, mirroring how `mongo_sql` resolves field paths:
 ///   1. an explicit `qualifier.` that names a FROM table or alias → that collection;

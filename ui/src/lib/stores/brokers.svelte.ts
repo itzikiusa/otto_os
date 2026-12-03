@@ -40,6 +40,9 @@ class BrokersStore {
    *  Remove and Move act on these ids by id alone (`/brokers/clusters/{id}`). */
   private loadedWs: Id | null = null;
   private loadGen = latestOnly();
+  /** Coalesce concurrent `/connection-sections` fetches per workspace so
+   *  clusters + sections run in parallel without duplicating section GETs on supersede. */
+  private sectionsInFlight = new Map<Id, Promise<ConnectionSection[]>>();
   /** Last active sub-tab per cluster id so leaving and returning to Connections
    *  or Message Brokers restores the exact cluster tab instead of Overview. */
   private clusterTabs = new Map<Id, ClusterView>();
@@ -57,6 +60,32 @@ class BrokersStore {
   ensure(wsId: Id): Promise<void> {
     if (this.loadedWs === wsId && !this.loadError) return Promise.resolve();
     return this.load(wsId, { withSections: false });
+  }
+
+  private loadSectionsFor(wsId: Id): Promise<ConnectionSection[]> {
+    const inflight = this.sectionsInFlight.get(wsId);
+    if (inflight) return inflight;
+    const p = (async (): Promise<ConnectionSection[]> => {
+      if (typeof window !== 'undefined') {
+        try {
+          const mod = await import('./connectionList.svelte');
+          if (mod.connectionList?.loaded && !mod.connectionList.error && mod.connectionList.sections.length > 0) {
+            return mod.connectionList.sections;
+          }
+        } catch {
+          /* fall back to direct GET */
+        }
+      }
+      try {
+        return await api.get<ConnectionSection[]>(`/workspaces/${wsId}/connection-sections`);
+      } catch {
+        return [];
+      }
+    })().finally(() => {
+      if (this.sectionsInFlight.get(wsId) === p) this.sectionsInFlight.delete(wsId);
+    });
+    this.sectionsInFlight.set(wsId, p);
+    return p;
   }
 
   /** `withSections: false` — the caller reads the section tree from the
@@ -77,8 +106,12 @@ class BrokersStore {
     const t = this.loadGen.begin();
     const current = () => t.current && wsId === ws.currentId;
     this.loading = true;
+    // Kick off clusters and sections in parallel (sections coalesced per workspace)
+    // instead of serializing sections behind clusters.
+    const clustersP = api.get<BrokerCluster[]>(`/workspaces/${wsId}/brokers/clusters`);
+    const sectionsP = withSections ? this.loadSectionsFor(wsId) : null;
     try {
-      const clusters = await api.get<BrokerCluster[]>(`/workspaces/${wsId}/brokers/clusters`);
+      const clusters = await clustersP;
       if (!current()) return;
       this.clusters = clusters;
       this.loadError = null;
@@ -94,17 +127,9 @@ class BrokersStore {
       // A superseded load must not clear the spinner of the load that replaced it.
       if (current()) this.loading = false;
     }
-    if (!current() || !withSections) return;
-    // Sections are best-effort: a failure shouldn't blank the cluster list.
-    // Read the ONE global connection-section tree (shared with Connections + DB).
-    try {
-      const sections = await api.get<ConnectionSection[]>(
-        `/workspaces/${wsId}/connection-sections`,
-      );
-      if (current()) this.sections = sections;
-    } catch {
-      if (current()) this.sections = [];
-    }
+    if (!current() || !sectionsP) return;
+    const sections = await sectionsP;
+    if (current()) this.sections = sections;
   }
 
   // ---- sections (sidebar grouping) ----------------------------------------

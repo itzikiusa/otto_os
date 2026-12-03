@@ -21,11 +21,21 @@
   const plan = $derived(restartPlan(updates.impact));
   // Notes come from an unsigned manifest: no remote images (a tracking pixel).
   const notes = $derived(s?.notes ? renderMarkdownGfm(s.notes).replace(/<img\b[^>]*>/gi, '') : '');
+  const newerNotes = $derived(s?.newer?.notes ? renderMarkdownGfm(s.newer.notes).replace(/<img\b[^>]*>/gi, '') : '');
   const meta = $derived(
     [s?.date ? new Date(s.date).toLocaleDateString(undefined, { dateStyle: 'medium' }) : '', s?.size ? formatBytes(s.size) : '']
       .filter(Boolean)
       .join(' · '),
   );
+  const newerMeta = $derived(
+    [
+      s?.newer?.date ? new Date(s.newer.date).toLocaleDateString(undefined, { dateStyle: 'medium' }) : '',
+      s?.newer?.size ? formatBytes(s.newer.size) : '',
+    ]
+      .filter(Boolean)
+      .join(' · '),
+  );
+  let showNewerNotes = $state(false);
   const title = $derived(
     {
       checking: 'Checking for updates…',
@@ -43,20 +53,35 @@
     if (view.kind === 'staged' && !updates.impact && !updates.impactError) void updates.loadImpact();
   });
 
+  // Collapse the newer-version notes when the superseding version changes.
+  $effect(() => {
+    void s?.newer?.version;
+    showNewerNotes = false;
+  });
+
   function primary(): void {
     const a = view.primary.action;
     if (a === 'download') void updates.download();
-    else if (a === 'restart') void updates.restart();
+    else if (a === 'download_newer') void updates.downloadNewer();
+    else if (a === 'restart') void updates.restart(true, s?.version ?? undefined);
     else if (view.kind === 'failed') updates.dismissFailed();
     else updates.close();
   }
 
   function more(e: MouseEvent): void {
-    const v = s?.version;
+    const stagedNewer = view.kind === 'staged' ? s?.newer ?? null : null;
+    const skipTarget = stagedNewer ? stagedNewer.version : s?.version ?? null;
+    const skipItem = stagedNewer
+      ? s?.skipped === stagedNewer.version
+        ? { label: `Unskip ${stagedNewer.version}`, icon: 'undo' as const, action: () => void updates.skip(null) }
+        : { label: `Skip ${stagedNewer.version}`, icon: 'x' as const, action: () => void updates.skip(stagedNewer.version) }
+      : view.kind === 'staged' && s?.skipped
+        ? { label: `Unskip ${s.skipped}`, icon: 'undo' as const, action: () => void updates.skip(null) }
+        : skipTarget && s?.skipped === skipTarget
+          ? { label: 'Unskip this version', icon: 'undo' as const, action: () => void updates.skip(null) }
+          : { label: 'Skip this version', icon: 'x' as const, disabled: !skipTarget || view.kind === 'staged', action: () => void updates.skip(skipTarget) };
     ctxMenu.showAt(e.currentTarget as Element, [
-      v && s?.skipped === v
-        ? { label: 'Unskip this version', icon: 'undo', action: () => void updates.skip(null) }
-        : { label: 'Skip this version', icon: 'x', disabled: !v, action: () => void updates.skip(v ?? null) },
+      skipItem,
       { label: 'View release on GitHub', icon: 'external', disabled: !s?.release_url, action: () => void openExternal(s?.release_url) },
       { separator: true },
       { label: 'Install updates automatically', checked: !!s?.auto_install, title: 'Downloads in the background; you choose when to restart', action: () => void updates.setAuto(!s?.auto_install) },
@@ -89,6 +114,51 @@
         <progress max={s?.size ?? undefined} value={s?.size ? s.received : undefined} aria-label="Download progress"></progress>
       {/if}
       {#if view.kind === 'staged'}
+        {#if s?.checking_newer}
+          <p class="dim checking-newer" data-testid="checking-newer">Checking for a newer version…</p>
+        {/if}
+        {#if s?.newer}
+          <div class="newer" data-testid="update-newer">
+            <div class="newer-head">
+              <span class="newer-title">Otto {s.newer.version} is now available</span>
+              {#if newerMeta}<span class="dim newer-meta">{newerMeta}</span>{/if}
+            </div>
+            <p class="dim">
+              Otto {s.version} is downloaded and ready, or download {s.newer.version} instead without installing {s.version} first.
+            </p>
+            {#if s.error}
+              <p class="err" use:announceShown={{ text: s.error, assertive: true }}>{s.error}</p>
+            {/if}
+            {#if newerNotes || s.newer.release_url}
+              <div class="newer-links">
+                {#if newerNotes}
+                  <button
+                    type="button"
+                    class="upd-link"
+                    aria-expanded={showNewerNotes}
+                    onclick={() => (showNewerNotes = !showNewerNotes)}
+                    data-testid="toggle-newer-notes"
+                  >
+                    {showNewerNotes ? 'Hide release notes' : `What’s new in ${s.newer.version}`}
+                  </button>
+                {/if}
+                {#if s.newer.release_url}
+                  <button
+                    type="button"
+                    class="upd-link"
+                    onclick={() => void openExternal(s.newer?.release_url)}
+                  >
+                    View on GitHub
+                  </button>
+                {/if}
+              </div>
+            {/if}
+            {#if showNewerNotes && newerNotes}
+              <!-- renderMarkdownGfm output goes through the allowlist sanitizer. -->
+              <div class="md-body newer-notes" data-testid="update-newer-notes">{@html newerNotes}</div>
+            {/if}
+          </div>
+        {/if}
         <div class="impact" data-testid="restart-impact">
           {#if updates.impactError}
             <p class="err" use:announceShown={{ text: `Couldn’t count what a restart ends: ${updates.impactError}`, assertive: true }}>Couldn’t count what a restart ends: {updates.impactError}</p>
@@ -113,8 +183,18 @@
     {/if}
     <span class="grow"></span>
     {#if view.primary.action !== 'close'}<button class="btn" onclick={() => updates.close()} disabled={busy}>Later</button>{/if}
-    <button class="btn primary" onclick={primary} disabled={!view.primary.action && view.kind !== 'failed' || busy} data-testid="update-primary">
-      {busy ? 'Restarting…' : view.kind === 'staged' && updates.impact ? plan.label : view.primary.label}
+    {#if view.kind === 'staged' && s?.newer && !s.blocked && s.version}
+      <button
+        class="btn"
+        onclick={() => void updates.restart(true, s.version ?? undefined)}
+        disabled={busy}
+        data-testid="update-install-staged"
+      >
+        Install {s.version} now
+      </button>
+    {/if}
+    <button class="btn primary" onclick={primary} disabled={(!view.primary.action && view.kind !== 'failed') || busy} data-testid="update-primary">
+      {busy ? 'Restarting…' : view.kind === 'staged' && view.primary.action === 'restart' && updates.impact ? plan.label : view.primary.label}
     </button>
   {/snippet}
 </Modal>
@@ -156,6 +236,59 @@
     padding: 10px 12px;
     border-radius: var(--radius-m);
     background: var(--hover);
+  }
+  .checking-newer {
+    font-size: var(--fs-s);
+  }
+  .newer {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: var(--radius-m);
+    background: var(--accent-soft);
+    border: 1px solid var(--border);
+  }
+  .newer-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .newer-title {
+    font-weight: 600;
+    color: var(--text);
+  }
+  .newer-meta {
+    font-size: var(--fs-s);
+  }
+  .newer-links {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .upd-link {
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--accent-text);
+    font: inherit;
+    font-size: var(--fs-s);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .upd-link:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 2px;
+    border-radius: var(--radius-s);
+  }
+  .newer-notes {
+    max-height: min(220px, 32vh);
+    overflow-y: auto;
+    border-block-start: 1px solid var(--separator);
+    padding-block-start: 8px;
   }
   .notes {
     max-height: min(320px, 45vh);

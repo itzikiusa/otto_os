@@ -41,7 +41,9 @@ impl MetricsSampler {
 
     /// Hostname (for the `host` column / multi-host dashboards).
     pub fn host() -> String {
-        System::host_name().unwrap_or_else(|_| "localhost".to_string())
+        static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        HOST.get_or_init(|| System::host_name().unwrap_or_else(|_| "localhost".to_string()))
+            .clone()
     }
 
     /// Take one sample. CPU % needs two refreshes a short interval apart, so

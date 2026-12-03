@@ -51,6 +51,10 @@ class ReviewNotes {
     this.set(threadId, []);
   }
 
+  restore(threadId: string, list: readonly ReviewNote[]): void {
+    this.set(threadId, [...list]);
+  }
+
   private set(threadId: string, list: ReviewNote[]): void {
     const next = { ...this.byThread };
     delete next[threadId];

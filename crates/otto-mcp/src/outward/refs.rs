@@ -400,7 +400,7 @@ pub fn pin_verdict(scope: &McpScope, tool: &str, args: &Value) -> Option<String>
 /// Pure — unit-tested.
 pub fn normalize_args(tool: &str, args: &Value) -> Option<Value> {
     let (want, alias) = match tool {
-        "get_pr" | "comment_pr" | "get_pr_checks" | "get_pr_diff" | "merge_pr" => {
+        "get_pr" | "update_pr" | "comment_pr" | "get_pr_checks" | "get_pr_diff" | "merge_pr" => {
             ("number", "pr_number")
         }
         "start_pr_review" | "list_pr_reviews" => ("pr_number", "number"),

@@ -8,6 +8,7 @@
   // a sticky header with its +/− and a fold, old AND new line numbers, no cap,
   // optional wrapping, and a `focus` file scrolled into view.
   import { tick } from 'svelte';
+  import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
   import { ensureHljs, highlightLine, langFromPath } from '../../../lib/hl';
   import type { DiffResp } from '../../../lib/api/types';
@@ -30,8 +31,8 @@
     void ensureHljs().then(() => (hlReady = true));
   });
 
-  type Line = { origin: 'add' | 'del' | 'context'; old: number | null; new: number | null; html: string };
-  type Row = { kind: 'file'; path: string } | { kind: 'gap'; text: string } | ({ kind: 'line' } & Line);
+  type RawLine = { origin: 'add' | 'del' | 'context'; old: number | null; new: number | null; text: string; lang: string | null };
+  type Row = { kind: 'file'; path: string } | { kind: 'gap'; text: string } | ({ kind: 'line' } & RawLine);
 
   const rows = $derived.by(() => {
     if (full) return [] as Row[];
@@ -50,7 +51,8 @@
             origin: l.origin === 'add' || l.origin === 'del' ? l.origin : 'context',
             old: l.old_line,
             new: l.new_line,
-            html: highlightLine(l.content || ' ', lang),
+            text: l.content || ' ',
+            lang,
           });
         }
       });
@@ -59,37 +61,45 @@
   });
   const lineCount = $derived(full ? diff.files.reduce((n, f) => n + f.hunks.reduce((m, h) => m + h.lines.length, 0), 0) : rows.filter((r) => r.kind === 'line').length);
   let all = $state(false);
-  const shown = $derived(all || rows.length <= maxLines ? rows : rows.slice(0, maxLines));
+  // Highlight only the visible slice so folded tail lines don't pay hljs cost until expanded.
+  const shown = $derived.by(() => {
+    const slice = all || rows.length <= maxLines ? rows : rows.slice(0, maxLines);
+    return slice.map((r) => (r.kind === 'line' ? { ...r, html: highlightLine(r.text, r.lang) } : r));
+  });
 
   // ── full (panel) ──────────────────────────────────────────────────────────
+  type Line = { origin: 'add' | 'del' | 'context'; old: number | null; new: number | null; html: string };
   type FileView = { path: string; add: number; del: number; hunks: { header: string; at: number | null; lines: Line[] }[] };
+  let folded = $state<Record<string, boolean>>({});
   const files = $derived.by(() => {
     if (!full) return [] as FileView[];
     return diff.files.map((f) => {
-      const lang = hlReady ? langFromPath(f.path) : null;
+      const isFolded = Boolean(folded[f.path]);
+      const lang = !isFolded && hlReady ? langFromPath(f.path) : null;
       let add = 0;
       let del = 0;
       const hunks = f.hunks.map((h) => {
         const first = h.lines.find((l) => l.new_line != null || l.old_line != null);
+        for (const l of h.lines) {
+          if (l.origin === 'add') add++;
+          else if (l.origin === 'del') del++;
+        }
         return {
           header: h.header,
           at: first?.new_line ?? first?.old_line ?? null,
-          lines: h.lines.map((l): Line => {
-            if (l.origin === 'add') add++;
-            else if (l.origin === 'del') del++;
-            return {
-              origin: l.origin === 'add' || l.origin === 'del' ? l.origin : 'context',
-              old: l.old_line,
-              new: l.new_line,
-              html: highlightLine(l.content || ' ', lang),
-            };
-          }),
+          lines: isFolded
+            ? ([] as Line[])
+            : h.lines.map((l): Line => ({
+                origin: l.origin === 'add' || l.origin === 'del' ? l.origin : 'context',
+                old: l.old_line,
+                new: l.new_line,
+                html: highlightLine(l.content || ' ', lang),
+              })),
         };
       });
       return { path: f.path, add: f.added ?? add, del: f.deleted ?? del, hunks };
     });
   });
-  let folded = $state<Record<string, boolean>>({});
   const rel = (p: string): string => {
     if (!cwd) return p;
     const root = cwd.replace(/\/$/, '') + '/';
@@ -107,11 +117,14 @@
   <div class="pdiff" class:wrap dir="ltr" data-lines={lineCount} bind:this={rootEl}>
     {#each files as f (f.path)}
       <section class="pdiff-file" data-diff-file={f.path} class:focus={f.path === focus}>
-        <button class="pdiff-head" onclick={() => (folded[f.path] = !folded[f.path])} aria-expanded={!folded[f.path]}>
-          <Icon name={folded[f.path] ? 'chevronRight' : 'chevronDown'} size={12} />
-          <span class="pdiff-path mono" title={f.path}>{rel(f.path)}</span>
-          <span class="pdiff-stat mono"><span class="add">+{f.add}</span> <span class="del">−{f.del}</span></span>
-        </button>
+        <div class="pdiff-head-row">
+          <button class="pdiff-head" onclick={() => (folded[f.path] = !folded[f.path])} aria-expanded={!folded[f.path]}>
+            <Icon name={folded[f.path] ? 'chevronRight' : 'chevronDown'} size={12} />
+            <span class="pdiff-path mono" title={f.path}>{rel(f.path)}</span>
+            <span class="pdiff-stat mono"><span class="add">+{f.add}</span> <span class="del">−{f.del}</span></span>
+          </button>
+          <button type="button" class="icon-btn pdiff-copy reveal-on-hover" aria-label="Copy path {f.path}" title="Copy path" onclick={() => void copyWithToast(f.path, 'file path')}><Icon name="copy" size={12} /></button>
+        </div>
         {#if !folded[f.path]}
           <div class="pdiff-body">
             {#each f.hunks as h, hi (hi)}
@@ -165,6 +178,7 @@
     overflow: hidden;
     font-size: var(--fs-xs);
     text-align: start;
+    contain: layout style;
   }
   .idiff-scroll {
     max-height: 420px;
@@ -263,24 +277,37 @@
   }
   .pdiff-file {
     border-bottom: 1px solid var(--border);
+    contain: layout style;
   }
-  .pdiff-head {
+  .pdiff-head-row {
     position: sticky;
     top: 0;
     z-index: 1;
     display: flex;
     align-items: center;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .pdiff-head {
+    display: flex;
+    align-items: center;
     gap: 8px;
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     padding: 6px 12px;
     border: 0;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface);
+    background: transparent;
     color: var(--text);
     font: inherit;
     font-size: var(--fs-xs);
     cursor: pointer;
     text-align: start;
+  }
+  .pdiff-copy {
+    flex-shrink: 0;
+    margin-inline-end: 6px;
+    width: 22px;
+    height: 22px;
   }
   .pdiff-head:hover {
     background: var(--hover);

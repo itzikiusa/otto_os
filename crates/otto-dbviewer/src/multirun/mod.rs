@@ -340,6 +340,32 @@ pub struct MultiRunJobBrief {
     pub summary: MultiRunSummary,
 }
 
+mod opt_arc_query_result {
+    use crate::types::QueryResult;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S>(
+        val: &Option<Arc<QueryResult>>,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match val {
+            Some(arc) => arc.as_ref().serialize(s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(d: D) -> std::result::Result<Option<Arc<QueryResult>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<QueryResult>::deserialize(d).map(|opt| opt.map(Arc::new))
+    }
+}
+
 /// `GET /db/multi-runs/{rid}/items/{index}` — one run in full.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultiRunItemDetail {
@@ -347,8 +373,12 @@ pub struct MultiRunItemDetail {
     pub connection_id: Id,
     pub node: Option<String>,
     pub statement: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<QueryResult>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_arc_query_result"
+    )]
+    pub result: Option<std::sync::Arc<QueryResult>>,
 }
 
 /// Validate the parameters and expand them into every value combination

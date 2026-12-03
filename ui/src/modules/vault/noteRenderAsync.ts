@@ -12,6 +12,27 @@ import type { NoteRenderIn, NoteRenderOut } from './noteRender.worker';
 let worker: Worker | null = null;
 let seq = 0;
 const pending = new Map<number, { resolve: (html: string) => void; reject: (e: Error) => void }>();
+const WORKER_IDLE_MS = 60_000;
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearIdleTimer(): void {
+  if (idleTimer !== null) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function scheduleIdleTerminate(): void {
+  clearIdleTimer();
+  if (pending.size > 0 || !worker) return;
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    if (pending.size === 0 && worker) {
+      worker.terminate();
+      worker = null;
+    }
+  }, WORKER_IDLE_MS);
+}
 
 /** A render that hasn't answered by then is treated as a hung worker: base
  *  budget plus 2 s per MB of note (S18-26). */
@@ -32,6 +53,7 @@ class NoteRenderError extends Error {
  *  failed to load fails everyone with `load`. The next call starts a fresh
  *  worker. */
 function resetWorker(kind: 'load' | 'timeout', hungId?: number): void {
+  clearIdleTimer();
   for (const [id, p] of pending) p.reject(new NoteRenderError(kind === 'load' ? 'load' : id === hungId ? 'timeout' : 'recycled'));
   pending.clear();
   worker?.terminate();
@@ -39,6 +61,7 @@ function resetWorker(kind: 'load' | 'timeout', hungId?: number): void {
 }
 
 function getWorker(): Worker | null {
+  clearIdleTimer();
   if (worker) return worker;
   if (typeof Worker === 'undefined') return null;
   try {
@@ -50,6 +73,7 @@ function getWorker(): Worker | null {
     const p = pending.get(e.data.id);
     if (!p) return;
     pending.delete(e.data.id);
+    if (pending.size === 0) scheduleIdleTerminate();
     if ('html' in e.data) p.resolve(sanitizeHtml(e.data.html, postProcessVaultHtml));
     else p.reject(new Error(e.data.error));
   };

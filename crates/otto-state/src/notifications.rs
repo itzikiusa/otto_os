@@ -177,7 +177,17 @@ impl NotificationsRepo {
                 tx.commit()
                     .await
                     .map_err(dberr("refresh notification commit"))?;
-                return self.get(&id).await;
+                return Ok(Notice {
+                    id,
+                    created_at: ts(&now)?,
+                    read: false,
+                    kind: n.kind,
+                    severity: n.severity,
+                    title: n.title,
+                    body: n.body,
+                    source_key: n.source_key,
+                    action: n.action,
+                });
             }
         }
 
@@ -203,7 +213,17 @@ impl NotificationsRepo {
         tx.commit()
             .await
             .map_err(dberr("create notification commit"))?;
-        self.get(&id).await
+        Ok(Notice {
+            id,
+            created_at: ts(&now)?,
+            read: false,
+            kind: n.kind,
+            severity: n.severity,
+            title: n.title,
+            body: n.body,
+            source_key: n.source_key,
+            action: n.action,
+        })
     }
 
     pub async fn get(&self, id: &Id) -> Result<Notice> {

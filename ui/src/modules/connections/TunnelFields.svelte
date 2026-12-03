@@ -3,6 +3,10 @@
   // host(s) and identity file. Split out of ConnectionForm (over its size
   // budget); the form keeps the toggle, the frame and buildParams.
   import PathField from '../../lib/components/PathField.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
+  import { connectionList } from '../../lib/stores/connectionList.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import type { Connection } from '../../lib/api/types';
 
   interface Props {
     host: string;
@@ -19,7 +23,49 @@
     jump = $bindable(''),
     identity = $bindable(''),
   }: Props = $props();
+
+  const sshConnections = $derived(connectionList.rows.filter((c) => c.kind === 'ssh'));
+
+  function applySsh(c: Connection): void {
+    const p = (c.params ?? {}) as Record<string, unknown>;
+    host = p.host != null ? String(p.host) : '';
+    port = p.port != null && String(p.port) !== '' ? String(p.port) : '';
+    user = p.user != null ? String(p.user) : '';
+    jump = p.jump != null ? String(p.jump) : '';
+    identity = p.identity_file != null ? String(p.identity_file) : '';
+  }
+
+  function openSshPicker(e: MouseEvent): void {
+    ctxMenu.show(
+      e,
+      sshConnections.map((c) => {
+        const p = (c.params ?? {}) as Record<string, unknown>;
+        const hint = [p.user ? `${p.user}@` : '', p.host ? String(p.host) : ''].join('');
+        return {
+          label: c.name,
+          hint: hint || undefined,
+          icon: 'terminal',
+          action: () => applySsh(c),
+        };
+      }),
+      { filter: sshConnections.length > 8, filterPlaceholder: 'Find SSH connection' },
+    );
+  }
 </script>
+
+{#if sshConnections.length > 0}
+  <div class="tun-pick-row">
+    <button
+      type="button"
+      class="btn small ghost"
+      aria-haspopup="menu"
+      onclick={openSshPicker}
+      title="Copy host, port, user, jump host and identity file from a saved SSH connection"
+    >
+      <Icon name="terminal" size={12} /> Fill from saved SSH connection <Icon name="chevronDown" size={12} />
+    </button>
+  </div>
+{/if}
 
 <div class="tun-row">
   <div class="field grow">
@@ -52,6 +98,11 @@
 </div>
 
 <style>
+  .tun-pick-row {
+    display: flex;
+    justify-content: flex-end;
+    margin-block-end: var(--sp-1);
+  }
   .tun-row {
     display: flex;
     gap: 12px;

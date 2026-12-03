@@ -55,7 +55,9 @@ test('Modal: only a press that began on the backdrop closes; dismissable gates e
   assert.match(src, /onpointerdown=/);
   assert.match(src, /downOnBackdrop && e\.target === e\.currentTarget/);
   assert.match(src, /dismissable = true/);
-  assert.match(src, /if \(dismissable\) onclose\(\)/);
+  assert.match(src, /if \(!dismissable \|\| closingGuard\) return;/);
+  assert.match(src, /if \(closes && dismissable\) void requestClose\(\)/);
+  assert.match(src, /if \(!dismissable\) return;/);
 });
 
 test('BottomNav "Menu" opens the ONE phone drawer, a real dialog', () => {

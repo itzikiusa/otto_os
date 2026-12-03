@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { plural } from '../../lib/plural';
   // One conflict segment, GitKraken-style: side A (ours) and side B (theirs)
   // shown side-by-side, each with a HEADER CHECKBOX (take the whole side) and
@@ -27,6 +28,8 @@
     /** The whole file's CRLF verdict (`fileIsCrlf`). A hunk with empty or
      *  single LF-less sides can't tell on its own (S15-308). */
     fileCrlf?: boolean;
+    /** Previously saved choice when returning to a file after switching away. */
+    initialChoice?: string[] | null;
     /** Fired whenever the resolution changes. `lines` is null while undecided. */
     onresolve: (lines: string[] | null) => void;
   }
@@ -40,6 +43,7 @@
     oursLabel = 'OURS',
     theirsLabel = 'THEIRS',
     fileCrlf,
+    initialChoice = null,
     onresolve,
   }: Props = $props();
 
@@ -62,16 +66,52 @@
   /** An EMPTY side has no lines to tick, so its "take all" state lives here
    *  (otherwise the native checkbox ticked while the bound value stayed false). */
   let emptyTaken = $state({ ours: false, theirs: false });
+  function arraysEqual(a: string[], b: string[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
   // (Re)seed the pick arrays whenever the conflict content itself changes —
-  // a new file load replaces the segment arrays wholesale.
+  // a new file load replaces the segment arrays wholesale. If a saved choice
+  // exists from earlier in this session (returning after switching files),
+  // restore the matching quick-pick state or manual edit.
   $effect(() => {
-    oursSel = ours.map(() => false);
-    theirsSel = theirs.map(() => false);
-    touched = false;
+    const o = ours;
+    const t = theirs;
+    const saved = untrack(() => initialChoice);
     editing = false;
+    shown = LINE_PAGE;
+    if (saved !== null) {
+      touched = true;
+      if (arraysEqual(saved, o) && !arraysEqual(o, t)) {
+        oursSel = o.map(() => true);
+        theirsSel = t.map(() => false);
+        emptyTaken = { ours: o.length === 0, theirs: false };
+        manual = null;
+      } else if (arraysEqual(saved, t) && !arraysEqual(o, t)) {
+        oursSel = o.map(() => false);
+        theirsSel = t.map(() => true);
+        emptyTaken = { ours: false, theirs: t.length === 0 };
+        manual = null;
+      } else if (arraysEqual(saved, [...o, ...t])) {
+        oursSel = o.map(() => true);
+        theirsSel = t.map(() => true);
+        emptyTaken = { ours: o.length === 0, theirs: t.length === 0 };
+        manual = null;
+      } else {
+        oursSel = o.map(() => false);
+        theirsSel = t.map(() => false);
+        emptyTaken = { ours: false, theirs: false };
+        manual = saved;
+      }
+      return;
+    }
+    oursSel = o.map(() => false);
+    theirsSel = t.map(() => false);
+    touched = false;
     manual = null;
     emptyTaken = { ours: false, theirs: false };
-    shown = LINE_PAGE;
   });
   const hiddenLines = $derived(Math.max(ours.length, theirs.length) - shown);
   // Edit-mode buffer (joined text the user can hand-edit).
@@ -138,6 +178,38 @@
     else theirsSel = theirs.map(() => !theirsAll);
   }
 
+  /** 1-click hunk resolution: Ours, Theirs, or Both (A then B). */
+  function pickPreset(which: 'ours' | 'theirs' | 'both'): void {
+    touched = true;
+    manual = null;
+    editing = false;
+    if (which === 'ours') {
+      oursSel = ours.map(() => true);
+      theirsSel = theirs.map(() => false);
+      emptyTaken = { ours: ours.length === 0, theirs: false };
+    } else if (which === 'theirs') {
+      oursSel = ours.map(() => false);
+      theirsSel = theirs.map(() => true);
+      emptyTaken = { ours: false, theirs: theirs.length === 0 };
+    } else {
+      oursSel = ours.map(() => true);
+      theirsSel = theirs.map(() => true);
+      emptyTaken = { ours: ours.length === 0, theirs: theirs.length === 0 };
+    }
+  }
+
+  const presetActive = $derived<'ours' | 'theirs' | 'both' | null>(
+    !touched || manual !== null || editing
+      ? null
+      : oursAll && !theirsAll && theirsPicked === 0
+        ? 'ours'
+        : theirsAll && !oursAll && oursPicked === 0
+          ? 'theirs'
+          : oursAll && theirsAll
+            ? 'both'
+            : null,
+  );
+
   function startEdit(): void {
     if (!editing) {
       // Seed the editor with the current picks (or the "both" merge when the
@@ -177,17 +249,43 @@
     {/if}
     <span class="grow"></span>
     {#if editing}
-      <button class="edit-btn" onclick={cancelEdit} title="Discard this edit and go back to picking">
+      <button type="button" class="edit-btn" onclick={cancelEdit} title="Discard this edit and go back to picking">
         Cancel edit
       </button>
-      <button class="edit-done" onclick={stopEdit} title="Use the edited text as this conflict’s resolution">
+      <button type="button" class="edit-done" onclick={stopEdit} title="Use the edited text as this conflict’s resolution">
         <Icon name="check" size={12} /> Apply edit
       </button>
     {:else}
+      <div class="preset-pills" role="group" aria-label="Quick resolution for conflict {index}">
+        <button
+          type="button"
+          class="preset-pill ours"
+          class:active={presetActive === 'ours'}
+          aria-pressed={presetActive === 'ours'}
+          onclick={() => pickPreset('ours')}
+          title="Keep {oursLabel} (A) for conflict {index}"
+        >Ours</button>
+        <button
+          type="button"
+          class="preset-pill theirs"
+          class:active={presetActive === 'theirs'}
+          aria-pressed={presetActive === 'theirs'}
+          onclick={() => pickPreset('theirs')}
+          title="Keep {theirsLabel} (B) for conflict {index}"
+        >Theirs</button>
+        <button
+          type="button"
+          class="preset-pill both"
+          class:active={presetActive === 'both'}
+          aria-pressed={presetActive === 'both'}
+          onclick={() => pickPreset('both')}
+          title="Keep both {oursLabel} then {theirsLabel} for conflict {index}"
+        >Both</button>
+      </div>
       {#if manual !== null}
         <span class="side-partial" title="This conflict is resolved with your hand-edited text; picking a line replaces it">hand-edited</span>
       {/if}
-      <button class="edit-btn" onclick={startEdit} title="Edit the resolution by hand">
+      <button type="button" class="edit-btn" onclick={startEdit} title="Edit the resolution by hand">
         Edit
       </button>
     {/if}
@@ -317,6 +415,37 @@
   }
   .grow {
     flex: 1;
+  }
+  .preset-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .preset-pill {
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    padding: 1px 8px;
+    cursor: pointer;
+    transition: background var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
+  }
+  .preset-pill:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+  .preset-pill.ours.active {
+    color: var(--success);
+    background: var(--success-soft);
+    border-color: color-mix(in srgb, var(--success) 45%, var(--border));
+  }
+  .preset-pill.theirs.active,
+  .preset-pill.both.active {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
   }
   .edit-btn,
   .edit-done {

@@ -89,22 +89,78 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Check whether `rec`'s manifest allows `capability` on `/plugin-host/*`.
-/// When `capabilities` is declared in `otto-plugin.json`, only listed
-/// capabilities are allowed; manifests omitting the field remain compatible.
-/// If `otto-plugin.json` exists on disk but fails to parse, fail CLOSED.
-fn plugin_allows_capability(rec: &PluginRecord, capability: &str) -> bool {
+#[derive(Clone)]
+struct CachedPluginMeta {
+    stamp: Option<(u64, u128)>,
+    capabilities: Option<Vec<String>>,
+    /// `(canonical_ui_dir, is_inside_source)` — `None` when `ui_dir` absent or unresolvable (404).
+    canon_ui_dir: Option<(PathBuf, bool)>,
+}
+
+type PluginMetaMap = HashMap<(String, String), CachedPluginMeta>;
+static PLUGIN_META_CACHE: std::sync::OnceLock<std::sync::RwLock<PluginMetaMap>> =
+    std::sync::OnceLock::new();
+
+fn evict_plugin_cache(slug: &str) {
+    if let Some(cache) = PLUGIN_META_CACHE.get() {
+        if let Ok(mut g) = cache.write() {
+            g.retain(|(s, _), _| s != slug);
+        }
+    }
+}
+
+fn manifest_stamp(dir: &Path) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(dir.join("otto-plugin.json")).ok()?;
+    let ns = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((m.len(), ns))
+}
+
+fn plugin_meta_for(rec: &PluginRecord) -> CachedPluginMeta {
     let dir = Path::new(&rec.source);
-    if !dir.join("otto-plugin.json").exists() {
-        return true;
+    let stamp = manifest_stamp(dir);
+    let key = (rec.slug.clone(), rec.source.clone());
+    let cache = PLUGIN_META_CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache
+        .read()
+        .ok()
+        .and_then(|g| g.get(&key).filter(|m| m.stamp == stamp).cloned())
+    {
+        return hit;
     }
-    match load_manifest(dir) {
-        Ok(m) => match m.capabilities {
-            Some(caps) => caps.iter().any(|c| c == capability),
-            None => true,
+    let capabilities = match stamp {
+        None => None,
+        Some(_) => match load_manifest(dir) {
+            Ok(m) => m.capabilities,
+            Err(_) => Some(Vec::new()),
         },
-        Err(_) => false,
+    };
+    let canon_ui_dir = rec.ui_dir.as_deref().and_then(|ui| {
+        let base = dir.join(ui).canonicalize().ok()?;
+        let ok = ui_dir_inside_source(&rec.source, &base);
+        Some((base, ok))
+    });
+    let meta = CachedPluginMeta {
+        stamp,
+        capabilities,
+        canon_ui_dir,
+    };
+    if let Ok(mut g) = cache.write() {
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert(key, meta.clone());
     }
+    meta
+}
+
+fn plugin_allows_capability(rec: &PluginRecord, capability: &str) -> bool {
+    plugin_meta_for(rec)
+        .capabilities
+        .is_none_or(|caps| caps.iter().any(|c| c == capability))
 }
 
 fn default_icon() -> String {
@@ -1198,6 +1254,7 @@ async fn disable(
         .await
         .map_err(ApiError)?;
     ctx.plugins.stop(&slug).await;
+    evict_plugin_cache(&slug);
     audit(&ctx, Some(&user), "plugin.disabled", &slug, None).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1214,6 +1271,7 @@ async fn remove(
     let _guard = ctx.plugins.lifecycle.lock().await;
     ctx.plugins.stop(&slug).await;
     ctx.plugins.repo().delete(&slug).await.map_err(ApiError)?;
+    evict_plugin_cache(&slug);
     audit(&ctx, Some(&user), "plugin.removed", &slug, None).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1280,41 +1338,59 @@ const PLUGIN_UI_CSP: &str = "default-src 'self'; \
     form-action 'self'; \
     frame-ancestors 'self' tauri://localhost http://tauri.localhost";
 
-async fn asset(State(ctx): State<ServerCtx>, AxPath(p): AxPath<AssetPath>) -> Response {
+async fn asset(
+    State(ctx): State<ServerCtx>,
+    AxPath(p): AxPath<AssetPath>,
+    headers: HeaderMap,
+) -> Response {
     let rec = match ctx.plugins.repo().get(&p.slug).await {
-        Ok(Some(r)) if r.enabled => r,
+        Ok(Some(r)) if r.enabled && r.ui_dir.is_some() => r,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    let Some(ui_dir) = rec.ui_dir else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let base = PathBuf::from(&rec.source).join(&ui_dir);
     let rel = if p.path.is_empty() {
-        "index.html"
+        "index.html".to_owned()
     } else {
-        &p.path
+        p.path
     };
-    // Contain the path within the ui dir (no traversal).
-    let target = base.join(rel);
-    let (Ok(c_base), Ok(c_target)) = (base.canonicalize(), target.canonicalize()) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !c_target.starts_with(&c_base) || !ui_dir_inside_source(&rec.source, &c_base) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    // Off the runtime worker: a plugin bundle can be MBs (perf SI-08).
-    match tokio::fs::read(&c_target).await {
-        Ok(bytes) => {
-            let ct = mime_for(&c_target);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", ct)
-                .header("content-security-policy", PLUGIN_UI_CSP)
-                .header("x-content-type-options", "nosniff")
-                .header("referrer-policy", "no-referrer")
-                .body(Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    let resolved = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), StatusCode> {
+        let (c_base, inside) = plugin_meta_for(&rec)
+            .canon_ui_dir
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let c_target = c_base
+            .join(&rel)
+            .canonicalize()
+            .map_err(|_| StatusCode::NOT_FOUND)?;
+        if !inside || !c_target.starts_with(&c_base) {
+            return Err(StatusCode::FORBIDDEN);
         }
+        let meta = std::fs::metadata(&c_target).map_err(|_| StatusCode::NOT_FOUND)?;
+        Ok((c_target, otto_sessions::host_util::file_etag(&meta)))
+    })
+    .await;
+    let (c_target, etag) = match resolved {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(status)) => return status.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    if otto_sessions::host_util::etag_matches(&headers, &etag) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header("etag", &etag)
+            .header("cache-control", "no-cache")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+    }
+    match tokio::fs::read(&c_target).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", mime_for(&c_target))
+            .header("etag", &etag)
+            .header("cache-control", "no-cache")
+            .header("content-security-policy", PLUGIN_UI_CSP)
+            .header("x-content-type-options", "nosniff")
+            .header("referrer-policy", "no-referrer")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }

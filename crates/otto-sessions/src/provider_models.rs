@@ -149,59 +149,63 @@ pub async fn probe_provider_models_cached_with_status(
     probe: &ModelProbe,
 ) -> (HashMap<String, Vec<ProviderModelOption>>, bool) {
     use std::sync::atomic::Ordering;
-    let mut slot = CACHE.lock().await;
-    let cur_gen = CACHE_GEN.load(Ordering::Acquire);
-    if slot.as_ref().is_some_and(|(g, _, _, _, _)| *g != cur_gen) {
-        *slot = None;
-    }
-    if let Some((_, at, provisional, cached, models)) = slot.as_ref() {
-        if cached == probe {
-            let age = at.elapsed();
-            let ttl = if *provisional {
-                MODELS_PROVISIONAL_TTL
-            } else {
-                MODELS_TTL
-            };
-            if age < ttl {
-                let busy = *provisional || REFRESHING.load(Ordering::Acquire);
-                return (models.clone(), busy);
-            }
-            if age < MODELS_MAX_STALE {
-                if !REFRESHING.swap(true, Ordering::AcqRel) {
-                    let probe = probe.clone();
-                    let start_gen = cur_gen;
-                    tokio::spawn(async move {
-                        struct Done;
-                        impl Drop for Done {
-                            fn drop(&mut self) {
-                                REFRESHING.store(false, Ordering::Release);
-                            }
-                        }
-                        let _done = Done;
-                        let (fresh, incomplete) = discover_models_with_status(&probe).await;
-                        let mut guard = CACHE.lock().await;
-                        if CACHE_GEN.load(Ordering::Acquire) == start_gen {
-                            *guard = Some((start_gen, Instant::now(), incomplete, probe, fresh));
-                        }
-                    });
-                }
-                return (models.clone(), *provisional);
-            }
+    let cur_gen = {
+        let mut slot = CACHE.lock().await;
+        let cur_gen = CACHE_GEN.load(Ordering::Acquire);
+        if slot.as_ref().is_some_and(|(g, _, _, _, _)| *g != cur_gen) {
+            *slot = None;
         }
-    }
-    if REFRESHING.load(Ordering::Acquire) {
-        if let Some((_, _, _, cached, models)) = slot.as_ref() {
+        if let Some((_, at, provisional, cached, models)) = slot.as_ref() {
             if cached == probe {
-                return (models.clone(), true);
+                let age = at.elapsed();
+                let ttl = if *provisional {
+                    MODELS_PROVISIONAL_TTL
+                } else {
+                    MODELS_TTL
+                };
+                if age < ttl {
+                    let busy = *provisional || REFRESHING.load(Ordering::Acquire);
+                    return (models.clone(), busy);
+                }
+                if age < MODELS_MAX_STALE {
+                    if !REFRESHING.swap(true, Ordering::AcqRel) {
+                        let probe = probe.clone();
+                        let start_gen = cur_gen;
+                        tokio::spawn(async move {
+                            struct Done;
+                            impl Drop for Done {
+                                fn drop(&mut self) {
+                                    REFRESHING.store(false, Ordering::Release);
+                                }
+                            }
+                            let _done = Done;
+                            let (fresh, incomplete) = discover_models_with_status(&probe).await;
+                            let mut guard = CACHE.lock().await;
+                            if CACHE_GEN.load(Ordering::Acquire) == start_gen {
+                                *guard =
+                                    Some((start_gen, Instant::now(), incomplete, probe, fresh));
+                            }
+                        });
+                    }
+                    return (models.clone(), *provisional);
+                }
             }
         }
-        return (fast_models(probe).await, true);
-    }
+        if REFRESHING.swap(true, Ordering::AcqRel) {
+            if let Some((_, _, _, cached, models)) = slot.as_ref() {
+                if cached == probe {
+                    return (models.clone(), true);
+                }
+            }
+            drop(slot);
+            return (fast_models(probe).await, true);
+        }
+        cur_gen
+    };
     let probe_bg = probe.clone();
     let start_gen = cur_gen;
     let (tx, rx) =
         tokio::sync::oneshot::channel::<(HashMap<String, Vec<ProviderModelOption>>, bool)>();
-    REFRESHING.store(true, Ordering::Release);
     tokio::spawn(async move {
         struct Done;
         impl Drop for Done {
@@ -219,6 +223,7 @@ pub async fn probe_provider_models_cached_with_status(
     });
     match timeout(MODELS_COLD_BUDGET, rx).await {
         Ok(Ok((out, incomplete))) => {
+            let mut slot = CACHE.lock().await;
             if CACHE_GEN.load(Ordering::Acquire) == start_gen {
                 *slot = Some((
                     start_gen,
@@ -235,7 +240,12 @@ pub async fn probe_provider_models_cached_with_status(
             let stale_at = Instant::now()
                 .checked_sub(MODELS_TTL + Duration::from_secs(1))
                 .unwrap_or_else(Instant::now);
-            if CACHE_GEN.load(Ordering::Acquire) == start_gen {
+            let mut slot = CACHE.lock().await;
+            if CACHE_GEN.load(Ordering::Acquire) == start_gen
+                && slot
+                    .as_ref()
+                    .is_none_or(|(g, _, _, cached, _)| *g != start_gen || cached != probe)
+            {
                 *slot = Some((
                     start_gen,
                     stale_at,

@@ -7,6 +7,8 @@
   // A background subagent keeps running after its turn ended; the card says
   // so until its task finishes.
   import type { TurnItem } from '../../../lib/api/types';
+  import { copyWithToast } from '../../../lib/clipboard';
+  import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { plural } from '../../../lib/plural';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
@@ -111,7 +113,18 @@
       {#if item.error}
         <p class="sa-error" dir="auto">{item.error}</p>
       {:else if item.output}
-        <p class="sa-label">Result</p>
+        <div class="sa-label-row">
+          <p class="sa-label">Result</p>
+          <button
+            type="button"
+            class="icon-btn sa-copy"
+            aria-label="Copy subagent result"
+            title="Copy result"
+            onclick={() => void copyWithToast(item.output ?? '', 'Copied subagent result')}
+          >
+            <Icon name="copy" size={12} />
+          </button>
+        </div>
         <div class="sa-text" dir="auto"><Markdown md={item.output} /></div>
       {/if}
     </div>
@@ -139,6 +152,22 @@
     padding-block: 2px 8px;
     padding-inline: 32px 10px;
     min-width: 0;
+  }
+  .sa-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-block-start: 4px;
+  }
+  .sa-label-row .sa-label {
+    margin: 0;
+  }
+  .sa-copy {
+    opacity: 0.7;
+  }
+  .sa-copy:hover {
+    opacity: 1;
   }
   .sa-label {
     margin: 4px 0 0;

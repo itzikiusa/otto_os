@@ -35,6 +35,18 @@ export interface UpdateResult {
   log?: string;
 }
 
+/** A release newer than the bundle already staged on disk. */
+export interface NewerUpdate {
+  version: string;
+  /** Release notes: UNTRUSTED markdown (rendered sanitised). */
+  notes?: string | null;
+  /** RFC 3339. */
+  date?: string | null;
+  /** Archive bytes. */
+  size?: number | null;
+  release_url?: string | null;
+}
+
 /** Mirrors the shell's `otto://update` payload (updater/mod.rs `UpdateState`). */
 export interface UpdateState {
   phase: UpdatePhase;
@@ -60,6 +72,10 @@ export interface UpdateState {
   last_check?: number | null;
   last_result?: UpdateResult | null;
   release_url?: string | null;
+  /** True while checking for a release newer than the already-staged bundle. */
+  checking_newer?: boolean;
+  /** A release newer than the staged bundle (`phase === 'staged'`). */
+  newer?: NewerUpdate | null;
 }
 
 
@@ -95,7 +111,7 @@ export function dialogView(
   s: UpdateState | null,
   failed: UpdateResult | null,
   checkError: string | null,
-): { kind: DialogKind; primary: { label: string; action: 'download' | 'restart' | 'close' | null } } {
+): { kind: DialogKind; primary: { label: string; action: 'download' | 'download_newer' | 'restart' | 'close' | null } } {
   if (failed) return { kind: 'failed', primary: { label: 'Close', action: 'close' } };
   if (s?.channel === 'source') return { kind: 'source', primary: { label: 'Close', action: 'close' } };
   // A failed check shows its own inline Retry (LoadState); the button closes.
@@ -111,6 +127,9 @@ export function dialogView(
     case 'downloading':
       return { kind: 'downloading', primary: { label: progressText(s), action: null } };
     case 'staged':
+      if (s.newer && !s.blocked) {
+        return { kind: 'staged', primary: { label: `Download ${s.newer.version} instead`, action: 'download_newer' } };
+      }
       return { kind: 'staged', primary: { label: 'Restart to finish', action: 'restart' } };
     case 'restarting':
       return { kind: 'restarting', primary: { label: 'Restarting…', action: null } };
@@ -178,6 +197,8 @@ class UpdatesStore {
   impact = $state<RestartImpact | null>(null);
   impactError = $state<string | null>(null);
   restarting = $state(false);
+  /** True while `restartNow` runs its bounded pre-restart check + impact count. */
+  checkingBeforeRestart = $state(false);
   #started = false;
   #toasts = false;
 
@@ -233,12 +254,18 @@ class UpdatesStore {
       this.apply(s);
       if (s.phase === 'error' && !s.version) this.checkError = s.error || 'The check failed.';
     } catch (e) {
-      this.checkError = loadErrorText(e);
+      if (this.state?.phase !== 'staged') this.checkError = loadErrorText(e);
     }
   }
 
   async download(): Promise<void> {
     await this.#act(() => call<UpdateState>('update_download'));
+  }
+
+  /** Download the superseding newer release instead of installing the older
+   *  staged bundle (leaves the staged bundle untouched until verify succeeds). */
+  async downloadNewer(): Promise<void> {
+    await this.#act(() => call<UpdateState>('update_download_newer'));
   }
 
   /** Run a shell command that answers with the new state; a throw shows inline. */
@@ -261,14 +288,11 @@ class UpdatesStore {
     }
   }
 
-  /** `shown`: the dialog lists what keeps running (see `restartAsk`). */
-  async restart(shown = true): Promise<void> {
-    const ask = restartAsk(this.impact, this.state?.version, shown);
-    if (ask && !(await confirmer.ask(ask.message, { title: ask.title, confirmLabel: ask.confirmLabel, danger: ask.danger }))) return;
+  async #execRestart(expectedVersion?: string): Promise<void> {
     this.actionError = null;
     this.restarting = true;
     try {
-      await call('update_restart');
+      await call('update_restart', expectedVersion ? { expectedVersion } : undefined);
     } catch (e) {
       this.restarting = false;
       this.actionError = loadErrorText(e);
@@ -276,12 +300,70 @@ class UpdatesStore {
     }
   }
 
+  /** `shown`: the dialog lists what keeps running (see `restartAsk`). */
+  async restart(shown = true, expectedVersion?: string): Promise<void> {
+    const staged = expectedVersion ?? this.state?.version ?? undefined;
+    const ask = restartAsk(this.impact, staged, shown);
+    if (ask && !(await confirmer.ask(ask.message, { title: ask.title, confirmLabel: ask.confirmLabel, danger: ask.danger }))) return;
+    await this.#execRestart(staged);
+  }
+
   /** The footer button and Otto ▸ Restart to Update to …: count what keeps
-   *  running, confirm once, install + relaunch. A no-op unless one is staged. */
+   *  running and run a bounded check for an even newer release, let the user
+   *  choose when a newer version is available, else confirm once and install. */
   async restartNow(): Promise<void> {
-    if (!isTauri || this.restarting || this.state?.phase !== 'staged' || !readyVersion(this.state)) return;
-    await this.loadImpact();
-    await this.restart(false);
+    if (!isTauri || this.restarting || this.checkingBeforeRestart || this.state?.phase !== 'staged' || !readyVersion(this.state)) return;
+    this.checkingBeforeRestart = true;
+    try {
+      const tasks: Promise<unknown>[] = [this.loadImpact()];
+      if (!this.state.newer) {
+        tasks.push(
+          call<UpdateState>('update_check', { quick: true })
+            .then((s) => {
+              if (s) this.apply(s);
+            })
+            .catch(() => {
+              /* offline / timeout: never block installing the staged bundle */
+            }),
+        );
+      }
+      await Promise.all(tasks);
+    } finally {
+      this.checkingBeforeRestart = false;
+    }
+    const cur = this.state;
+    if (!cur || cur.phase !== 'staged' || !cur.version) return;
+    const staged = cur.version;
+    if (cur.newer && !cur.blocked) {
+      const newer = cur.newer;
+      const plan = restartPlan(this.impact);
+      const detail = plan.endCount
+        ? `Installing ${staged} ends: ${plan.ends.join('; ')}. Everything else keeps running.`
+        : this.impact === null
+          ? 'Otto couldn’t count what a restart ends. Some work may stop.'
+          : plan.keeps.length
+            ? `${plan.keeps.join(', ')} keep running; Otto restarts and picks up where it was.`
+            : `Otto ${staged} is ready to install now.`;
+      const picked = await confirmer.choose(
+        `Otto ${newer.version} is now available. ${detail}`,
+        {
+          title: `Otto ${newer.version} is available`,
+          options: [
+            { label: `Download ${newer.version} instead`, value: 'newer', kind: 'primary' },
+            { label: `Install ${staged} now`, value: 'staged', kind: plan.endCount ? 'danger' : 'normal' },
+          ],
+        },
+      );
+      if (picked.value === 'newer') {
+        await this.downloadNewer();
+        return;
+      }
+      if (picked.value === 'staged') {
+        await this.#execRestart(staged);
+      }
+      return;
+    }
+    await this.restart(false, staged);
   }
 
   /** "Install updates automatically": download + stage in the background. */
@@ -301,7 +383,7 @@ class UpdatesStore {
 
   /** Skip `version` (hidden from the sidebar), or unskip with null. */
   async skip(version: string | null): Promise<void> {
-    if (version) this.open = false;
+    if (version && this.state?.phase !== 'staged') this.open = false;
     await this.#act(() => call<UpdateState>('update_skip', { version }));
   }
 

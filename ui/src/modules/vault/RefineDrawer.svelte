@@ -12,7 +12,9 @@
   import { onMount } from 'svelte';
   import type { Poller } from '../../lib/poll';
   import { liveQuery } from '../../lib/live';
+  import { now } from '../../lib/stores/now.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import DiffView from '../../lib/components/DiffView.svelte';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -27,17 +29,29 @@
   let prompt = $state('');
   let sending = $state(false);
   let sessionId = $state<string | null>(null);
-  /** Bumped on reset — a long-running send from a previous epoch must not
-   *  re-apply its (stale) session/state when it finally resolves. */
   let epoch = 0;
+
+  // Live elapsed timer tracked via $effect so `send()` stays unit-test pure.
+  let startedAt = $state(0);
+  $effect(() => {
+    if (sending) startedAt = Date.now();
+    else startedAt = 0;
+  });
+  const elapsedSec = $derived(sending && startedAt ? Math.max(0, Math.floor((now() - startedAt) / 1000)) : 0);
+  const elapsedLabel = $derived(elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s` : `${elapsedSec}s`);
+
+  const QUICK_PROMPTS = [
+    { label: 'Tighten & clarify', text: 'Tighten the wording and improve clarity while preserving all technical details.' },
+    { label: 'Check citations', text: 'Verify all code references, paths, and claims against the source repository and fix any stale details.' },
+    { label: 'Add examples', text: 'Add concrete request/response or usage examples grounded in the actual codebase.' },
+    { label: 'Fix formatting', text: 'Improve headings, tables, and formatting without losing any information.' },
+  ];
 
   const providers = $derived(agentProviders());
 
-  /** What the last refine turn did to the note — the agent's edit lands on disk
-   *  directly, so we keep the pre-turn text to show a summary and offer Undo
-   *  (patterns §1: agent output is attributed and reversible). */
   interface RefineResult {
     before: string;
+    after?: string;
     hash: string;
     added: number;
     removed: number;
@@ -46,9 +60,19 @@
     at: number;
   }
   let result = $state<RefineResult | null>(null);
+  let showDiff = $state(false);
   let undoing = $state(false);
-  /** A queued "Review + fix" prompt waits for an explicit Send. */
   let queued = $state(false);
+  let promptEl = $state<HTMLTextAreaElement | null>(null);
+  function resizePrompt(): void {
+    if (!promptEl) return;
+    promptEl.style.height = 'auto';
+    promptEl.style.height = `${Math.min(160, Math.max(36, promptEl.scrollHeight))}px`;
+  }
+  $effect(() => {
+    void prompt;
+    requestAnimationFrame(resizePrompt);
+  });
 
   /** Rough line delta (multiset diff) — enough for a "+N / −M lines" summary. */
   function lineDelta(before: string, after: string): { added: number; removed: number } {
@@ -134,6 +158,7 @@
           if (after.raw !== before) {
             result = {
               before,
+              after: after.raw,
               hash: after.meta.hash,
               ...lineDelta(before, after.raw),
               summary: (r.reply.split('\n')[0] || '').slice(0, 200),
@@ -234,20 +259,27 @@
         <option value={p}>{p}</option>
       {/each}
     </select>
-    <input dir="auto"
+    <textarea dir="auto"
+      bind:this={promptEl}
       bind:value={prompt}
+      rows="1"
       aria-label="Refinement request"
-      placeholder="Refine this note… (e.g. tighten the intro, add a troubleshooting section)"
+      placeholder="Refine this note… (Enter sends, Shift+Enter newline)"
       disabled={sending}
+      oninput={resizePrompt}
       onkeydown={(e) => {
-        if (e.key === 'Enter') void send();
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          void send();
+        }
       }}
-    />
-    <button class="send" disabled={sending || !prompt.trim()} onclick={() => void send()}>
-      {#if sending}<span class="spinner" style="--spinner-size: 10px" aria-hidden="true"></span> Refining…{:else}Send{/if}
+    ></textarea>
+    <button type="button" class="send" disabled={sending || !prompt.trim()} onclick={() => void send()}>
+      {#if sending}<span class="spinner" style="--spinner-size: 10px" aria-hidden="true"></span> Refining… {elapsedLabel}{:else}Send{/if}
     </button>
     {#if sessionId || sending}
       <button
+        type="button"
         class="btn small"
         title="Detach this note’s agent session — unblocks a stuck or exited agent; the next Send starts a fresh one"
         onclick={() => void reset()}
@@ -257,6 +289,14 @@
     {/if}
   </div>
 
+  {#if !sending && !prompt.trim()}
+    <div class="quick-row" role="group" aria-label="Quick refine prompts">
+      {#each QUICK_PROMPTS as qp (qp.label)}
+        <button type="button" class="qp-btn" onclick={() => { prompt = qp.text; promptEl?.focus(); }}>{qp.label}</button>
+      {/each}
+    </div>
+  {/if}
+
   {#if queued && !sending}
     <div class="notice" use:announceShown={'Review and fix is ready — press Send to start.'}>Review + fix is ready — press Send to start. The agent edits this note in place; you can undo it afterwards.</div>
   {/if}
@@ -264,10 +304,18 @@
     <div class="notice result" data-testid="refine-result" use:announceShown={`Refined this note: ${result.added} lines added, ${result.removed} removed.`}>
       <AgentByline provider={result.provider} at={result.at} label="Refined this note" />
       <span class="delta">+{result.added} / −{result.removed} lines{result.summary ? ` · ${result.summary}` : ''}</span>
-      <button class="btn small" disabled={undoing} onclick={() => void undoRefine()}>
+      {#if result.after !== undefined}
+        <button type="button" class="btn small ghost" aria-pressed={showDiff} onclick={() => (showDiff = !showDiff)}>{showDiff ? 'Hide diff' : 'Show diff'}</button>
+      {/if}
+      <button type="button" class="btn small" disabled={undoing} onclick={() => void undoRefine()}>
         {#if undoing}<span class="spinner" style="--spinner-size: 10px" aria-hidden="true"></span> Undoing…{:else}Undo refine{/if}
       </button>
     </div>
+    {#if showDiff && result.after !== undefined}
+      <div class="diff-wrap">
+        <DiffView before={result.before} after={result.after} mode="line" contextLines={3} />
+      </div>
+    {/if}
   {/if}
 
   {#if sessionId}
@@ -318,19 +366,43 @@
   .bar select:disabled {
     opacity: var(--disabled-opacity);
   }
-  .bar input {
+  .bar textarea {
     flex: 1;
-    min-width: 0;
+    min-width: 140px;
     background: var(--surface-2);
     border: 1px solid var(--border);
     border-radius: var(--radius-s);
     color: var(--text);
+    font: inherit;
     font-size: var(--fs-m);
     padding: 6px 10px;
+    resize: none;
+    line-height: 1.4;
+    max-height: 160px;
   }
-  .bar input:disabled {
+  .bar textarea:disabled {
     opacity: var(--disabled-opacity);
   }
+  .quick-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .qp-btn {
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  .qp-btn:hover { color: var(--text); border-color: var(--accent-line); }
+  .diff-wrap { max-height: 260px; overflow: auto; border-bottom: 1px solid var(--border); }
   .send {
     display: inline-flex;
     align-items: center;

@@ -15,9 +15,9 @@
 //! ahead of time instead of failing mid-action.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use otto_core::Id;
@@ -184,17 +184,106 @@ pub struct SsoIndex {
     tokens: HashMap<String, (DateTime<Utc>, bool)>,
 }
 
+type FileStamp = Option<(u64, u128)>;
+
+#[allow(clippy::disallowed_methods)]
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SsoDirFingerprint {
+    dir_stamp: FileStamp,
+    files: Vec<(String, FileStamp)>,
+}
+
+#[allow(clippy::disallowed_methods)]
+fn sso_dir_fingerprint(dir: &Path) -> SsoDirFingerprint {
+    let dir_stamp = file_stamp(dir);
+    let mut files = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.ends_with(".json") {
+                continue;
+            }
+            files.push((name_str.to_string(), file_stamp(&entry.path())));
+        }
+    }
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    SsoDirFingerprint { dir_stamp, files }
+}
+
+struct CachedSsoDir {
+    fp: SsoDirFingerprint,
+    tokens: HashMap<String, (DateTime<Utc>, bool)>,
+}
+
+struct CachedSsoIndex {
+    config_stamp: FileStamp,
+    creds_stamp: FileStamp,
+    sso_dir_fp: Option<SsoDirFingerprint>,
+    index: SsoIndex,
+}
+
 impl SsoIndex {
-    /// Blocking: reads the ini files + the SSO cache dir.
+    /// Blocking: reads the ini files + the SSO cache dir, reusing the cached
+    /// index whenever `~/.aws/config`, `~/.aws/credentials`, and `~/.aws/sso/cache`
+    /// file mtimes/sizes are unchanged.
+    #[allow(clippy::disallowed_methods)]
     pub fn load() -> Self {
+        static INDEX_CACHE: OnceLock<Mutex<Option<CachedSsoIndex>>> = OnceLock::new();
+        let home = dirs::home_dir();
+        let aws_dir = home.as_ref().map(|h| h.join(".aws"));
+        let config_path = std::env::var_os("AWS_CONFIG_FILE")
+            .map(PathBuf::from)
+            .or_else(|| aws_dir.as_ref().map(|d| d.join("config")));
+        let creds_path = std::env::var_os("AWS_SHARED_CREDENTIALS_FILE")
+            .map(PathBuf::from)
+            .or_else(|| aws_dir.as_ref().map(|d| d.join("credentials")));
+        let sso_dir = aws_dir.as_ref().map(|d| d.join("sso").join("cache"));
+
+        let config_stamp = config_path.as_deref().and_then(file_stamp);
+        let creds_stamp = creds_path.as_deref().and_then(file_stamp);
+        let sso_dir_fp = sso_dir.as_deref().map(sso_dir_fingerprint);
+
+        let cache = INDEX_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.as_ref() {
+                if hit.config_stamp == config_stamp
+                    && hit.creds_stamp == creds_stamp
+                    && hit.sso_dir_fp == sso_dir_fp
+                {
+                    return hit.index.clone();
+                }
+            }
+        }
+
         let start_urls = crate::discover::discover()
             .into_iter()
             .filter_map(|d| Some((d.name, d.sso_start_url?)))
             .collect();
-        let tokens = dirs::home_dir()
-            .map(|h| sso_tokens_in(&h.join(".aws").join("sso").join("cache")))
-            .unwrap_or_default();
-        Self { start_urls, tokens }
+        let tokens = sso_dir.as_deref().map(sso_tokens_in).unwrap_or_default();
+        let index = Self { start_urls, tokens };
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(CachedSsoIndex {
+                config_stamp,
+                creds_stamp,
+                sso_dir_fp,
+                index: index.clone(),
+            });
+        }
+        index
     }
 
     /// [`Self::load`] off the async workers.
@@ -216,18 +305,24 @@ impl SsoIndex {
     }
 }
 
-/// Every start URL's latest token in `dir`, in one pass over the directory.
+/// Every start URL's latest token in `dir`, in one pass over the directory
+/// (cached by directory & per-file `(len, mtime)` fingerprint).
 #[allow(clippy::disallowed_methods)] // sync helper: only reached via SsoIndex::load, which load_async runs in spawn_blocking
 pub fn sso_tokens_in(dir: &Path) -> HashMap<String, (DateTime<Utc>, bool)> {
-    let mut best: HashMap<String, (DateTime<Utc>, bool)> = HashMap::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return best;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
+    static DIR_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSsoDir>>> = OnceLock::new();
+    let fp = sso_dir_fingerprint(dir);
+    let cache = DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(dir) {
+            if hit.fp == fp {
+                return hit.tokens.clone();
+            }
         }
+    }
+
+    let mut best: HashMap<String, (DateTime<Utc>, bool)> = HashMap::new();
+    for (name, _) in &fp.files {
+        let p = dir.join(name);
         let Ok(text) = std::fs::read_to_string(&p) else {
             continue;
         };
@@ -240,6 +335,18 @@ pub fn sso_tokens_in(dir: &Path) -> HashMap<String, (DateTime<Utc>, bool)> {
                 best.insert(url, (exp, refreshable));
             }
         }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 && !guard.contains_key(dir) {
+            guard.clear();
+        }
+        guard.insert(
+            dir.to_path_buf(),
+            CachedSsoDir {
+                fp,
+                tokens: best.clone(),
+            },
+        );
     }
     best
 }

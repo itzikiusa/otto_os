@@ -39,7 +39,9 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
+  import { loadErrorText } from '../../lib/loadError';
   import { copyWithToast } from '../../lib/clipboard';
+  import { splitUriPassword } from './connectionUri';
   import { popoutItems } from '../../lib/popoutMenu';
   import { lsGet, lsSet } from '../../lib/storage';
   import { plural } from '../../lib/plural';
@@ -231,10 +233,25 @@
       ? [{ key: 'search', label: null, items: shown, section: null }]
       : groupItems(shown, connectionList.sections, narrowed, isConnectedItem),
   );
+  let searchIdx = $state(0);
+  $effect(() => {
+    void q;
+    void shown.length;
+    searchIdx = 0;
+  });
+  const activeSearchItem = $derived(hasQuery && shown.length > 0 ? shown[Math.min(searchIdx, shown.length - 1)] : null);
   function onSearchKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && hasQuery && shown.length > 0) {
+    // Never confirm a match while an IME composition is active.
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'ArrowDown' && hasQuery && shown.length > 0) {
       e.preventDefault();
-      open(shown[0]);
+      searchIdx = (searchIdx + 1) % shown.length;
+    } else if (e.key === 'ArrowUp' && hasQuery && shown.length > 0) {
+      e.preventDefault();
+      searchIdx = (searchIdx - 1 + shown.length) % shown.length;
+    } else if (e.key === 'Enter' && activeSearchItem) {
+      e.preventDefault();
+      open(activeSearchItem);
     } else if (e.key === 'Escape' && q) {
       e.preventDefault();
       q = '';
@@ -363,11 +380,40 @@
         connectionList.recordCheck(c.id, { ok: r.ok, message: r.message, latencyMs: r.latency_ms });
       }
     } catch (e) {
-      toastError(`Couldn’t test ${c.name}`, e);
+      const reason = loadErrorText(e);
+      connectionList.recordCheck(c.id, { ok: false, message: `Test couldn’t complete — ${reason}`, latencyMs: null });
     } finally {
       const { [c.id]: _, ...rest } = testing;
       testing = rest;
     }
+  }
+
+  /** Build a shareable connection URI with credentials omitted (never includes password). */
+  function connectionUriWithoutPassword(c: Connection): string | null {
+    const p = (c.params ?? {}) as Record<string, unknown>;
+    if (c.kind === 'custom') return null;
+    if (c.kind === 'mongodb') {
+      const raw = String(p.conn_string ?? '').trim();
+      if (!raw) return null;
+      const split = splitUriPassword(raw);
+      return split ? split.template.replace(':{secret}@', '@') : raw;
+    }
+    const hostRaw = String(p.host ?? '').trim();
+    if (!hostRaw) return null;
+    const host = hostRaw.includes(':') && !hostRaw.startsWith('[') ? `[${hostRaw}]` : hostRaw;
+    const port = p.port !== undefined && p.port !== null && String(p.port) !== '' ? `:${p.port}` : '';
+    const user = String(p.user ?? '').trim();
+    const db = String(p.db ?? p.database ?? '').trim();
+    const tls = (p.tls as Record<string, unknown> | undefined) ?? undefined;
+    const tlsOn = tls?.mode === 'required' || tls?.mode === 'preferred' || p.secure === true;
+    const scheme =
+      c.kind === 'redis' ? (tlsOn ? 'rediss' : 'redis')
+      : c.kind === 'clickhouse' ? (tlsOn ? 'clickhouse+https' : 'clickhouse')
+      : c.kind === 'postgres' ? 'postgresql'
+      : c.kind;
+    const authPart = user ? `${encodeURIComponent(user)}@` : '';
+    const dbPart = db ? `/${encodeURIComponent(db)}` : '';
+    return `${scheme}://${authPart}${host}${port}${dbPart}`;
   }
 
   async function openBesideAgents(c: Connection): Promise<void> {
@@ -426,12 +472,14 @@
   function connMenu(e: MouseEvent, c: Connection): void {
     const cli = buildDbCliSnippet(c, { activeDb: null });
     const cliName = cliLabelForKind(c.kind);
+    const uri = connectionUriWithoutPassword(c);
     const admin = can(c, 'configure', 'admin');
     ctxMenu.show(e, [
       { label: isDb(c) ? 'Open' : 'Open terminal', icon: isDb(c) ? 'db' : 'terminal', action: () => open(fromConnection(c)) },
       ...(isDb(c) ? [{ label: 'Open beside agents (split)', icon: 'split', action: () => void openBesideAgents(c) }] : []),
       ...(c.kind === 'ssh' && can(c, 'sftp_read', 'view') ? [{ label: 'Browse files (SFTP)', icon: 'folder', action: () => (sftpFor = c) }] : []),
       ...(cli && cliName ? [{ label: `Copy as ${cliName}`, icon: 'copy', action: () => void copyWithToast(cli, `${cliName} command`) }] : []),
+      ...(uri ? [{ label: 'Copy connection URI (no password)', icon: 'copy', action: () => void copyWithToast(uri, 'Connection URI') }] : []),
       ...(isDb(c) ? popoutItems(`database/${c.id}`, c.name) : []),
       { separator: true },
       { label: 'Test', icon: 'refresh', disabled: !!testing[c.id], action: () => void test(c) },
@@ -554,6 +602,16 @@
           <Icon name="filter" size={12} /> Filter
         </button>
       </div>
+      {#if activeSearchItem}
+        {@const activeEnv = envWord(activeSearchItem)}
+        <div class="conn-search-hint">
+          <span class="kbd-hint">↑↓</span>
+          <span class="kbd-hint">↵</span>
+          <span class="ellipsis">
+            Open <strong>{activeSearchItem.name}</strong>{#if activeEnv} · <span class:prod={activeSearchItem.environment === 'prod'}>{activeEnv}</span>{/if}{#if activeSearchItem.host} · <span class="mono">{activeSearchItem.host}</span>{/if}
+          </span>
+        </div>
+      {/if}
       {#if kind !== 'all' || section !== null}
         <div class="conn-chips">
           {#if kind !== 'all'}
@@ -628,13 +686,15 @@
 {#snippet rows(items: ListItem[])}
   {#each items as item (item.id)}
     {@const ls = liveStateOf(item)}
-    {@const w = testing[item.id] ? null : liveRowWord(ls.live, ls.latencyMs, connectionList.checks[item.id], now, (at) => rel(at))}
+    {@const check = connectionList.checks[item.id]}
+    {@const w = testing[item.id] ? null : liveRowWord(ls.live, ls.latencyMs, check, now, (at) => rel(at))}
     {@const env = envWord(item)}
     {@const secLabel = hasQuery ? sectionPath(connectionList.sections, item.sectionId) : ''}
     <div class="conn-row" data-connection-id={item.id}>
       <InboxRow
         twoLine
         onPage
+        selected={hasQuery && activeSearchItem?.id === item.id}
         title={item.name}
         word={testing[item.id] ? 'Testing…' : w?.word}
         tone={w?.tone ?? ''}
@@ -643,10 +703,15 @@
         onclick={() => open(item)}
         oncontextmenu={(e) => itemMenu(e, item)}
       >
+        {#snippet titleEnd()}
+          {#if env}
+            <span class="conn-env" class:prod={item.environment === 'prod'} class:staging={item.environment === 'staging'}>{env}</span>
+          {/if}
+        {/snippet}
         {#snippet line3()}
           <Icon name={engineGlyph(item.kind)} size={12} />
           <span class="conn-meta ellipsis" dir="auto">
-            {KIND_LABEL[item.kind]}{item.host ? ` · ${item.host}` : ''}{secLabel ? ` · ${secLabel}` : ''}{env ? ' · ' : ''}<span class:prod={item.environment === 'prod'}>{env}</span> · {w?.reason ?? (item.lastOpened ? `opened ${rel(item.lastOpened)}` : 'never opened')}
+            {KIND_LABEL[item.kind]}{item.host ? ` · ${item.host}` : ''}{secLabel ? ` · ${secLabel}` : ''} · {w?.reason ?? (item.lastOpened ? `opened ${rel(item.lastOpened)}` : 'never opened')}
           </span>
           {#if w?.latency}<span class="conn-latency">{w.latency}</span>{/if}
         {/snippet}
@@ -654,6 +719,14 @@
           <button class="icon-btn" aria-label="Actions for {item.name}" title="Actions" onclick={(e) => itemMenu(e, item)}><Icon name="more" size={14} /></button>
         {/snippet}
       </InboxRow>
+      {#if !testing[item.id] && check && !check.ok && item.conn}
+        {@const failedConn = item.conn}
+        <div class="conn-check-err">
+          <span class="conn-check-msg ellipsis" title={check.message}>{check.message || 'Test couldn’t complete'}</span>
+          <span class="conn-check-at">{rel(check.at)}</span>
+          <button type="button" class="chip" onclick={() => void test(failedConn)}>Test again</button>
+        </div>
+      {/if}
     </div>
   {/each}
 {/snippet}
@@ -733,9 +806,62 @@
   .conn-meta {
     min-width: 0;
   }
-  .conn-meta .prod {
+  .conn-env {
+    flex-shrink: 0;
+    white-space: nowrap;
+    padding: 0 var(--sp-2);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    line-height: 1.5;
+  }
+  .conn-env.prod {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  .conn-env.staging {
+    background: var(--warning-soft);
+    color: var(--warning);
+  }
+  .conn-search-hint {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-width: 0;
+    padding-inline: var(--sp-2);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .conn-search-hint .prod {
     color: var(--danger);
     font-weight: 600;
+  }
+  .kbd-hint {
+    flex-shrink: 0;
+    padding: 0 var(--sp-1);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+  }
+  .conn-check-err {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-1) var(--sp-4) var(--sp-2);
+    font-size: var(--fs-xs);
+    color: var(--danger);
+  }
+  .conn-check-msg {
+    min-width: 0;
+    flex: 1;
+  }
+  .conn-check-at {
+    flex-shrink: 0;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
   }
   .conn-latency {
     flex-shrink: 0;

@@ -16,8 +16,7 @@
   import { router } from '../../lib/router.svelte';
   import { lsGet, lsSet } from '../../lib/storage';
   import Splits from './Splits.svelte';
-  import TiledView from './TiledView.svelte';
-  import FirstRunCoach from './FirstRunCoach.svelte';
+  import { toasts } from '../../lib/toast.svelte';
   import { startThreadFeeds, threadFeeds } from './threadFeeds.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -31,6 +30,9 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { rightPanel } from '../../lib/stores/rightPanel.svelte';
+
+  const TiledView = lazyComponent(() => import('./TiledView.svelte'));
+  const FirstRunCoach = lazyComponent(() => import('./FirstRunCoach.svelte'));
 
   // The focused session's details card (Threads' card: folder, branch, changes
   // → commit → push → PR, context, MCP, subagents) is this page's Side panel
@@ -139,7 +141,10 @@
   function openNextNeedsYou(): boolean {
     const pool = [...ws.plainAgentSessions, ...ws.scratchSessions, ...(ws.multiWorkspaceScope ? ws.otherAgentSessions : [])];
     const target = nextNeedsYouSession(pool, ws.activeSessionId, (id) => ws.needsYou[id] === true);
-    if (!target) return false;
+    if (!target) {
+      toasts.info('All caught up', 'No sessions are waiting for you.');
+      return false;
+    }
     if (target.workspace_id !== ws.currentId && target.workspace_id !== SCRATCH_WORKSPACE_ID) {
       void ws.openInWorkspace(target.workspace_id, target.id);
     } else {
@@ -223,10 +228,10 @@
       <Skeleton rows={3} height={48} />
     </div>
   {:else if tiled}
-    <TiledView />
+    <LazyMount lazy={TiledView} what="the tiled view" variant="panel" />
   {:else if ws.panes.length === 0}
     {#if showCoach}
-      <FirstRunCoach ondismiss={() => (coachDismissed = true)} />
+      <LazyMount lazy={FirstRunCoach} what="the getting-started guide" variant="panel" props={{ ondismiss: () => (coachDismissed = true) }} />
     {:else if coachPending}
       <div style="padding: 16px"><Skeleton rows={3} height={48} /></div>
     {:else if ws.activeSessions.length === 0}

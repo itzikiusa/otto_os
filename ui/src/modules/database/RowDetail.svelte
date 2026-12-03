@@ -24,6 +24,8 @@
     onstep: (delta: number) => void;
     /** Open a field in the full cell viewer. */
     onopen: (ci: number) => void;
+    /** Filter the grid by a field value from the detail pane. */
+    onfilter?: (col: string, value: unknown) => void;
     /** Open the whole row as searchable raw JSON (labelled `rawLabel`). */
     onraw?: () => void;
     rawLabel?: string;
@@ -32,18 +34,36 @@
     /** ⌥⌘B: open / close. */
     ontoggle: () => void;
   }
-  let { result, row, rowIdx, position, total, onstep, onopen, onraw, rawLabel = 'View raw JSON', open, onclose, ontoggle }: Props = $props();
+  let { result, row, rowIdx, position, total, onstep, onopen, onfilter, onraw, rawLabel = 'View raw JSON', open, onclose, ontoggle }: Props = $props();
 
   let fieldFilter = $state('');
+  let hideNulls = $state(false);
   const fields = $derived.by(() => {
     const q = fieldFilter.trim().toLowerCase();
     return result.columns
       .map((c, ci) => ({ c, ci }))
-      .filter(({ c }) => !q || c.name.toLowerCase().includes(q));
+      .filter(({ c, ci }) => {
+        if (hideNulls && row && (row[ci] === null || row[ci] === undefined)) return false;
+        return !q || c.name.toLowerCase().includes(q);
+      });
   });
   function text(v: unknown): string {
     if (v === null || v === undefined) return '';
     return isComplex(v) ? prettyJson(v) : cellStr(v);
+  }
+  function copyRowJson(): void {
+    if (!row) return;
+    const obj: Record<string, unknown> = {};
+    const used = new Set<string>();
+    for (let i = 0; i < result.columns.length; i++) {
+      const base = result.columns[i].name;
+      let key = base;
+      let n = 2;
+      while (used.has(key)) key = `${base} (${n++})`;
+      used.add(key);
+      obj[key] = row[i] ?? null;
+    }
+    void copyWithToast(JSON.stringify(obj, null, 2), ['Copied', 'Row copied as JSON']);
   }
 </script>
 
@@ -68,17 +88,41 @@
   footer={rowNav}
   testid="row-detail"
 >
+  {#snippet action()}
+    <button
+      type="button"
+      class="icon-btn"
+      disabled={!row}
+      onclick={copyRowJson}
+      aria-label="Copy row as JSON"
+      title="Copy row as JSON"
+    >
+      <Icon name="copy" size={13} />
+    </button>
+  {/snippet}
   <div class="row-detail">
-    <div class="rd-search side-search">
-      <Icon name="search" size={14} />
-      <input dir="ltr"
-        class="rd-search-input"
-        type="text"
-        placeholder="Find a field…"
-        aria-label="Find a field"
-        spellcheck="false"
-        bind:value={fieldFilter}
-      />
+    <div class="rd-controls">
+      <div class="rd-search side-search">
+        <Icon name="search" size={14} />
+        <input dir="ltr"
+          class="rd-search-input"
+          type="text"
+          placeholder="Find a field…"
+          aria-label="Find a field"
+          spellcheck="false"
+          bind:value={fieldFilter}
+        />
+      </div>
+      <button
+        type="button"
+        class="btn small ghost rd-null-toggle"
+        class:active={hideNulls}
+        aria-pressed={hideNulls}
+        onclick={() => (hideNulls = !hideNulls)}
+        title={hideNulls ? 'Show NULL fields' : 'Hide NULL fields'}
+      >
+        Hide NULLs
+      </button>
     </div>
     {#if !row}
       <p class="rd-empty">Click a row in the grid to see all of its fields here.</p>
@@ -92,6 +136,15 @@
               <span class="rd-name mono" title={c.name}>{c.name}</span>
               {#if c.type_hint}<span class="rd-type mono">{c.type_hint}</span>{/if}
               <span class="grow"></span>
+              {#if onfilter}
+                <button
+                  type="button"
+                  class="icon-btn rd-act"
+                  onclick={() => onfilter?.(c.name, v)}
+                  aria-label="Filter grid by {c.name}"
+                  title="Filter grid by this value"
+                ><Icon name="filter" size={12} /></button>
+              {/if}
               <button
                 class="icon-btn rd-act"
                 onclick={() => copyWithToast(v === null || v === undefined ? '' : cellStr(v))}
@@ -133,11 +186,24 @@
     text-align: center;
     font-variant-numeric: tabular-nums;
   }
+  .rd-controls {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin: 8px;
+  }
   /* The shared quiet field (app.css .side-search), inset like the rows. */
   .rd-search {
-    flex: none;
-    margin: 8px;
+    flex: 1;
+    min-width: 0;
     inline-size: auto;
+  }
+  .rd-null-toggle {
+    flex-shrink: 0;
+  }
+  .rd-null-toggle.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   .rd-fields {
     flex: 1;

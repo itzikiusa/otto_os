@@ -1,12 +1,14 @@
 //! Persistence for PR review runs and their draft comments.
 
+use std::collections::HashMap;
+
 use crate::DbPool;
 use chrono::Utc;
 use otto_core::domain::{
     CommentSeverity, CommentState, Review, ReviewAgentState, ReviewComment, ReviewStatus,
 };
 use otto_core::{new_id, Error, Id, Result};
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite};
 
 use crate::convert::{dberr, fmt, ts};
 
@@ -116,7 +118,21 @@ impl ReviewsRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("create review"))?;
-        self.get_review(&id).await
+        Ok(Review {
+            id,
+            repo_id: repo_id.clone(),
+            pr_number,
+            status: ReviewStatus::Running,
+            error: None,
+            comments: Vec::new(),
+            agents: Vec::new(),
+            created_at: ts(&now)?,
+            verdict: None,
+            blocker_count: None,
+            summary_md: None,
+            summary_fallback: None,
+            scope_plan: None,
+        })
     }
 
     /// Update the status (and optionally the error field) of a review row.
@@ -198,23 +214,51 @@ impl ReviewsRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(dberr("orphaned review agents"))?;
-        let mut settled = 0u64;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut updates: Vec<(Id, String, u64)> = Vec::with_capacity(rows.len());
         for row in rows {
             let id: Id = row.get("id");
             let raw: String = row.try_get("agents_json").unwrap_or_default();
             let Ok(mut agents) = serde_json::from_str::<Vec<ReviewAgentState>>(&raw) else {
                 continue;
             };
-            for (index, agent) in agents.iter_mut().enumerate() {
+            let mut row_settled = 0u64;
+            for agent in &mut agents {
                 if matches!(agent.status.as_str(), "pending" | "running" | "waiting") {
                     agent.status = "error".into();
                     agent.note = note.to_string();
-                    // Per element, so a malformed sibling never blocks the rest.
-                    self.set_agent_at(&id, index, agent).await?;
-                    settled += 1;
+                    row_settled += 1;
                 }
             }
+            if row_settled > 0 {
+                let json = serde_json::to_string(&agents)
+                    .map_err(|e| Error::Internal(format!("serialize agents: {e}")))?;
+                updates.push((id, json, row_settled));
+            }
         }
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("begin fail orphaned agents"))?;
+        let mut settled = 0u64;
+        for (id, json, count) in updates {
+            sqlx::query("UPDATE pr_reviews SET agents_json = ? WHERE id = ?")
+                .bind(&json)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("set agents"))?;
+            settled += count;
+        }
+        tx.commit()
+            .await
+            .map_err(dberr("commit fail orphaned agents"))?;
         Ok(settled)
     }
 
@@ -320,7 +364,17 @@ impl ReviewsRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("add review comment"))?;
-        self.get_comment(&id).await
+        Ok(ReviewComment {
+            id,
+            review_id: review_id.clone(),
+            path: path.map(str::to_string),
+            line,
+            severity,
+            body: body.to_string(),
+            state: CommentState::Draft,
+            posted: false,
+            created_at: ts(&now)?,
+        })
     }
 
     /// Delete a review's unposted draft comments (a summarizer re-run replaces
@@ -367,14 +421,16 @@ impl ReviewsRepo {
         ))
     }
 
-    /// Fetch a review by id, loading its comments.
+    /// Fetch a review by id, loading its comments in parallel.
     pub async fn get_review(&self, id: &Id) -> Result<Review> {
-        let row = sqlx::query("SELECT * FROM pr_reviews WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("review"))?;
-        let comments = self.comments_for_review(id).await?;
+        let row_fut = async {
+            sqlx::query("SELECT * FROM pr_reviews WHERE id = ?")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(dberr("review"))
+        };
+        let (row, comments) = tokio::try_join!(row_fut, self.comments_for_review(id))?;
         row_to_review(&row, comments)
     }
 
@@ -543,7 +599,8 @@ impl ReviewsRepo {
     }
 
     /// Fetch ALL reviews for a (repo_id, pr_number) pair, newest-first, each
-    /// fully loaded with comments and agents.
+    /// fully loaded with comments and agents (comments fetched in a single
+    /// batched query instead of N+1).
     pub async fn list_for_pr(&self, repo_id: &Id, pr_number: i64) -> Result<Vec<Review>> {
         let rows = sqlx::query(
             "SELECT * FROM pr_reviews WHERE repo_id = ? AND pr_number = ?
@@ -555,10 +612,36 @@ impl ReviewsRepo {
         .await
         .map_err(dberr("list reviews for pr"))?;
 
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let review_ids: Vec<String> = rows.iter().map(|r| r.get::<String, _>("id")).collect();
+        let mut by_review: HashMap<String, Vec<ReviewComment>> =
+            HashMap::with_capacity(review_ids.len());
+        for chunk in review_ids.chunks(500) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT * FROM pr_review_comments WHERE review_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            qb.push(") ORDER BY created_at");
+            let comment_rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("review comments batch"))?;
+            for cr in &comment_rows {
+                let c = row_to_comment(cr)?;
+                by_review.entry(c.review_id.clone()).or_default().push(c);
+            }
+        }
+
         let mut reviews = Vec::with_capacity(rows.len());
-        for r in &rows {
-            let id: String = r.get("id");
-            let comments = self.comments_for_review(&id).await?;
+        for (r, id) in rows.iter().zip(review_ids) {
+            let comments = by_review.remove(&id).unwrap_or_default();
             reviews.push(row_to_review(r, comments)?);
         }
         Ok(reviews)

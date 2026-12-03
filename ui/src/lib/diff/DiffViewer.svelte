@@ -61,6 +61,7 @@
 
   let mode = $state<'unified' | 'split'>(readSplitPref() ? 'split' : 'unified');
   $effect(() => writeSplitPref(mode === 'split'));
+  let wrapLines = $state(true);
 
   let hlReady = $state(false);
   const hl = new DeferredHighlighter();
@@ -242,12 +243,10 @@
   let rootEl: HTMLDivElement | undefined = $state();
   let bodyEl: HTMLDivElement | undefined = $state();
   let clippers: HTMLElement[] = [];
-  let viewFrame = 0;
-  function readView(): void {
-    viewFrame = 0;
-    const b = bodyEl;
-    if (!b) return;
-    const br = b.getBoundingClientRect();
+  /** Cached intersection of all clipping ancestors — refreshed on ResizeObserver /
+   *  window resize instead of calling getBoundingClientRect() on every ancestor per scroll frame. */
+  let clipBounds = { top: 0, bottom: 0, valid: false };
+  function refreshClipBounds(): void {
     let top = 0;
     let bottom = window.innerHeight;
     for (const c of clippers) {
@@ -255,6 +254,16 @@
       if (r.top > top) top = r.top;
       if (r.bottom < bottom) bottom = r.bottom;
     }
+    clipBounds = { top, bottom, valid: true };
+  }
+  let viewFrame = 0;
+  function readView(): void {
+    viewFrame = 0;
+    const b = bodyEl;
+    if (!b) return;
+    if (!clipBounds.valid) refreshClipBounds();
+    const br = b.getBoundingClientRect();
+    const { top, bottom } = clipBounds;
     const next = { top: Math.round(top - br.top), h: Math.max(0, Math.round(bottom - top)) };
     if (next.top !== view.top || next.h !== view.h) view = next;
     captureAnchor(next.top);
@@ -311,17 +320,22 @@
       if (getComputedStyle(p).overflowY !== 'visible') list.push(p);
     }
     clippers = list;
+    clipBounds.valid = false;
+    const onResize = (): void => {
+      clipBounds.valid = false;
+      scheduleView();
+    };
     for (const c of list) c.addEventListener('scroll', scheduleView, { passive: true });
     window.addEventListener('scroll', scheduleView, { passive: true });
-    window.addEventListener('resize', scheduleView);
-    const ro = new ResizeObserver(scheduleView);
+    window.addEventListener('resize', onResize);
+    const ro = new ResizeObserver(onResize);
     ro.observe(b);
     for (const c of list) ro.observe(c);
     scheduleView();
     return () => {
       for (const c of list) c.removeEventListener('scroll', scheduleView);
       window.removeEventListener('scroll', scheduleView);
-      window.removeEventListener('resize', scheduleView);
+      window.removeEventListener('resize', onResize);
       ro.disconnect();
       if (viewFrame) cancelAnimationFrame(viewFrame);
       viewFrame = 0;
@@ -604,6 +618,7 @@
 
 <div
   class="diff-root"
+  class:nowrap={!isMobile && !wrapLines}
   bind:this={rootEl}
   role="region"
   aria-label="Diff viewer"
@@ -625,9 +640,11 @@
       {allCollapsed}
       {isMobile}
       {mode}
+      {wrapLines}
       onsearchchange={(next) => (rawSearch = next)}
       ontoggleallcollapsed={() => setAllCollapsed(!allCollapsed)}
       onmodechange={(next) => (mode = next)}
+      ontogglewrap={() => (wrapLines = !wrapLines)}
     />
 
     {#if filteredFiles.length === 0}
@@ -636,7 +653,7 @@
       <div class="diff-body" bind:this={bodyEl} style="padding-block: {pads.top}px {pads.bottom}px">
         {#each segs as seg (seg.key)}
           {#if seg.group}
-            <div class="dtable" class:split={seg.split} dir="ltr">
+            <div class="dtable diff-seg" class:split={seg.split} dir="ltr">
               {#each seg.items as it (it.r.key)}
                 <DiffRowView
                   r={it.r}
@@ -718,6 +735,16 @@
     background: var(--surface);
     font-size: var(--fs-xs);
     line-height: 1.55;
+  }
+  .diff-seg {
+    contain: layout style;
+  }
+  .diff-root.nowrap .dtable {
+    overflow-x: auto;
+  }
+  .diff-root.nowrap :global(.code) {
+    white-space: pre;
+    word-break: normal;
   }
   @media (max-width: 1024px) {
     .diff-body {

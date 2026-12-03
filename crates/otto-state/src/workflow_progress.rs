@@ -16,10 +16,22 @@ fn json_error(error: impl std::fmt::Display) -> Error {
 fn busy() -> Error {
     Error::Conflict("workflow progress busy; retry shortly".into())
 }
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn version(value: &Value) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(
-        serde_json::to_vec(value).map_err(json_error)?,
-    )))
+    let mut w = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut w, value).map_err(json_error)?;
+    Ok(hex::encode(w.0.finalize()))
 }
 fn clip(value: Option<&Value>, max: usize) -> Value {
     value
@@ -156,11 +168,41 @@ fn projection_memo() -> &'static Mutex<ProjectionMemo> {
     MEMO.get_or_init(Default::default)
 }
 
-fn fingerprint(s: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
+fn fingerprint_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
+    h.write(bytes);
     h.finish()
+}
+
+struct FingerprintWriter {
+    hasher: std::collections::hash_map::DefaultHasher,
+    len: usize,
+}
+
+impl FingerprintWriter {
+    fn new() -> Self {
+        Self {
+            hasher: std::collections::hash_map::DefaultHasher::new(),
+            len: 0,
+        }
+    }
+    fn finish(self) -> (u64, usize) {
+        use std::hash::Hasher;
+        (self.hasher.finish(), self.len)
+    }
+}
+
+impl std::io::Write for FingerprintWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::hash::Hasher;
+        self.hasher.write(buf);
+        self.len += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// `(serde_json::to_string(nodes), nodes_projection(nodes))` — byte-identical
@@ -168,30 +210,38 @@ fn fingerprint(s: &str) -> u64 {
 /// serialized JSON did not change since the run's previous write. Blocking CPU
 /// work (serialize + hash): call off the async runtime.
 pub fn progress_write(id: &str, nodes: &[NodeRunState]) -> Result<(String, String)> {
-    let parts = nodes
-        .iter()
-        .map(serde_json::to_string)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| Error::Internal(e.to_string()))?;
     let prev = {
         let mut memo = projection_memo().lock().unwrap_or_else(|e| e.into_inner());
         memo.0.remove(id).unwrap_or_default()
     };
-    let mut next = Vec::with_capacity(parts.len());
-    for (i, part) in parts.iter().enumerate() {
-        let key = (fingerprint(part), part.len());
-        let projected = match prev.get(i) {
+    let mut nodes_buf = Vec::with_capacity(nodes.len().saturating_mul(256) + 2);
+    nodes_buf.push(b'[');
+    let mut proj_buf = String::with_capacity(nodes.len().saturating_mul(192) + 2);
+    proj_buf.push('[');
+    let mut next = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        if i > 0 {
+            nodes_buf.push(b',');
+            proj_buf.push(',');
+        }
+        let start = nodes_buf.len();
+        serde_json::to_writer(&mut nodes_buf, node).map_err(|e| Error::Internal(e.to_string()))?;
+        let part = &nodes_buf[start..];
+        let key = (fingerprint_bytes(part), part.len());
+        let projected: Arc<str> = match prev.get(i) {
             Some((h, l, p)) if (*h, *l) == key => p.clone(),
             _ => {
                 // Exactly `nodes_projection`'s per-node step.
-                let value = serde_json::to_value(&nodes[i]).map_err(json_error)?;
+                let value = serde_json::to_value(node).map_err(json_error)?;
                 Arc::from(serde_json::to_string(&project(&value, false)?).map_err(json_error)?)
             }
         };
+        proj_buf.push_str(&projected);
         next.push((key.0, key.1, projected));
     }
-    let nodes_json = join_array(parts.iter().map(String::as_str));
-    let projection = join_array(next.iter().map(|(_, _, p)| &**p));
+    nodes_buf.push(b']');
+    proj_buf.push(']');
+    let nodes_json = String::from_utf8(nodes_buf).map_err(json_error)?;
     let mut memo = projection_memo().lock().unwrap_or_else(|e| e.into_inner());
     let (runs, order) = &mut *memo;
     order.retain(|r| r != id);
@@ -202,7 +252,7 @@ pub fn progress_write(id: &str, nodes: &[NodeRunState]) -> Result<(String, Strin
             runs.remove(&old);
         }
     }
-    Ok((nodes_json, projection))
+    Ok((nodes_json, proj_buf))
 }
 
 /// [`node_summary`] for node `index` of run `run_id`, served from the
@@ -210,16 +260,17 @@ pub fn progress_write(id: &str, nodes: &[NodeRunState]) -> Result<(String, Strin
 /// N3): the engine emits a live node right after writing it, so the
 /// summary — `to_value`, projection and the SHA-256 `detail_version` — is
 /// already computed. The memo entry is used only when the node's serialized
-/// JSON still matches it (one serialization pass, no hash); otherwise the
-/// summary is computed as before. Returns the summary and its serialized
-/// length (the event size rule, without re-serializing).
+/// JSON still matches it (streaming fingerprint, zero intermediate allocation);
+/// otherwise the summary is computed as before. Returns the summary and its
+/// serialized length (the event size rule, without re-serializing).
 pub fn memoized_node_summary(
     run_id: &str,
     index: usize,
     node: &NodeRunState,
 ) -> Result<(Value, usize)> {
-    let part = serde_json::to_string(node).map_err(json_error)?;
-    let key = (fingerprint(&part), part.len());
+    let mut fw = FingerprintWriter::new();
+    serde_json::to_writer(&mut fw, node).map_err(json_error)?;
+    let key = fw.finish();
     let hit = {
         let memo = projection_memo().lock().unwrap_or_else(|e| e.into_inner());
         memo.0
@@ -235,22 +286,6 @@ pub fn memoized_node_summary(
     let summary = node_summary(node)?;
     let len = serde_json::to_string(&summary).map_err(json_error)?.len();
     Ok((summary, len))
-}
-
-/// `[a,b,…]` from already-serialized elements — exactly what serde_json's
-/// compact serializer writes for a sequence.
-fn join_array<'a>(parts: impl Iterator<Item = &'a str> + Clone) -> String {
-    let cap = parts.clone().map(|p| p.len() + 1).sum::<usize>() + 2;
-    let mut out = String::with_capacity(cap);
-    out.push('[');
-    for (i, p) in parts.enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(p);
-    }
-    out.push(']');
-    out
 }
 
 pub fn checkpoint_projection(checkpoint: &WorkflowCheckpoint) -> Result<String> {

@@ -8,7 +8,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { radioKey } from '../../lib/radioKey';
-  import { applyMongoFilterObject, type FilterMode } from './query-filter';
+  import { applyMongoFilterObject, extractMongoFilterObject, isBalancedObject, type FilterMode } from './query-filter';
 
   interface Props {
     /** The statement that PRODUCED the rows on screen (`ran_statement`). */
@@ -25,7 +25,36 @@
 
   // Hidden for aggregates, batches, scripts and SELECT-translated finds — the
   // same gate the rewrite itself applies, probed with an empty filter.
-  const visible = $derived(applyMongoFilterObject(statement, '{}', 'set') !== null);
+  const queryFilter = $derived(extractMongoFilterObject(statement));
+  const visible = $derived(queryFilter !== null);
+
+  // Live validity dot: empty = neutral, strict JSON object = valid, balanced JS object = valid (relaxed), unbalanced = invalid.
+  const validity = $derived.by<'empty' | 'valid' | 'invalid'>(() => {
+    const t = text.trim();
+    if (!t) return 'empty';
+    try {
+      const parsed = JSON.parse(t);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return 'valid';
+    } catch {
+      /* relaxed Mongo/JS object literals like { status: "open" } are checked below */
+    }
+    return isBalancedObject(t) ? 'valid' : 'invalid';
+  });
+  // Keep unrun draft intact when `statement` changes; offer "Adopt query" when query has a different filter.
+  const canAdoptQuery = $derived(
+    queryFilter !== null && queryFilter !== '{}' && queryFilter !== text.trim(),
+  );
+  function adoptQuery(): void {
+    if (queryFilter) {
+      text = queryFilter;
+      inputEl?.focus();
+    }
+  }
+  function resetFilter(): void {
+    text = '{}';
+    const q = applyMongoFilterObject(statement, '{}', 'set');
+    if (q) onrun(q);
+  }
 
   /** Chips are capped so a 200-field projection doesn't bury the input. */
   const CHIP_MAX = 24;
@@ -81,9 +110,17 @@
 {#if visible}
   <div class="mfb" data-testid="mongo-filter-bar">
     <span class="mfb-label" title="Rewrite the active find() filter and run"><Icon name="search" size={12} />Filter</span>
+    <span
+      class="mfb-dot"
+      class:is-ok={validity === 'valid'}
+      class:is-err={validity === 'invalid'}
+      title={validity === 'invalid' ? 'Unbalanced or invalid filter object' : validity === 'valid' ? 'Valid filter object' : 'Empty filter ({})'}
+      aria-label={validity === 'invalid' ? 'Invalid filter' : validity === 'valid' ? 'Valid filter' : 'Empty filter'}
+    ></span>
     <input dir="ltr"
       bind:this={inputEl}
       class="mfb-input mono"
+      class:invalid={validity === 'invalid'}
       type="text"
       placeholder={'{ field: value }'}
       bind:value={text}
@@ -91,12 +128,17 @@
       spellcheck="false"
       autocomplete="off"
       aria-label="Mongo filter object"
+      aria-invalid={validity === 'invalid' ? 'true' : undefined}
     />
     <div class="mfb-mode" role="radiogroup" aria-label="Filter mode">
       <button class="mfb-seg" class:on={mode === 'set'} role="radio" aria-checked={mode === 'set'} tabindex={mode === 'set' ? 0 : -1} onkeydown={radioKey} onclick={() => (mode = 'set')} title="Replace the current filter">Replace</button>
-      <button class="mfb-seg" class:on={mode === 'and'} role="radio" aria-checked={mode === 'and'} tabindex={mode === 'and' ? 0 : -1} onkeydown={radioKey} onclick={() => (mode = 'and')} title="Merge into the current filter">AND</button>
+      <button class="mfb-seg" class:on={mode === 'and'} role="radio" aria-checked={mode === 'and'} tabindex={mode === 'and' ? 0 : -1} onkeydown={radioKey} onclick={() => (mode = 'and')} title="Combine with existing filter using $and">$and</button>
     </div>
-    <button class="mfb-run" onclick={submit} title="Rewrite the find() filter and run (Enter)"><Icon name="play" size={12} />Run</button>
+    <button class="mfb-run" onclick={submit} disabled={validity === 'invalid'} title="Rewrite the find() filter and run (Enter)"><Icon name="play" size={12} />Run</button>
+    <button class="mfb-run" onclick={resetFilter} title={'Reset filter to {} and run'}>Reset &#123;&#125;</button>
+    {#if canAdoptQuery}
+      <button class="mfb-run" onclick={adoptQuery} title="Load the active query’s filter into this input">Adopt query</button>
+    {/if}
     {#if chips.length > 0}
       <div class="mfb-chips" aria-label="Insert a field">
         {#each chips as col (col)}
@@ -164,6 +206,26 @@
     background: var(--surface);
     color: var(--accent-text);
     font-weight: 600;
+  }
+  .mfb-dot {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--status-idle);
+  }
+  .mfb-dot.is-ok {
+    background: var(--status-working);
+  }
+  .mfb-dot.is-err {
+    background: var(--status-exited);
+  }
+  .mfb-input.invalid {
+    border-color: var(--danger);
+  }
+  .mfb-run:disabled {
+    opacity: var(--disabled-opacity);
+    cursor: default;
   }
   .mfb-run {
     display: inline-flex;

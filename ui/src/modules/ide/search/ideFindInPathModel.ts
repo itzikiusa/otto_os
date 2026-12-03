@@ -29,22 +29,29 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Split `text` into matched / unmatched segments for highlighting in Find in Path
- *  and Quick Open result rows. Never throws on malformed regexes or zero-length matches. */
-export function highlightMatchSegments(
-  text: string,
+/** Precompile a global match-highlighting RegExp once per query/options change. */
+export function compileHighlightRegex(
   query: string,
   opts: MatchHighlightOpts = {},
-): HighlightSegment[] {
-  if (!text || !query) return text ? [{ text, hit: false }] : [];
+): RegExp | null {
+  if (!query) return null;
   let pattern = opts.regex ? query : escapeRegExp(query);
   if (opts.wholeWord) pattern = `\\b(?:${pattern})\\b`;
-  let re: RegExp;
   try {
-    re = new RegExp(pattern, opts.caseSensitive ? 'g' : 'gi');
+    return new RegExp(pattern, opts.caseSensitive ? 'g' : 'gi');
   } catch {
-    return [{ text, hit: false }];
+    return null;
   }
+}
+
+/** Split `text` using a precompiled global RegExp (avoids per-row RegExp compilation). */
+export function highlightMatchSegmentsWithRegex(
+  text: string,
+  re: RegExp | null,
+): HighlightSegment[] {
+  if (!text) return [];
+  if (!re) return [{ text, hit: false }];
+  re.lastIndex = 0;
   const out: HighlightSegment[] = [];
   let cursor = 0;
   let guard = 0;
@@ -63,4 +70,15 @@ export function highlightMatchSegments(
   if (out.length === 0) return [{ text, hit: false }];
   if (cursor < text.length) out.push({ text: text.slice(cursor), hit: false });
   return out;
+}
+
+/** Split `text` into matched / unmatched segments for highlighting in Find in Path
+ *  and Quick Open result rows. Never throws on malformed regexes or zero-length matches. */
+export function highlightMatchSegments(
+  text: string,
+  query: string,
+  opts: MatchHighlightOpts = {},
+): HighlightSegment[] {
+  if (!text || !query) return text ? [{ text, hit: false }] : [];
+  return highlightMatchSegmentsWithRegex(text, compileHighlightRegex(query, opts));
 }

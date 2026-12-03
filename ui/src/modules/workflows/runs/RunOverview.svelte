@@ -28,8 +28,10 @@
     onopenstep: (nodeId: string, tab?: string) => void;
     /** Live updates stopped: when the page last heard of the run (ux.md §4.6). */
     staleSince?: number | null;
+    /** The run's exact workflow version could not be fetched; showing current definition instead. */
+    fellBackToCurrentDef?: boolean;
   }
-  let { run, runState, word, entries, sync, now, nodeName, criteria = [], onopenstep, staleSince = null }: Props = $props();
+  let { run, runState, word, entries, sync, now, nodeName, criteria = [], onopenstep, staleSince = null, fellBackToCurrentDef = false }: Props = $props();
 
   const ov = $derived(run.overview ?? null);
   const live = $derived(run.status === 'pending' || run.status === 'running');
@@ -43,7 +45,8 @@
       : live ? `Started at ${clockTime(run.started_at)}` : `After ${elapsed(total)}`,
   );
   const span = $derived(elapsed(total));
-  const time = $derived(orbitTime(runState, span, live && ov?.typical_ms ? elapsed(ov.typical_ms) : undefined));
+  const typicalSpan = $derived(ov?.typical_ms ? elapsed(ov.typical_ms) : undefined);
+  const time = $derived(orbitTime(runState, span, typicalSpan));
   const chat = $derived(runOrigin(run.input));
   const origin = $derived(ov?.origin);
   const originText = $derived(originLabel(origin));
@@ -77,7 +80,10 @@
   {#if subject?.ticket}
     <span class="fact"><Icon name="ticket" size={13} />{#if web(subject.ticket.url)}<a href={subject.ticket.url} target="_blank" rel="noreferrer noopener">{subject.ticket.key}</a>{:else}{subject.ticket.key}{/if}</span>
   {/if}
-  <span class="fact"><Icon name="clock" size={13} />{clockTime(run.started_at)}{run.workflow_version ? ` · version ${run.workflow_version}` : ''}</span>
+  <span class="fact"><Icon name="clock" size={13} />{clockTime(run.started_at)}{!live && typicalSpan ? ` · ${span} (typical ${typicalSpan})` : ''}{run.workflow_version ? ` · version ${run.workflow_version}` : ''}</span>
+  {#if fellBackToCurrentDef}
+    <span class="chip" title="Version {run.workflow_version} wasn’t available, so step names come from the workflow’s current definition.">Current steps shown</span>
+  {/if}
   {#if run.steering_queued?.length}
     <span class="fact" data-testid="wf-run-notes"><Icon name="note" size={13} />{run.steering_queued.length === 1 ? '1 note waiting' : `${run.steering_queued.length} notes waiting`} for the next step</span>
   {/if}

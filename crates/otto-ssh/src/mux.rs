@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -165,6 +165,10 @@ fn next_socket_path(dir: &Path, key: &BastionKey) -> PathBuf {
     dir.join(format!("{}-{seq}.s", key.short_hash()))
 }
 
+/// Cache window for `MuxMaster::is_alive()` to avoid hammering `try_wait` +
+/// `stat(ctl_path)` on rapid consecutive mux commands.
+const ALIVE_CACHE_MS: u64 = 250;
+
 /// A live bastion ControlMaster process and its private control socket.
 pub(crate) struct MuxMaster {
     program: PathBuf,
@@ -174,17 +178,39 @@ pub(crate) struct MuxMaster {
     last_stderr: Arc<StdMutex<String>>,
     active_forwards: AtomicUsize,
     last_used: StdMutex<Instant>,
+    started_at: Instant,
+    alive: AtomicBool,
+    last_alive_check_ms: AtomicU64,
 }
 
 impl MuxMaster {
     /// True while the master `ssh` process has not exited and its control
-    /// socket still exists on disk.
+    /// socket still exists on disk (cached briefly with `AtomicBool` + timestamp).
     pub(crate) fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let last_ms = self.last_alive_check_ms.load(Ordering::Relaxed);
+        if last_ms > 0 && now_ms.saturating_sub(last_ms) < ALIVE_CACHE_MS {
+            return true;
+        }
+        self.check_alive_now()
+    }
+
+    fn check_alive_now(&self) -> bool {
         let running = match self.child.lock() {
             Ok(mut child) => matches!(child.try_wait(), Ok(None)),
             Err(_) => false,
         };
-        running && self.ctl_path.exists()
+        let ok = running && self.ctl_path.exists();
+        if ok {
+            let now_ms = (self.started_at.elapsed().as_millis() as u64).max(1);
+            self.last_alive_check_ms.store(now_ms, Ordering::Relaxed);
+        } else {
+            self.alive.store(false, Ordering::Release);
+        }
+        ok
     }
 
     pub(crate) fn last_stderr(&self) -> Arc<StdMutex<String>> {
@@ -217,6 +243,7 @@ impl MuxMaster {
     /// Gracefully shut down the master via `ssh -S <sock> -O exit`, falling
     /// back to killing the child and removing any leftover socket file.
     pub(crate) async fn shutdown(&self) {
+        self.alive.store(false, Ordering::Release);
         if tokio::fs::try_exists(&self.ctl_path).await.unwrap_or(false) {
             let ctl = self.ctl_path.to_string_lossy().into_owned();
             let exit = Command::new(&self.program)
@@ -409,7 +436,7 @@ pub(crate) fn master_args(cfg: &SshTunnelConfig, ctl_path: &Path) -> Vec<String>
         "-o".into(),
         "ServerAliveCountMax=2".into(),
         "-o".into(),
-        "LogLevel=DEBUG1".into(),
+        "LogLevel=ERROR".into(),
         "-p".into(),
         cfg.port.to_string(),
     ];
@@ -503,7 +530,7 @@ impl MuxPool {
             let mut masters = self.masters.lock().unwrap_or_else(|e| e.into_inner());
             let mut stale_keys = Vec::new();
             for (k, m) in masters.iter() {
-                let dead = !m.is_alive();
+                let dead = !m.check_alive_now();
                 let idle = m.active_forwards() == 0 && m.idle_elapsed() >= self.idle_ttl;
                 if dead || idle {
                     stale_keys.push(k.clone());
@@ -613,12 +640,13 @@ impl MuxPool {
         };
 
         loop {
-            if saw_ready && tokio::fs::try_exists(&ctl_path).await.unwrap_or(false) {
+            if tokio::fs::try_exists(&ctl_path).await.unwrap_or(false) {
                 if let Ok(Some(status)) = child.try_wait() {
                     let _ = tokio::fs::remove_file(&ctl_path).await;
                     let err = tap.exit_error(&format!("exited early ({status})")).await;
                     return Err(classify_exit(err));
                 }
+                let now_inst = Instant::now();
                 return Ok(MuxMaster {
                     program: self.program.clone(),
                     target,
@@ -626,7 +654,10 @@ impl MuxPool {
                     child: StdMutex::new(child),
                     last_stderr: tap.last,
                     active_forwards: AtomicUsize::new(0),
-                    last_used: StdMutex::new(Instant::now()),
+                    last_used: StdMutex::new(now_inst),
+                    started_at: now_inst,
+                    alive: AtomicBool::new(true),
+                    last_alive_check_ms: AtomicU64::new(1),
                 });
             }
 
@@ -761,7 +792,7 @@ impl MuxPool {
 
         // If the master died underneath us, drop it from the pool so future
         // opens don't retry against a dead socket.
-        if !lease.master().is_alive() {
+        if !lease.master().check_alive_now() {
             let key = BastionKey::from_config(cfg);
             self.evict_if_same(&key, lease.master());
         }

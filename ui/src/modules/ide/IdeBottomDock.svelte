@@ -7,7 +7,7 @@
   // content, no resizer, Terminal first, and picking a tab never writes the
   // workbench's persisted "dock open" preference; its chevron goes back to
   // the editor.
-  import { untrack } from 'svelte';
+  import { setContext, untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
@@ -54,6 +54,9 @@
   }
   let { defaultHeight = 300, stack = false, stackShowing = false }: Props = $props();
   const open = $derived(stack || ide.bottomDockOpen);
+  const dockVisible = $derived(open && (!stack || stackShowing));
+
+  setContext('ide-dock-visible', () => dockVisible);
 
   const LS_DOCK_H = 'otto_ide_dock_h';
   const DOCK_MIN = 120;

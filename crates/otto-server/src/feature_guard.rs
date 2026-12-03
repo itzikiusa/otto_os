@@ -114,43 +114,16 @@ async fn guard_inner<S>(State(state): State<S>, req: Request, next: Next) -> Res
 where
     S: HasGrants + Clone + Send + Sync + 'static,
 {
-    // The matched route template, including the `/api/v1` nest prefix the policy
-    // table keys on. A request with no `MatchedPath` never matched a route in
-    // this router (it would 404 below) — but if one somehow reaches the guard, we
-    // fail closed.
-    let Some(matched) = req.extensions().get::<MatchedPath>() else {
+    let Some(matched) = req.extensions().get::<MatchedPath>().cloned() else {
         return forbidden("no matched route").into_response();
     };
-    let template = matched.as_str().to_string();
+    let template = matched.as_str();
     let method = req.method().clone();
 
-    // SCOPE BRANCH (mobile plan Task 1.5). A *scoped* (guest / share-link) token
-    // carries an [`AuthContext::scope`]; for it the feature policy is **skipped
-    // entirely** and a strict deny-by-default scope policy applies instead: the
-    // allow-list is exactly two routes (GET the one session, POST input to it iff
-    // Editor) and *everything else* is `403`. An unscoped token (the normal/api/
-    // impersonation case) falls through to the unchanged feature-policy path below.
-    //
-    // We read the full [`AuthContext`] from extensions (not just [`AuthUser`]) to
-    // see the scope. Its absence here would mean the guard ran outside the auth
-    // chokepoint; for a scoped decision that is unreachable in production, but if
-    // an `AuthContext` is present and scoped we enforce the scope and never look
-    // at grants. If no `AuthContext` is present we behave exactly as before.
+    let mut read_only_sid: Option<otto_core::Id> = None;
     if let Some(ctx) = req.extensions().get::<AuthContext>() {
-        // MCP BRANCH (design §14 F1). A `kind='mcp'` restricted token (the outward
-        // "Otto as MCP server") may reach ONLY the governed invoke choke point and
-        // the outward-server status read — every other route is denied, so a token
-        // leaked from an external agent's `.mcp.json` cannot bypass the control
-        // plane by calling feature endpoints directly. Deny-by-default.
         if ctx.mcp_only {
-            // The Streamable-HTTP transport (`POST /mcp/http`, plus its `GET`
-            // 405-probe) is the modern way an external client reaches the otto.*
-            // tools over HTTP; the legacy invoke choke point + status read stay
-            // permitted for the stdio bridge. EVERYTHING else is denied so a
-            // leaked `kind='mcp'` token can never reach a feature endpoint
-            // directly (design §14 F1).
-            let allowed = mcp_route_allowed(&method, &template);
-            return if allowed {
+            return if mcp_route_allowed(&method, template) {
                 next.run(req).await
             } else {
                 forbidden(
@@ -159,19 +132,19 @@ where
                 .into_response()
             };
         }
-        // CREDENTIAL CLASS (S11-01/03, S8-01, S1-02, S3-01). An agent session's
-        // own token authorizes AS ITS OWNER (often root), so `require_root` and
-        // the feature grant both pass it. Admin and Secret routes — identity /
-        // policy / daemon administration, human approval gates, plaintext
-        // credentials and credential minting — need a person's own credential.
-        let class = route_class(&method, &template);
-        if let Some(class) = class {
-            if let Err(msg) = credential_class_gate(class, crate::ui_bridge::is_human(ctx)) {
-                return forbidden(msg).into_response();
+        let human = crate::ui_bridge::is_human(ctx);
+        let class = if !human || ctx.device_id.is_some() {
+            route_class(&method, template)
+        } else {
+            None
+        };
+        if !human {
+            if let Some(class) = class {
+                if let Err(msg) = credential_class_gate(class, false) {
+                    return forbidden(msg).into_response();
+                }
             }
         }
-        // PAIRED PHONE (otto_phone::policy::device_gate): the owner's own
-        // credential, minus credentials, administration and Phone access.
         if ctx.device_id.is_some() {
             use otto_phone::policy::{device_gate, Sensitivity as Sv};
             let sv = match class {
@@ -179,95 +152,66 @@ where
                 Some(RouteClass::Secret) => Sv::Secret,
                 _ => Sv::Normal,
             };
-            if let Err(msg) = device_gate(&method, &template, sv) {
+            if let Err(msg) = device_gate(&method, template, sv) {
                 return forbidden(msg).into_response();
             }
         }
-        // READ-ONLY AGENT SESSIONS (crate::personal_agent_policy). A session
-        // confined read-only (a proactive personal-agent run, or a run of a
-        // read-only schedule) may READ through its own token but never write:
-        // every non-GET request is refused unless it is an allow-listed read
-        // route (searches, introspection, the governed invoke — which applies
-        // the same policy per tool). This is what makes the native stdio tools
-        // (room posts, canvas/swarm writes, PR comments…) read-only too, not
-        // just the governed catalog. An unreadable row (a DB error, or a row
-        // already gone — its tokens are revoked with it) fails CLOSED, like the
-        // root-route gate: a transient SQLITE_BUSY must never let a read-only
-        // agent's write through (S8-08).
-        if let Some(sid) = ctx
-            .managed_session_id
-            .clone()
-            .or(ctx.mcp_session_id.clone())
-        {
-            if !crate::personal_agent_policy::read_only_route_allowed(&method, &template) {
-                if let Some(pool) = state.resource_pool() {
-                    let read_only = crate::personal_agent_policy::session_read_only(&pool, &sid)
-                        .await
-                        .unwrap_or(true);
-                    if read_only {
-                        return forbidden(
-                            "this agent session is read-only: it may read but not change anything",
-                        )
-                        .into_response();
-                    }
-                }
+        if let Some(sid) = agent_session_of(ctx) {
+            if !crate::personal_agent_policy::read_only_route_allowed(&method, template) {
+                read_only_sid = Some(sid.clone());
+            }
+            if is_host_files_route(template) {
+                return forbidden("an agent session credential cannot read host files")
+                    .into_response();
             }
         }
-        // HOST FILES (`/fs/*`). The daemon reads the host filesystem as the
-        // owner, unconfined — so an agent session's own credential reaching
-        // `/fs/read` would read exactly the files its Seatbelt profile hides
-        // (`Otto/secrets.json`, WebKit storage, …). Agent credentials never
-        // reach the Files surface; the owner's UI token still does.
-        if agent_session_of(ctx).is_some() && is_host_files_route(&template) {
-            return forbidden("an agent session credential cannot read host files").into_response();
-        }
-        if let Some(scope) = ctx.scope.clone() {
-            // EMAIL-OTP GATE (mobile plan Task 7.3). A share locked to a recipient
-            // email is OTP-pending until the guest redeems the emailed code via
-            // `POST /api/v1/share/verify` (a public, Exempt route that never reaches
-            // this guard). While pending, the scope reaches **nothing** here —
-            // fail closed, deny every protected route (even GET the session). This
-            // is what makes a leaked link alone useless without the mailbox code.
+        if let Some(scope) = &ctx.scope {
             if scope.otp_pending {
                 return forbidden("share requires email-OTP verification").into_response();
             }
-            // Concrete request path (with the real session-id segment), matched
-            // against the `{id}`-templated route to extract & compare the id.
-            let concrete = req.uri().path().to_string();
-            return if scope_allows(&method, &template, &concrete, &scope) {
+            let allowed = scope_allows(&method, template, req.uri().path(), scope);
+            return if allowed {
                 next.run(req).await
             } else {
                 forbidden("share token is scoped to a single session").into_response()
             };
         }
     }
+    if let Some(sid) = read_only_sid {
+        if let Some(pool) = state.resource_pool() {
+            let read_only = crate::personal_agent_policy::session_read_only(&pool, &sid)
+                .await
+                .unwrap_or(true);
+            if read_only {
+                return forbidden(
+                    "this agent session is read-only: it may read but not change anything",
+                )
+                .into_response();
+            }
+        }
+    }
 
-    // PLUGIN BRANCH (runtime custom plugins). Requests to `/api/v1/plugins/<slug>/…`
-    // (reverse-proxied to the sidecar) are gated by a string-keyed permission axis
-    // keyed on the plugin **slug**. `GET` ⇒ `View`, any other method ⇒ `Edit`; root
-    // bypasses. This sits AFTER the scope branch (a share token never reaches a
-    // plugin) and BEFORE `policy_for` (whose default arm would `Deny` these). The
-    // proxy route template is `/api/v1/plugins/{slug}/{*rest}`, so the literal slug
-    // is read from the CONCRETE request path (which, inside the nest, may or may not
-    // still carry the `/api/v1` prefix — handle both).
     if template.starts_with("/api/v1/plugins/")
         && !matches!(
-            template.as_str(),
+            template,
             "/api/v1/plugins/{slug}/restart" | "/api/v1/plugins/{slug}/logs"
         )
     {
-        let Some(AuthUser(user)) = req.extensions().get::<AuthUser>().cloned() else {
+        let Some(AuthUser(user)) = req.extensions().get::<AuthUser>() else {
             return ApiError(Error::Unauthorized).into_response();
         };
         if user.is_root {
             return next.run(req).await;
         }
-        let path = req.uri().path().to_string();
-        let slug = path
+        let user = user.clone();
+        let slug = req
+            .uri()
+            .path()
             .strip_prefix("/api/v1/plugins/")
-            .or_else(|| path.strip_prefix("/plugins/"))
+            .or_else(|| req.uri().path().strip_prefix("/plugins/"))
             .and_then(|rest| rest.split('/').next())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_string();
         if slug.is_empty() {
             return forbidden("malformed plugin route").into_response();
         }
@@ -276,7 +220,7 @@ where
         } else {
             Capability::Edit
         };
-        return match state.grants().capability_of_plugin(&user, slug).await {
+        return match state.grants().capability_of_plugin(&user, &slug).await {
             Ok(have) if have >= needed => next.run(req).await,
             Ok(_) => {
                 forbidden(&format!("requires plugin {slug}:{}", needed.as_str())).into_response()
@@ -285,23 +229,19 @@ where
         };
     }
 
-    match policy_for(&method, &template) {
+    match policy_for(&method, template) {
         PolicyDecision::Exempt => next.run(req).await,
         PolicyDecision::Deny => forbidden("route not permitted").into_response(),
         PolicyDecision::Require(feature, needed) => {
-            // The authenticated user, inserted by `auth_middleware`. Absent ⇒ the
-            // guard was mounted outside the auth chokepoint; fail closed (401).
-            let Some(AuthUser(user)) = req.extensions().get::<AuthUser>().cloned() else {
+            let Some(AuthUser(user)) = req.extensions().get::<AuthUser>() else {
                 return ApiError(Error::Unauthorized).into_response();
             };
-            // Root bypasses the feature axis unconditionally (never depends on a
-            // grant row). For everyone else, the granted capability must meet or
-            // exceed the requirement.
             if user.is_root {
                 return next.run(req).await;
             }
+            let user = user.clone();
             let (feature, needed) = if let Some(pool) = state.resource_pool() {
-                match bound_session_feature(&pool, &template, req.uri().path()).await {
+                match bound_session_feature(&pool, template, req.uri().path()).await {
                     Ok(Some(feature)) => (feature, Capability::View),
                     Ok(None) => (feature, needed),
                     Err(e) => return ApiError(e).into_response(),
@@ -309,16 +249,13 @@ where
             } else {
                 (feature, needed)
             };
-            // An enforced resource uses the feature only as its page entry
-            // gate. Its handler/service must authorize the exact operation.
-            // Legacy resources keep their existing coarse tier unchanged.
             let resource = if let Some(pool) = state.resource_pool() {
-                match indirect_resource_route(&pool, &template, req.uri().path()).await {
+                match indirect_resource_route(&pool, template, req.uri().path()).await {
                     Ok(value) => value,
                     Err(e) => return ApiError(e).into_response(),
                 }
             } else {
-                resource_route(&template, req.uri().path())
+                resource_route(template, req.uri().path())
             };
             let needed = match (state.resource_pool(), resource) {
                 (Some(pool), Some((kind, id))) => {
@@ -582,16 +519,8 @@ fn scope_allows(method: &Method, template: &str, concrete: &str, scope: &Session
 /// → `Some("S1")`; also `("/api/v1/sessions/{id}", "/api/v1/sessions/S1", "{id}")`
 /// → `Some("S1")`.
 fn path_segment<'a>(template: &str, concrete: &'a str, placeholder: &str) -> Option<&'a str> {
-    let t: Vec<&str> = template.split('/').collect();
-    let c: Vec<&str> = concrete.split('/').collect();
-    // Position of the placeholder counted from the END of the template.
-    let from_end = t.iter().rev().position(|seg| *seg == placeholder)?;
-    // The concrete path must be long enough to have a segment that far from its
-    // own end; otherwise it does not correspond to this template — fail closed.
-    if from_end >= c.len() {
-        return None;
-    }
-    Some(c[c.len() - 1 - from_end])
+    let from_end = template.rsplit('/').position(|seg| seg == placeholder)?;
+    concrete.rsplit('/').nth(from_end)
 }
 
 #[cfg(test)]
@@ -816,17 +745,37 @@ async fn bound_session_feature(
     }
     let p = path.strip_prefix("/api/v1").unwrap_or(path);
     let id = p.split('/').nth(2).unwrap_or_default().to_string();
-    let session = otto_state::SessionsRepo::new(pool.clone()).get(&id).await?;
-    let Some((resource, op)) = crate::resource_sessions::binding(&session) else {
+    type BindCache =
+        std::collections::HashMap<(u64, String), Option<(ResourceKind, String, String)>>;
+    static BIND_CACHE: std::sync::OnceLock<std::sync::RwLock<BindCache>> =
+        std::sync::OnceLock::new();
+    let cache = BIND_CACHE.get_or_init(Default::default);
+    let key = (pool.id(), id.clone());
+    let bound = match cache.read().ok().and_then(|g| g.get(&key).cloned()) {
+        Some(hit) => hit,
+        None => {
+            let session = otto_state::SessionsRepo::new(pool.clone()).get(&id).await?;
+            let b = crate::resource_sessions::binding(&session)
+                .map(|(r, op)| (r.kind, r.id, op.to_string()));
+            if let Ok(mut g) = cache.write() {
+                if g.len() >= 512 {
+                    g.clear();
+                }
+                g.insert(key, b.clone());
+            }
+            b
+        }
+    };
+    let Some((kind, res_id, op)) = bound else {
         return Ok(None);
     };
     let policy = otto_state::ResourceAccessRepo::new(pool.clone())
-        .get_live_policy(resource.kind, &resource.id)
+        .get_live_policy(kind, &res_id)
         .await?;
     if policy.mode != AccessMode::Enforced {
         return Ok(None);
     }
-    Ok(Some(match resource.kind {
+    Ok(Some(match kind {
         ResourceKind::K8sCluster => Feature::Kubernetes,
         ResourceKind::AwsAccount => Feature::Aws,
         ResourceKind::Connection if op == "db_query" => Feature::Database,
@@ -1006,6 +955,7 @@ mod root_route_tests {
         assert!(is_host_files_route("/api/v1/fs/raw"));
         assert!(is_host_files_route("/api/v1/fs/browse"));
         assert!(is_host_files_route("/api/v1/fs/stat"));
+        assert!(is_host_files_route("/api/v1/fs/resolve"));
         assert!(is_host_files_route("/api/v1/ide/fs/tree"));
         assert!(is_host_files_route("/api/v1/ide/fs/file"));
         assert!(is_host_files_route("/api/v1/ide/fs/mutate"));

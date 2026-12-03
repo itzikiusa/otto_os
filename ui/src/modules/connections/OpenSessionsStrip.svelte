@@ -4,6 +4,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { engineGlyph } from '../../lib/stores/database/model';
   import { rowMenu } from '../../lib/rowMenu';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import type { Id } from '../../lib/api/types';
   import type { WorkbenchTabKind } from '../../lib/database/workbenchTabs';
 
@@ -22,12 +23,47 @@
     onopen,
     onclose,
     onmenu,
+    oncloseended,
+    oncloseall,
   }: {
     sessions: readonly OpenSessionItem[];
     onopen: (item: OpenSessionItem) => void;
     onclose: (item: OpenSessionItem) => void;
     onmenu: (e: MouseEvent, item: OpenSessionItem) => void;
+    oncloseended?: () => void;
+    oncloseall?: () => void;
   } = $props();
+
+  const endedCount = $derived(sessions.filter((s) => s.status === 'ended').length);
+
+  function stripMenu(e: MouseEvent): void {
+    ctxMenu.show(e, [
+      {
+        label: endedCount > 0 ? `Close ended (${endedCount})` : 'Close ended',
+        icon: 'x',
+        disabled: endedCount === 0,
+        action: () => {
+          if (oncloseended) oncloseended();
+          else {
+            for (const s of sessions) {
+              if (s.status === 'ended') onclose(s);
+            }
+          }
+        },
+      },
+      {
+        label: `Close all (${sessions.length})`,
+        icon: 'trash',
+        danger: true,
+        action: () => {
+          if (oncloseall) oncloseall();
+          else {
+            for (const s of [...sessions]) onclose(s);
+          }
+        },
+      },
+    ]);
+  }
 </script>
 
 {#if sessions.length > 0}
@@ -35,6 +71,17 @@
     <div class="open-strip-head">
       <span class="open-strip-label">Open sessions</span>
       <span class="open-strip-count">{sessions.length}</span>
+      <button
+        type="button"
+        class="open-strip-more"
+        onclick={stripMenu}
+        aria-haspopup="menu"
+        aria-label="Open sessions actions"
+        title="Close ended or all open sessions"
+        data-testid="open-sessions-more"
+      >
+        <Icon name="more" size={13} />
+      </button>
     </div>
     <div class="open-strip-list">
       {#each sessions as s (`${s.kind}:${s.id}`)}
@@ -45,6 +92,8 @@
           class:is-error={s.status === 'error'}
           class:is-prod={s.prod}
           role="presentation"
+          onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
+          onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); onclose(s); } }}
           oncontextmenu={(e) => { e.preventDefault(); onmenu(e, s); }}
           data-testid="open-session-tab"
         >
@@ -56,6 +105,9 @@
           >
             <span class="open-tab-glyph"><Icon name={engineGlyph(s.engineKind)} size={12} /></span>
             <span class="open-tab-name ellipsis">{s.name}</span>
+            {#if s.prod}
+              <span class="open-tab-prod">PROD</span>
+            {/if}
             {#if s.status === 'connecting'}
               <span class="open-tab-spin spinner" style="--spinner-size: 10px" aria-hidden="true"></span>
             {:else if s.status === 'connected'}
@@ -112,6 +164,34 @@
   }
   .open-strip-count {
     font-variant-numeric: tabular-nums;
+  }
+  .open-strip-more {
+    margin-inline-start: auto;
+    display: grid;
+    place-items: center;
+    inline-size: 22px;
+    block-size: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+  }
+  .open-strip-more:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .open-tab-prod {
+    flex-shrink: 0;
+    padding: 0 var(--sp-1);
+    border-radius: var(--radius-s);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: .06em;
+    line-height: 1.4;
   }
   .open-strip-list {
     display: flex;

@@ -29,8 +29,29 @@ export interface IdeTreeLiveHost {
 export const LEASE_HEARTBEAT_MS = 60_000;
 /** Focus / resync re-lists at most this often. */
 const REFRESH_GAP_MS = 2_000;
+/** Recently listed dirs skip the post-lease gap-closing double-fetch. */
+const RECENTLY_LISTED_MS = 2_000;
 
 const trimSlash = (p: string): string => p.replace(/\/+$/, '') || '/';
+
+const dirListedAt = new Map<string, number>();
+
+/** Record that `dir` was just listed from disk so a lease sync 250 ms later does not re-fetch it. */
+export function noteIdeTreeDirListed(dir: string, now = Date.now()): void {
+  const clean = trimSlash(dir);
+  if (!clean) return;
+  dirListedAt.set(clean, now);
+  if (dirListedAt.size > 2_000) {
+    for (const [k, ts] of dirListedAt) {
+      if (now - ts > RECENTLY_LISTED_MS) dirListedAt.delete(k);
+    }
+  }
+}
+
+function wasRecentlyListed(dir: string, now: number): boolean {
+  const ts = dirListedAt.get(trimSlash(dir));
+  return ts !== undefined && now - ts < RECENTLY_LISTED_MS;
+}
 
 /** Folders the tree shows a listing of: the primary root, expanded folders, and attached
  *  roots that are open (an unset flag on a loaded root means its default-open state). */
@@ -80,8 +101,10 @@ export class IdeTreeLive {
     this.postedDirs = new Set(body.dirs);
     for (const d of this.stale) if (!this.postedDirs.has(d)) this.stale.delete(d);
     // A change between a folder's listing and the watcher learning of it is caught here (a
-    // folder not listed yet is read fresh when it shows).
-    const listed = body.dirs.filter((d) => !before.has(d) && h.childrenByDir[d]);
+    // folder not listed yet is read fresh when it shows; a folder just listed within 2 s is
+    // already fresh and skips the redundant double-fetch).
+    const now = this.lastPostedAt;
+    const listed = body.dirs.filter((d) => !before.has(d) && h.childrenByDir[d] && !wasRecentlyListed(d, now));
     this.post(body).then(
       (resp) => {
         if (this.posted === key) this.watching = (resp?.watched.length ?? 0) === body.roots.length;
@@ -146,7 +169,10 @@ export class IdeTreeLive {
   private relist(dir: string): void {
     if (this.inFlight.has(dir)) { this.again.add(dir); return; }
     this.inFlight.add(dir);
-    void this.host.relistDir(dir).catch(() => {}).finally(() => {
+    void this.host.relistDir(dir).then(
+      () => noteIdeTreeDirListed(dir),
+      () => {},
+    ).finally(() => {
       this.inFlight.delete(dir);
       if (this.again.delete(dir)) this.relist(dir);
     });

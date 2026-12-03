@@ -30,14 +30,11 @@
   import FileTree from './FileTree.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { DocsAgentsLazy, FileViewerLazy, GraphLazy, RecoveryLazy } from './lazyViews';
-  import NewNoteDialog from './NewNoteDialog.svelte';
+  import { DocsAgentsLazy, FileViewerLazy, GraphLazy, NewNoteDialogLazy, RecoveryLazy, SearchPanelLazy, SwitcherLazy, TagsPanelLazy } from './lazyViews';
   import NoteView from './NoteView.svelte';
   import RightPanel from './RightPanel.svelte';
-  import SearchPanel from './SearchPanel.svelte';
   import SearchIndexChip, { rebuildSearchIndex } from './SearchIndexChip.svelte';
-  import Switcher from './Switcher.svelte';
-  import TagsPanel from './TagsPanel.svelte';
+  import { clearVaultAssetCache, readingStats } from './noteDomHelpers';
   import { vault } from './vault.svelte';
   import { handleVaultChord, openVaultTabMenu } from './vaultTabMenu';
   import { consumeVaultDeepLink } from './ottoRefs';
@@ -286,8 +283,18 @@
   // too) — loading here as well fetched every vault request twice.
   onMount(() => {
     vault.startPolling();
-    return () => vault.stopPolling();
+    return () => {
+      vault.stopPolling();
+      clearVaultAssetCache();
+    };
   });
+
+  function openDetailSection(section: 'backlinks' | 'okf'): void {
+    detailView = 'details';
+    setDetails(true);
+    vault.openDetailSection(section);
+  }
+  const footerStats = $derived(vault.note ? readingStats(vault.editing ? vault.draft : vault.note.raw) : null);
 
   // Leaving the Vault lands a pending autosave first (never asks: the vault
   // auto-saves and keeps a local draft). Moves inside the Vault are the
@@ -387,7 +394,7 @@
         >
           <Icon name="zap" size={14} />
         </button>
-        <button class="icon-btn vh-tool" title="Quick switcher (⌘O)" aria-label="Quick switcher" data-icon="search" onclick={() => (vault.switcherOpen = true)}>
+        <button class="icon-btn vh-tool" title="Quick switcher (⌘O / ⌘P)" aria-label="Quick switcher" data-icon="search" onclick={() => (vault.switcherOpen = true)}>
           <Icon name="search" size={14} />
         </button>
         {#if vault.centerMode === 'note' && vault.note}
@@ -443,9 +450,9 @@
         {#if vault.leftMode === 'files'}
           <FileTree onNewNote={openNewNote} onpick={() => (phoneBack = false)} {views} primary={newNote} />
         {:else if vault.leftMode === 'search'}
-          <SearchPanel {views} primary={newNote} onpick={() => (phoneBack = false)} />
+          <LazyMount lazy={SearchPanelLazy} what="search" variant="panel" props={{ views, primary: newNote, onpick: () => (phoneBack = false) }} />
         {:else}
-          <TagsPanel {views} primary={newNote} />
+          <LazyMount lazy={TagsPanelLazy} what="tags" variant="panel" props={{ views, primary: newNote }} />
         {/if}
       {/snippet}
       <main class="center">
@@ -479,6 +486,9 @@
                 >
                   <Icon name={t.kind === 'note' ? 'note' : 'file'} size={12} />
                   <span class="vtab-name">{tabName}</span>
+                  {#if i === vault.activeTab && t.kind === 'note' && (vault.dirty || vault.conflict)}
+                    <span class="vtab-dirty" class:conflict={vault.conflict} title={vault.conflict ? 'Conflict with disk' : 'Unsaved changes'}></span>
+                  {/if}
                 </button>
                 <button
                   class="vtab-close"
@@ -562,17 +572,20 @@
         {vault.status?.notes ?? vault.current.notes} notes · {vault.status?.links ?? vault.current.links} links{#if (vault.status?.unresolved ?? 0) > 0}{' · '}{vault.status?.unresolved} unresolved{/if}
       </span>
       {#if vault.note}
-        <span>
+        <button type="button" class="vs-btn" title="Open Backlinks in Note details" onclick={() => openDetailSection('backlinks')}>
           {vault.backlinksTotal.toLocaleString()} backlinks{#if vault.backlinksLoading}<span class="spinner vs-inline" role="img" aria-label="Loading backlinks"></span>{:else if vault.backlinksError}<span class="vs-warn" title={vault.backlinksError}><Icon name="warning" size={12} /> couldn’t refresh</span>{/if}
-        </span>
-        <span>{vault.note.meta.word_count} words</span>
-        <span>{(vault.editing ? vault.draft : vault.note.raw).length} characters</span>
+        </button>
+        {#if footerStats}
+          <span>{footerStats.words.toLocaleString()} words · ~{footerStats.minutes} min</span>
+        {/if}
+        <span>{(vault.editing ? vault.draft : vault.note.raw).length.toLocaleString()} chars</span>
         {#if vault.current.okf && vault.okfReport}
-          <span class:ok={vault.okfReport.conformant} class:bad={!vault.okfReport.conformant}
-            title={vault.okfReport.conformant ? 'This note passes OKF validation' : 'See the OKF section in Note details (Side panel)'}>
+          <button type="button" class="vs-btn" class:ok={vault.okfReport.conformant} class:bad={!vault.okfReport.conformant}
+            title={vault.okfReport.conformant ? 'OKF valid — open details' : 'See OKF issues in Note details'}
+            onclick={() => openDetailSection('okf')}>
             <Icon name={vault.okfReport.conformant ? 'check' : 'warning'} size={12} />
             {vault.okfReport.conformant ? 'OKF valid' : `OKF: ${vault.okfReport.errors.length} ${vault.okfReport.errors.length === 1 ? 'issue' : 'issues'}`}
-          </span>
+          </button>
         {/if}
       {/if}
       <span class="grow"></span>
@@ -617,8 +630,12 @@
   </Modal>
 {/if}
 
-<NewNoteDialog bind:open={newNoteOpen} bind:dir={newNoteDir} />
-<Switcher />
+{#if newNoteOpen && NewNoteDialogLazy.component}
+  <NewNoteDialogLazy.component bind:open={newNoteOpen} bind:dir={newNoteDir} />
+{/if}
+{#if vault.switcherOpen && SwitcherLazy.component}
+  <SwitcherLazy.component />
+{/if}
 
 <style>
   .note-open-error {
@@ -794,96 +811,38 @@
     background: var(--surface-2);
     border-color: var(--border);
   }
-  .vtab-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
+  .vtab-name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .vtab-dirty { width: 6px; height: 6px; border-radius: 999px; background: var(--accent-solid); flex-shrink: 0; }
+  .vtab-dirty.conflict { background: var(--warning); }
+  .vs-btn {
+    display: inline-flex; align-items: center; gap: 4px; border: none; background: none; padding: 1px 4px;
+    border-radius: var(--radius-s); color: inherit; font: inherit; cursor: pointer; white-space: nowrap;
   }
+  .vs-btn:hover { background: var(--hover); color: var(--text); }
   .vtab-close {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 16px;
-    height: 16px;
-    border: none;
-    border-radius: var(--radius-s);
-    background: none;
-    color: var(--text-dim);
-    flex-shrink: 0;
-    cursor: pointer;
-    padding: 0;
+    display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px;
+    border: none; border-radius: var(--radius-s); background: none; color: var(--text-dim); flex-shrink: 0; cursor: pointer; padding: 0;
   }
-  .vtab-close:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
+  .vtab-close:hover { background: var(--hover); color: var(--text); }
   .detail-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .center-empty { overflow-y: auto; }
   .vs-inline { margin-inline-start: 6px; vertical-align: middle; }
   .vs-warn { margin-inline-start: 6px; color: var(--warning); }
   .vault-statusbar {
-    display: flex;
-    /* A phone wraps whole items onto a second row ("0 backlinks" never
-       splits into "0" over "backlinks"). */
-    flex-wrap: wrap;
-    gap: 2px 14px;
-    align-items: center;
-    padding: 4px 14px;
-    border-top: 1px solid var(--border);
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
+    display: flex; flex-wrap: wrap; gap: 2px 14px; align-items: center;
+    padding: 4px 14px; border-top: 1px solid var(--border); font-size: var(--fs-xs); color: var(--text-dim);
   }
-  .vault-statusbar > span:has(> :global(svg)) {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .vault-statusbar .ok {
-    color: var(--success);
-  }
-  .vault-statusbar .bad {
-    color: var(--danger);
-  }
-  .vault-statusbar > span {
-    white-space: nowrap;
-  }
-  .vault-statusbar .dim {
-    min-width: 0;
-    max-width: 100%;
-    font-family: var(--font-mono);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .av-body {
-    display: flex;
-    flex-direction: column;
-  }
-  .av-body .checkbox-row {
-    margin-bottom: 4px;
-  }
-  .av-err {
-    margin-top: 8px;
-    color: var(--danger);
-    font-size: var(--fs-s);
-    border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
-    background: var(--danger-soft);
-    border-radius: var(--radius-s);
-    padding: 6px 10px;
-    word-break: break-word;
-  }
-
+  .vault-statusbar > span:has(> :global(svg)) { display: inline-flex; align-items: center; gap: 4px; }
+  .vault-statusbar .ok { color: var(--success); }
+  .vault-statusbar .bad { color: var(--danger); }
+  .vault-statusbar > span { white-space: nowrap; }
+  .vault-statusbar .dim { min-width: 0; max-width: 100%; font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .av-body { display: flex; flex-direction: column; }
+  .av-body .checkbox-row { margin-bottom: 4px; }
+  .av-err { margin-top: 8px; color: var(--danger); font-size: var(--fs-s); border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); background: var(--danger-soft); border-radius: var(--radius-s); padding: 6px 10px; word-break: break-word; }
   @media (pointer: coarse), (max-width: 640px) {
-    .vtab-main {
-      min-height: var(--hit-min);
-    }
-    .vtab-close {
-      width: var(--hit-min);
-      height: var(--hit-min);
-    }
+    .vtab-main { min-height: var(--hit-min); }
+    .vtab-close { width: var(--hit-min); height: var(--hit-min); }
   }
-
-  @media (max-width: 640px) {
-    .vs-path { display: none; }
-  }
+  @media (max-width: 640px) { .vs-path { display: none; } }
 </style>

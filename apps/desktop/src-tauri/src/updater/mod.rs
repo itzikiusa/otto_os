@@ -18,12 +18,13 @@ mod stage;
 mod testkit;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
 use tauri_plugin_updater::{Update, UpdaterExt};
+use tokio::sync::Notify;
 
 pub use finish::LastResult;
 
@@ -35,9 +36,12 @@ pub const RESTART_MENU_ID: &str = "restart-update";
 const INSTALL_PATH: &str = "/Applications/Otto.app";
 const META_URL: &str = "http://127.0.0.1:7700/api/v1/meta";
 const FIRST_CHECK: Duration = Duration::from_secs(60);
-/// A check is one small manifest read; a busy updater (downloading, staged)
-/// skips the tick, and a failed check is retried at the next one.
+/// A check is one small manifest read; a busy updater (downloading, restarting)
+/// skips the tick, while a staged updater checks for an even newer release.
 const EVERY: Duration = Duration::from_secs(30 * 60);
+/// Cap the quick pre-restart check so an offline or slow network never stalls
+/// installing an already-staged bundle.
+const PRE_RESTART_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +79,18 @@ pub enum ErrorKind {
     Failed,
 }
 
+/// A release newer than the bundle already staged on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NewerUpdate {
+    pub version: String,
+    pub notes: Option<String>,
+    /// RFC 3339.
+    pub date: Option<String>,
+    /// Archive bytes, when the manifest says.
+    pub size: Option<u64>,
+    pub release_url: Option<String>,
+}
+
 /// Everything the UI shows; sent whole with every [`EVENT`].
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateState {
@@ -101,6 +117,32 @@ pub struct UpdateState {
     /// The last install's outcome, until the UI calls `update_result_seen`.
     pub last_result: Option<LastResult>,
     pub release_url: Option<String>,
+    /// True while checking for a release newer than the already-staged bundle.
+    pub checking_newer: bool,
+    /// A release newer than the staged bundle (present only while `Staged`).
+    pub newer: Option<NewerUpdate>,
+}
+
+/// Snapshot of a staged bundle held while downloading a superseding release so
+/// a failed download/verify restores `Phase::Staged` with the older bundle intact.
+#[derive(Debug, Clone)]
+struct StagedSnapshot<U = Update> {
+    version: Option<String>,
+    notes: Option<String>,
+    date: Option<String>,
+    size: Option<u64>,
+    received: u64,
+    release_url: Option<String>,
+    update: Option<U>,
+    attempted_newer: NewerUpdate,
+    attempted_update: U,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckMode {
+    Background,
+    Manual,
+    PreRestart,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -142,6 +184,9 @@ impl Paths {
 struct Inner {
     state: UpdateState,
     update: Option<Update>,
+    newer_update: Option<Update>,
+    staged_fallback: Option<StagedSnapshot>,
+    check_wait: Option<Arc<Notify>>,
     prefs: Prefs,
     paths: Paths,
     signers: Vec<String>,
@@ -217,27 +262,164 @@ fn apply_result(state: &mut UpdateState, prefs: &mut Prefs, r: Option<LastResult
     true
 }
 
+/// Semver comparison: true iff `candidate` is strictly newer than `baseline`.
+fn is_newer_version(candidate: &str, baseline: &str) -> bool {
+    let parse = |s: &str| semver::Version::parse(s.trim().trim_start_matches('v')).ok();
+    match (parse(candidate), parse(baseline)) {
+        (Some(c), Some(b)) => c > b,
+        _ => false,
+    }
+}
+
+/// Apply the result of a check that ran while `staged_version` was staged.
+/// Returns `(should_auto_download, should_save_prefs)`.
+/// Never clobbers `Phase::Staged` on network error, and discards the result if
+/// the updater moved off `Staged` or staged a different version in the meantime.
+fn apply_staged_check<U>(
+    state: &mut UpdateState,
+    newer_update: &mut Option<U>,
+    prefs: &mut Prefs,
+    staged_version: &str,
+    mode: CheckMode,
+    now: i64,
+    found: Result<Option<(NewerUpdate, U)>, ()>,
+) -> (bool, bool) {
+    state.checking_newer = false;
+    if state.phase != Phase::Staged || state.version.as_deref() != Some(staged_version) {
+        return (false, false);
+    }
+    prefs.last_check = Some(now);
+    state.last_check = Some(now);
+    match found {
+        Ok(Some((newer, update)))
+            if is_newer_version(&newer.version, staged_version)
+                && (mode == CheckMode::Manual
+                    || prefs.skipped.as_deref() != Some(newer.version.as_str())) =>
+        {
+            state.newer = Some(newer);
+            *newer_update = Some(update);
+            let auto =
+                mode == CheckMode::Background && prefs.auto_install && state.blocked.is_none();
+            (auto, true)
+        }
+        Ok(_) => {
+            state.newer = None;
+            *newer_update = None;
+            state.error = None;
+            state.error_kind = None;
+            (false, true)
+        }
+        Err(()) => {
+            // Keep Phase::Staged (and any previously known `newer`) intact so
+            // the staged bundle stays installable offline.
+            (false, true)
+        }
+    }
+}
+
+/// Restore the previously staged bundle after a failed supersede download when
+/// `slot_exists` is true, putting the attempted newer release back into
+/// `state.newer` so the user can retry it or still install the staged bundle.
+/// Returns true if restored to `Phase::Staged`, or false if no staged bundle
+/// remains and state fell back to `Phase::Error`.
+#[allow(clippy::too_many_arguments)]
+fn restore_staged_on_failure<U>(
+    state: &mut UpdateState,
+    update_slot: &mut Option<U>,
+    newer_slot: &mut Option<U>,
+    fallback: Option<StagedSnapshot<U>>,
+    slot_exists: bool,
+    background: bool,
+    kind: ErrorKind,
+    msg: String,
+) -> bool {
+    let Some(fb) = fallback.filter(|_| slot_exists) else {
+        state.phase = Phase::Error;
+        state.error_kind = Some(kind);
+        state.error = Some(msg);
+        return false;
+    };
+    state.phase = Phase::Staged;
+    state.version = fb.version;
+    state.notes = fb.notes;
+    state.date = fb.date;
+    state.size = fb.size;
+    state.received = fb.received;
+    state.release_url = fb.release_url;
+    state.newer = Some(fb.attempted_newer);
+    state.checking_newer = false;
+    *update_slot = fb.update;
+    *newer_slot = Some(fb.attempted_update);
+    if background {
+        state.error = None;
+        state.error_kind = None;
+    } else {
+        state.error = Some(msg);
+        state.error_kind = Some(kind);
+    }
+    true
+}
+
 /// Skip `version` (or unskip with None). Skipping the offered version hides
-/// it; unskipping while an update is known offers it again.
-fn apply_skip(state: &mut UpdateState, prefs: &mut Prefs, version: Option<String>, known: bool) {
+/// it; unskipping while an update is known offers it again. While `Staged`,
+/// skipping/unskipping applies to the superseding `state.newer` release.
+fn apply_skip(
+    state: &mut UpdateState,
+    prefs: &mut Prefs,
+    version: Option<String>,
+    known: bool,
+    known_newer: Option<&NewerUpdate>,
+) {
     prefs.skipped = version.clone();
     state.skipped = version;
     if state.phase == Phase::Available && state.skipped == state.version {
         state.phase = Phase::Idle;
     } else if state.phase == Phase::Idle && state.skipped.is_none() && known {
         state.phase = Phase::Available;
+    } else if state.phase == Phase::Staged {
+        if state.skipped.is_some()
+            && state.newer.as_ref().map(|n| n.version.as_str()) == state.skipped.as_deref()
+        {
+            state.newer = None;
+            state.error = None;
+            state.error_kind = None;
+        } else if state.skipped.is_none() && state.newer.is_none() {
+            if let Some(n) = known_newer {
+                if state
+                    .version
+                    .as_deref()
+                    .is_some_and(|v| is_newer_version(&n.version, v))
+                {
+                    state.newer = Some(n.clone());
+                }
+            }
+        }
     }
 }
 
 /// Staged → Restarting in ONE step under the lock, so a second Restart click
-/// finds it taken. Returns the version to install.
-fn begin_restart(state: &mut UpdateState) -> Option<String> {
-    let to = state
-        .version
-        .clone()
-        .filter(|_| state.phase == Phase::Staged)?;
+/// finds it taken. When `expected_version` is given, it must match the staged
+/// version (otherwise a background supersede promoted a newer bundle while the
+/// confirm sheet was open). Returns the version to install.
+fn begin_restart(
+    state: &mut UpdateState,
+    expected_version: Option<&str>,
+) -> Result<String, String> {
+    if state.phase != Phase::Staged {
+        return Err("no update is ready to install".into());
+    }
+    let Some(to) = state.version.clone() else {
+        return Err("no update is ready to install".into());
+    };
+    if let Some(exp) = expected_version {
+        if exp != to {
+            return Err(format!(
+                "Otto {to} is now ready instead of {exp}. Review the update and restart again."
+            ));
+        }
+    }
     state.phase = Phase::Restarting;
-    Some(to)
+    Ok(to)
 }
 
 impl UpdateState {
@@ -251,6 +433,8 @@ impl UpdateState {
             self.release_url,
         ) = (None, None, None, None, None);
         self.received = 0;
+        self.checking_newer = false;
+        self.newer = None;
     }
 }
 
@@ -559,6 +743,49 @@ fn fail(app: &AppHandle, Fail(kind, msg): Fail) {
     publish(app);
 }
 
+fn update_date(u: &Update) -> Option<String> {
+    u.raw_json
+        .get("pub_date")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+}
+
+fn update_size(u: &Update) -> Option<u64> {
+    u.raw_json
+        .pointer(&format!(
+            "/platforms/{}/size",
+            tauri_plugin_updater::target().unwrap_or_default()
+        ))
+        .and_then(|v| v.as_u64())
+}
+
+fn newer_from_update(u: &Update, endpoint_url: Option<&reqwest::Url>) -> NewerUpdate {
+    NewerUpdate {
+        version: u.version.clone(),
+        notes: u.body.clone(),
+        date: update_date(u),
+        size: update_size(u),
+        release_url: endpoint_url.and_then(|url| release_url(url, &u.version)),
+    }
+}
+
+/// Clears `Inner::check_wait` and wakes any waiters even on early return.
+struct CheckWaitGuard(Arc<Notify>);
+
+impl Drop for CheckWaitGuard {
+    fn drop(&mut self) {
+        with(|i| {
+            if i.check_wait
+                .as_ref()
+                .is_some_and(|w| Arc::ptr_eq(w, &self.0))
+            {
+                i.check_wait = None;
+            }
+        });
+        self.0.notify_waiters();
+    }
+}
+
 /// Call once in `setup`: finish an interrupted install, apply its outcome
 /// (a failed version is skipped), sweep stale staging, start the timers.
 pub fn init(app: &AppHandle) {
@@ -571,6 +798,9 @@ pub fn init(app: &AppHandle) {
     };
     let current = app.package_info().version.to_string();
     let updates = paths.updates();
+    // An interrupted supersede unpack leaves only `staging.new`; never touched
+    // by the finisher, so always sweep it at launch.
+    let _ = std::fs::remove_dir_all(updates.join(stage::STAGING_NEW));
     let in_flight = finish::recover(&updates, &paths.slot(), &paths.previous(), &current);
     if !in_flight {
         // The slot holds the OLD app while a finisher verifies this one.
@@ -605,6 +835,9 @@ pub fn init(app: &AppHandle) {
     let _ = INNER.set(Mutex::new(Inner {
         state,
         update: None,
+        newer_update: None,
+        staged_fallback: None,
+        check_wait: None,
         prefs,
         paths,
         signers: signers(RELEASE_IDENTITY),
@@ -639,89 +872,234 @@ pub fn init(app: &AppHandle) {
         }
         tokio::time::sleep(FIRST_CHECK).await;
         loop {
-            check(&handle, false).await;
+            check(&handle, CheckMode::Background).await;
             tokio::time::sleep(EVERY).await;
         }
     });
 }
 
-/// One check. Single-flight: a no-op while checking, downloading, staged or
-/// restarting. An automatic check hides a skipped version and, with
-/// "Install updates automatically", goes on to download and stage.
-async fn check(app: &AppHandle, manual: bool) {
-    let go = with(|i| {
-        let busy = matches!(
-            i.state.phase,
-            Phase::Checking | Phase::Downloading | Phase::Staged | Phase::Restarting
-        );
-        if i.state.channel != Channel::Release || busy {
-            return None;
+enum CheckStart {
+    Normal {
+        cfg: serde_json::Value,
+        prereleases: bool,
+        notify: Arc<Notify>,
+    },
+    Staged {
+        staged_version: String,
+        cfg: serde_json::Value,
+        prereleases: bool,
+        notify: Arc<Notify>,
+    },
+    Wait(Arc<Notify>),
+    Skip,
+}
+
+/// One check. Single-flight: callers arriving while a check is already running
+/// join its `check_wait` notification (bounded on `PreRestart`), and checks
+/// while `Staged` look for an even newer release without disturbing the staged
+/// bundle. An automatic check hides a skipped version and, with "Install
+/// updates automatically", goes on to download and stage (or supersede).
+async fn check(app: &AppHandle, mode: CheckMode) {
+    let start = with(|i| {
+        if i.state.channel != Channel::Release {
+            return CheckStart::Skip;
+        }
+        if i.state.phase == Phase::Checking || i.state.checking_newer {
+            return match &i.check_wait {
+                Some(w) if mode != CheckMode::Background => CheckStart::Wait(w.clone()),
+                _ => CheckStart::Skip,
+            };
+        }
+        if matches!(i.state.phase, Phase::Downloading | Phase::Restarting) {
+            return CheckStart::Skip;
+        }
+        let notify = Arc::new(Notify::new());
+        if i.state.phase == Phase::Staged {
+            let Some(staged_version) = i.state.version.clone() else {
+                return CheckStart::Skip;
+            };
+            i.state.checking_newer = true;
+            i.check_wait = Some(notify.clone());
+            return CheckStart::Staged {
+                staged_version,
+                cfg: plugin_config(app),
+                prereleases: i.prefs.prereleases,
+                notify,
+            };
+        }
+        if mode == CheckMode::PreRestart {
+            return CheckStart::Skip;
         }
         i.state.phase = Phase::Checking;
         i.state.error = None;
         i.state.error_kind = None;
-        Some((plugin_config(app), i.prefs.prereleases))
-    })
-    .flatten();
-    let Some((cfg, prereleases)) = go else { return };
-    publish(app);
-    let Some(url) = endpoint(&cfg) else {
-        return fail(
-            app,
-            Fail(ErrorKind::Failed, "no update endpoint is configured".into()),
-        );
-    };
-    let manifest = match listing_url(&url).filter(|_| prereleases) {
-        Some(listing) => manifest_url(&url, &listing).await,
-        None => url.clone(),
-    };
-    let found = find_update(app, &manifest).await;
-    let auto = with(|i| {
-        i.prefs.last_check = Some(now_secs());
-        i.state.last_check = i.prefs.last_check;
-        save_prefs(&i.paths.prefs(), &i.prefs);
-        match &found {
-            Ok(Some(u)) if manual || i.prefs.skipped.as_deref() != Some(u.version.as_str()) => {
-                i.state.phase = Phase::Available;
-                i.state.version = Some(u.version.clone());
-                i.state.notes = u.body.clone();
-                i.state.date = u
-                    .raw_json
-                    .get("pub_date")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                i.state.size = u
-                    .raw_json
-                    .pointer(&format!(
-                        "/platforms/{}/size",
-                        tauri_plugin_updater::target().unwrap_or_default()
-                    ))
-                    .and_then(|v| v.as_u64());
-                i.state.received = 0;
-                i.state.release_url = release_url(&url, &u.version);
-                i.update = Some(u.clone());
-                !manual && i.prefs.auto_install && i.state.blocked.is_none()
-            }
-            Ok(_) => {
-                i.state.phase = Phase::UpToDate;
-                i.state.forget_release();
-                i.update = None;
-                false
-            }
-            Err(_) => {
-                i.state.forget_release();
-                i.update = None;
-                false
-            }
+        i.check_wait = Some(notify.clone());
+        CheckStart::Normal {
+            cfg: plugin_config(app),
+            prereleases: i.prefs.prereleases,
+            notify,
         }
     })
-    .unwrap_or(false);
-    match found {
-        Err(e) => fail(app, e),
-        Ok(_) => {
+    .unwrap_or(CheckStart::Skip);
+
+    match start {
+        CheckStart::Skip => {}
+        CheckStart::Wait(wait) => {
+            let fut = wait.notified();
+            tokio::pin!(fut);
+            fut.as_mut().enable();
+            let still_active =
+                with(|i| i.check_wait.as_ref().is_some_and(|w| Arc::ptr_eq(w, &wait)))
+                    .unwrap_or(false);
+            if still_active {
+                match mode {
+                    CheckMode::PreRestart => {
+                        let _ = tokio::time::timeout(PRE_RESTART_TIMEOUT, fut).await;
+                    }
+                    CheckMode::Manual => fut.await,
+                    CheckMode::Background => {}
+                }
+            }
+        }
+        CheckStart::Staged {
+            staged_version,
+            cfg,
+            prereleases,
+            notify,
+        } => {
+            let guard = CheckWaitGuard(notify);
+            publish(app);
+            let Some(url) = endpoint(&cfg) else {
+                with(|i| {
+                    let (_, save) = apply_staged_check::<Update>(
+                        &mut i.state,
+                        &mut i.newer_update,
+                        &mut i.prefs,
+                        &staged_version,
+                        mode,
+                        now_secs(),
+                        Err(()),
+                    );
+                    if save {
+                        save_prefs(&i.paths.prefs(), &i.prefs);
+                    }
+                });
+                drop(guard);
+                publish(app);
+                return;
+            };
+            let fetch_fut = async {
+                let manifest = match listing_url(&url).filter(|_| prereleases) {
+                    Some(listing) => manifest_url(&url, &listing).await,
+                    None => url.clone(),
+                };
+                find_update(app, &manifest).await
+            };
+            let found = if mode == CheckMode::PreRestart {
+                match tokio::time::timeout(PRE_RESTART_TIMEOUT, fetch_fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(Fail(
+                        ErrorKind::Offline,
+                        "timed out checking for a newer update".into(),
+                    )),
+                }
+            } else {
+                fetch_fut.await
+            };
+            let mapped = match &found {
+                Ok(Some(u)) => Ok(Some((newer_from_update(u, Some(&url)), u.clone()))),
+                Ok(None) => Ok(None),
+                Err(Fail(_, msg)) => {
+                    crate::lifecycle::durable(&format!("update: staged newer-check failed: {msg}"));
+                    Err(())
+                }
+            };
+            let auto = with(|i| {
+                let (auto, save) = apply_staged_check(
+                    &mut i.state,
+                    &mut i.newer_update,
+                    &mut i.prefs,
+                    &staged_version,
+                    mode,
+                    now_secs(),
+                    mapped,
+                );
+                if save {
+                    save_prefs(&i.paths.prefs(), &i.prefs);
+                }
+                auto
+            })
+            .unwrap_or(false);
+            drop(guard);
             publish(app);
             if auto {
-                download(app);
+                download_newer(app, true);
+            }
+        }
+        CheckStart::Normal {
+            cfg,
+            prereleases,
+            notify,
+        } => {
+            let guard = CheckWaitGuard(notify);
+            let manual = mode == CheckMode::Manual;
+            publish(app);
+            let Some(url) = endpoint(&cfg) else {
+                drop(guard);
+                return fail(
+                    app,
+                    Fail(ErrorKind::Failed, "no update endpoint is configured".into()),
+                );
+            };
+            let manifest = match listing_url(&url).filter(|_| prereleases) {
+                Some(listing) => manifest_url(&url, &listing).await,
+                None => url.clone(),
+            };
+            let found = find_update(app, &manifest).await;
+            let auto = with(|i| {
+                i.prefs.last_check = Some(now_secs());
+                i.state.last_check = i.prefs.last_check;
+                save_prefs(&i.paths.prefs(), &i.prefs);
+                i.state.checking_newer = false;
+                i.state.newer = None;
+                i.newer_update = None;
+                match &found {
+                    Ok(Some(u))
+                        if manual || i.prefs.skipped.as_deref() != Some(u.version.as_str()) =>
+                    {
+                        i.state.phase = Phase::Available;
+                        i.state.version = Some(u.version.clone());
+                        i.state.notes = u.body.clone();
+                        i.state.date = update_date(u);
+                        i.state.size = update_size(u);
+                        i.state.received = 0;
+                        i.state.release_url = release_url(&url, &u.version);
+                        i.update = Some(u.clone());
+                        !manual && i.prefs.auto_install && i.state.blocked.is_none()
+                    }
+                    Ok(_) => {
+                        i.state.phase = Phase::UpToDate;
+                        i.state.forget_release();
+                        i.update = None;
+                        false
+                    }
+                    Err(_) => {
+                        i.state.forget_release();
+                        i.update = None;
+                        false
+                    }
+                }
+            })
+            .unwrap_or(false);
+            drop(guard);
+            match found {
+                Err(e) => fail(app, e),
+                Ok(_) => {
+                    publish(app);
+                    if auto {
+                        download(app);
+                    }
+                }
             }
         }
     }
@@ -792,18 +1170,167 @@ fn download(app: &AppHandle) {
     });
 }
 
+/// Download and verify the superseding `state.newer` release while another
+/// bundle is already staged. Keeps the existing staged bundle untouched on disk
+/// until verify succeeds; restores `Phase::Staged` with the older bundle on
+/// failure so it stays installable.
+fn download_newer(app: &AppHandle, background: bool) {
+    let job = with(|i| {
+        if i.state.channel != Channel::Release || i.state.phase != Phase::Staged {
+            return Err(false);
+        }
+        if let Some(why) = &i.state.blocked {
+            if !background {
+                i.state.error = Some(why.clone());
+                i.state.error_kind = Some(ErrorKind::Blocked);
+                return Err(true);
+            }
+            return Err(false);
+        }
+        let (Some(newer_meta), Some(newer_u)) = (i.state.newer.clone(), i.newer_update.clone())
+        else {
+            return Err(false);
+        };
+        let need = stage::needed_bytes(&i.paths.app);
+        let _ = stage::private_dir(&i.paths.updates());
+        if let Some(free) = stage::free_bytes(&i.paths.updates()).filter(|f| *f < need) {
+            let gb = |b: u64| b as f64 / 1e9;
+            if !background {
+                i.state.error = Some(format!(
+                    "Not enough free disk space: the update needs about {:.1} GB and {:.1} GB is free.",
+                    gb(need),
+                    gb(free)
+                ));
+                i.state.error_kind = Some(ErrorKind::Disk);
+                return Err(true);
+            }
+            return Err(false);
+        }
+        i.staged_fallback = Some(StagedSnapshot {
+            version: i.state.version.clone(),
+            notes: i.state.notes.clone(),
+            date: i.state.date.clone(),
+            size: i.state.size,
+            received: i.state.received,
+            release_url: i.state.release_url.clone(),
+            update: i.update.clone(),
+            attempted_newer: newer_meta.clone(),
+            attempted_update: newer_u.clone(),
+        });
+        // Flipping to Downloading under the lock immediately prevents
+        // `begin_restart` from launching the old bundle concurrently.
+        i.state.phase = Phase::Downloading;
+        i.state.version = Some(newer_meta.version);
+        i.state.notes = newer_meta.notes;
+        i.state.date = newer_meta.date;
+        i.state.size = newer_meta.size;
+        i.state.received = 0;
+        i.state.release_url = newer_meta.release_url;
+        i.state.newer = None;
+        i.state.checking_newer = false;
+        i.state.error = None;
+        i.state.error_kind = None;
+        i.update = Some(newer_u.clone());
+        i.newer_update = None;
+        Ok((
+            newer_u,
+            i.paths.updates(),
+            i.paths.slot(),
+            i.signers.clone(),
+        ))
+    });
+    let (update, updates, slot, signers) = match job {
+        Some(Ok(j)) => j,
+        Some(Err(true)) => {
+            publish(app);
+            return;
+        }
+        _ => return,
+    };
+    publish(app);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last_pct = 0;
+        let res = download_and_stage(&update, updates, signers, |got, total| {
+            with(|i| {
+                i.state.received = got;
+                if total.is_some() {
+                    i.state.size = total;
+                }
+            });
+            let pct = total.map(|t| got * 100 / t.max(1)).unwrap_or(got >> 22);
+            if pct != last_pct {
+                last_pct = pct;
+                publish(&handle);
+            }
+        })
+        .await;
+        match res {
+            Ok(_) => {
+                with(|i| {
+                    i.staged_fallback = None;
+                    i.state.phase = Phase::Staged;
+                    i.state.error = None;
+                    i.state.error_kind = None;
+                });
+                crate::lifecycle::durable(&format!(
+                    "update: {} staged (superseded)",
+                    update.version
+                ));
+                publish(&handle);
+            }
+            Err(Fail(kind, msg)) => {
+                crate::lifecycle::durable(&format!("update: supersede download failed: {msg}"));
+                let slot_exists = slot.exists();
+                with(|i| {
+                    let fb = i.staged_fallback.take();
+                    restore_staged_on_failure(
+                        &mut i.state,
+                        &mut i.update,
+                        &mut i.newer_update,
+                        fb,
+                        slot_exists,
+                        background,
+                        kind,
+                        msg,
+                    );
+                });
+                publish(&handle);
+            }
+        }
+    });
+}
+
 /// Hand the staged bundle to the finisher and quit. The UI has already shown
 /// what a restart ends (`GET /api/v1/system/restart-impact`) and got the
 /// person's click.
-fn restart(app: &AppHandle) -> Result<(), String> {
+fn restart(app: &AppHandle, expected_version: Option<String>) -> Result<(), String> {
     let job = with(|i| {
-        begin_restart(&mut i.state).map(|to| (i.paths.clone(), i.state.current.clone(), to))
-    })
-    .flatten();
-    let Some((paths, from, to)) = job else {
-        return Err("no update is ready to install".into());
+        begin_restart(&mut i.state, expected_version.as_deref())
+            .map(|to| (i.paths.clone(), i.state.current.clone(), to))
+    });
+    let (paths, from, to) = match job {
+        Some(Ok(j)) => j,
+        Some(Err(e)) => {
+            publish(app);
+            return Err(e);
+        }
+        None => return Err("no update is ready to install".into()),
     };
     let (updates, slot, previous) = (paths.updates(), paths.slot(), paths.previous());
+    match stage::bundle_version(&slot) {
+        Ok(got) if got == to => {}
+        Ok(got) => {
+            let msg = format!("staged bundle is {got}, expected {to}");
+            fail(app, Fail(ErrorKind::Verify, msg.clone()));
+            return Err(msg);
+        }
+        Err(e) => {
+            let msg = format!("staged update is missing or unreadable: {e}");
+            fail(app, Fail(ErrorKind::Verify, msg.clone()));
+            return Err(msg);
+        }
+    }
     let launched = finish::launch(&finish::Job {
         updates: &updates,
         app: &paths.app,
@@ -836,7 +1363,7 @@ fn restart(app: &AppHandle) -> Result<(), String> {
 pub fn on_menu(app: &AppHandle) {
     tell_main(app, MENU_ID);
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move { check(&handle, true).await });
+    tauri::async_runtime::spawn(async move { check(&handle, CheckMode::Manual).await });
 }
 
 /// Otto ▸ Restart to Update to <version>: the main window's SPA counts what
@@ -863,10 +1390,16 @@ pub fn update_state() -> UpdateState {
     snapshot()
 }
 
-/// A manual check (shows a skipped version too); resolves after it ends.
+/// A manual check (shows a skipped version too), or a quick pre-restart check
+/// (`quick: true`, capped at 4 s); resolves after it ends.
 #[tauri::command]
-pub async fn update_check(app: AppHandle) -> UpdateState {
-    check(&app, true).await;
+pub async fn update_check(app: AppHandle, quick: Option<bool>) -> UpdateState {
+    let mode = if quick.unwrap_or(false) {
+        CheckMode::PreRestart
+    } else {
+        CheckMode::Manual
+    };
+    check(&app, mode).await;
     snapshot()
 }
 
@@ -876,9 +1409,17 @@ pub fn update_download(app: AppHandle) -> UpdateState {
     snapshot()
 }
 
+/// Download and verify the superseding `state.newer` release instead of
+/// installing the older staged bundle.
 #[tauri::command]
-pub fn update_restart(app: AppHandle) -> Result<(), String> {
-    restart(&app)
+pub fn update_download_newer(app: AppHandle) -> UpdateState {
+    download_newer(&app, false);
+    snapshot()
+}
+
+#[tauri::command]
+pub fn update_restart(app: AppHandle, expected_version: Option<String>) -> Result<(), String> {
+    restart(&app, expected_version)
 }
 
 /// "Install updates automatically" (download + stage in the background).
@@ -904,16 +1445,27 @@ pub fn update_set_prereleases(app: AppHandle, on: bool) -> UpdateState {
     });
     publish(&app);
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move { check(&handle, false).await });
+    tauri::async_runtime::spawn(async move { check(&handle, CheckMode::Background).await });
     snapshot()
 }
 
 /// Skip `version` (hidden from automatic checks), or unskip with `null`.
 #[tauri::command]
 pub fn update_skip(app: AppHandle, version: Option<String>) -> UpdateState {
+    let url = endpoint(&plugin_config(&app));
     with(|i| {
         let known = i.update.is_some();
-        apply_skip(&mut i.state, &mut i.prefs, version, known);
+        let known_newer = i
+            .newer_update
+            .as_ref()
+            .map(|u| newer_from_update(u, url.as_ref()));
+        apply_skip(
+            &mut i.state,
+            &mut i.prefs,
+            version,
+            known,
+            known_newer.as_ref(),
+        );
         save_prefs(&i.paths.prefs(), &i.prefs);
     });
     publish(&app);
@@ -1312,9 +1864,9 @@ mod tests {
         st.phase = Phase::Available;
         st.version = Some("1.0.1".into());
         st.notes = Some("n".into());
-        apply_skip(&mut st, &mut prefs, Some("1.0.1".into()), true);
+        apply_skip(&mut st, &mut prefs, Some("1.0.1".into()), true, None);
         assert_eq!(st.phase, Phase::Idle);
-        apply_skip(&mut st, &mut prefs, None, true);
+        apply_skip(&mut st, &mut prefs, None, true, None);
         assert_eq!((st.phase, prefs.skipped.clone()), (Phase::Available, None));
         st.forget_release();
         assert_eq!(
@@ -1322,7 +1874,7 @@ mod tests {
             (None, None, None)
         );
         st.phase = Phase::Idle;
-        apply_skip(&mut st, &mut prefs, None, false);
+        apply_skip(&mut st, &mut prefs, None, false, None);
         assert_eq!(st.phase, Phase::Idle, "nothing known: stays idle");
     }
 
@@ -1334,9 +1886,375 @@ mod tests {
             version: Some("1.0.1".into()),
             ..Default::default()
         };
-        assert_eq!(begin_restart(&mut st).as_deref(), Some("1.0.1"));
+        assert_eq!(begin_restart(&mut st, None).as_deref(), Ok("1.0.1"));
         assert_eq!(st.phase, Phase::Restarting);
-        assert_eq!(begin_restart(&mut st), None);
+        assert!(begin_restart(&mut st, None).is_err());
+    }
+
+    #[test]
+    fn is_newer_version_compares_semver() {
+        assert!(is_newer_version("0.7.3", "0.7.2"));
+        assert!(is_newer_version("0.7.10", "0.7.2"));
+        assert!(is_newer_version("v0.7.3", "0.7.2"));
+        assert!(is_newer_version("0.7.3", "0.7.3-rc.1"));
+        assert!(is_newer_version("0.7.3-rc.2", "0.7.3-rc.1"));
+        assert!(!is_newer_version("0.7.2", "0.7.2"));
+        assert!(!is_newer_version("0.7.1", "0.7.2"));
+        assert!(!is_newer_version("0.7.3-rc.1", "0.7.3"));
+        assert!(!is_newer_version("not-a-version", "0.7.2"));
+        assert!(!is_newer_version("0.7.3", "not-a-version"));
+    }
+
+    fn sample_newer(version: &str) -> NewerUpdate {
+        NewerUpdate {
+            version: version.into(),
+            notes: Some(format!("Notes for {version}")),
+            date: Some("2026-12-01T12:00:00Z".into()),
+            size: Some(42_000),
+            release_url: Some(format!("https://github.com/o/r/releases/tag/v{version}")),
+        }
+    }
+
+    #[test]
+    fn apply_staged_check_records_newer_and_auto_downloads_in_background() {
+        let mut st = UpdateState {
+            phase: Phase::Staged,
+            version: Some("0.7.2".into()),
+            checking_newer: true,
+            ..Default::default()
+        };
+        let mut prefs = Prefs {
+            auto_install: true,
+            ..Default::default()
+        };
+        let mut newer_u: Option<&str> = None;
+
+        let (auto, save) = apply_staged_check(
+            &mut st,
+            &mut newer_u,
+            &mut prefs,
+            "0.7.2",
+            CheckMode::Background,
+            1000,
+            Ok(Some((sample_newer("0.7.3"), "u-0.7.3"))),
+        );
+        assert!(auto, "background + auto_install + unblocked auto-downloads");
+        assert!(save);
+        assert!(!st.checking_newer);
+        assert_eq!(st.phase, Phase::Staged);
+        assert_eq!(st.last_check, Some(1000));
+        assert_eq!(prefs.last_check, Some(1000));
+        assert_eq!(st.newer.as_ref().map(|n| n.version.as_str()), Some("0.7.3"));
+        assert_eq!(newer_u, Some("u-0.7.3"));
+
+        // Manual / PreRestart / blocked / auto_install=false record newer without auto-download.
+        for (mode, auto_install, blocked) in [
+            (CheckMode::Manual, true, None),
+            (CheckMode::PreRestart, true, None),
+            (CheckMode::Background, false, None),
+            (CheckMode::Background, true, Some("not writable".into())),
+        ] {
+            st.checking_newer = true;
+            st.newer = None;
+            st.blocked = blocked;
+            prefs.auto_install = auto_install;
+            newer_u = None;
+            let (auto, _) = apply_staged_check(
+                &mut st,
+                &mut newer_u,
+                &mut prefs,
+                "0.7.2",
+                mode,
+                1001,
+                Ok(Some((sample_newer("0.7.3"), "u-0.7.3"))),
+            );
+            assert!(!auto, "{mode:?} auto={auto_install}");
+            assert_eq!(st.newer.as_ref().map(|n| n.version.as_str()), Some("0.7.3"));
+        }
+    }
+
+    #[test]
+    fn apply_staged_check_clears_newer_when_same_older_none_or_skipped() {
+        let mut st = UpdateState {
+            phase: Phase::Staged,
+            version: Some("0.7.2".into()),
+            checking_newer: true,
+            newer: Some(sample_newer("0.7.3")),
+            ..Default::default()
+        };
+        let mut prefs = Prefs::default();
+        let mut newer_u: Option<&str> = Some("u-0.7.3");
+
+        // Same version clears newer.
+        let (auto, _) = apply_staged_check(
+            &mut st,
+            &mut newer_u,
+            &mut prefs,
+            "0.7.2",
+            CheckMode::Background,
+            2000,
+            Ok(Some((sample_newer("0.7.2"), "u-0.7.2"))),
+        );
+        assert!(!auto);
+        assert!(st.newer.is_none() && newer_u.is_none());
+
+        // Older version clears newer.
+        st.newer = Some(sample_newer("0.7.3"));
+        newer_u = Some("u-0.7.3");
+        apply_staged_check(
+            &mut st,
+            &mut newer_u,
+            &mut prefs,
+            "0.7.2",
+            CheckMode::Manual,
+            2001,
+            Ok(Some((sample_newer("0.7.1"), "u-0.7.1"))),
+        );
+        assert!(st.newer.is_none() && newer_u.is_none());
+
+        // None clears newer.
+        st.newer = Some(sample_newer("0.7.3"));
+        newer_u = Some("u-0.7.3");
+        apply_staged_check(
+            &mut st,
+            &mut newer_u,
+            &mut prefs,
+            "0.7.2",
+            CheckMode::PreRestart,
+            2002,
+            Ok(None),
+        );
+        assert!(st.newer.is_none() && newer_u.is_none());
+
+        // Skipped version is suppressed in Background and PreRestart, shown in Manual.
+        prefs.skipped = Some("0.7.3".into());
+        for mode in [CheckMode::Background, CheckMode::PreRestart] {
+            apply_staged_check(
+                &mut st,
+                &mut newer_u,
+                &mut prefs,
+                "0.7.2",
+                mode,
+                2003,
+                Ok(Some((sample_newer("0.7.3"), "u-0.7.3"))),
+            );
+            assert!(st.newer.is_none(), "{mode:?} must honour skipped");
+        }
+        apply_staged_check(
+            &mut st,
+            &mut newer_u,
+            &mut prefs,
+            "0.7.2",
+            CheckMode::Manual,
+            2004,
+            Ok(Some((sample_newer("0.7.3"), "u-0.7.3"))),
+        );
+        assert_eq!(
+            st.newer.as_ref().map(|n| n.version.as_str()),
+            Some("0.7.3"),
+            "manual check shows skipped newer release"
+        );
+    }
+
+    #[test]
+    fn apply_staged_check_preserves_staged_on_error_and_discards_stale_phase() {
+        let mut st = UpdateState {
+            phase: Phase::Staged,
+            version: Some("0.7.2".into()),
+            checking_newer: true,
+            newer: Some(sample_newer("0.7.3")),
+            ..Default::default()
+        };
+        let mut prefs = Prefs::default();
+        let mut newer_u: Option<&str> = Some("u-0.7.3");
+
+        // Network error must never clobber Phase::Staged or erase a known newer.
+        let (auto, save) = apply_staged_check(
+            &mut st,
+            &mut newer_u,
+            &mut prefs,
+            "0.7.2",
+            CheckMode::PreRestart,
+            3000,
+            Err(()),
+        );
+        assert!(!auto && save);
+        assert!(!st.checking_newer);
+        assert_eq!(st.phase, Phase::Staged);
+        assert_eq!(st.version.as_deref(), Some("0.7.2"));
+        assert_eq!(st.newer.as_ref().map(|n| n.version.as_str()), Some("0.7.3"));
+
+        // Stale result when phase moved off Staged is discarded.
+        st.phase = Phase::Downloading;
+        st.checking_newer = true;
+        st.newer = None;
+        newer_u = None;
+        let (auto, save) = apply_staged_check(
+            &mut st,
+            &mut newer_u,
+            &mut prefs,
+            "0.7.2",
+            CheckMode::Background,
+            3001,
+            Ok(Some((sample_newer("0.7.4"), "u-0.7.4"))),
+        );
+        assert!(!auto && !save);
+        assert!(!st.checking_newer);
+        assert!(st.newer.is_none() && newer_u.is_none());
+        assert_eq!(prefs.last_check, Some(3000));
+
+        // Stale result when staged_version changed (0.7.3 promoted) is discarded.
+        st.phase = Phase::Staged;
+        st.version = Some("0.7.3".into());
+        st.checking_newer = true;
+        let (auto, save) = apply_staged_check(
+            &mut st,
+            &mut newer_u,
+            &mut prefs,
+            "0.7.2",
+            CheckMode::Background,
+            3002,
+            Ok(Some((sample_newer("0.7.3"), "u-0.7.3"))),
+        );
+        assert!(!auto && !save);
+        assert!(!st.checking_newer);
+        assert_eq!(prefs.last_check, Some(3000));
+    }
+
+    #[test]
+    fn supersede_download_restores_staged_on_failure() {
+        let make_fallback = || StagedSnapshot {
+            version: Some("0.7.2".into()),
+            notes: Some("0.7.2 notes".into()),
+            date: Some("2026-11-20T00:00:00Z".into()),
+            size: Some(100),
+            received: 100,
+            release_url: Some("https://github.com/o/r/releases/tag/v0.7.2".into()),
+            update: Some("u-0.7.2"),
+            attempted_newer: sample_newer("0.7.3"),
+            attempted_update: "u-0.7.3",
+        };
+
+        // Manual failure with intact staged bundle restores Staged(0.7.2) + newer(0.7.3) + error.
+        let mut st = UpdateState {
+            phase: Phase::Downloading,
+            version: Some("0.7.3".into()),
+            ..Default::default()
+        };
+        let (mut cur_u, mut newer_u) = (Some("u-0.7.3"), None);
+        let restored = restore_staged_on_failure(
+            &mut st,
+            &mut cur_u,
+            &mut newer_u,
+            Some(make_fallback()),
+            true,
+            false,
+            ErrorKind::Offline,
+            "offline".into(),
+        );
+        assert!(restored);
+        assert_eq!(st.phase, Phase::Staged);
+        assert_eq!(st.version.as_deref(), Some("0.7.2"));
+        assert_eq!(st.notes.as_deref(), Some("0.7.2 notes"));
+        assert_eq!(st.newer.as_ref().map(|n| n.version.as_str()), Some("0.7.3"));
+        assert_eq!(cur_u, Some("u-0.7.2"));
+        assert_eq!(newer_u, Some("u-0.7.3"));
+        assert_eq!(st.error.as_deref(), Some("offline"));
+        assert_eq!(st.error_kind, Some(ErrorKind::Offline));
+
+        // Background failure stays silent (no error banner) while still restoring 0.7.2 + newer 0.7.3.
+        st.phase = Phase::Downloading;
+        st.version = Some("0.7.3".into());
+        let restored = restore_staged_on_failure(
+            &mut st,
+            &mut cur_u,
+            &mut newer_u,
+            Some(make_fallback()),
+            true,
+            true,
+            ErrorKind::Offline,
+            "offline".into(),
+        );
+        assert!(restored);
+        assert_eq!(st.phase, Phase::Staged);
+        assert_eq!(st.version.as_deref(), Some("0.7.2"));
+        assert_eq!(st.newer.as_ref().map(|n| n.version.as_str()), Some("0.7.3"));
+        assert!(st.error.is_none() && st.error_kind.is_none());
+
+        // Missing slot on disk falls back to Phase::Error.
+        st.phase = Phase::Downloading;
+        st.version = Some("0.7.3".into());
+        let restored = restore_staged_on_failure(
+            &mut st,
+            &mut cur_u,
+            &mut newer_u,
+            Some(make_fallback()),
+            false,
+            false,
+            ErrorKind::Verify,
+            "bad sig".into(),
+        );
+        assert!(!restored);
+        assert_eq!(st.phase, Phase::Error);
+        assert_eq!(st.error.as_deref(), Some("bad sig"));
+        assert_eq!(st.error_kind, Some(ErrorKind::Verify));
+    }
+
+    #[test]
+    fn begin_restart_checks_expected_version() {
+        let mut st = UpdateState {
+            phase: Phase::Staged,
+            version: Some("0.7.3".into()),
+            ..Default::default()
+        };
+        // Mismatch: user confirmed 0.7.2 while background staging promoted 0.7.3.
+        let err = begin_restart(&mut st, Some("0.7.2")).unwrap_err();
+        assert!(err.contains("0.7.3") && err.contains("0.7.2"), "{err}");
+        assert_eq!(st.phase, Phase::Staged, "phase must not change on mismatch");
+
+        // Matching version transitions Staged -> Restarting.
+        assert_eq!(
+            begin_restart(&mut st, Some("0.7.3")).as_deref(),
+            Ok("0.7.3")
+        );
+        assert_eq!(st.phase, Phase::Restarting);
+        assert!(begin_restart(&mut st, Some("0.7.3")).is_err());
+    }
+
+    #[test]
+    fn skip_and_unskip_affect_newer_while_staged() {
+        let newer = sample_newer("0.7.3");
+        let mut st = UpdateState {
+            phase: Phase::Staged,
+            version: Some("0.7.2".into()),
+            newer: Some(newer.clone()),
+            error: Some("prev err".into()),
+            error_kind: Some(ErrorKind::Offline),
+            ..Default::default()
+        };
+        let mut prefs = Prefs::default();
+
+        // Skipping 0.7.3 hides the newer banner but keeps 0.7.2 staged.
+        apply_skip(
+            &mut st,
+            &mut prefs,
+            Some("0.7.3".into()),
+            true,
+            Some(&newer),
+        );
+        assert_eq!(st.phase, Phase::Staged);
+        assert_eq!(st.version.as_deref(), Some("0.7.2"));
+        assert_eq!(st.skipped.as_deref(), Some("0.7.3"));
+        assert_eq!(prefs.skipped.as_deref(), Some("0.7.3"));
+        assert!(st.newer.is_none());
+        assert!(st.error.is_none());
+
+        // Unskipping brings 0.7.3 back into state.newer while 0.7.2 stays staged.
+        apply_skip(&mut st, &mut prefs, None, true, Some(&newer));
+        assert_eq!(st.phase, Phase::Staged);
+        assert_eq!(st.skipped, None);
+        assert_eq!(prefs.skipped, None);
+        assert_eq!(st.newer.as_ref(), Some(&newer));
     }
 
     /// Otto ▸ Restart to Update to <version> exists only while an update is staged.

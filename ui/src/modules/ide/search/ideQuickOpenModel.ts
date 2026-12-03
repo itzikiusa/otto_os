@@ -81,12 +81,13 @@ export function parentFolderOf(relPath: string): string {
   return i > 0 ? clean.slice(0, i + 1) : '';
 }
 
-/** Find in path's file mask: `*.go, *.ts, !*_test.go`. A pattern with a `/` matches
- *  the project-relative path, otherwise the file name. */
-export function matchesFileMask(baseName: string, relPath: string, rawMask: string): boolean {
+export type CompiledFileMask = (baseName: string, relPath: string) => boolean;
+
+/** Precompile a Find-in-Path file mask (`*.go, *.ts, !*_test.go`) once per mask edit. */
+export function compileFileMask(rawMask: string): CompiledFileMask | null {
   const patterns = rawMask.split(',').map((p) => p.trim()).filter(Boolean);
-  if (patterns.length === 0) return true;
-  let included = false;
+  if (patterns.length === 0) return null;
+  const rules: Array<{ neg: boolean; matchPath: boolean; re: RegExp }> = [];
   let hasPositive = false;
   for (const pat of patterns) {
     const neg = pat.startsWith('!');
@@ -94,9 +95,24 @@ export function matchesFileMask(baseName: string, relPath: string, rawMask: stri
     if (!clean) continue;
     if (!neg) hasPositive = true;
     const escaped = clean.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-    const ok = new RegExp(`^${escaped}$`, 'i').test(clean.includes('/') ? relPath : baseName);
-    if (neg && ok) return false;
-    if (!neg && ok) included = true;
+    rules.push({ neg, matchPath: clean.includes('/'), re: new RegExp(`^${escaped}$`, 'i') });
   }
-  return !hasPositive || included;
+  if (rules.length === 0) return null;
+  return (baseName: string, relPath: string): boolean => {
+    let included = false;
+    for (let i = 0; i < rules.length; i++) {
+      const r = rules[i];
+      const ok = r.re.test(r.matchPath ? relPath : baseName);
+      if (r.neg && ok) return false;
+      if (!r.neg && ok) included = true;
+    }
+    return !hasPositive || included;
+  };
+}
+
+/** Find in path's file mask: `*.go, *.ts, !*_test.go`. A pattern with a `/` matches
+ *  the project-relative path, otherwise the file name. */
+export function matchesFileMask(baseName: string, relPath: string, rawMask: string): boolean {
+  const matcher = compileFileMask(rawMask);
+  return matcher ? matcher(baseName, relPath) : true;
 }

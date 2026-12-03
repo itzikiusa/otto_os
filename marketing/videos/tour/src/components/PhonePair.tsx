@@ -121,7 +121,7 @@ export const PhoneWorkflows: React.FC<{ frames: number }> = () => {
 };
 
 /**
- * The phone in 0.7.0 (captured at 390 px by the phone-nav shot): one header
+ * The phone in 0.7.4 (captured at 390 px by the phone-nav shot): one header
  * row, the list as the page with ‹ Back, and the one drawer. Two or three
  * phones landing on successive beats.
  */

@@ -24,6 +24,7 @@ pub mod id;
 pub mod keyed_lock;
 pub mod kubeconfig_policy;
 pub mod mcp_budgets;
+pub mod path_resolve;
 pub mod paths;
 pub mod peer;
 pub mod phone;

@@ -118,6 +118,16 @@ interface PooledClientEntry {
   diagListeners: Map<string, Set<(diags: IdeDiagnostic[]) => void>>;
   /** Live views per document URI; the first one owns document sync (`didChange`). */
   openViews: Map<string, EditorView[]>;
+  /** URIs whose `didOpen` has been sent to the pooled server (including suppressed-close open tabs). */
+  openedUris: Set<string>;
+  /** Last text sent in `didOpen` per URI so switching back to a kept-open tab skips redundant `didOpen`. */
+  lastOpenedText: Map<string, string>;
+  /** Waiters unblocked as soon as `didOpen` completes for a URI. */
+  didOpenWaiters: Map<string, Set<() => void>>;
+  /** Listeners notified immediately when `$/progress` ends or `language/status` becomes ready. */
+  progressIdleListeners: Set<() => void>;
+  /** Listeners notified when the server sends `workspace/semanticTokens/refresh`. */
+  semanticRefreshListeners: Set<() => void>;
   refCount: number;
   closeTimer: ReturnType<typeof setTimeout> | null;
   disposed: boolean;
@@ -130,6 +140,39 @@ let marimoCache: MarimoMod | null = null;
 const clientPool = new Map<string, PooledClientEntry>();
 const canonicalModuleRootByDir = new Map<string, string>();
 const unavailableLangUntil = new Map<string, number>();
+/** URIs of tabs currently open in the IDE tab bar: switching away does not send `didClose`. */
+const ideOpenTabUris = new Set<string>();
+
+/** Keep `ideOpenTabUris` in sync with the IDE's open tab list so tab switches skip `didClose`. */
+export function setIdeOpenTabPaths(rootPath: string, paths: readonly string[]): void {
+  ideOpenTabUris.clear();
+  if (!rootPath) return;
+  for (let i = 0; i < paths.length; i++) {
+    const abs = toAbsoluteIdeFilePath(rootPath, paths[i]);
+    if (abs) ideOpenTabUris.add(paths[i].includes('://') ? paths[i] : pathToFileUri(abs));
+  }
+}
+
+/** Explicitly close a document on any live pooled client when its IDE tab is actually closed. */
+export function notifyIdeTabClosed(rootPath: string, filePath: string): void {
+  const abs = toAbsoluteIdeFilePath(rootPath, filePath);
+  if (!abs) return;
+  const uri = filePath.includes('://') ? filePath : pathToFileUri(abs);
+  ideOpenTabUris.delete(uri);
+  for (const entry of new Set(clientPool.values())) {
+    if (entry.disposed) continue;
+    if (entry.openedUris.delete(uri)) {
+      entry.lastOpenedText.delete(uri);
+      const notify = (entry.client as unknown as { notify: (m: string, p: unknown) => Promise<void> }).notify;
+      void notify.call(entry.client, 'textDocument/didClose', { textDocument: { uri } });
+    }
+  }
+}
+
+/** Preload `@marimo-team/codemirror-languageserver` chunk concurrently with file fetch. */
+export function preloadMarimo(): Promise<MarimoMod> {
+  return loadMarimo();
+}
 function parentDirOf(absPath: string): string {
   const clean = absPath.replace(/\\/g, '/').replace(/\/+$/, '');
   const idx = clean.lastIndexOf('/');
@@ -203,6 +246,14 @@ function disposePooledEntry(entry: PooledClientEntry): void {
   clearLiveLspDiagnostics(entry.rootPath);
   entry.diagListeners.clear();
   entry.openViews.clear();
+  entry.openedUris.clear();
+  entry.lastOpenedText.clear();
+  for (const waiters of entry.didOpenWaiters.values()) {
+    for (const resolve of waiters) resolve();
+  }
+  entry.didOpenWaiters.clear();
+  entry.progressIdleListeners.clear();
+  entry.semanticRefreshListeners.clear();
   try {
     entry.offTransportClose?.();
   } catch {
@@ -342,6 +393,18 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       ),
     );
   const diagListeners = new Map<string, Set<(diags: IdeDiagnostic[]) => void>>();
+  const openedUris = new Set<string>();
+  const lastOpenedText = new Map<string, string>();
+  const didOpenWaiters = new Map<string, Set<() => void>>();
+  const progressIdleListeners = new Set<() => void>();
+  const semanticRefreshListeners = new Set<() => void>();
+  const resolveDidOpenWaiters = (uri: string) => {
+    openedUris.add(uri);
+    const set = didOpenWaiters.get(uri);
+    if (!set) return;
+    didOpenWaiters.delete(uri);
+    for (const fn of set) fn();
+  };
 
   let onHandshakeAborted: (() => void) | null = null;
   class PooledLanguageServerClient extends mod.LanguageServerClient {
@@ -359,8 +422,26 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
     override textDocumentDidOpen(
       params: Parameters<InstanceType<MarimoMod['LanguageServerClient']>['textDocumentDidOpen']>[0],
     ): Promise<boolean> {
-      const self = this as unknown as { isClosed?: boolean };
-      if (self.isClosed || !this.ready) return Promise.resolve(false); return super.textDocumentDidOpen(params).catch(() => false);
+      const self = this as unknown as { isClosed?: boolean; documentOpenCounts?: Map<string, number> };
+      if (self.isClosed || !this.ready) return Promise.resolve(false);
+      const uri = params.textDocument.uri;
+      const text = params.textDocument.text;
+      // When switching back to a tab whose `didClose` was suppressed because the tab stayed open,
+      // skip re-sending an identical `didOpen` so gopls/LSP never reloads the file.
+      if (openedUris.has(uri) && lastOpenedText.get(uri) === text) {
+        const prev = self.documentOpenCounts?.get(uri) ?? 0;
+        self.documentOpenCounts?.set(uri, prev + 1);
+        resolveDidOpenWaiters(uri);
+        return Promise.resolve(false);
+      }
+      lastOpenedText.set(uri, text);
+      return super.textDocumentDidOpen(params).then((sent) => {
+        resolveDidOpenWaiters(uri);
+        return sent;
+      }).catch(() => {
+        resolveDidOpenWaiters(uri);
+        return false;
+      });
     }
 
     // The lint tooltip lists these as the diagnostic's fixes: refactors ("Move to a new
@@ -375,6 +456,20 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
     override notify(method: string, params: unknown): Promise<void> {
       const self = this as unknown as { isClosed?: boolean };
       if (self.isClosed) return Promise.resolve();
+      if (method === 'textDocument/didClose') {
+        const uri = (params as { textDocument?: { uri?: string } } | null)?.textDocument?.uri;
+        if (uri && ideOpenTabUris.has(uri)) {
+          // Tab is still open in the IDE tab bar: keep it open in the LSP server.
+          return Promise.resolve();
+        }
+        if (uri) {
+          openedUris.delete(uri);
+          lastOpenedText.delete(uri);
+        }
+      } else if (method === 'textDocument/didChange') {
+        const uri = (params as { textDocument?: { uri?: string } } | null)?.textDocument?.uri;
+        if (uri) lastOpenedText.delete(uri);
+      }
       return super.notify(method as never, params as never).catch(() => {});
     }
 
@@ -411,7 +506,14 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       // rust-analyzer makes its usage lenses only for a client that can show references.
       experimental: { ...defaults?.experimental, commands: { commands: ['rust-analyzer.showReferences'] } },
       // A command-only code action's edit comes back as `workspace/applyEdit` (a new file as `create`).
-      workspace: { ...defaults?.workspace, inlayHint: { refreshSupport: true }, codeLens: { refreshSupport: true }, applyEdit: true, workspaceEdit: { documentChanges: true, resourceOperations: ['create'] } },
+      workspace: {
+        ...defaults?.workspace,
+        inlayHint: { refreshSupport: true },
+        codeLens: { refreshSupport: true },
+        semanticTokens: { refreshSupport: true },
+        applyEdit: true,
+        workspaceEdit: { documentChanges: true, resourceOperations: ['create'] },
+      },
       textDocument: {
         ...defaults?.textDocument,
         synchronization: {
@@ -433,7 +535,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
         codeAction: { ...defaults?.textDocument?.codeAction, dynamicRegistration: false, dataSupport: true, isPreferredSupport: true },
         semanticTokens: {
           dynamicRegistration: false,
-          requests: { full: true, range: false },
+          requests: { range: true, full: { delta: true } },
           tokenTypes: [...DEFAULT_LSP_TOKEN_TYPES],
           tokenModifiers: [...DEFAULT_LSP_TOKEN_MODIFIERS],
           formats: ['relative'],
@@ -453,6 +555,10 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
   });
 
   client.onRequest('workspace/applyEdit', answerLspApplyEdit);
+  client.onRequest('workspace/semanticTokens/refresh', () => {
+    for (const cb of semanticRefreshListeners) cb();
+    return null;
+  });
 
   const entry: PooledClientEntry = {
     key,
@@ -464,6 +570,11 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
     evictFn: () => {},
     diagListeners,
     openViews,
+    openedUris,
+    lastOpenedText,
+    didOpenWaiters,
+    progressIdleListeners,
+    semanticRefreshListeners,
     refCount: 0,
     closeTimer: null,
     disposed: false,
@@ -505,7 +616,14 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
   client.onNotification((n) => {
     if (entry.disposed) return;
     const rawNotif = n as unknown as { method?: string; params?: Record<string, unknown> };
+    const wasBusy = indexing.busy;
     indexing.update(rawNotif.method, rawNotif.params);
+    const isProgressEnd =
+      (rawNotif.method === '$/progress' && (rawNotif.params?.value as { kind?: string } | undefined)?.kind === 'end') ||
+      (rawNotif.method === 'language/status' && (rawNotif.params?.type === 'ServiceReady' || rawNotif.params?.type === 'Started'));
+    if (isProgressEnd || (wasBusy && !indexing.busy)) {
+      for (const cb of entry.progressIdleListeners) cb();
+    }
     // `otto/lspEvicted {reason, lang, root}` (docs/contracts/ws.md): the daemon is stopping
     // this server and closes the socket next. Treat it as that close so editors reattach
     // (`server_cap`, `build_tags_changed`, any future reason) — except `shutdown`, which
@@ -531,23 +649,35 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       markLiveLspDiagnostics(opts.rootPath, fPath);
     }
     const subs = diagListeners.get(n.params.uri);
-    const viewForDoc = openViews.get(n.params.uri)?.[0];
-    const headerText = viewForDoc ? viewForDoc.state.sliceDoc(0, Math.min(viewForDoc.state.doc.length, 4096)) : null;
+    // `dedupeLspJsonRpcMessage` in `transport.onMessage` already rewrote build-tag diagnostics;
+    // avoid a redundant second pass and `sliceDoc` scan unless an unrewritten entry slips through.
+    let headerText: string | null | undefined = undefined;
     const mapped: IdeDiagnostic[] = (n.params.diagnostics ?? []).map((d) => {
       const rawMsg = typeof d.message === 'string' ? d.message : d.message.value;
-      const rw = rewriteGoBuildTagDiagnostic(rawMsg, d.code, headerText);
+      const alreadyRewritten = d.code === 'otto_go_build_tag';
+      let isBuildTagDiag = alreadyRewritten;
+      let message = rawMsg;
+      if (!alreadyRewritten && d.source === 'go list') {
+        if (headerText === undefined) {
+          const viewForDoc = openViews.get(n.params.uri)?.[0];
+          headerText = viewForDoc ? viewForDoc.state.sliceDoc(0, Math.min(viewForDoc.state.doc.length, 4096)) : null;
+        }
+        const rw = rewriteGoBuildTagDiagnostic(rawMsg, d.code, headerText);
+        isBuildTagDiag = rw.isBuildTagDiag;
+        message = rw.message;
+      }
       return {
         path: fPath,
         line: d.range.start.line + 1,
         column: d.range.start.character + 1,
         end_line: d.range.end.line + 1,
         end_column: d.range.end.character + 1,
-        severity: rw.isBuildTagDiag
+        severity: isBuildTagDiag
           ? 'warning'
           : d.severity === 1 ? 'error' : d.severity === 2 ? 'warning' : d.severity === 4 ? 'hint' : 'info',
-        message: rw.message,
-        source: rw.isBuildTagDiag && d.source === 'go list' ? 'gopls (build tags)' : (d.source ?? null),
-        code: rw.isBuildTagDiag ? 'otto_go_build_tag' : (d.code != null ? String(d.code) : null),
+        message,
+        source: isBuildTagDiag && d.source === 'go list' ? 'gopls (build tags)' : (d.source ?? null),
+        code: isBuildTagDiag ? 'otto_go_build_tag' : (d.code != null ? String(d.code) : null),
         href: (d as { codeDescription?: { href?: string } }).codeDescription?.href ?? null,
       };
     });
@@ -667,14 +797,55 @@ export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Pr
     }
   });
 
+  const rpcRequest = (method: string, params: unknown, signal?: AbortSignal): Promise<unknown> => {
+    const rpc = getPooledRpc(pooled.client) as {
+      request: (m: string, p: unknown, timeout?: number, sig?: AbortSignal) => Promise<unknown>;
+    } | null;
+    if (!rpc) return Promise.reject(new Error('no LSP connection'));
+    return rpc.request(method, params, undefined, signal);
+  };
+
+  const waitForDidOpen = (): Promise<void> => {
+    if (pooled.disposed || pooled.openedUris.has(documentUri)) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        pooled.didOpenWaiters.get(documentUri)?.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, 1500);
+      let set = pooled.didOpenWaiters.get(documentUri);
+      if (!set) {
+        set = new Set();
+        pooled.didOpenWaiters.set(documentUri, set);
+      }
+      set.add(done);
+    });
+  };
+
+  const onProgressIdle = (cb: () => void): (() => void) => {
+    pooled.progressIdleListeners.add(cb);
+    return () => { pooled.progressIdleListeners.delete(cb); };
+  };
+
+  const onSemanticRefresh = (cb: () => void): (() => void) => {
+    pooled.semanticRefreshListeners.add(cb);
+    return () => { pooled.semanticRefreshListeners.delete(cb); };
+  };
+
   const completionExt = createIdeLspCompletionExtension({
     documentUri,
     languageId: opts.languageId,
     isReady: () => !pooled.disposed && Boolean(pooled.client.ready),
-    requestCompletion: async (params) => {
-      const rpc = getPooledRpc(pooled.client);
+    requestCompletion: async (params, signal) => {
+      const rpc = getPooledRpc(pooled.client) as {
+        request: (m: string, p: unknown, timeout?: number, sig?: AbortSignal) => Promise<unknown>;
+      } | null;
       if (rpc) {
-        return (await rpc.request('textDocument/completion', params)) as RawLspCompletionItem[] | { items?: RawLspCompletionItem[]; isIncomplete?: boolean } | null;
+        return (await rpc.request('textDocument/completion', params, undefined, signal)) as RawLspCompletionItem[] | { items?: RawLspCompletionItem[]; isIncomplete?: boolean } | null;
       }
       return (await pooled.client.textDocumentCompletion(params as never)) as unknown as { items?: RawLspCompletionItem[] } | null;
     },
@@ -685,31 +856,69 @@ export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Pr
     },
   });
 
+  type SemCapProvider = {
+    range?: boolean | Record<string, unknown>;
+    full?: boolean | { delta?: boolean };
+    legend?: { tokenTypes?: string[]; tokenModifiers?: string[] };
+  };
+  const getSemProvider = (): SemCapProvider | undefined =>
+    (pooled.client as unknown as { capabilities?: { semanticTokensProvider?: SemCapProvider } }).capabilities?.semanticTokensProvider;
+
   const semanticExt = createLspSemanticTokensExtension({
     documentUri,
-    fetchTokens: async (uri) => {
+    waitForDidOpen,
+    onProgressIdle,
+    onServerRefresh: onSemanticRefresh,
+    fetchRangeTokens: async (uri, range, signal) => {
       await pooled.client.initializePromise;
-      if (pooled.disposed || !pooled.client.ready) return null;
-      const caps = (pooled.client as unknown as {
-        capabilities?: {
-          semanticTokensProvider?: {
-            full?: boolean | Record<string, unknown>;
-            legend?: { tokenTypes?: string[]; tokenModifiers?: string[] };
-          };
-        };
-      }).capabilities;
-      const semProvider = caps?.semanticTokensProvider;
-      if (!semProvider?.full && !semProvider?.legend) return null;
-      const rpc = getPooledRpc(pooled.client);
-      if (!rpc) return null;
-      const res = (await rpc.request('textDocument/semanticTokens/full', {
+      if (pooled.disposed || !pooled.client.ready || signal?.aborted) return null;
+      const semProvider = getSemProvider();
+      if (!semProvider?.range) return null;
+      const res = (await rpcRequest('textDocument/semanticTokens/range', {
         textDocument: { uri },
-      })) as { data?: number[] } | null;
+        range,
+      }, signal)) as { data?: number[] } | null;
       if (!res?.data?.length) return null;
       return {
         data: res.data,
-        tokenTypes: semProvider?.legend?.tokenTypes,
-        tokenModifiers: semProvider?.legend?.tokenModifiers,
+        tokenTypes: semProvider.legend?.tokenTypes,
+        tokenModifiers: semProvider.legend?.tokenModifiers,
+      };
+    },
+    fetchTokens: async (uri, reqOpts) => {
+      await pooled.client.initializePromise;
+      if (pooled.disposed || !pooled.client.ready || reqOpts?.signal?.aborted) return null;
+      const semProvider = getSemProvider();
+      if (!semProvider?.full && !semProvider?.legend) return null;
+      const supportsDelta = typeof semProvider.full === 'object' && Boolean(semProvider.full?.delta);
+      if (supportsDelta && reqOpts?.previousResultId) {
+        try {
+          const deltaRes = (await rpcRequest('textDocument/semanticTokens/full/delta', {
+            textDocument: { uri },
+            previousResultId: reqOpts.previousResultId,
+          }, reqOpts.signal)) as { resultId?: string; data?: number[]; edits?: Array<{ start: number; deleteCount: number; data?: number[] }> } | null;
+          if (deltaRes && (Array.isArray(deltaRes.data) || Array.isArray(deltaRes.edits))) {
+            return {
+              data: deltaRes.data,
+              edits: deltaRes.edits,
+              resultId: deltaRes.resultId,
+              tokenTypes: semProvider.legend?.tokenTypes,
+              tokenModifiers: semProvider.legend?.tokenModifiers,
+            };
+          }
+        } catch {
+          // Fall back to full tokens below if server rejects delta.
+        }
+      }
+      const res = (await rpcRequest('textDocument/semanticTokens/full', {
+        textDocument: { uri },
+      }, reqOpts?.signal)) as { resultId?: string; data?: number[] } | null;
+      if (!res?.data?.length) return null;
+      return {
+        data: res.data,
+        resultId: res.resultId,
+        tokenTypes: semProvider.legend?.tokenTypes,
+        tokenModifiers: semProvider.legend?.tokenModifiers,
       };
     },
   });
@@ -719,9 +928,11 @@ export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Pr
     serverLang,
     client: pooled.client,
     isLive: () => !pooled.disposed,
-    request: (method, params) => getPooledRpc(pooled.client)?.request(method, params) ?? Promise.reject(new Error('no LSP connection')),
+    request: rpcRequest,
     // `notify` is protected in the typings; the pooled subclass above swallows its errors.
     notify: (method, params) => (pooled.client as unknown as { notify: (m: string, p: unknown) => Promise<void> }).notify(method, params),
+    waitForDidOpen,
+    onProgressIdle,
   });
 
   return [lspTooltipTheme, lifecycleCleanup, ...exts, syncGate, completionExt, semanticExt, inlayExt];
@@ -730,6 +941,56 @@ export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Pr
 export interface PooledLspHoverResult {
   markdown: string;
   definedIn: { path: string; line: number; column?: number } | null;
+}
+
+/** Query ONLY `textDocument/hover` markdown without waiting on definition lookup (fast path for hover tooltip). */
+export async function queryPooledLspHoverOnly(view: EditorView, pos: number): Promise<string | null> {
+  if (!marimoCache) return null;
+  const plugin = marimoCache.getLanguageServerPlugin(view);
+  if (!plugin) return null;
+  if (!plugin.client.ready) {
+    try {
+      await Promise.race([
+        plugin.client.initializePromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 600)),
+      ]);
+    } catch {
+      return null;
+    }
+  }
+  if (!plugin.client.ready || !plugin.client.hasCapability('textDocument/hover')) return null;
+  try {
+    const res = await plugin.client.textDocumentHover({
+      textDocument: { uri: plugin.documentUri },
+      position: posToLsp(view.state.doc, pos),
+    }).catch(() => null);
+    if (!res?.contents) return null;
+    const parts = Array.isArray(res.contents) ? res.contents : [res.contents];
+    const text = parts
+      .map((p) => (typeof p === 'string' ? p : 'value' in p && typeof p.value === 'string' ? p.value : ''))
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
+    return text || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Query ONLY the authoritative definition location for async hover footer hydration. */
+export async function queryPooledLspDefinitionOnly(
+  view: EditorView,
+  pos: number,
+): Promise<{ path: string; line: number; column?: number } | null> {
+  if (!marimoCache) return null;
+  const plugin = marimoCache.getLanguageServerPlugin(view);
+  if (!plugin?.client.ready) return null;
+  try {
+    const locs = await queryPluginLocations(plugin, view, pos, 'definition').catch(() => []);
+    return locs.length > 0 ? { path: locs[0].path, line: locs[0].line, column: locs[0].column } : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Query raw hover markdown + authoritative definition location from an active pooled LSP client. */

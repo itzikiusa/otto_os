@@ -28,6 +28,15 @@ import { getLspTransportState, setLspTransportState } from './cm-ide-lsp-transpo
 
 export { lspLanguageIdFor, normalizeIdeLspServerLang, resolveIdeLspModuleRoot, toAbsoluteIdeFilePath };
 
+let preloadLspStarted = false;
+/** Pre-warm the IDE LSP & CodeMirror-LanguageServer chunks off the critical file-read path. */
+export function preloadIdeLspChunks(): void {
+  if (preloadLspStarted) return;
+  preloadLspStarted = true;
+  void import('./cm-ide-lsp').then((m) => m.preloadMarimo()).catch(() => {});
+  void import('./cm-ide-loader').then((m) => m.ensureIdeExtensionsMod()).catch(() => {});
+}
+
 function lspLangFor(filePath: string, ideMode: boolean, language?: string): string | null {
   return lspLanguageIdFor(filePath, ideMode, language);
 }

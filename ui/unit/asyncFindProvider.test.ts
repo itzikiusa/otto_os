@@ -9,7 +9,7 @@ function fixture(search: (query: string, limit: number, signal: AbortSignal) => 
   const root = {};
   let active = [{ provider, root }];
   const state = componentFunctions(new URL('../src/lib/components/FindInPage.svelte', import.meta.url), ['runSearch', 'dropRanges'], {
-    query: 'oldest transcript', MAX_MATCHES: 5000, truncated: false, currentRange: null,
+    query: 'oldest transcript', matchCase: false, debounceTimer: null, clearTimeout, MAX_MATCHES: 5000, truncated: false, currentRange: null,
     searched: '', ranges: [], rowMatches: [], totalCount: 0, currentIdx: 0,
     searchSequence: 0, searchAbort: null, navSeq: 0, searching: false, searchError: '',
     findInPage: { open: true }, AbortController,

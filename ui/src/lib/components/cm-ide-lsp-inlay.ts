@@ -24,6 +24,8 @@ const EMPTY_SERVER_HINTS: ServerHintsState = {
   lenses: Decoration.none,
 };
 const setServerHints = StateEffect.define<ServerHintsState>();
+const setServerInlayPart = StateEffect.define<{ owned: boolean; hints: DecorationSet }>();
+const setServerLensPart = StateEffect.define<{ owned: boolean; lenses: DecorationSet }>();
 interface ServerHintsInitKey { uri: string; client: LspInlayClient }
 const initialServerHintsKey = Facet.define<ServerHintsInitKey, ServerHintsInitKey | null>({
   combine: (vals) => (vals.length ? vals[vals.length - 1] : null),
@@ -34,6 +36,16 @@ interface CachedServerHints {
   hints: RawInlayHint[] | null;
   lenses: RawCodeLens[] | null;
   span: { from: number; to: number };
+}
+
+const docTextMemo = new WeakMap<Text, string>();
+function docToStringCached(doc: Text): string {
+  let s = docTextMemo.get(doc);
+  if (s === undefined) {
+    s = doc.toString();
+    docTextMemo.set(doc, s);
+  }
+  return s;
 }
 
 const MAX_CACHED_INLAY_DOCS = 64;
@@ -51,7 +63,7 @@ function cacheForClient(client: LspInlayClient): Map<string, CachedServerHints> 
 function getCachedServerHints(client: LspInlayClient, uri: string, doc: Text): CachedServerHints | null {
   const map = serverHintsCacheByClient.get(client);
   const entry = map?.get(uri);
-  if (!map || !entry || entry.content.length !== doc.length || entry.content !== doc.toString()) return null;
+  if (!map || !entry || entry.content.length !== doc.length || entry.content !== docToStringCached(doc)) return null;
   // Refresh LRU order.
   map.delete(uri);
   map.set(uri, entry);
@@ -116,8 +128,18 @@ export const lspServerHintsField = StateField.define<ServerHintsState>({
     return hydrateServerHints(key, state.doc);
   },
   update(v, tr) {
-    for (const e of tr.effects) if (e.is(setServerHints)) return e.value;
-    return tr.docChanged ? { owned: v.owned, hints: v.hints.map(tr.changes), lenses: v.lenses.map(tr.changes) } : v;
+    let cur = tr.docChanged
+      ? { owned: v.owned, hints: v.hints.map(tr.changes), lenses: v.lenses.map(tr.changes) }
+      : v;
+    for (const e of tr.effects) {
+      if (e.is(setServerHints)) cur = e.value;
+      else if (e.is(setServerInlayPart)) {
+        cur = { owned: { ...cur.owned, hints: e.value.owned }, hints: e.value.hints, lenses: cur.lenses };
+      } else if (e.is(setServerLensPart)) {
+        cur = { owned: { ...cur.owned, lenses: e.value.owned }, hints: cur.hints, lenses: e.value.lenses };
+      }
+    }
+    return cur;
   },
   provide: (f) => [EditorView.decorations.from(f, (v) => v.hints), EditorView.decorations.from(f, (v) => v.lenses)],
 });
@@ -269,93 +291,174 @@ const configuredClients = new WeakSet<object>();
 /** The rust-analyzer settings each client last sent (Clippy on save can change any time). */
 const rustSettingsSent = new WeakMap<object, string>();
 
+const HINT_RETRY_BACKOFF_MS = [60, 120, 250, 500, 1000] as const;
+
 export function createLspInlayExtension(opts: {
   documentUri: string;
   serverLang: string;
   client: LspInlayClient;
   isLive: () => boolean;
-  request: (method: string, params: unknown) => Promise<unknown>;
+  request: (method: string, params: unknown, signal?: AbortSignal) => Promise<unknown>;
   notify: (method: string, params: unknown) => Promise<void> | void;
+  waitForDidOpen?: () => Promise<void>;
+  onProgressIdle?: (cb: () => void) => () => void;
 }): Extension {
   const plugin = ViewPlugin.fromClass(class {
-    private timer: ReturnType<typeof setTimeout> | null = null;
+    private hintTimer: ReturnType<typeof setTimeout> | null = null;
+    private marginTimer: ReturnType<typeof setTimeout> | null = null;
+    private lensTimer: ReturnType<typeof setTimeout> | null = null;
+    private hintAbort: AbortController | null = null;
+    private lensAbort: AbortController | null = null;
+    private inflightHints: Promise<void> | null = null;
     private destroyed = false;
     /** 1-based lines the shown hints cover; a scroll inside them asks nothing. */
-    private covered: { from: number; to: number } | null = null;
+    private coveredHints: { from: number; to: number } | null = null;
+    private coveredLenses: { from: number; to: number } | null = null;
+    private latestHints: RawInlayHint[] | null = null;
+    private latestLenses: RawCodeLens[] | null = null;
     private readonly onPrefs: () => void;
     private readonly offRefresh: () => void;
-    /** Consecutive failed requests (a server still loading answers "content modified"). */
-    private failures = 0;
+    private readonly offProgressIdle: (() => void) | null;
+    /** Consecutive failed requests per independent pipeline. */
+    private hintFailures = 0;
+    private lensFailures = 0;
     readonly view: EditorView;
 
     constructor(view: EditorView) {
       this.view = view;
-      this.onPrefs = () => { this.covered = null; this.schedule(0); };
+      this.onPrefs = () => {
+        this.coveredHints = null;
+        this.coveredLenses = null;
+        this.scheduleHints(0, true);
+        this.scheduleLenses(0);
+      };
       window.addEventListener(IDE_PREFS_EVENT, this.onPrefs);
       this.offRefresh = onServerRefresh(opts.client, () => {
         serverHintsCacheByClient.get(opts.client)?.delete(opts.documentUri);
-        this.covered = null;
-        this.schedule(50);
+        this.coveredHints = null;
+        this.coveredLenses = null;
+        this.hintFailures = 0;
+        this.lensFailures = 0;
+        this.scheduleHints(20, true);
+        this.scheduleLenses(40);
       });
+      this.offProgressIdle = opts.onProgressIdle?.(() => {
+        // When gopls / rust-analyzer finishes workspace loading (`$/progress` end),
+        // fire an immediate 0ms refresh if hints were empty or retrying.
+        if (!this.latestHints?.length || this.hintFailures > 0) {
+          this.hintFailures = 0;
+          this.scheduleHints(0, true);
+        }
+        if (!this.latestLenses?.length || this.lensFailures > 0) {
+          this.lensFailures = 0;
+          this.scheduleLenses(0);
+        }
+      }) ?? null;
+
       const cached = getCachedServerHints(opts.client, opts.documentUri, view.state.doc);
       if (cached) {
-        this.covered = cached.span;
+        this.coveredHints = cached.span;
+        this.coveredLenses = cached.span;
+        this.latestHints = cached.hints;
+        this.latestLenses = cached.lenses;
         const vis = this.visibleLines();
         if (vis.from < cached.span.from || vis.to > cached.span.to) {
-          this.schedule(0);
+          void this.refreshHints(true);
+          this.scheduleLenses(0);
         }
       } else {
-        // Fetch immediately on first mount instead of sleeping 140ms before asking LSP.
-        this.schedule(0);
+        // Phase 1: fire inlayHint immediately on mount (no setTimeout(0)) for visible viewport,
+        // completely decoupled from codeLens so `timeoutInSeconds:` paints the millisecond it resolves.
+        void this.refreshHints(true);
+        this.scheduleLenses(0);
       }
     }
 
     update(u: ViewUpdate) {
-      if (u.docChanged) { this.covered = null; this.schedule(250); return; }
-      if (!u.viewportChanged || !this.covered) return;
+      if (u.docChanged) {
+        this.coveredHints = null;
+        this.coveredLenses = null;
+        this.hintFailures = 0;
+        this.lensFailures = 0;
+        this.scheduleHints(180, false);
+        this.scheduleLenses(250);
+        return;
+      }
+      if (!u.viewportChanged) return;
       const { from, to } = this.visibleLines();
-      if (from < this.covered.from || to > this.covered.to) this.schedule(120);
+      if (!this.coveredHints || from < this.coveredHints.from || to > this.coveredHints.to) {
+        this.scheduleHints(80, false);
+      }
+      if (!this.coveredLenses || from < this.coveredLenses.from || to > this.coveredLenses.to) {
+        this.scheduleLenses(140);
+      }
     }
 
     destroy() {
       this.destroyed = true;
-      if (this.timer) clearTimeout(this.timer);
+      if (this.hintTimer) clearTimeout(this.hintTimer);
+      if (this.marginTimer) clearTimeout(this.marginTimer);
+      if (this.lensTimer) clearTimeout(this.lensTimer);
+      this.hintAbort?.abort();
+      this.lensAbort?.abort();
+      this.hintAbort = null;
+      this.lensAbort = null;
       window.removeEventListener(IDE_PREFS_EVENT, this.onPrefs);
       this.offRefresh();
+      this.offProgressIdle?.();
     }
 
     visibleLines(): { from: number; to: number } {
       const { doc } = this.view.state;
       const vr = this.view.visibleRanges;
-      if (!vr.length) return { from: 1, to: 1 };
+      if (!vr.length) return { from: 1, to: Math.min(doc.lines, 60) };
       return { from: doc.lineAt(vr[0].from).number, to: doc.lineAt(vr[vr.length - 1].to).number };
     }
 
-    schedule(ms: number) {
-      if (this.timer) clearTimeout(this.timer);
-      this.timer = setTimeout(() => { this.timer = null; void this.refresh(); }, ms);
+    scheduleHints(ms: number, viewportOnly: boolean) {
+      if (this.hintTimer) clearTimeout(this.hintTimer);
+      if (this.marginTimer) {
+        clearTimeout(this.marginTimer);
+        this.marginTimer = null;
+      }
+      if (ms === 0) {
+        this.hintTimer = null;
+        void this.refreshHints(viewportOnly);
+        return;
+      }
+      this.hintTimer = setTimeout(() => {
+        this.hintTimer = null;
+        void this.refreshHints(viewportOnly);
+      }, ms);
     }
 
-    async refresh() {
+    scheduleLenses(ms: number) {
+      if (this.lensTimer) clearTimeout(this.lensTimer);
+      this.lensTimer = setTimeout(() => {
+        this.lensTimer = null;
+        void this.refreshLenses();
+      }, ms);
+    }
+
+    private async ensureServerReady(): Promise<boolean> {
       const { view } = this;
-      if (this.destroyed || !view.dom.isConnected) return;
+      if (this.destroyed || !view.dom.isConnected) return false;
       const client = opts.client;
       if (!client.ready) {
         await client.initializePromise?.catch(() => {});
-        if (this.destroyed || !opts.isLive() || !client.ready) return;
+        if (this.destroyed || !opts.isLive() || !client.ready) return false;
+      }
+      if (opts.waitForDidOpen) {
+        await opts.waitForDidOpen();
+        if (this.destroyed || !opts.isLive() || !client.ready || !view.dom.isConnected) return false;
       }
       const caps = client.capabilities ?? {};
       const prefs = readIdePreferences();
-      const wantHints = Boolean(prefs.inlayHints && caps.inlayHintProvider);
-      const wantLenses = Boolean(prefs.codeVision && caps.codeLensProvider);
-      if ((wantHints || wantLenses) && (opts.serverLang === 'typescript' || opts.serverLang === 'javascript') && !configuredClients.has(client)) {
+      const wantAny = Boolean((prefs.inlayHints && caps.inlayHintProvider) || (prefs.codeVision && caps.codeLensProvider));
+      if (wantAny && (opts.serverLang === 'typescript' || opts.serverLang === 'javascript') && !configuredClients.has(client)) {
         configuredClients.add(client);
         await opts.notify('workspace/didChangeConfiguration', { settings: { typescript: TS_SETTINGS, javascript: TS_SETTINGS } });
       }
-      // rust-analyzer reads a changed setting by asking the pool, which answers with the
-      // last one sent (and passes on only a real change). The Clippy-on-save switch rides on
-      // this refresh because it is the one place that talks to the server per editor; the
-      // switch is per device, so two devices that differ take turns setting it.
       if (opts.serverLang === 'rust') {
         const settings = rustAnalyzerSettings(prefs.rustClippyCheck);
         const key = JSON.stringify(settings);
@@ -364,59 +467,146 @@ export function createLspInlayExtension(opts: {
           await opts.notify('workspace/didChangeConfiguration', { settings: { 'rust-analyzer': settings } });
         }
       }
+      return !this.destroyed && view.dom.isConnected;
+    }
+
+    private persistCache(doc: Text, span: { from: number; to: number }) {
+      putCachedServerHints(opts.client, opts.documentUri, {
+        content: docToStringCached(doc),
+        hints: this.latestHints,
+        lenses: this.latestLenses,
+        span,
+      });
+    }
+
+    async refresh(): Promise<void> {
+      if (this.hintTimer) { clearTimeout(this.hintTimer); this.hintTimer = null; }
+      if (this.lensTimer) { clearTimeout(this.lensTimer); this.lensTimer = null; }
+      await (this.inflightHints ?? this.refreshHints(false));
+      await this.refreshLenses();
+    }
+
+    refreshHints(viewportOnly: boolean): Promise<void> {
+      const p = this.doRefreshHints(viewportOnly).finally(() => {
+        if (this.inflightHints === p) this.inflightHints = null;
+      });
+      this.inflightHints = p;
+      return p;
+    }
+
+    private async doRefreshHints(viewportOnly: boolean): Promise<void> {
+      if (this.destroyed || !this.view.dom.isConnected) return;
+      this.hintAbort?.abort();
+      const ac = new AbortController();
+      this.hintAbort = ac;
+
+      if (!(await this.ensureServerReady()) || ac.signal.aborted) return;
+      const { view } = this;
+      const caps = opts.client.capabilities ?? {};
+      const prefs = readIdePreferences();
+      if (!prefs.inlayHints || !caps.inlayHintProvider) {
+        if (!prefs.inlayHints) {
+          view.dispatch({ effects: setServerInlayPart.of({ owned: false, hints: Decoration.none }) });
+        }
+        return;
+      }
+
       const doc = view.state.doc;
       const vis = this.visibleLines();
-      const span = { from: Math.max(1, vis.from - MARGIN_LINES), to: Math.min(doc.lines, vis.to + MARGIN_LINES) };
+      const margin = viewportOnly ? 0 : MARGIN_LINES;
+      const span = { from: Math.max(1, vis.from - margin), to: Math.min(doc.lines, vis.to + margin) };
       const range: LspRange = {
         start: { line: span.from - 1, character: 0 },
         end: span.to < doc.lines ? { line: span.to, character: 0 } : { line: doc.lines - 1, character: doc.line(doc.lines).length },
       };
-      const textDocument = { uri: opts.documentUri };
-      const prev = view.state.field(lspServerHintsField);
-      const owned: LspServerHints = { ...prev.owned };
-      const [hints, lenses] = await Promise.all([
-        wantHints ? opts.request('textDocument/inlayHint', { textDocument, range }).then((r) => (r ?? []) as RawInlayHint[], () => undefined) : null,
-        wantLenses ? this.fetchLenses(textDocument, span) : null,
-      ]);
-      if (this.destroyed || view.state.doc !== doc) return;
-      if (hints === undefined || lenses === undefined) {
-        // A server still loading answers "content modified": ask again shortly, a few
-        // times (a scroll, an edit or the server's own refresh request asks too).
-        if (++this.failures <= 5) this.schedule(2000);
-      } else this.failures = 0;
-      // A kind that failed keeps what it showed.
-      let hintSet = prefs.inlayHints ? prev.hints : Decoration.none;
-      if (hints) {
-        owned.hints = true;
-        hintSet = buildHintDecorations(doc, hints);
+
+      let hints: RawInlayHint[] | undefined;
+      try {
+        const res = await opts.request('textDocument/inlayHint', { textDocument: { uri: opts.documentUri }, range }, ac.signal);
+        hints = (res ?? []) as RawInlayHint[];
+      } catch (err) {
+        if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
+        hints = undefined;
       }
-      let lensSet = prefs.codeVision ? prev.lenses : Decoration.none;
-      if (lenses) {
-        const built = buildLensDecorations(doc, lenses);
-        if (built.hasAny) owned.lenses = true;
-        lensSet = built.decos;
+
+      if (this.destroyed || ac.signal.aborted || view.state.doc !== doc) return;
+      if (hints === undefined) {
+        if (this.hintFailures < HINT_RETRY_BACKOFF_MS.length) {
+          const delay = HINT_RETRY_BACKOFF_MS[this.hintFailures++];
+          this.scheduleHints(delay, viewportOnly);
+        }
+        return;
       }
-      if (hints !== undefined && lenses !== undefined) {
-        this.covered = span;
-        putCachedServerHints(opts.client, opts.documentUri, {
-          content: doc.toString(),
-          hints: hints ?? null,
-          lenses: lenses ?? null,
-          span,
-        });
+      this.hintFailures = 0;
+      this.coveredHints = span;
+      this.latestHints = hints;
+      const hintSet = buildHintDecorations(doc, hints);
+      this.persistCache(doc, span);
+      view.dispatch({ effects: setServerInlayPart.of({ owned: true, hints: hintSet }) });
+
+      // Phase 2: expand ±MARGIN_LINES in idle/background after Phase 1 paints immediately.
+      if (viewportOnly && (span.from > 1 || span.to < doc.lines)) {
+        if (this.marginTimer) clearTimeout(this.marginTimer);
+        this.marginTimer = setTimeout(() => {
+          this.marginTimer = null;
+          if (!this.destroyed && view.dom.isConnected && view.state.doc === doc) {
+            void this.refreshHints(false);
+          }
+        }, 50);
       }
-      view.dispatch({ effects: setServerHints.of({ owned, hints: hintSet, lenses: lensSet }) });
     }
 
-    async fetchLenses(textDocument: { uri: string }, span: { from: number; to: number }): Promise<RawCodeLens[] | undefined> {
+    async refreshLenses() {
+      if (this.destroyed || !this.view.dom.isConnected) return;
+      this.lensAbort?.abort();
+      const ac = new AbortController();
+      this.lensAbort = ac;
+
+      if (!(await this.ensureServerReady()) || ac.signal.aborted) return;
+      const { view } = this;
+      const caps = opts.client.capabilities ?? {};
+      const prefs = readIdePreferences();
+      if (!prefs.codeVision || !caps.codeLensProvider) {
+        if (!prefs.codeVision) {
+          view.dispatch({ effects: setServerLensPart.of({ owned: false, lenses: Decoration.none }) });
+        }
+        return;
+      }
+
+      const doc = view.state.doc;
+      const vis = this.visibleLines();
+      const span = { from: Math.max(1, vis.from - MARGIN_LINES), to: Math.min(doc.lines, vis.to + MARGIN_LINES) };
+      const lenses = await this.fetchLenses({ uri: opts.documentUri }, span, ac.signal);
+      if (this.destroyed || ac.signal.aborted || view.state.doc !== doc) return;
+      if (lenses === undefined) {
+        if (this.lensFailures < HINT_RETRY_BACKOFF_MS.length) {
+          const delay = HINT_RETRY_BACKOFF_MS[this.lensFailures++];
+          this.scheduleLenses(delay);
+        }
+        return;
+      }
+      this.lensFailures = 0;
+      this.coveredLenses = span;
+      this.latestLenses = lenses;
+      const built = buildLensDecorations(doc, lenses);
+      this.persistCache(doc, this.coveredHints ?? span);
+      view.dispatch({ effects: setServerLensPart.of({ owned: built.hasAny, lenses: built.decos }) });
+    }
+
+    async fetchLenses(
+      textDocument: { uri: string },
+      span: { from: number; to: number },
+      signal: AbortSignal,
+    ): Promise<RawCodeLens[] | undefined> {
       try {
-        const all = ((await opts.request('textDocument/codeLens', { textDocument })) ?? []) as RawCodeLens[];
+        const all = ((await opts.request('textDocument/codeLens', { textDocument }, signal)) ?? []) as RawCodeLens[];
+        if (signal.aborted) return undefined;
         const inSpan = all.filter((l) => l.range.start.line + 1 >= span.from && l.range.start.line + 1 <= span.to).slice(0, MAX_RESOLVE);
         const lensCaps = opts.client.capabilities?.codeLensProvider;
         const canResolve = typeof lensCaps === 'object' && Boolean(lensCaps?.resolveProvider);
         return await Promise.all(inSpan.map((l) => (l.command || !canResolve
           ? l
-          : opts.request('codeLens/resolve', l).then((r) => (r ?? l) as RawCodeLens, () => l))));
+          : opts.request('codeLens/resolve', l, signal).then((r) => (r ?? l) as RawCodeLens, () => l))));
       } catch {
         return undefined;
       }

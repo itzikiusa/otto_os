@@ -40,20 +40,78 @@
   let cur = $state(0);
   let hover = $state<number | null>(null);
   let sheet = $state(false);
+  let sheetQuery = $state('');
+  const filteredTicks = $derived.by(() => {
+    const q = sheetQuery.trim().toLowerCase();
+    const list = ticks.map((t, i) => ({ t, i }));
+    return q ? list.filter(({ t }) => t.text.toLowerCase().includes(q)) : list;
+  });
 
   const el = (id: string): HTMLElement | null => scroller?.querySelector<HTMLElement>(`[data-rt-msg="${CSS.escape(id)}"]`) ?? null;
+
+  // Cached scroll-relative vertical offsets for every mounted tick so scrolling
+  // never runs N×querySelector + N×getBoundingClientRect per frame.
+  let cachedTops: number[] = [];
+  let cacheDirty = true;
+
+  function rebuildOffsets(): void {
+    cacheDirty = false;
+    if (!scroller) {
+      cachedTops = [];
+      return;
+    }
+    const base = scroller.getBoundingClientRect().top - scroller.scrollTop;
+    const byId = new Map<string, HTMLElement>();
+    for (const node of scroller.querySelectorAll<HTMLElement>('[data-rt-msg]')) {
+      const id = node.dataset.rtMsg;
+      if (id) byId.set(id, node);
+    }
+    cachedTops = ticks.map((t) => {
+      const node = byId.get(t.id);
+      return node ? node.getBoundingClientRect().top - base : NaN;
+    });
+  }
+
+  $effect(() => {
+    void ticks;
+    void scroller;
+    cacheDirty = true;
+  });
 
   function measure(): void {
     if (!scroller) return;
     const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 4;
-    // Following the bottom (a streaming answer scrolls every frame): the last
-    // tick, without querying and measuring every message.
     if (atEnd) {
       cur = Math.max(0, ticks.length - 1);
       return;
     }
-    const top = scroller.getBoundingClientRect().top;
-    cur = currentTick(ticks.map((t) => (el(t.id)?.getBoundingClientRect().top ?? NaN) - top), scroller.clientHeight, atEnd);
+    if (cacheDirty || cachedTops.length !== ticks.length) rebuildOffsets();
+    const scrollTop = scroller.scrollTop;
+    const band = scroller.clientHeight * 0.35;
+    const target = scrollTop + band;
+    // Binary search the last mounted tick whose top <= target.
+    let lo = 0;
+    let hi = cachedTops.length - 1;
+    let best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const v = cachedTops[mid];
+      if (Number.isNaN(v)) {
+        // Unmounted older rows live above mounted rows: advance lo.
+        lo = mid + 1;
+      } else if (v <= target) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best >= 0) {
+      cur = best;
+    } else {
+      const rel = cachedTops.map((v) => v - scrollTop);
+      cur = currentTick(rel, scroller.clientHeight, atEnd);
+    }
   }
 
   // The lit tick follows the scroll, once a frame (only while the rail shows).
@@ -64,9 +122,15 @@
     const on = (): void => {
       if (!raf) raf = requestAnimationFrame(() => ((raf = 0), measure()));
     };
+    const stream = s.querySelector('[data-runtime-stream]') ?? s.firstElementChild;
+    const ro = typeof ResizeObserver !== 'undefined' && stream
+      ? new ResizeObserver(() => { cacheDirty = true; })
+      : null;
+    if (ro && stream) ro.observe(stream);
     s.addEventListener('scroll', on, { passive: true });
     untrack(measure);
     return () => {
+      ro?.disconnect();
       s.removeEventListener('scroll', on);
       cancelAnimationFrame(raf);
     };
@@ -98,12 +162,27 @@
       void jump(next);
     };
     const onOpen = (e: Event): void => {
-      if ((e as CustomEvent<{ sessionId: string }>).detail?.sessionId === sessionId) sheet = true;
+      if ((e as CustomEvent<{ sessionId: string }>).detail?.sessionId === sessionId) {
+        sheetQuery = '';
+        sheet = true;
+      }
+    };
+    const onJumpChord = (e: KeyboardEvent): void => {
+      if (!((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'j')) return;
+      const pane = scroller?.parentElement;
+      const t = e.target as Element | null;
+      const here = !!t && (pane?.contains(t) || (untrack(() => focused) && !t.closest('section.rt')));
+      if (!pane || !here || !untrack(() => ticks.length)) return;
+      e.preventDefault();
+      sheetQuery = '';
+      sheet = true;
     };
     window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onJumpChord);
     window.addEventListener('otto:thread-jump', onOpen);
     return () => {
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onJumpChord);
       window.removeEventListener('otto:thread-jump', onOpen);
     };
   });
@@ -139,15 +218,34 @@
       ></button>
     {/each}
     {#if hover !== null && ticks[hover]}
-      <span class="mm-label" style:--at="{(hover + 0.5) / ticks.length}" aria-hidden="true" data-testid="runtime-minimap-label">{ticks[hover].text}</span>
+      <span class="mm-label" style:--at="{(hover + 0.5) / ticks.length}" aria-hidden="true" data-testid="runtime-minimap-label">{hover + 1}/{ticks.length} · {ticks[hover].text}</span>
     {/if}
   </nav>
 {/if}
 
 {#if sheet}
   <Modal title="Jump to…" onclose={() => (sheet = false)}>
+    {#if ticks.length > 8}
+      <div class="mm-filter">
+        <input
+          type="search"
+          class="input mm-search"
+          dir="auto"
+          aria-label="Filter messages"
+          placeholder="Filter messages…"
+          bind:value={sheetQuery}
+          onkeydown={(e) => {
+            if (e.key === 'Enter' && filteredTicks[0]) {
+              e.preventDefault();
+              sheet = false;
+              void jump(filteredTicks[0].i);
+            }
+          }}
+        />
+      </div>
+    {/if}
     <ol class="mm-list" data-testid="runtime-jump-list">
-      {#each ticks as t, i (t.id)}
+      {#each filteredTicks as { t, i } (t.id)}
         <li>
           <button type="button" class="mm-row" class:on={i === cur} onclick={() => { sheet = false; void jump(i); }}>
             <span class="mm-n">{i + 1}</span><span class="ellipsis" dir="auto">{t.text}</span>
@@ -155,7 +253,7 @@
           </button>
         </li>
       {:else}
-        <li class="mm-empty">No messages yet.</li>
+        <li class="mm-empty">{sheetQuery.trim() ? 'No matching messages.' : 'No messages yet.'}</li>
       {/each}
     </ol>
   </Modal>
@@ -216,7 +314,7 @@
   .mm-label {
     position: absolute;
     inset-inline-end: 22px;
-    inset-block-start: calc(var(--at) * 100%);
+    inset-block-start: clamp(16px, calc(var(--at) * 100%), calc(100% - 16px));
     translate: 0 -50%;
     max-inline-size: 280px;
     padding: 4px 8px;
@@ -230,6 +328,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
     pointer-events: none;
+  }
+  .mm-filter {
+    margin-block-end: 8px;
+  }
+  .mm-search {
+    inline-size: 100%;
   }
   .mm-list {
     display: flex;

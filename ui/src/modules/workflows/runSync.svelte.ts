@@ -125,6 +125,7 @@ export class RunSync {
   // guard so a run with no deliverable doesn't get refetched forever.
   finalOutputRunId = $state<string | null>(null);
   finalOutputHtml = $state('');
+  finalOutputRaw = $state('');
   finalOutputAvailable = $state(false);
   /** A failed read that isn't a plain "no deliverable" (404): shown inline with Retry. */
   finalOutputError = $state<{ runId: string; text: string } | null>(null);
@@ -533,6 +534,7 @@ export class RunSync {
     this.finalOutputRunId = runId; // mark attempted up front — no duplicate fetches
     this.finalOutputAvailable = false;
     this.finalOutputHtml = '';
+    this.finalOutputRaw = '';
     this.finalOutputError = null;
     try {
       // The run-scoped route (ws Viewer), not /fs/read: that refuses the Otto
@@ -540,6 +542,7 @@ export class RunSync {
       const data = await readRunContext(runId, 'final-output.md');
       const html = await renderFinalOutputSrcdoc(data.content);
       if (this.run?.id !== runId) return; // the view moved on while this was in flight
+      this.finalOutputRaw = data.content;
       this.finalOutputHtml = html;
       this.finalOutputAvailable = true;
     } catch (e) {
@@ -557,6 +560,7 @@ export class RunSync {
   resetFinalOutput(): void {
     this.finalOutputRunId = null;
     this.finalOutputHtml = '';
+    this.finalOutputRaw = '';
     this.finalOutputAvailable = false;
     this.finalOutputError = null;
   }

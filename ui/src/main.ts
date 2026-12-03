@@ -1,12 +1,6 @@
 import { mount } from 'svelte';
 import './lib/tokens.css';
 import './app.css';
-// Cousine: a monospace (Croscore) font with proper Hebrew glyphs. Used as the
-// terminal's Hebrew fallback so RTL text renders crisp & aligned instead of
-// falling back to a non-mono system font. latin.css enables it as a full
-// primary option in the terminal font picker.
-import '@fontsource/cousine/latin.css';
-import '@fontsource/cousine/hebrew.css';
 import App from './App.svelte';
 import { mockEnabled } from './lib/api/mockGate';
 import { setToken, getToken, baseUrl } from './lib/api/client';
@@ -136,10 +130,49 @@ const app = mount(App, {
   target: document.getElementById('app')!,
 });
 
-// The session Chat view was removed in favour of Threads: drop the stale
-// per-session Terminal · Chat choices it persisted (harmless, just litter).
-// Lazy: the transcript store must stay out of the entry chunk (bundle budget).
-void import('./lib/stores/transcript.svelte').then(({ transcript }) => transcript.sweepRetiredViewKeys()).catch(() => {});
+// Lazy-load Cousine font faces out of the entry CSS/JS closure: eager only
+// after mount when the user picked Cousine or RTL/bidi mode, else on idle so
+// Hebrew terminal fallback and the Settings picker still have it ready.
+const loadCousineFonts = (): void => {
+  void import('@fontsource/cousine/hebrew.css').catch(() => {});
+  void import('@fontsource/cousine/latin.css').catch(() => {});
+};
+const scheduleIdle = (fn: () => void, timeout: number): void => {
+  const w = window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number };
+  if (w.requestIdleCallback) w.requestIdleCallback(fn, { timeout });
+  else setTimeout(fn, Math.min(timeout, 1500));
+};
+let needCousineNow = false;
+try {
+  needCousineNow =
+    localStorage.getItem('otto_term_font') === 'cousine' ||
+    localStorage.getItem('otto_direction') === 'rtl' ||
+    localStorage.getItem('otto_term_rtl_bidi') === '1';
+} catch {
+  /* storage unavailable */
+}
+if (needCousineNow) loadCousineFonts();
+else scheduleIdle(loadCousineFonts, 2500);
+
+// One-time sweep of retired per-session Terminal · Chat / Split keys.
+// Inlined and version-gated so subsequent launches skip scanning localStorage
+// and never pull transcript.svelte into boot.
+const RETIRED_VIEW_SWEPT_KEY = 'otto_retired_view_swept_v1';
+scheduleIdle(() => {
+  try {
+    if (localStorage.getItem(RETIRED_VIEW_SWEPT_KEY) === '1') return;
+    const retiredRe = /(^|::)otto_session_(view|split_frac):/;
+    const stale: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && retiredRe.test(k)) stale.push(k);
+    }
+    for (const k of stale) localStorage.removeItem(k);
+    localStorage.setItem(RETIRED_VIEW_SWEPT_KEY, '1');
+  } catch {
+    /* storage unavailable — nothing to clean up */
+  }
+}, 4000);
 
 // Register the PWA service worker (no-op in dev if sw.js isn't served).
 // When a NEW service worker takes control (after a deploy), reload once so the

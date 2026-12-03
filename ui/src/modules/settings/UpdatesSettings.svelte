@@ -12,6 +12,7 @@
 
   const s = $derived(updates.state);
   const source = $derived(s?.channel === 'source');
+  const busy = $derived(updates.restarting || updates.checkingBeforeRestart || s?.phase === 'restarting');
   const lastCheck = $derived(s?.last_check ? new Date(s.last_check * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'Not yet');
 </script>
 
@@ -30,6 +31,38 @@
         </div>
         <button class="btn" onclick={() => updates.openDialog(true)}>Check for updates</button>
       </div>
+      {#if !source && s?.phase === 'staged' && s.version}
+        <div class="upd-row upd-staged" data-testid="updates-staged-row">
+          <div class="grow">
+            {#if s.newer && !s.blocked}
+              <div class="row-title">Otto {s.newer.version} is available</div>
+              <div class="row-desc">
+                Otto {s.version} is downloaded and ready, or download {s.newer.version} instead without installing {s.version} first.
+              </div>
+              {#if s.error}<div class="upd-error">{s.error}</div>{/if}
+            {:else}
+              <div class="row-title">Otto {s.version} is ready to install</div>
+              <div class="row-desc">
+                {s.checking_newer ? 'Checking for a newer version…' : 'Restart Otto to finish installing.'}
+              </div>
+            {/if}
+          </div>
+          <div class="upd-actions">
+            {#if s.newer && !s.blocked}
+              <button class="btn" onclick={() => void updates.restartNow()} disabled={busy}>
+                Restart to update to {s.version}
+              </button>
+              <button class="btn primary" onclick={() => void updates.downloadNewer()} disabled={busy}>
+                Download {s.newer.version}
+              </button>
+            {:else}
+              <button class="btn primary" onclick={() => void updates.restartNow()} disabled={busy}>
+                Restart to update to {s.version}
+              </button>
+            {/if}
+          </div>
+        </div>
+      {/if}
       {#if s?.blocked}<div class="upd-blocked">{s.blocked}</div>{/if}
       {#if !source}
         <SettingToggle
@@ -78,6 +111,24 @@
     display: flex;
     align-items: center;
     gap: 12px;
+    flex-wrap: wrap;
+  }
+  .upd-staged {
+    padding: 10px 12px;
+    border-radius: var(--radius-m);
+    background: var(--accent-soft);
+    border: 1px solid var(--border);
+  }
+  .upd-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .upd-error {
+    color: var(--danger);
+    font-size: var(--fs-s);
+    margin-block-start: 4px;
   }
   .grow {
     flex: 1;

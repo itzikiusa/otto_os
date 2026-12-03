@@ -7,6 +7,7 @@
   import type { CommitInfo, RepoStatusResp } from '../../../lib/api/types';
   import { rel } from '../../../lib/stores/now.svelte';
   import { git } from '../../../lib/stores/git.svelte';
+  import { copyWithToast } from '../../../lib/clipboard';
   import { forgeLabel, prStepPossible } from '../../../lib/gitNextStep';
   import { router } from '../../../lib/router.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
@@ -36,6 +37,7 @@
     diffHeld: boolean;
     onresume: () => void;
     onfiletools: (e: MouseEvent, path: string) => void;
+    oncommitmenu?: (e: MouseEvent, commit: CommitInfo) => void;
     oncommitted: (sha: string) => void;
   }
   let {
@@ -54,6 +56,7 @@
     diffHeld,
     onresume,
     onfiletools,
+    oncommitmenu,
     oncommitted,
   }: Props = $props();
 
@@ -73,6 +76,22 @@
   function fmtDateTitle(iso: string): string {
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+  }
+
+  /** Split optional multi-line commit message/body from the subject. */
+  const commitMessage = $derived.by(() => {
+    if (!selectedCommit) return { subject: '', body: '' };
+    const extraBody = (selectedCommit as CommitInfo & { body?: string | null }).body?.trim() ?? '';
+    const nl = selectedCommit.subject.indexOf('\n');
+    if (nl === -1) return { subject: selectedCommit.subject, body: extraBody };
+    const head = selectedCommit.subject.slice(0, nl).trim();
+    const rest = selectedCommit.subject.slice(nl + 1).trim();
+    return { subject: head, body: [rest, extraBody].filter(Boolean).join('\n\n') };
+  });
+
+  function copySha(e: MouseEvent, c: CommitInfo): void {
+    const value = e.shiftKey ? c.sha : c.short_sha;
+    void copyWithToast(value, e.shiftKey ? 'full SHA' : 'SHA');
   }
 </script>
 
@@ -96,7 +115,13 @@
         <!-- One line that never wraps: sha, then the refs (each ellipsizes its
              own label, the group shrinks first). -->
         <div class="detail-title-row">
-          <span class="mono detail-sha">{selectedCommit.short_sha}</span>
+          <button
+            type="button"
+            class="mono detail-sha"
+            title="Copy {selectedCommit.short_sha} (Shift-click to copy full SHA {selectedCommit.sha})"
+            aria-label="Copy commit SHA {selectedCommit.short_sha}"
+            onclick={(e) => copySha(e, selectedCommit)}
+          >{selectedCommit.short_sha}</button>
           <span class="detail-refs">
             {#each chips as chip}
               <RefChip
@@ -110,8 +135,21 @@
               />
             {/each}
           </span>
+          {#if oncommitmenu}
+            <button
+              type="button"
+              class="icon-btn detail-more"
+              aria-haspopup="menu"
+              aria-label="Commit actions"
+              title="Commit actions"
+              onclick={(e) => oncommitmenu?.(e, selectedCommit)}
+            ><Icon name="more" size={14} /></button>
+          {/if}
         </div>
-        <div class="detail-subject">{selectedCommit.subject}</div>
+        <div class="detail-subject">{commitMessage.subject}</div>
+        {#if commitMessage.body}
+          <pre class="detail-body">{commitMessage.body}</pre>
+        {/if}
         <div class="detail-meta">
           <span class="detail-author">{selectedCommit.author}</span>
           <span class="dim detail-dot">·</span>
@@ -177,10 +215,41 @@
   }
   .detail-sha {
     flex-shrink: 0;
+    padding: 1px 4px;
+    border: none;
+    border-radius: var(--radius-s);
+    background: transparent;
     font-size: var(--fs-xs);
     color: var(--accent-text);
     font-weight: 600;
     letter-spacing: .06em;
+    cursor: pointer;
+  }
+  .detail-sha:hover {
+    background: var(--accent-soft);
+  }
+  .detail-sha:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
+  }
+  .detail-more {
+    flex-shrink: 0;
+    color: var(--text-dim);
+  }
+  .detail-body {
+    margin: 2px 0 0;
+    padding: 6px 8px;
+    max-height: 160px;
+    overflow: auto;
+    border-radius: var(--radius-s);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
   }
   .detail-refs {
     display: flex;

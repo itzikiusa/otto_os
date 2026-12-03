@@ -1,11 +1,11 @@
 // Path links, wired: which folders a session's printed paths are tried
-// against, asking the daemon (`GET /fs/stat`), and what a click or the link
-// menu does with the answer. The terminal (Terminal.svelte) and the chat /
-// Threads markdown (agents/conversation/Markdown.svelte) both come here, so a
-// path resolves the same way wherever it was printed. Resolution runs on a
-// click / menu / hover only — never while output streams.
+// against, asking the daemon (`POST /fs/resolve`, falling back to `GET /fs/stat`),
+// and what a click or the link menu does with the answer. The terminal
+// (Terminal.svelte) and the chat / Threads markdown (Markdown.svelte,
+// ToolStep.svelte) all come here, so a path resolves the same way wherever it
+// was printed.
 import { api, baseUrl } from '../api/client';
-import type { FsStat, Repo } from '../api/types';
+import type { FsResolveRequest, FsResolveResponse, FsStat, Repo } from '../api/types';
 import { copyWithToast } from '../clipboard';
 import { ctxMenu, type MenuItem } from '../contextmenu.svelte';
 import { isEmbedded, isTauri } from '../desktop';
@@ -15,7 +15,16 @@ import { openFile } from '../stores/openfile.svelte';
 import { ws } from '../stores/workspace.svelte';
 import { toasts } from '../toast.svelte';
 import { toastError } from '../toastError';
-import { notFoundDetail, orderRoots, resolvePathRef, type PathRef, type PathResolution, type StatAnswer } from './resolve';
+import {
+  PathResolveCache,
+  notFoundDetail,
+  orderRoots,
+  resolvePathRef,
+  type BatchResolveResult,
+  type PathRef,
+  type PathResolution,
+  type StatAnswer,
+} from './resolve';
 
 /** Where a link was printed: the session (PTY or runtime thread) and the
  *  folder it started in. Anything unknown is simply skipped. */
@@ -23,6 +32,7 @@ export interface PathLinkTarget {
   sessionId?: string | null;
   cwd?: string | null;
   workspaceId?: string | null;
+  extraRoots?: readonly (string | null | undefined)[];
 }
 
 /** Svelte context key: a host that renders chat markdown without the
@@ -31,7 +41,15 @@ export interface PathLinkTarget {
 export const PATH_LINK_CTX = 'pathLinkTarget';
 
 /** A parsed link (a TerminalLink, a chat file-ref): its path may be absent. */
-export type PathLinkRef = { path?: string; line?: number; col?: number };
+export type PathLinkRef = {
+  path?: string;
+  resolvedPath?: string;
+  isDir?: boolean;
+  line?: number;
+  endLine?: number;
+  col?: number;
+  endCol?: number;
+};
 
 /** How the host shows a resolved FILE (the chat's in-place preview); the
  *  default is the side panel's Files viewer. */
@@ -52,8 +70,7 @@ async function statViaApi(path: string): Promise<StatAnswer> {
   }
 }
 
-// Registered repos per workspace, fetched on demand (only when the session's
-// own folders did not have the path) and kept briefly.
+// Registered repos per workspace, fetched on demand and kept briefly.
 const REPO_TTL_MS = 30_000;
 const repoCache = new Map<string, { at: number; paths: Promise<string[]> }>();
 function workspaceRepoPaths(workspaceId: string): Promise<string[]> {
@@ -67,51 +84,142 @@ function workspaceRepoPaths(workspaceId: string): Promise<string[]> {
   return paths;
 }
 
-/** The candidate roots, in order: the session's folder and its extra
- *  folders (`meta.extra_dirs`) now; the repo holding that folder, the
- *  workspace's other repos and the workspace folder on demand. */
-export function pathLinkRoots(target: PathLinkTarget): { roots: string[]; more: () => Promise<string[]> } {
+/** The candidate roots, in order: the session's folder, extraRoots and
+ *  `meta.extra_dirs` now; the repo holding that folder, the workspace's other
+ *  repos and the workspace folder on demand. */
+export function pathLinkRoots(target: PathLinkTarget): { cwd: string; roots: string[]; more: () => Promise<string[]> } {
   const session = ws.getSession(target.sessionId ?? null);
-  const cwd = target.cwd || session?.cwd || '';
+  const cwd = (target.cwd || session?.cwd || '').replace(/\/+$/, '');
   const extra = session?.meta?.extra_dirs;
   const extraDirs = Array.isArray(extra) ? extra.filter((d): d is string => typeof d === 'string') : [];
-  const roots = orderRoots([cwd], extraDirs);
   const workspaceId = target.workspaceId ?? session?.workspace_id ?? ws.currentId ?? null;
+  const wsRoot = ws.workspaces.find((w) => w.id === workspaceId)?.root_path ?? null;
+  const roots = orderRoots([cwd], target.extraRoots ?? [], extraDirs, [wsRoot]);
   const more = async (): Promise<string[]> => {
-    const wsRoot = ws.workspaces.find((w) => w.id === workspaceId)?.root_path ?? null;
     const repos = workspaceId ? await workspaceRepoPaths(workspaceId) : [];
-    // The repo the session's folder sits in first (its git root), longest match.
     const own = repos.filter((r) => cwd === r || cwd.startsWith(`${r.replace(/\/+$/, '')}/`)).sort((a, b) => b.length - a.length);
     return orderRoots(own, repos, [wsRoot]).filter((r) => !roots.includes(r));
   };
-  return { roots, more };
+  return { cwd, roots, more };
 }
 
-// One answer per (link, roots): hits live a few seconds so a hover serves the
-// click that follows; misses live 30 s so repeated hovers don't re-probe missing paths.
-const RESOLVE_TTL_MS = 4_000;
-const RESOLVE_MISS_TTL_MS = 30_000;
-const resolved = new Map<string, { at: number; found?: boolean; res: Promise<PathResolution> }>();
-export function resolvePathLink(link: PathLinkRef, target: PathLinkTarget): Promise<PathResolution> {
-  const ref: PathRef = { path: link.path ?? '', line: link.line, col: link.col };
-  if (!ref.path) return Promise.resolve({ found: false, path: '', tried: [] });
-  const { roots, more } = pathLinkRoots(target);
-  const key = `${ref.path}\0${ref.line ?? ''}\0${ref.col ?? ''}\0${target.workspaceId ?? ''}\0${roots.join('\0')}`;
-  const hit = resolved.get(key);
-  if (hit) {
-    const ttl = hit.found === false ? RESOLVE_MISS_TTL_MS : RESOLVE_TTL_MS;
-    if (Date.now() - hit.at < ttl) return hit.res;
+// Shared 512-entry LRU cache + in-flight deduplication across terminal hover,
+// chat Markdown verification, and click resolution.
+const batchCache = new PathResolveCache();
+let resolveEndpointUnavailable = false;
+
+async function batchResolveViaApi(req: FsResolveRequest): Promise<BatchResolveResult[]> {
+  if (!resolveEndpointUnavailable) {
+    try {
+      const resp = await api.post<FsResolveResponse>('/fs/resolve', req);
+      if (resp && Array.isArray(resp.results)) return resp.results;
+    } catch (e) {
+      const status = (e as { status?: unknown } | null)?.status;
+      if (status === 404 || status === 405) {
+        resolveEndpointUnavailable = true;
+      } else {
+        throw e;
+      }
+    }
   }
-  if (resolved.size > 64) resolved.clear();
-  const entry: { at: number; found?: boolean; res: Promise<PathResolution> } = {
-    at: Date.now(),
-    res: resolvePathRef(ref, roots, statViaApi, more),
-  };
-  void entry.res.then((r) => {
-    entry.found = r.found;
+  // Fallback for older daemons without `POST /fs/resolve`: per-candidate `/fs/stat`.
+  const allRoots = orderRoots([req.cwd], req.roots ?? []);
+  return Promise.all(
+    req.candidates.map(async (candidate): Promise<BatchResolveResult> => {
+      const res = await resolvePathRef({ path: candidate }, allRoots, statViaApi);
+      if (res.found && res.verified) {
+        return { candidate, exists: true, path: res.path, is_dir: res.dir };
+      }
+      return { candidate, exists: false, is_dir: false };
+    }),
+  );
+}
+
+/** Synchronous cache lookup (0 ms) for hover/render hot paths. */
+export function getCachedPathLink(candidate: string, target: PathLinkTarget): BatchResolveResult | null {
+  if (!candidate) return null;
+  const { cwd, roots } = pathLinkRoots(target);
+  return batchCache.getCached(cwd, roots, candidate);
+}
+
+/** Verify a batch of candidate paths in ONE daemon call (with 512-entry LRU
+ *  cache + in-flight dedupe). */
+export async function resolvePathLinksBatch(
+  candidates: readonly string[],
+  target: PathLinkTarget,
+): Promise<Map<string, BatchResolveResult>> {
+  const unique = Array.from(new Set(candidates.filter(Boolean)));
+  if (unique.length === 0) return new Map();
+  const { cwd, roots } = pathLinkRoots(target);
+  return batchCache.resolveBatch(unique, {
+    cwd: cwd || undefined,
+    roots,
+    batchResolve: batchResolveViaApi,
   });
-  resolved.set(key, entry);
-  return entry.res;
+}
+
+export async function resolvePathLink(link: PathLinkRef, target: PathLinkTarget): Promise<PathResolution> {
+  if (link.resolvedPath) {
+    return {
+      found: true,
+      path: link.resolvedPath,
+      dir: !!link.isDir,
+      line: link.line,
+      endLine: link.endLine,
+      col: link.col,
+      endCol: link.endCol,
+      verified: true,
+    };
+  }
+  const ref: PathRef = { path: link.path ?? '', line: link.line, endLine: link.endLine, col: link.col, endCol: link.endCol };
+  if (!ref.path) return { found: false, path: '', tried: [] };
+
+  const { cwd, roots, more } = pathLinkRoots(target);
+  const firstBatch = await batchCache.resolveBatch([ref.path], {
+    cwd: cwd || undefined,
+    roots,
+    batchResolve: batchResolveViaApi,
+  });
+  const firstHit = firstBatch.get(ref.path);
+  if (firstHit?.exists && firstHit.path) {
+    return {
+      found: true,
+      path: firstHit.path,
+      dir: firstHit.is_dir,
+      line: ref.line,
+      endLine: ref.endLine,
+      col: ref.col,
+      endCol: ref.endCol,
+      verified: true,
+    };
+  }
+  // If relative path missed primary roots, try workspace's registered repos on demand.
+  const isAbs = ref.path.startsWith('/') || ref.path === '~' || ref.path.startsWith('~/');
+  if (!isAbs) {
+    const extra = await more().catch(() => [] as string[]);
+    if (extra.length > 0) {
+      const extraBatch = await batchCache.resolveBatch([ref.path], {
+        cwd: undefined,
+        roots: extra,
+        batchResolve: batchResolveViaApi,
+      });
+      const extraHit = extraBatch.get(ref.path);
+      if (extraHit?.exists && extraHit.path) {
+        return {
+          found: true,
+          path: extraHit.path,
+          dir: extraHit.is_dir,
+          line: ref.line,
+          endLine: ref.endLine,
+          col: ref.col,
+          endCol: ref.endCol,
+          verified: true,
+        };
+      }
+      return { found: false, path: ref.path, tried: [...roots, ...extra].map((r) => `${r}/${ref.path}`) };
+    }
+  }
+  return { found: false, path: ref.path, tried: isAbs ? [ref.path] : roots.map((r) => `${r}/${ref.path}`) };
 }
 
 /** Finder exists only in the desktop app talking to THIS Mac's daemon (paths
@@ -153,9 +261,7 @@ export async function activatePathLink(ref: PathLinkRef, target: PathLinkTarget,
   openResolved(await resolvePathLink(ref, target), opts);
 }
 
-/** The menu rows for a resolved link (exported for tests). `viewer` = the
- *  host has its own file viewer, so "Reveal in side panel" is a distinct
- *  action there (in the terminal, opening a file IS the side panel). */
+/** The menu rows for a resolved link (exported for tests). */
 export function pathLinkMenuItems(res: PathResolution, opts: PathLinkOpts, finder: boolean): MenuItem[] {
   const copy: MenuItem = { label: 'Copy path', icon: 'copy', action: () => void copyWithToast(res.path, 'the path') };
   if (!res.found) {
@@ -171,8 +277,8 @@ export function pathLinkMenuItems(res: PathResolution, opts: PathLinkOpts, finde
 }
 
 /** Right-click on a link: the menu, opened where the click was once the
- *  link is resolved (a local stat takes milliseconds). From the keyboard
- *  (⇧F10 / the context-menu key) it hangs under `anchor`, the link itself. */
+ *  link is resolved. From the keyboard (⇧F10 / context-menu key) it hangs
+ *  under `anchor`, the link itself. */
 export function showPathLinkMenu(e: MouseEvent, ref: PathLinkRef, target: PathLinkTarget, opts: PathLinkOpts = {}, anchor?: Element | null): void {
   e.preventDefault();
   e.stopPropagation();
@@ -188,6 +294,10 @@ export function showPathLinkMenu(e: MouseEvent, ref: PathLinkRef, target: PathLi
 /** Hover text: the printed path at once, the resolved one when known. */
 export function hoverPathLink(ref: PathLinkRef, target: PathLinkTarget, apply: (title: string) => void): void {
   if (!ref.path) return;
+  if (ref.resolvedPath) {
+    apply(`${ref.resolvedPath}${ref.isDir ? ' (folder)' : ''} — right-click for more`);
+    return;
+  }
   apply(ref.path);
   void resolvePathLink(ref, target).then((res) => {
     apply(res.found ? `${res.path}${res.dir ? ' (folder)' : ''} — right-click for more` : `${ref.path} — not found`);

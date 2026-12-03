@@ -11,6 +11,7 @@
   // own thread).
   import { api, isAbortError } from '../../lib/api/client';
   import type { DiffResp, Repo } from '../../lib/api/types';
+  import { copyWithToast } from '../../lib/clipboard';
   import Icon from '../../lib/components/Icon.svelte';
   import DetailsCard from '../../lib/components/DetailsCard.svelte';
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
@@ -32,6 +33,7 @@
   import { runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { runtimeViews } from './runtime/runtimeView.svelte';
   import { contextMeter } from './runtime/contextMeter';
+  import { toastError } from '../../lib/toastError';
   import { mcpServerRows, mcpSummary } from './runtime/mcpServers';
   import { mcpServersSheet } from './runtime/mcpServersSheet.svelte';
   import { gitAction } from './threadDetails';
@@ -72,6 +74,32 @@
     return typeof at === 'string' ? `resumes ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
   });
   const ctxMeter = $derived(contextMeter(threadId ? runtimeViews.projections[threadId]?.thread?.context_usage : null));
+  const ctxCompact = $derived(
+    threadId
+      ? (runtimeViews.projections[threadId]?.commands.find((c) => c.name === 'compact')?.name ?? null)
+      : null,
+  );
+  function openContextMenu(e: MouseEvent): void {
+    if (!ctxMeter || !threadId) return;
+    const id = threadId;
+    const cmd = ctxCompact;
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      { label: `Context · ${ctxMeter.text}`, disabled: true },
+      ...(cmd
+        ? [
+            {
+              label: 'Compact the conversation',
+              icon: 'fold' as const,
+              hint: `/${cmd}`,
+              title: 'Summarize the conversation so far and free context window',
+              action: () => {
+                void runtimeThreads.prompt(id, { text: `/${cmd}`, delivery: 'queue' }).catch((err) => toastError('Couldn’t compact conversation', err));
+              },
+            },
+          ]
+        : []),
+    ]);
+  }
   /** "MCP · N servers" (the thread's MCP server list, from its last start). */
   const mcpServers = $derived(threadId ? (runtimeViews.projections[threadId]?.mcpServers ?? null) : null);
   const mcpLine = $derived(mcpServers && mcpServers.length ? mcpSummary(mcpServerRows(mcpServers, [], 'The agent')) : null);
@@ -334,6 +362,17 @@
         <Icon name="folder" size={14} />
         <span class="dc-label mono" dir="ltr">{compactPath(project, homePath)}</span>
       </div>
+      {#if project}
+        <button
+          type="button"
+          class="icon-btn dc-copy"
+          aria-label="Copy folder path"
+          title="Copy folder path"
+          onclick={() => void copyWithToast(project, 'Copied folder path')}
+        >
+          <Icon name="copy" size={12} />
+        </button>
+      {/if}
       <button
         bind:this={openInEl}
         type="button"
@@ -353,11 +392,24 @@
 
   <div class="dc-group">
     {#if repo}
-      <button bind:this={branchEl} type="button" class="dc-row" aria-haspopup="menu" title="Switch branch" data-testid="details-branch" onclick={() => branchEl && void openBranchMenu(branchEl, repo)}>
-        <Icon name="branch" size={14} />
-        <span class="dc-label mono" dir="ltr">{branch ?? 'Detached HEAD'}</span>
-        <Icon name="chevronDown" size={12} />
-      </button>
+      <div class="dc-line">
+        <button bind:this={branchEl} type="button" class="dc-row dc-grow" aria-haspopup="menu" title="Switch branch" data-testid="details-branch" onclick={() => branchEl && void openBranchMenu(branchEl, repo)}>
+          <Icon name="branch" size={14} />
+          <span class="dc-label mono" dir="ltr">{branch ?? 'Detached HEAD'}</span>
+          <Icon name="chevronDown" size={12} />
+        </button>
+        {#if branch}
+          <button
+            type="button"
+            class="icon-btn dc-copy"
+            aria-label="Copy branch name"
+            title="Copy branch name"
+            onclick={() => void copyWithToast(branch, 'Copied branch name')}
+          >
+            <Icon name="copy" size={12} />
+          </button>
+        {/if}
+      </div>
       {#if action.kind !== 'none' && !agents}
       <div class="dc-line">
         <button
@@ -403,11 +455,11 @@
     {/if}
     {#if ctxMeter}
       <!-- How full the agent's context is (runtime/contextMeter.ts). -->
-      <div class="dc-row dc-static" title="Context: {ctxMeter.text}" data-testid="details-context">
+      <button type="button" class="dc-row" aria-haspopup="menu" title="Context: {ctxMeter.text}{ctxCompact ? ` — click to compact (/${ctxCompact})` : ''}" data-testid="details-context" onclick={openContextMenu}>
         <Icon name="gauge" size={14} />
         <span class="dc-label">Context</span>
         <span class="dc-stat mono" class:dc-warn={ctxMeter.tone === 'warning'} class:dc-danger={ctxMeter.tone === 'danger'} dir="ltr">{ctxMeter.pct} %</span>
-      </div>
+      </button>
     {/if}
   </div>
 
@@ -492,6 +544,13 @@
 
 <style>
 
+  .dc-copy {
+    flex: none;
+    opacity: 0.6;
+  }
+  .dc-copy:hover {
+    opacity: 1;
+  }
   .dc-add {
     color: var(--success);
   }

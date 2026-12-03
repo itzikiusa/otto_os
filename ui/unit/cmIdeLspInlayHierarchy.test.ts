@@ -61,16 +61,22 @@ test('server inlay hints and usage lenses replace the heuristic hints and in-fil
     await inlayInst.refresh!();
     inlayInst.destroy();
     assert.deepEqual(calls, ['textDocument/inlayHint', 'textDocument/codeLens', 'codeLens/resolve']);
-    assert.equal(dispatched.length, 1);
-    const tr: Transaction = state.update(dispatched[0]);
-    state = tr.state;
+    assert.equal(dispatched.length, 2, 'inlay hints and code lenses dispatch independently');
+    const startState = state;
+    const trs: Transaction[] = [];
+    for (const spec of dispatched) {
+      const next = state.update(spec);
+      trs.push(next);
+      state = next.state;
+    }
+    const tr = trs[trs.length - 1];
     assert.deepEqual(state.field(lspServerHintsField).owned, { hints: true, lenses: true });
     const field = state.field(lspServerHintsField);
     const server = [...widgets(field.hints, state.doc.length), ...widgets(field.lenses, state.doc.length)] as Array<{ label?: string; lens?: { title: string; locations: unknown[] } }>;
     assert.deepEqual(server.filter((w) => w.label).map((w) => w.label).sort(), [': i32', 'a:']);
     assert.deepEqual(server.filter((w) => w.lens).map((w) => [w.lens!.title, w.lens!.locations.length]), [['1 reference', 1]], 'the run lens is left out');
 
-    semInst.update({ view, state, startState: tr.startState, changes: tr.changes, transactions: [tr], docChanged: false, selectionSet: false, viewportChanged: false } as unknown as ViewUpdate);
+    semInst.update({ view, state, startState, changes: tr.changes, transactions: trs, docChanged: false, selectionSet: false, viewportChanged: false } as unknown as ViewUpdate);
     const after = widgets(semInst.decorations!, state.doc.length);
     assert.ok(!after.some((w) => w instanceof InlayHintWidget), 'no heuristic hint once the server answers');
     assert.ok(!after.some((w) => w instanceof CodeVisionWidget), 'no in-file count once the server has usage lenses');

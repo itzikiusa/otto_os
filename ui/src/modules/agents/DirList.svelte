@@ -4,6 +4,7 @@
   // Shared by New session (Options) and the pane's ⋯ › Additional directories.
   import type { Snippet } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { announce } from '../../lib/announce.svelte';
 
   interface Props {
     dirs: string[];
@@ -15,10 +16,18 @@
     onbrowse?: () => void;
   }
   let { dirs = $bindable(), draft = $bindable(), inputId, field, onbrowse }: Props = $props();
+  let dupNote = $state('');
 
   function add(): void {
     const path = draft.trim();
-    if (path !== '' && !dirs.includes(path)) dirs = [...dirs, path];
+    if (path === '') return;
+    if (dirs.includes(path)) {
+      dupNote = `“${path}” is already in the list.`;
+      announce(dupNote);
+      return;
+    }
+    dupNote = '';
+    dirs = [...dirs, path];
     draft = '';
   }
 </script>
@@ -28,19 +37,20 @@
     {#each dirs as dir (dir)}
       <li class="dir-row">
         <span class="dir-path mono" dir="ltr" title={dir}>{dir}</span>
-        <button type="button" class="dir-remove" title="Remove directory" aria-label="Remove {dir}" onclick={() => (dirs = dirs.filter((d) => d !== dir))}><Icon name="x" size={12} /></button>
+        <button type="button" class="dir-remove" title="Remove directory" aria-label="Remove {dir}" onclick={() => { dirs = dirs.filter((d) => d !== dir); dupNote = ''; }}><Icon name="x" size={12} /></button>
       </li>
     {/each}
   </ul>
 {/if}
 {#snippet input()}
-  <input dir="ltr" id={inputId} aria-label="Add a folder" class="input mono" bind:value={draft} spellcheck="false" placeholder="/absolute/path/to/repo" onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
+  <input dir="ltr" id={inputId} aria-label="Add a folder" class="input mono" bind:value={draft} oninput={() => (dupNote = '')} spellcheck="false" placeholder="/absolute/path/to/repo" onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
 {/snippet}
 <div class="dir-add">
   {#if field}{@render field(input)}{:else}{@render input()}{/if}
   {#if onbrowse}<button type="button" class="btn" onclick={onbrowse}>Browse…</button>{/if}
   <button type="button" class="btn" disabled={draft.trim() === ''} onclick={add}>Add</button>
 </div>
+{#if dupNote}<p class="dir-dup">{dupNote}</p>{/if}
 
 <style>
   .dir-list {
@@ -94,5 +104,10 @@
   .dir-add :global(.input) {
     flex: 1;
     min-width: 0;
+  }
+  .dir-dup {
+    margin: 4px 0 0;
+    font-size: var(--fs-xs);
+    color: var(--warning);
   }
 </style>

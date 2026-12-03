@@ -22,6 +22,8 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import StatusDot from '../../lib/components/StatusDot.svelte';
   import { events } from '../../lib/events.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { rel } from '../../lib/stores/now.svelte';
   import { sessionState, type SessionLike, type SessionStateInfo } from '../../lib/status';
   import Icon from '../../lib/components/Icon.svelte';
   import { splitter } from '../../lib/paneResizer';
@@ -34,20 +36,22 @@
   import { liveTracks, type Tracks } from './tileTracks';
   import { createTiledMountState } from './paneMountQueue.svelte';
 
-  // Max number of tiles allowed to hold a live terminal/WS at once. Visible,
-  // recently-focused tiles win the budget; everything else stays a placeholder.
-  // ONE source of truth with the split view's pane cap.
   const MAX_LIVE_TILES = MAX_PANES;
-  // Per-tile xterm scrollback (SA-05): up to MAX_LIVE_TILES terminals are live
-  // at once, each line ~12 B/cell. The maximized tile keeps SessionView's
-  // 10k primary default, and the daemon's 4000-row snapshot restores depth on
-  // maximize/reconnect.
   const TILE_SCROLLBACK = EMBED_SCROLLBACK;
 
-  // C3a: the user's drag order on top of the store order (unknown ids append,
-  // dead ids are skipped) — everything below counts/lays out `ordered`. The
-  // thread tabs tile too, as chats (always live: no terminal socket to budget).
-  const ordered = $derived(applyTileOrder([...ws.mainSessions, ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder));
+  let tileQuery = $state('');
+  let needsOnly = $state(false);
+  const allOrdered = $derived(applyTileOrder([...ws.mainSessions, ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder));
+  const needsCount = $derived(allOrdered.filter((s) => !('thread' in s) && ws.needsYou[s.id] === true).length);
+  const ordered = $derived.by(() => {
+    const q = tileQuery.trim().toLowerCase();
+    return allOrdered.filter((s) => {
+      if (needsOnly && ('thread' in s || ws.needsYou[s.id] !== true)) return false;
+      if (!q) return true;
+      const title = 'thread' in s ? s.id : `${s.title ?? ''} ${s.provider ?? ''} ${s.cwd ?? ''}`;
+      return title.toLowerCase().includes(q);
+    });
+  });
 
   // Column count scales with tile count: 1→1, 2-4→2, 5-9→3, 10+→4, capped on
   // phone (1 col) and tablet (2 cols) so tiles stay readable.
@@ -180,14 +184,23 @@
     stopActiveDrag?.();
     const shape = shapeKey;
     resizing = true;
-    const move = (ev: PointerEvent): void => {
-      if (shapeKey !== shape) return; // the grid reshaped under the drag
+    let raf = 0;
+    let pendingEv: PointerEvent | null = null;
+    const apply = (): void => {
+      raf = 0;
+      const ev = pendingEv;
+      if (!ev || shapeKey !== shape) return;
       const t = currentTracks();
       if (col) col.apply(t, splitOf(col, col.rtl ? col.start - ev.clientX : ev.clientX - col.start));
       if (row) row.apply(t, splitOf(row, ev.clientY - row.start));
       tracks = { ...tracks, [shape]: t };
     };
+    const move = (ev: PointerEvent): void => {
+      pendingEv = ev;
+      if (!raf) raf = requestAnimationFrame(apply);
+    };
     const cleanup = (persist: boolean): void => {
+      if (raf) { cancelAnimationFrame(raf); apply(); }
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
@@ -383,13 +396,49 @@
   const atCapacity = $derived(liveIds.size >= MAX_LIVE_TILES);
 
   function attach(id: string): void {
-    // Pin so it survives scrolling; openSession focuses the session's actual
-    // split leaf (or updates the focused leaf) so it becomes active at once.
     pinned.add(id);
     pinned = new Set(pinned);
     savePinned();
     ws.openSession(id);
   }
+  function unpinTile(id: string): void {
+    if (!pinned.delete(id)) return;
+    pinned = new Set(pinned);
+    savePinned();
+  }
+  function openPlaceholderMenu(e: MouseEvent, id: string): void {
+    e.preventDefault();
+    ctxMenu.show(e, [
+      { label: 'Attach terminal', icon: 'terminal', action: () => attach(id) },
+      { label: 'Open in tabbed view', icon: 'square', action: () => { ws.setViewMode('tabs'); ws.openSession(id); } },
+      { separator: true },
+      { label: 'Archive', icon: 'archive', action: () => void ws.requestArchive(id) },
+      { label: 'Delete…', icon: 'trash', danger: true, action: () => void ws.requestDeleteSession(id) },
+    ]);
+  }
+  // ⌘⌥←/→/↑/↓ navigates focus across the tiled grid.
+  $effect(() => {
+    if (ordered.length < 2 || maxed) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (!(e.metaKey || e.ctrlKey) || !e.altKey || e.shiftKey) return;
+      const dCol = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+      const dRow = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+      if (!dCol && !dRow) return;
+      const idx = Math.max(0, ordered.findIndex((s) => s.id === ws.activeSessionId));
+      const r = Math.floor(idx / cols);
+      const c = idx % cols;
+      const nr = Math.min(rows - 1, Math.max(0, r + dRow));
+      const nc = Math.min((tileRows[nr]?.length ?? 1) - 1, Math.max(0, c + dCol));
+      const next = tileRows[nr]?.[nc];
+      if (!next || next.id === ws.activeSessionId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      ws.openSession(next.id);
+      gridEl?.querySelector<HTMLElement>(`.tile-slot[data-tile-id="${CSS.escape(next.id)}"]`)?.scrollIntoView({ block: 'nearest' });
+    };
+    window.addEventListener('keydown', onKey, { capture: true });
+    return () => window.removeEventListener('keydown', onKey, { capture: true });
+  });
 
   /** The shared session state (lib/status.ts) for a placeholder tile. */
   function tileState(s: SessionLike & { id: string }): SessionStateInfo {
@@ -402,7 +451,7 @@
   }
 </script>
 
-{#if ordered.length === 0}
+{#if allOrdered.length === 0}
   <div class="tiled-empty">
     <EmptyState
       icon="terminal"
@@ -433,6 +482,18 @@
   </div>
 {:else}
   <div class="tiled-wrap">
+  {#if allOrdered.length >= 2}
+    <div class="tiled-bar">
+      <span class="tiled-stat">{liveIds.size}/{allOrdered.length} live</span>
+      {#if needsCount > 0 || needsOnly}
+        <button type="button" class="btn small ghost" class:active={needsOnly} aria-pressed={needsOnly} onclick={() => (needsOnly = !needsOnly)}>Needs you ({needsCount})</button>
+      {/if}
+      <input type="search" class="input tiled-search" dir="auto" aria-label="Filter tiles" placeholder="Filter tiles…" bind:value={tileQuery} />
+      {#if tracks[shapeKey]}
+        <button type="button" class="btn small ghost" title="Reset tile sizes to equal shares" onclick={resetTracks}>Equalize</button>
+      {/if}
+    </div>
+  {/if}
   <div class="tiled" class:resizing bind:this={gridEl} style={gridStyle}>
     {#each tileRows as tiles, r (r)}
       {#if r > 0}
@@ -492,6 +553,7 @@
             scrollback={TILE_SCROLLBACK}
             resumeOnOpen={false}
             dragKey={s.id}
+            onunpin={pinned.has(s.id) ? () => unpinTile(s.id) : undefined}
             ondragpane={(phase) => (tileDragId = phase === 'start' ? s.id : null)}
             onfocus={() => ws.openSession(s.id)}
             onclosepane={() => {}}
@@ -499,12 +561,12 @@
         {:else}
           <!-- Lightweight placeholder: no terminal, no WebSocket, no resume. -->
           <button
+            type="button"
             class="tile-placeholder"
             onclick={() => attach(s.id)}
-            title="Attach this session (opens its live terminal)"
+            oncontextmenu={(e) => openPlaceholderMenu(e, s.id)}
+            title="Attach this session (opens its live terminal) — right-click for options"
           >
-            <!-- A placeholder has no SessionView grip — its own header is the
-                 drag source so every tile can be reordered. -->
             <span
               role="presentation"
               class="ph-head"
@@ -514,9 +576,10 @@
             >
               <StatusDot state={tileState(s)} />
               <span class="ph-title" title={s.title ?? s.id}>{s.title ?? s.id}</span>
+              {#if s.last_active_at}<span class="ph-age">{rel(s.last_active_at, { compact: true })}</span>{/if}
               <span class="chip ph-chip">{s.provider ?? '?'}</span>
             </span>
-            <div class="ph-body">
+            <span class="ph-body">
               <Icon name="terminal" size={24} />
               {#if liveIds.has(s.id)}
                 <span class="ph-cta">Opening terminal…</span>
@@ -529,7 +592,7 @@
                   <span class="ph-hint">{placeholderHint(tileState(s))}</span>
                 {/if}
               {/if}
-            </div>
+            </span>
           </button>
         {/if}
             <!-- Corner grip: drags this tile's width (vs the tile to its right)
@@ -556,218 +619,44 @@
 {/if}
 
 <style>
-  .tiled-wrap {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-  }
-  .tiled {
-    display: grid;
-    /* Rows only; each row lays out its own tiles (see .trow). No `gap`: the
-       8px dividers are their own tracks. */
-    grid-template-columns: minmax(0, 1fr);
-    flex: 1 1 auto;
-    min-height: 0;
-    padding: 8px;
-    overflow: auto;
-    grid-auto-rows: minmax(220px, 1fr);
-  }
-  .trow {
-    display: grid;
-    min-width: 0;
-    min-height: 0;
-  }
-  .trow > :global(*) {
-    min-width: 0;
-    min-height: 0;
-  }
-  .tiled.resizing {
-    user-select: none;
-  }
-  .tiled.resizing :global(.pane),
-  .tiled.resizing :global(.tile-placeholder) {
-    pointer-events: none;
-  }
-  /* Dividers: an 8px track with a 2px line drawn at rest so the handle is
-     discoverable, brighter on hover / focus; the hit area (::before) reaches
-     6px into both neighbouring tiles like a window frame. */
-  .tgut {
-    position: relative;
-    /* In-pane range, above the panes' own chrome (≤ 5; the terminal is its own
-       stacking context via `contain`). The tiles are NOT `isolation: isolate`:
-       they host non-portalled Modals / the image Lightbox, which must still
-       rise above the app chrome. */
-    z-index: 8;
-    min-width: 0;
-    min-height: 0;
-  }
-  .tgut.col {
-    cursor: col-resize;
-  }
-  .tgut.r-gut {
-    cursor: row-resize;
-  }
-  .tgut::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-  }
-  .tgut.col::before {
-    inset: 0 -6px;
-  }
-  .tgut.r-gut::before {
-    inset: -6px 0;
-  }
-  .tgut::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    margin: auto;
-    background: var(--border);
-    border-radius: 2px;
-    transition: background var(--dur-fast) ease-out;
-  }
-  .tgut.col::after {
-    width: 2px;
-  }
-  .tgut.r-gut::after {
-    height: 2px;
-  }
-  .tgut:hover::after,
-  .tgut:focus-visible::after {
-    background: var(--accent-line-strong);
-  }
-  .tgut:focus-visible {
-    outline: none;
-  }
-  /* Corner grip: a window-style resize handle at the tile's bottom-right. */
-  .tile-corner {
-    position: absolute;
-    inset-inline-end: 0;
-    bottom: 0;
-    width: 18px;
-    height: 18px;
-    z-index: 9; /* over the divider it meets */
-    cursor: nwse-resize;
-    touch-action: none;
-  }
-  :global(html[dir='rtl']) .tile-corner {
-    cursor: nesw-resize;
-  }
-  .tile-corner.w:not(.h) {
-    cursor: ew-resize;
-  }
-  .tile-corner.h:not(.w) {
-    cursor: ns-resize;
-  }
-  .tile-corner::after {
-    content: '';
-    position: absolute;
-    inset-inline-end: 4px;
-    bottom: 4px;
-    width: 9px;
-    height: 9px;
-    border-inline-end: 2px solid var(--text-dim);
-    border-bottom: 2px solid var(--text-dim);
-    border-end-end-radius: 2px;
-    opacity: 0.45;
-  }
-  .tile-slot:hover .tile-corner::after,
-  .tile-corner:hover::after {
-    opacity: 1;
-    border-color: var(--accent);
-  }
-  /* The maximized tile is mounted straight into `.agents-body` (a block, not
-     the `.tiled-wrap` flex column the grid lives in), so `.tiled`'s `flex: 1`
-     is inert here and the pane's `height: 100%` would resolve against an
-     auto-height parent → the terminal collapsed to 0px (header only, black
-     body). Size it explicitly. */
-  .tiled.single {
-    display: block;
-    height: 100%;
-    overflow: hidden;
-  }
-  .tiled-empty {
-    height: 100%;
-  }
-  /* Each grid cell wraps either a live SessionView or a placeholder; it is the
-     element the IntersectionObserver watches. */
-  .tile-slot {
-    position: relative;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    border-radius: var(--radius-m);
-  }
-  .tile-slot.drag-over {
-    box-shadow: inset 0 0 0 2px var(--accent);
-  }
-  .tile-slot > :global(*) {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-  }
-  /* Placeholder: looks like a pane but holds no terminal/WS until attached. */
-  .tile-placeholder {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    width: 100%;
-    text-align: start;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    overflow: hidden;
-    background: var(--term-bg);
-    color: var(--text);
-    cursor: pointer;
-    transition: border-color var(--dur-fast) ease-out;
-  }
-  .tile-placeholder:hover {
-    border-color: var(--accent-line-strong);
-  }
-  .ph-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    height: 30px;
-    padding-block: 0; padding-inline: 10px 8px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-  .ph-title {
-    font-size: var(--fs-s);
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 180px;
-  }
-  .ph-chip {
-    height: 16px;
-    font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
-  }
-  .ph-body {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    color: var(--text-dim);
-  }
-  .ph-cta {
-    font-size: var(--fs-s);
-    font-weight: 600;
-    color: var(--text);
-  }
-  .ph-hint {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
+  .tiled-wrap { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  .tiled-bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px 0; flex-shrink: 0; font-size: var(--fs-xs); }
+  .tiled-stat { color: var(--text-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tiled-search { max-width: 220px; height: 24px; font-size: var(--fs-xs); margin-inline-start: auto; }
+  .tiled { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1 1 auto; min-height: 0; padding: 8px; overflow: auto; grid-auto-rows: minmax(220px, 1fr); }
+  .trow { display: grid; min-width: 0; min-height: 0; }
+  .trow > :global(*) { min-width: 0; min-height: 0; }
+  .tiled.resizing { user-select: none; }
+  .tiled.resizing :global(.pane), .tiled.resizing :global(.tile-placeholder) { pointer-events: none; }
+  .tgut { position: relative; z-index: 8; min-width: 0; min-height: 0; }
+  .tgut.col { cursor: col-resize; }
+  .tgut.r-gut { cursor: row-resize; }
+  .tgut::before { content: ''; position: absolute; inset: 0; }
+  .tgut.col::before { inset: 0 -6px; }
+  .tgut.r-gut::before { inset: -6px 0; }
+  .tgut::after { content: ''; position: absolute; inset: 0; margin: auto; background: var(--border); border-radius: 2px; transition: background var(--dur-fast) ease-out; }
+  .tgut.col::after { width: 2px; }
+  .tgut.r-gut::after { height: 2px; }
+  .tgut:hover::after, .tgut:focus-visible::after { background: var(--accent-line-strong); }
+  .tgut:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+  .tile-corner { position: absolute; inset-inline-end: 0; bottom: 0; width: 18px; height: 18px; z-index: 9; cursor: nwse-resize; touch-action: none; }
+  :global(html[dir='rtl']) .tile-corner { cursor: nesw-resize; }
+  .tile-corner.w:not(.h) { cursor: ew-resize; }
+  .tile-corner.h:not(.w) { cursor: ns-resize; }
+  .tile-corner::after { content: ''; position: absolute; inset-inline-end: 4px; bottom: 4px; width: 9px; height: 9px; border-inline-end: 2px solid var(--text-dim); border-bottom: 2px solid var(--text-dim); border-end-end-radius: 2px; opacity: 0.45; }
+  .tile-slot:hover .tile-corner::after, .tile-corner:hover::after { opacity: 1; border-color: var(--accent); }
+  .tiled.single { display: block; height: 100%; overflow: hidden; }
+  .tiled-empty { height: 100%; }
+  .tile-slot { position: relative; min-width: 0; min-height: 0; display: flex; border-radius: var(--radius-m); }
+  .tile-slot.drag-over { box-shadow: inset 0 0 0 2px var(--accent); }
+  .tile-slot > :global(*) { flex: 1; min-width: 0; min-height: 0; }
+  .tile-placeholder { display: flex; flex-direction: column; min-width: 0; min-height: 0; width: 100%; padding: 0; text-align: start; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; background: var(--term-bg); color: var(--text); cursor: pointer; transition: border-color var(--dur-fast) ease-out; }
+  .tile-placeholder:hover { border-color: var(--accent-line-strong); }
+  .ph-head { display: flex; align-items: center; gap: 8px; height: 30px; width: 100%; padding-block: 0; padding-inline: 10px 8px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .ph-title { flex: 1; min-width: 0; font-size: var(--fs-s); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ph-age { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .ph-chip { height: 16px; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; flex-shrink: 0; }
+  .ph-body { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--text-dim); }
+  .ph-cta { font-size: var(--fs-s); font-weight: 600; color: var(--text); }
+  .ph-hint { font-size: var(--fs-xs); color: var(--text-dim); }
 </style>

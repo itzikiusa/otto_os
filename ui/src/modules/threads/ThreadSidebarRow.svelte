@@ -156,19 +156,17 @@
     {#if hasProviderIcon(s.provider)}<span class="tr-prov" title={harnessLabel(s.provider)}><ProviderIcon provider={s.provider} size={12} /></span>{:else}<span class="tr-prov tr-prov-name">{harnessLabel(s.provider)}</span>{/if}
   {/snippet}
   {#snippet actions()}
-    {#if variant !== 'pinned'}
-      <button
-        type="button"
-        class="icon-btn"
-        class:tr-pin-on={pinned}
-        aria-label="{pinned ? 'Unpin' : 'Pin'} {s.title}"
-        title={pinned ? 'Unpin thread' : 'Pin thread'}
-        data-testid="thread-pin-{s.id}"
-        onclick={() => threads.togglePin(s.id)}
-      >
-        <Icon name="star" size={12} />
-      </button>
-    {/if}
+    <button
+      type="button"
+      class="icon-btn"
+      class:tr-pin-on={pinned}
+      aria-label="{pinned ? 'Unpin' : 'Pin'} {s.title}"
+      title={pinned ? 'Unpin thread' : 'Pin thread'}
+      data-testid="thread-pin-{s.id}"
+      onclick={() => threads.togglePin(s.id)}
+    >
+      <Icon name="star" size={12} />
+    </button>
     <button
       type="button"
       class="icon-btn"

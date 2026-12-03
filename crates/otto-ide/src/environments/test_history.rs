@@ -82,13 +82,17 @@ impl TestHistory {
     /// it finished). Empty for a run that is no longer known.
     pub(super) fn sessions_for(&self, user: &User, run_id: &str) -> Result<Vec<IdeTestSession>> {
         let inner = self.lock();
-        let found = inner.running.get(run_id).cloned().or_else(|| {
-            inner
-                .sessions
-                .iter()
-                .find(|(_, _, s)| s.run_id == run_id)
-                .map(|(o, k, _)| (o.clone(), k.clone()))
-        });
+        let found: Option<(&str, &str)> = inner
+            .running
+            .get(run_id)
+            .map(|(o, k)| (o.as_str(), k.as_str()))
+            .or_else(|| {
+                inner
+                    .sessions
+                    .iter()
+                    .find(|(_, _, s)| s.run_id == run_id)
+                    .map(|(o, k, _)| (o.as_str(), k.as_str()))
+            });
         let Some((owner, key)) = found else {
             return Ok(Vec::new());
         };
@@ -100,7 +104,7 @@ impl TestHistory {
         Ok(inner
             .sessions
             .iter()
-            .filter(|(o, k, _)| *o == owner && *k == key)
+            .filter(|(o, k, _)| o == owner && k == key)
             .map(|(_, _, s)| s.clone())
             .collect())
     }

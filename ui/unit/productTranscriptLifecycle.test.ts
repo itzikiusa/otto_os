@@ -147,7 +147,7 @@ for (const action of ['close', 'no-results query', 'normal reveal']) {
     const overview = overviewProvider(f.product);
     let paints = 0;
     const state = componentFunctions(new URL('../src/lib/components/FindInPage.svelte', import.meta.url), ['goTo', 'runSearch', 'dropRanges'], {
-      query: 'Body', searched: 'body', MAX_MATCHES: 5000, navSeq: 0,
+      query: 'Body', matchCase: false, debounceTimer: null, clearTimeout, searched: 'body', MAX_MATCHES: 5000, navSeq: 0,
       rowMatches: [{ p: overview.provider, row: 0, nth: 0 }], ranges: [], totalCount: 1, currentIdx: 0,
       currentRange: null, truncated: false, searching: false, searchError: '', searchSequence: 0,
       searchAbort: new AbortController(), AbortController, findInPage: { open: true },

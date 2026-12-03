@@ -26,12 +26,16 @@
     sendTestId: string;
     onstop: () => void;
     onsend: () => void;
+    onalt?: () => void;
   }
-  let { action, canSteer, agent, sendDisabled, stopping, waiting, running, stopTestId, sendTestId, onstop, onsend }: Props = $props();
+  let { action, canSteer, agent, sendDisabled, stopping, waiting, running, stopTestId, sendTestId, onstop, onsend, onalt }: Props = $props();
   const mac = isMacPlatform();
   const stopKeys = mac ? 'Esc · ⌘.' : 'Esc · Ctrl+.';
   const ICON: Record<Exclude<PrimaryAction, 'stop'>, IconName> = { send: 'arrowUp', queue: 'clock', steer: 'zap' };
   const named = $derived(primaryLabel(action, { agent, canSteer, mac }));
+  const altAction = $derived<Exclude<PrimaryAction, 'stop' | 'send'> | null>(
+    running && canSteer && (action === 'queue' || action === 'steer') ? (action === 'queue' ? 'steer' : 'queue') : null,
+  );
 </script>
 
 {#if running}
@@ -51,6 +55,20 @@
   </button>
 {/if}
 {#if action !== 'stop'}
+  {#if altAction && onalt}
+    <button
+      type="button"
+      class="rt-alt"
+      aria-label={altAction === 'steer' ? 'Steer mid-turn' : 'Queue after turn'}
+      title={altAction === 'steer' ? 'Steer mid-turn (⌘↵)' : 'Queue after turn (⌘↵)'}
+      disabled={sendDisabled}
+      onmousedown={(e) => e.preventDefault()}
+      onclick={onalt}
+    >
+      <Icon name={ICON[altAction]} size={12} />
+      <span class="rt-word">{altAction === 'steer' ? 'Steer' : 'Queue'}</span>
+    </button>
+  {/if}
   <button
     type="button"
     class="rt-send"
@@ -109,6 +127,34 @@
   .rt-send.small {
     inline-size: 24px;
     block-size: 24px;
+  }
+  .rt-alt {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    block-size: 28px;
+    padding-inline: 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .rt-alt:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .rt-alt:disabled {
+    opacity: var(--disabled-opacity);
+    cursor: default;
+  }
+  .rt-alt:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 2px;
   }
   .rt-send:disabled {
     background: var(--surface-3);

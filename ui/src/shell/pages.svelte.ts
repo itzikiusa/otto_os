@@ -225,38 +225,65 @@ type IdleWindow = Window & {
 
 /** Input-quiet window the timer fallback waits for (perf F9). */
 const INPUT_QUIET_MS = 800;
-/** `performance.now()` of the last click / key / wheel in this document. */
+const IDLE_INPUT_EVENTS = ['pointerdown', 'keydown', 'wheel'] as const;
+/** `performance.now()` of the last click / key / wheel while an idle callback is pending. */
 let lastInput = -Infinity;
-if (typeof window !== 'undefined') {
-  const note = (): void => {
-    lastInput = performance.now();
-  };
-  for (const type of ['pointerdown', 'keydown', 'wheel'] as const) {
-    window.addEventListener(type, note, { capture: true, passive: true });
+let idleWaiters = 0;
+const noteIdleInput = (): void => {
+  lastInput = performance.now();
+};
+
+function attachIdleInput(): void {
+  if (idleWaiters++ === 0 && typeof window !== 'undefined') {
+    for (const type of IDLE_INPUT_EVENTS) {
+      window.addEventListener(type, noteIdleInput, { capture: true, passive: true });
+    }
+  }
+}
+
+function detachIdleInput(): void {
+  if (idleWaiters > 0 && --idleWaiters === 0 && typeof window !== 'undefined') {
+    for (const type of IDLE_INPUT_EVENTS) {
+      window.removeEventListener(type, noteIdleInput, { capture: true });
+    }
   }
 }
 
 /** Run `cb` when the main thread is idle. WKWebView has no
  *  requestIdleCallback, so it falls back to a short timer — deferred while
- *  the person is clicking or typing, so a page chunk's parse/evaluate never
- *  competes with their first interactions after boot. */
+ *  the person is clicking or typing, with input listeners attached ONLY while
+ *  an idle callback is pending and detached as soon as it fires or cancels. */
 function whenIdle(cb: () => void, timeout: number): () => void {
   const w = window as IdleWindow;
   if (w.requestIdleCallback) {
     const id = w.requestIdleCallback(cb, { timeout });
     return () => w.cancelIdleCallback?.(id);
   }
-  let t: ReturnType<typeof setTimeout>;
+  let t: ReturnType<typeof setTimeout> | null = null;
+  let done = false;
+  const cleanup = (): void => {
+    if (done) return;
+    done = true;
+    if (t !== null) {
+      clearTimeout(t);
+      t = null;
+    }
+    detachIdleInput();
+  };
+  attachIdleInput();
   const attempt = (): void => {
+    t = null;
+    if (done) return;
     const quiet = performance.now() - lastInput;
     if (quiet < INPUT_QUIET_MS) {
       t = setTimeout(attempt, INPUT_QUIET_MS - quiet);
       return;
     }
+    cleanup();
     cb();
   };
   t = setTimeout(attempt, 120);
-  return () => clearTimeout(t);
+  return cleanup;
 }
 
 /**
@@ -266,7 +293,7 @@ function whenIdle(cb: () => void, timeout: number): () => void {
  * side pane shows one module, so it loads just that one (hover prefetch still
  * covers anything it links to).
  */
-export function prefetchPagesWhenIdle(keys: readonly string[], startDelayMs = 400): () => void {
+export function prefetchPagesWhenIdle(keys: readonly string[], startDelayMs = 2000): () => void {
   const queue = keys.filter((k) => k in LOADERS && k !== 'snip' && k !== 'plugin');
   let cancel: (() => void) | null = null;
   let stopped = false;
@@ -295,17 +322,71 @@ function navIdAt(target: EventTarget | null): string | null {
   return el ? (el as HTMLElement).dataset.navId ?? null : null;
 }
 
-/** Hover/focus on any `[data-nav-id]` control starts that page's chunk, so a
- *  click ~100 ms later finds it ready even before the idle prefetch got there. */
+/** Hover-intent delay before prefetching a hovered nav item, avoiding wasted
+ *  chunk downloads/parses when sweeping the pointer across the sidebar. */
+const NAV_HOVER_INTENT_MS = 65;
+
+/** Hover-intent (65 ms), immediate `pointerdown`, and keyboard `focusin` on any
+ *  `[data-nav-id]` control warm that page's chunk idempotently per module ID. */
 export function installNavPrefetch(): () => void {
-  const warm = (e: Event): void => {
-    const id = navIdAt(e.target);
-    if (id) void preloadRoute(id.split('/'));
+  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+  let hoveredId: string | null = null;
+
+  const clearHover = (): void => {
+    if (hoverTimer !== null) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+    hoveredId = null;
   };
-  document.addEventListener('pointerover', warm, { passive: true });
-  document.addEventListener('focusin', warm);
+
+  const warmNow = (id: string): void => {
+    const parts = id.split('/');
+    const key = pageKeyOf(parts);
+    if (!key || resolved.has(key) || pending.has(key)) return;
+    void loadPage(key).catch(() => {});
+  };
+
+  const onPointerOver = (e: Event): void => {
+    const id = navIdAt(e.target);
+    if (!id) {
+      clearHover();
+      return;
+    }
+    if (id === hoveredId) return;
+    clearHover();
+    const parts = id.split('/');
+    const key = pageKeyOf(parts);
+    if (!key || resolved.has(key) || pending.has(key)) return;
+    hoveredId = id;
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      hoveredId = null;
+      void loadPage(key).catch(() => {});
+    }, NAV_HOVER_INTENT_MS);
+  };
+
+  const onPointerOut = (e: Event): void => {
+    if (!hoveredId) return;
+    const related = (e as PointerEvent).relatedTarget ?? null;
+    if (navIdAt(related) !== hoveredId) clearHover();
+  };
+
+  const onImmediate = (e: Event): void => {
+    clearHover();
+    const id = navIdAt(e.target);
+    if (id) warmNow(id);
+  };
+
+  document.addEventListener('pointerover', onPointerOver, { passive: true });
+  document.addEventListener('pointerout', onPointerOut, { passive: true });
+  document.addEventListener('pointerdown', onImmediate, { passive: true });
+  document.addEventListener('focusin', onImmediate);
   return () => {
-    document.removeEventListener('pointerover', warm);
-    document.removeEventListener('focusin', warm);
+    clearHover();
+    document.removeEventListener('pointerover', onPointerOver);
+    document.removeEventListener('pointerout', onPointerOut);
+    document.removeEventListener('pointerdown', onImmediate);
+    document.removeEventListener('focusin', onImmediate);
   };
 }

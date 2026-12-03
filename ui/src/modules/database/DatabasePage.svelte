@@ -21,7 +21,6 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import SchemaTree from './SchemaTree.svelte';
   import QueryEditor from './QueryEditor.svelte';
-  import ConnectionComparison from './ConnectionComparison.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -29,9 +28,7 @@
   import type { ConnectionPrefill } from '../connections/ConnectionForm.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent, whenIdle } from '../../lib/lazy-component.svelte';
-  import SshPane from './SshPane.svelte';
   import DbConnErrorBanner from './DbConnErrorBanner.svelte';
-  import DiagnoseAside from './DiagnoseAside.svelte';
   import { connDiagnose } from './diagnose.svelte';
   import { sshTabs } from './ssh-tabs.svelte';
   import DbSavedHistorySidebar from './DbSavedHistorySidebar.svelte';
@@ -70,7 +67,11 @@
   const DashboardsLazy = lazyComponent(() => import('./Dashboards.svelte'));
   const ClusterViewerLazy = lazyComponent(() => import('../brokers/ClusterViewer.svelte'));
   const ClusterFormLazy = lazyComponent(() => import('../brokers/ClusterForm.svelte'));
+  const ConnectionComparisonLazy = lazyComponent(() => import('./ConnectionComparison.svelte'));
+  const DiagnoseAsideLazy = lazyComponent(() => import('./DiagnoseAside.svelte'));
+  const SshPaneLazy = lazyComponent(() => import('./SshPane.svelte'));
   const SftpLazy = lazyComponent(() => import('../connections/SftpBrowser.svelte'));
+  let sftpConn = $state<Connection | null>(null);
   // The assistant embeds a Terminal (xterm) — only loaded when it's opened.
   const AssistantLazy = lazyComponent(() => import('./DbAssistantPanel.svelte'));
   // Dialogs only ever shown as modals: off the first paint.
@@ -276,6 +277,7 @@
     registry.register('connections', [
       { id: 'conn.list', title: 'Show the connection list', group: 'Connections', keywords: 'picker sidebar profiles', run: showConnections },
       { id: 'conn.sidebar', title: 'Hide or show the tables', group: 'Connections', shortcut: '⌘B', keywords: 'toggle collapse tree schema sidebar', run: () => pageNav.toggle?.() },
+      ...(!comparePin.value ? [{ id: 'db.compare-results', title: 'Compare results', group: 'Database', keywords: 'compare connection query results side by side', run: toggleCompare }] : []),
     ]),
   );
   async function onConnSaved(c: Connection): Promise<void> {
@@ -528,6 +530,11 @@
   function envBadge(c: EnvGuarded): boolean {
     return envTone(c.environment).key !== 'dev' || c.read_only;
   }
+  const activeGuarded = $derived<EnvGuarded | null>(
+    activeCluster ?? (activeSsh ? sshConn(activeSsh.connId) : database.selectedConn),
+  );
+  const activeIsProd = $derived(activeGuarded ? isProdConn(activeGuarded) : false);
+  const activeIsGuarded = $derived(activeGuarded ? isGuardedConn(activeGuarded) : false);
 </script>
 
 <div class="db-root">
@@ -585,7 +592,7 @@
             disabled={!editorBar.cur.canRun || database.activeConnStatus?.phase === 'error'}
             title={database.activeConnStatus?.phase === 'error' ? `Can’t connect — ${connState.detail || 'see the error below'}` : editorBar.cur.runTitle}
             onclick={() => editorBar.cur?.run()}
-          ><Icon name="play" size={12} /> Run <span class="kbd">⌘↵</span></button>
+          ><Icon name="play" size={12} /> {editorBar.cur.runLabel} <span class="kbd">⌘↵</span></button>
         {/if}
       {/if}
     {/if}
@@ -612,7 +619,7 @@
       </ListPane>
     {/snippet}
 
-  <div class="db-main" class:danger-rail={database.isProd} class:guard-rail={database.isGuarded && !database.isProd}>
+  <div class="db-main" class:danger-rail={activeIsProd} class:guard-rail={activeIsGuarded && !activeIsProd}>
     {#if !hasAnyTab && connsSettled && !isPage}
       <EmptyState icon="db" title="No connection open" body="Open one from the connection list." actionLabel="Open connections" onaction={showConnections} />
     {:else if !hasAnyTab}
@@ -651,7 +658,7 @@
         {/each}
         {#each brokers.openClusters as cl (cl.id)}
           {@const on = database.activePane?.kind === 'kafka' && database.activePane.id === cl.id}
-          <div use:rowMenu class="conn-tab" class:active={on} class:prod={isProdConn(cl)} role="presentation" oncontextmenu={(e) => { e.preventDefault(); clusterMenu(e, cl); }}>
+          <div use:rowMenu class="conn-tab" class:active={on} class:prod={isProdConn(cl)} class:guarded={isGuardedConn(cl) && !isProdConn(cl)} role="presentation" oncontextmenu={(e) => { e.preventDefault(); clusterMenu(e, cl); }}>
             <button class="conn-tab-main" role="tab" aria-selected={on} tabindex={connTabStop(on, `kafka:${cl.id}`)} onclick={() => openCluster(cl)} title={cl.name}>
               <span class="conn-tab-glyph kafka"><Icon name={engineGlyph('kafka')} size={12} /></span>
               <span class="conn-tab-name ellipsis">{cl.name}</span>
@@ -665,7 +672,7 @@
           {@const on = database.activePane?.kind === 'ssh' && database.activePane.id === s.connId}
           {@const sc = sshConn(s.connId)}
           {@const ended = sshTabs.liveness(s.sessionId) === 'exited'}
-          <div use:rowMenu class="conn-tab" class:active={on} class:prod={!!sc && isProdConn(sc)} role="presentation" data-testid="ssh-tab" oncontextmenu={(e) => { e.preventDefault(); sshMenu(e, s); }}>
+          <div use:rowMenu class="conn-tab" class:active={on} class:prod={!!sc && isProdConn(sc)} class:guarded={!!sc && isGuardedConn(sc) && !isProdConn(sc)} role="presentation" data-testid="ssh-tab" oncontextmenu={(e) => { e.preventDefault(); sshMenu(e, s); }}>
             <button class="conn-tab-main" role="tab" aria-selected={on} aria-describedby={ended ? `ssh-st-${s.connId}` : undefined} tabindex={connTabStop(on, `ssh:${s.connId}`)} onclick={() => database.focusSsh(s.connId)} title={s.name}>
               <span class="conn-tab-glyph {s.kind}"><Icon name={engineGlyph(s.kind)} size={12} /></span>
               <span class="conn-tab-name ellipsis">{s.name}</span>
@@ -681,14 +688,14 @@
 
       {#if database.activePane?.kind === 'kafka'}
         {#if activeCluster}
-          <LazyMount lazy={ClusterViewerLazy} what="the Kafka cluster viewer" props={{ cluster: activeCluster, onEdit: editCluster, onRemove: (c: BrokerCluster) => void deleteCluster(c) }} />
+          <LazyMount lazy={ClusterViewerLazy} what="the Kafka cluster viewer" props={{ cluster: activeCluster, embedded: true, onEdit: editCluster, onRemove: (c: BrokerCluster) => void deleteCluster(c) }} />
         {:else}
           <EmptyState icon="box" title="Cluster closed" body="This Kafka cluster tab is no longer open." />
         {/if}
       {:else if database.activePane?.kind === 'ssh'}
         {#if activeSsh}
           {@const sc = sshConn(activeSsh.connId)}
-          <SshPane tab={activeSsh} conn={sc} onreconnect={() => sc && void openTerminal(sc, true)} onedit={editableConn(sc)} />
+          <LazyMount lazy={SshPaneLazy} what="the terminal" variant="panel" props={{ tab: activeSsh, conn: sc, onreconnect: () => sc && void openTerminal(sc, true), onedit: editableConn(sc), onsftp: () => sc && (sftpConn = sc) }} />
         {:else}
           <EmptyState icon="terminal" title="Session closed" body="This terminal tab is no longer open." />
         {/if}
@@ -700,19 +707,17 @@
         <div class="main-body">
           {#if errDetails || viewport.isPhone}<DbConnErrorBanner onedit={editableConn(database.selectedConn)} onretry={viewport.isPhone ? retryConn : undefined} {retrying} />{/if}
           {#key database.accessRevision}
-          <ConnectionComparison enabled={database.mainTab === 'query'}>
-          {#if database.mainTab === 'query'}
-            <QueryEditor />
-          {:else if database.mainTab === 'builder'}
-            <LazyMount lazy={QueryBuilderLazy} what="the query builder" />
-          {:else if database.mainTab === 'structure'}
-            <LazyMount lazy={StructureLazy} what="the structure view" />
-          {:else if database.mainTab === 'diagram'}
-            <LazyMount lazy={DiagramLazy} what="the diagram" />
+          {#if comparePin.value !== null}
+            <LazyMount lazy={ConnectionComparisonLazy} what="the comparison view" variant="panel">
+              {#snippet children(CC)}
+                <CC enabled={database.mainTab === 'query'}>
+                  {@render activeMainView()}
+                </CC>
+              {/snippet}
+            </LazyMount>
           {:else}
-            <LazyMount lazy={DashboardsLazy} what="dashboards" />
+            {@render activeMainView()}
           {/if}
-          </ConnectionComparison>
           {/key}
         </div>
         <!-- The DB assistant is this row's Detail pane (DbAssistantPanel). -->
@@ -723,11 +728,29 @@
       {/if}
     {/if}
   </div>
-    {#snippet detail()}<DiagnoseAside editFor={editableConn} />{/snippet}
+    {#snippet detail()}
+      {#if connDiagnose.active || connDiagnose.consent}
+        <LazyMount lazy={DiagnoseAsideLazy} what="the diagnosis panel" quiet props={{ editFor: editableConn }} />
+      {/if}
+    {/snippet}
   </ListDetail>
 </div>
 </PageBody>
 </div>
+
+{#snippet activeMainView()}
+  {#if database.mainTab === 'query'}
+    <QueryEditor />
+  {:else if database.mainTab === 'builder'}
+    <LazyMount lazy={QueryBuilderLazy} what="the query builder" />
+  {:else if database.mainTab === 'structure'}
+    <LazyMount lazy={StructureLazy} what="the structure view" />
+  {:else if database.mainTab === 'diagram'}
+    <LazyMount lazy={DiagramLazy} what="the diagram" />
+  {:else}
+    <LazyMount lazy={DashboardsLazy} what="dashboards" />
+  {/if}
+{/snippet}
 
 {#snippet schemaSideBody()}
   {#if database.sideTab === 'saved' || database.sideTab === 'history'}
@@ -785,6 +808,9 @@
       req.done({ exported: false });
     },
   }} />
+{/if}
+{#if sftpConn}
+  <LazyMount lazy={SftpLazy} what="the SFTP browser" quiet onerror={() => (sftpConn = null)} props={{ conn: sftpConn, onclose: () => (sftpConn = null) }} />
 {/if}
 
 <style>
@@ -857,7 +883,7 @@
   }
   /* Read-only (non-prod) connection → a softer amber rail. */
   .db-main.guard-rail {
-    border-inline-start: 3px solid var(--status-working);
+    border-inline-start: 3px solid var(--status-warn);
   }
   /* Prod / guarded connection tabs get a tinted edge. */
   .conn-tab.prod {
@@ -867,7 +893,7 @@
     border-color: color-mix(in srgb, var(--status-exited) 65%, transparent);
   }
   .conn-tab.guarded {
-    border-color: color-mix(in srgb, var(--status-working) 40%, transparent);
+    border-color: color-mix(in srgb, var(--status-warn) 45%, transparent);
   }
   /* Top-level connection tabs (Workbench-style), above the main tab row. */
   .conn-tabs {

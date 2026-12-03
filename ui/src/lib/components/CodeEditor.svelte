@@ -7,6 +7,7 @@
   let coreThemeMod: typeof CmIdeThemeType | null = null;
   let coreHistMod: typeof CmIdeHistType | null = null;
   let coreSmartMod: typeof CmEditorSmartType | null = null;
+  const coreReadyListeners = new Set<() => void>();
   export function registerIdeEditorCore(
     themeMod: typeof CmIdeThemeType,
     histMod?: typeof CmIdeHistType | null,
@@ -15,6 +16,9 @@
     coreThemeMod = themeMod;
     if (histMod) coreHistMod = histMod;
     if (smartMod) coreSmartMod = smartMod;
+    for (const fn of [...coreReadyListeners]) {
+      try { fn(); } catch { /* ignore */ }
+    }
   }
 </script>
 
@@ -61,7 +65,7 @@
     gotoLine?: number | null; gotoCol?: number | null; findOwner?: boolean; placeholder?: string;
     wrap?: boolean; keepStates?: boolean; historyKey?: ((path: string) => { key: string; persist: boolean } | null) | null;
     oncopy?: ((text: string) => void) | null; lsp?: boolean; sqlDialect?: SqlDialectName; highlightLineLimit?: number;
-    ideMode?: boolean; connectionId?: string | null; projectFolders?: string[];
+    ideMode?: boolean; mdAssist?: boolean; connectionId?: string | null; projectFolders?: string[];
     savedContent?: string | null; gitBaseContent?: string | null;
     breakpoints?: IdeBreakpoint[]; breakpointsMuted?: boolean; blameByLine?: Record<number, string> | null;
     onToggleBreakpoint?: ((line: number) => void) | null; onEditBreakpoint?: ((line: number, event?: MouseEvent) => void) | null; onBreakpointsMoved?: ((path: string, moves: CmIdeMod.IdeBreakpointMove[]) => void) | null;
@@ -90,7 +94,7 @@
     path, content, root, language, readOnly = true, onchange, completionSource = null, autoTriggerGate = null,
     minimal = false, onsubmit, onselect, gotoLine = null, gotoCol = null, findOwner = true, placeholder = '',
     wrap = false, keepStates = false, historyKey = null, oncopy = null, lsp = false, sqlDialect = 'standard',
-    highlightLineLimit = 0, ideMode = false, connectionId = null, projectFolders = [], savedContent = null, gitBaseContent = undefined,
+    highlightLineLimit = 0, ideMode = false, mdAssist = false, connectionId = null, projectFolders = [], savedContent = null, gitBaseContent = undefined,
     breakpoints = [], breakpointsMuted = false, blameByLine = null,
     onToggleBreakpoint = null, onEditBreakpoint = null, onBreakpointsMoved = null, gutterItems = [], onGutterAction = null, selectedFrameLine = null, onDebugHover = null,
     pausedLine = null, executionLine = null, inlineValues = [], peerCursors = [], keymapPreset = 'jetbrains', fontLigatures, jumpToLine = null, onJumpConsumed = null,
@@ -123,15 +127,25 @@
   let view: EditorView | null = null;
   let detachScrollTracker: (() => void) | null = null;
   let lspCompartment = new Compartment(), ideBpCompartment = new Compartment(), indentCompartment = new Compartment();
-  let ideCompartment = new Compartment(), ideDepsCompartment = new Compartment();
+  let ideCompartment = new Compartment(), ideDepsCompartment = new Compartment(), ariaCompartment = new Compartment();
   let readOnlyCompartment = new Compartment(), completionCompartment = new Compartment();
   let placeholderCompartment = new Compartment(), wrapCompartment = new Compartment(), langCompartment = new Compartment();
   let appliedReadOnly = true, appliedPlaceholder = '', appliedWrap = false, appliedLangReady = true;
   let appliedDialect: SqlDialectName = 'standard';
   let appliedLanguage: string | undefined = undefined;
+  let appliedAriaLabel = '';
   let livePath = '', liveSavedContent: string | null = null;
   let pendingScrollTop: number | null = null;
   let historySaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const editorAriaLabel = (forPath: string, ro: boolean): string => {
+    const base = forPath ? forPath.split('/').pop() || forPath : '';
+    if (!base) return ro ? 'Code editor (read-only)' : 'Code editor';
+    return ro ? `Code editor for ${base} (read-only)` : `Code editor for ${base}`;
+  };
+  const ariaExt = (label: string): Extension => EditorView.contentAttributes.of({ 'aria-label': label });
+  const currentIndentKey = (forPath?: string): string =>
+    minimal || !coreSmartMod ? 'none' : `${forPath ?? (livePath || path)}|${language ?? ''}|${(idePrefs ?? coreThemeMod?.readIdeEditorPreferences())?.tabSize ?? 4}`;
 
   const stateCache = createEditorStateCache();
   const wrapExt = (on: boolean): Extension => (on ? EditorView.lineWrapping : []);
@@ -445,10 +459,12 @@
     const doc = limit > 0 ? Text.of(fileContent.split(/\r\n?|\n/)) : null;
     appliedPlain = !!doc && hasLongLine(doc, limit);
     appliedLanguage = language; appliedThemeKey = untrack(() => `${ui.resolvedScheme}|${effectiveIdeScheme}`);
+    appliedAriaLabel = editorAriaLabel(filePath, readOnly);
     const langExt = cmLangFor(filePath, language);
     appliedLangReady = langExt != null || !cmLangPending(langExtOf(filePath, language));
 
     const baseExtensions: Extension[] = [
+      ariaCompartment.of(ariaExt(appliedAriaLabel)),
       ...(minimal ? [] : [lineNumbers()]), ideBpCompartment.of(buildIdeBpExtIfLoaded(filePath)), securityCompartment.of(securityGutter(securityFindings)), coverageCompartment.of(coverageGutter(coverage)), // an IDE file keeps the gutters its language uses
       indentOnInput(), indentCompartment.of(indentExt(filePath)), bracketMatching(),
       ideCompartment.of(buildIdeExtIfLoaded(filePath)),
@@ -544,7 +560,7 @@
     stateCache.drainAndClear((p, st, evSaved) => parkHistory(p, st, 0, evSaved));
     teardownEditor();
     lspCompartment = new Compartment(); ideBpCompartment = new Compartment(); indentCompartment = new Compartment();
-    ideCompartment = new Compartment(); ideDepsCompartment = new Compartment();
+    ideCompartment = new Compartment(); ideDepsCompartment = new Compartment(); ariaCompartment = new Compartment();
     readOnlyCompartment = new Compartment(); completionCompartment = new Compartment();
     placeholderCompartment = new Compartment(); wrapCompartment = new Compartment();
     langCompartment = new Compartment();
@@ -585,7 +601,30 @@
     parkHistory(fromPath, view.state, prevScrollTop, outgoingSaved);
     stateCache.stashOutgoing(
       fromPath,
-      { state: view.state, scroll: view.scrollSnapshot(), chars: view.state.doc.length, dialect: appliedDialect, langReady: appliedLangReady, language: appliedLanguage, savedContent: outgoingSaved },
+      {
+        state: view.state,
+        scroll: view.scrollSnapshot(),
+        chars: view.state.doc.length,
+        dialect: appliedDialect,
+        langReady: appliedLangReady,
+        language: appliedLanguage,
+        savedContent: outgoingSaved,
+        meta: {
+          readOnly: appliedReadOnly,
+          placeholder: appliedPlaceholder,
+          wrap: appliedWrap,
+          themeKey: appliedThemeKey,
+          plain: appliedPlain,
+          completionSource: prevCompletion,
+          securityKey: appliedSecurityKey,
+          coverage: appliedCoverage,
+          ideKeymapPreset: appliedKeymapPreset,
+          indentKey: currentIndentKey(fromPath),
+          ideMounted,
+          ideProps: ideSent ? { ...ideSent } : null,
+          ariaLabel: appliedAriaLabel,
+        },
+      },
       ideMode,
       (evPath, evState, evSaved) => parkHistory(evPath, evState, 0, evSaved),
     );
@@ -605,21 +644,63 @@
       plainWatcher.cancel();
       const keptDoc = kept.state.doc;
       const stale = keptDoc.length !== toContent.length || keptDoc.toString() !== toContent;
-      appliedPlain = highlightLineLimit > 0 && (stale ? hasLongLine(Text.of(toContent.split(/\r\n?|\n/)), highlightLineLimit) : hasLongLine(keptDoc, highlightLineLimit));
+      const nextPlain = highlightLineLimit > 0 && (stale ? hasLongLine(Text.of(toContent.split(/\r\n?|\n/)), highlightLineLimit) : hasLongLine(keptDoc, highlightLineLimit));
+      const nextWrap = wrap || Boolean(ideMode && idePrefs?.wordWrap);
+      const nextThemeKey = untrack(() => `${ui.resolvedScheme}|${effectiveIdeScheme}`);
+      const nextSecurityKey = securityFindingsKey(securityFindings);
+      const nextIndentKey = currentIndentKey(toPath);
+      const nextAriaLabel = editorAriaLabel(toPath, readOnly);
+      const km = kept.meta;
+      appliedPlain = nextPlain;
+      appliedReadOnly = readOnly;
+      appliedPlaceholder = placeholder;
+      appliedWrap = nextWrap;
+      appliedThemeKey = nextThemeKey;
+      appliedAriaLabel = nextAriaLabel;
+
       const effects: StateEffect<unknown>[] = [
-        readOnlyCompartment.reconfigure(readOnlyExt((appliedReadOnly = readOnly), readOnly ? null : (historyKey?.(toPath) ?? null))),
-        indentCompartment.reconfigure(indentExt(toPath)),
-        completionCompartment.reconfigure(completionExt()),
-        placeholderCompartment.reconfigure(placeholderExt((appliedPlaceholder = placeholder))),
-        wrapCompartment.reconfigure(wrapExt((appliedWrap = wrap || Boolean(ideMode && idePrefs?.wordWrap)))),
-        themeCompartment.reconfigure(themeExt(ui.resolvedScheme, appliedPlain)),
         ideDepsCompartment.reconfigure(nextColdDeps),
         ...(!stale ? [kept.scroll] : []),
       ];
+      if (!km || km.readOnly !== readOnly) {
+        effects.push(readOnlyCompartment.reconfigure(readOnlyExt(readOnly, readOnly ? null : (historyKey?.(toPath) ?? null))));
+      }
+      if (!km || km.ariaLabel !== nextAriaLabel) {
+        effects.push(ariaCompartment.reconfigure(ariaExt(nextAriaLabel)));
+      }
+      if (!km || km.indentKey !== nextIndentKey) {
+        effects.push(indentCompartment.reconfigure(indentExt(toPath)));
+      }
+      if (!km || km.completionSource !== completionSource) {
+        effects.push(completionCompartment.reconfigure(completionExt()));
+      }
+      if (!km || km.placeholder !== placeholder) {
+        effects.push(placeholderCompartment.reconfigure(placeholderExt(placeholder)));
+      }
+      if (!km || km.wrap !== nextWrap) {
+        effects.push(wrapCompartment.reconfigure(wrapExt(nextWrap)));
+      }
+      if (!km || km.themeKey !== nextThemeKey || km.plain !== nextPlain) {
+        effects.push(themeCompartment.reconfigure(themeExt(ui.resolvedScheme, nextPlain)));
+      }
       if (lsp) effects.push(...[setDiagnostics(kept.state, []).effects ?? []].flat()); // the kept marks belong to the detached LSP plugin
       if (ideMod && isIdeActive()) {
-        appliedSecurityKey = securityFindingsKey(securityFindings); appliedCoverage = coverage;
-        effects.push(ideBpCompartment.reconfigure(buildIdeBpExtIfLoaded(toPath)), ideCompartment.reconfigure(buildIdeExtIfLoaded(toPath)), securityCompartment.reconfigure(securityGutter(securityFindings)), coverageCompartment.reconfigure(coverageGutter(coverage)));
+        if (!km || !km.ideMounted || km.ideKeymapPreset !== keymapPreset) {
+          effects.push(ideBpCompartment.reconfigure(buildIdeBpExtIfLoaded(toPath)), ideCompartment.reconfigure(buildIdeExtIfLoaded(toPath)));
+        } else {
+          ideMounted = true;
+          appliedIdePath = toPath;
+          appliedKeymapPreset = keymapPreset;
+          ideSent = km.ideProps ? { ...km.ideProps } : null;
+        }
+        if (!km || km.securityKey !== nextSecurityKey) {
+          appliedSecurityKey = nextSecurityKey;
+          effects.push(securityCompartment.reconfigure(securityGutter(securityFindings)));
+        }
+        if (!km || km.coverage !== coverage) {
+          appliedCoverage = coverage;
+          effects.push(coverageCompartment.reconfigure(coverageGutter(coverage)));
+        }
       }
       appliedDialect = kept.dialect; appliedLangReady = kept.langReady; appliedLanguage = kept.language;
       if (sqlDialect !== kept.dialect || !kept.langReady || language !== kept.language) {
@@ -633,7 +714,7 @@
         view.dispatch({ effects, ...(upd ? { changes: { from: upd.from, to: upd.to, insert: upd.insert }, selection: EditorSelection.range(upd.anchor, upd.head), annotations: outsideText.of(true) } : {}) });
         pendingScrollTop = (coreSmartMod?.getIdeViewPosition(root, toPath) ?? stateCache.lightTabMeta.get(toPath))?.scrollTop ?? 0;
         applyPendingScroll();
-      } else {
+      } else if (effects.length > 0) {
         view.dispatch({ effects });
       }
       ensureLang(toPath);
@@ -751,7 +832,14 @@
     const ro = readOnly;
     if (!view || ro === appliedReadOnly) return;
     appliedReadOnly = ro;
-    view.dispatch({ effects: readOnlyCompartment.reconfigure(readOnlyExt(ro, ro ? null : untrack(() => historyKey?.(livePath) ?? null))) });
+    const nextAria = editorAriaLabel(livePath || path, ro);
+    appliedAriaLabel = nextAria;
+    view.dispatch({
+      effects: [
+        readOnlyCompartment.reconfigure(readOnlyExt(ro, ro ? null : untrack(() => historyKey?.(livePath) ?? null))),
+        ariaCompartment.reconfigure(ariaExt(nextAria)),
+      ],
+    });
   });
   $effect(() => {
     const on = wrap || Boolean(ideMode && idePrefs?.wordWrap);
@@ -802,8 +890,34 @@
     prevJumpKey = key; untrack(() => { revealLine(line, col); if (seq !== undefined) onJumpConsumed?.(seq); });
   });
 
+  // Seamless upgrade when registerIdeEditorCore() resolves after cold CodeEditor mount.
+  const onCoreRegistered = (): void => {
+    if (ideMode && coreThemeMod && !idePrefs) idePrefs = coreThemeMod.readIdeEditorPreferences();
+    if (!view) return;
+    const effects: StateEffect<unknown>[] = [
+      indentCompartment.reconfigure(indentExt(livePath || path)),
+    ];
+    if (ideMode && coreThemeMod) {
+      const nextThemeKey = untrack(() => `${ui.resolvedScheme}|${effectiveIdeScheme}`);
+      appliedThemeKey = nextThemeKey;
+      effects.push(themeCompartment.reconfigure(themeExt(untrack(() => ui.resolvedScheme), appliedPlain)));
+      const nextWrap = wrap || Boolean(idePrefs?.wordWrap);
+      if (nextWrap !== appliedWrap) {
+        appliedWrap = nextWrap;
+        effects.push(wrapCompartment.reconfigure(wrapExt(nextWrap)));
+      }
+    }
+    view.dispatch({ effects });
+    if (!detachScrollTracker && coreSmartMod) {
+      const target = view;
+      detachScrollTracker = coreSmartMod.attachScrollPositionTracker(target, () => ({ root, filePath: livePath }));
+    }
+  };
+  coreReadyListeners.add(onCoreRegistered);
+
   const unregisterParker = registerLiveParker(() => { if (historySaveTimer !== null) parkLive(); });
   onDestroy(() => {
+    coreReadyListeners.delete(onCoreRegistered);
     unregisterParker(); changes.flush();
     if (!skipDestroyPark) {
       parkLive();
@@ -816,7 +930,7 @@
   });
 </script>
 
-<div class="code-editor-outer" class:is-ide={ideMode} data-lang={language ?? ''}
+<div class="code-editor-outer" class:is-ide={ideMode} class:is-md-assist={mdAssist} data-lang={language ?? ''}
   data-ide-scheme={ideMode ? effectiveIdeScheme : undefined}
   style:--ide-editor-fs={ideMode ? `${idePrefs?.fontSize ?? 13}px` : undefined}
   style:--ide-editor-lh={ideMode ? String(idePrefs?.lineHeight ?? 1.55) : undefined}

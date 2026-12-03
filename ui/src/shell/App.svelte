@@ -87,7 +87,7 @@
   import { openExternal, isExternalUrl } from '../lib/external';
   import { registry, type Command } from '../lib/commands.svelte';
   import { availableModules, groupLabel, moduleLabel, resolveOrder, visibleOrder } from '../lib/sidebar';
-  import { prefetchQueue, shouldPrefetch } from '../lib/prefetchPlan';
+  import { BOOT_PREFETCH_CAP, prefetchQueue, shouldPrefetch } from '../lib/prefetchPlan';
   import { api, baseUrl, getToken } from '../lib/api/client';
   import type { Session } from '../lib/api/types';
   import { toasts } from '../lib/toast.svelte';
@@ -169,7 +169,7 @@
       const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
       if (!shouldPrefetch({ isPhone: viewport.isPhone, saveData: conn?.saveData, base: baseUrl(), href: location.href })) return [];
       const visible = visibleOrder(resolveOrder(splitModules, ui.sidebarOrder), ui.sidebarHidden).map((m) => m.id);
-      return prefetchQueue(visible, ui.sidebarFavorites, (id) => pageKeyOf(id.split('/')), { skip: [pageKey] });
+      return prefetchQueue(visible, ui.sidebarFavorites, (id) => pageKeyOf(id.split('/')), { cap: BOOT_PREFETCH_CAP, skip: [pageKey] });
     });
     return queue.length ? prefetchPagesWhenIdle(queue) : undefined;
   });
@@ -236,14 +236,20 @@
   $effect(() => {
     let blurTimer: ReturnType<typeof setTimeout> | undefined;
     const sync = (): void => {
-      ws.operatorPresent = document.visibilityState === 'visible' && document.hasFocus();
+      const present = document.visibilityState === 'visible' && document.hasFocus();
+      ws.operatorPresent = present;
+      document.documentElement.classList.toggle('window-unfocused', !present);
     };
     const onVis = (): void => sync();
     const onFocus = (e: Event): void => {
       clearTimeout(blurTimer);
-      if (e.type === 'focus') ws.operatorPresent = document.visibilityState === 'visible';
-      else blurTimer = setTimeout(sync, 0);
+      if (e.type === 'focus') {
+        const present = document.visibilityState === 'visible';
+        ws.operatorPresent = present;
+        document.documentElement.classList.toggle('window-unfocused', !present);
+      } else blurTimer = setTimeout(sync, 0);
     };
+    sync();
     // Another window lowered / raised a flag: adopt it.
     const onStorage = (e: StorageEvent): void => {
       if (e.storageArea === localStorage && e.key === LS_ATTENTION) ws.reloadAttention();
@@ -254,6 +260,7 @@
     window.addEventListener('storage', onStorage);
     return () => {
       clearTimeout(blurTimer);
+      document.documentElement.classList.remove('window-unfocused');
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onFocus);
@@ -501,7 +508,11 @@
     if (moduleName === 'git' || moduleName === 'threads' || (ui.rightOpenNow && ui.rightTabNow === 'git')) {
       void git.loadRepos(wid, false, rootPath).then(() => { if (git.primary && !git.primaryStatus) void git.selectPrimary(git.primary); }); return;
     }
-    return whenIdle(() => { if (ws.currentId === wid) void git.loadRepos(wid, false, rootPath, { fetchPrimaryStatus: false }); }, 1500);
+    // Defer cold-boot repo enumeration off non-Git pages so startup doesn't
+    // hammer Git when the user never visits Git; lazy surfaces load on demand.
+    return whenIdle(() => {
+      if (ws.currentId === wid && !document.hidden) void git.loadRepos(wid, false, rootPath, { fetchPrimaryStatus: false });
+    }, 15_000);
   });
   $effect(() => {
     const retry = (): void => { if (git.reposError && ws.currentId) void git.loadRepos(ws.currentId, false, ws.current?.root_path, { fetchPrimaryStatus: moduleName === 'git' || moduleName === 'threads' || (ui.rightOpenNow && ui.rightTabNow === 'git') }); };

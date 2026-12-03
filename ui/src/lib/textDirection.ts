@@ -101,7 +101,21 @@ export function stripTechnicalSpans(input: string): string {
  * - `'ltr'` when `ltrWords > 0`
  * - `'auto'` when neutral (numbers, punctuation, emoji, or code-only)
  */
+/** Fast indicator that text may contain technical syntax worth stripping. */
+const MAYBE_TECH_RE = /[`~<&/@[\]]/;
+
 export function detectBlockDirection(text: string): TextDirection {
+  if (!text) return 'auto';
+  const hasRtl = RTL_CHAR_RE.test(text);
+  if (!hasRtl) {
+    // Fast path for non-RTL prose (pure ASCII/Latin): skips all 11 technical-span
+    // regex passes and word tokenization when no code/tag/path/URL markers exist.
+    if (!LTR_CHAR_RE.test(text)) return 'auto';
+    if (!MAYBE_TECH_RE.test(text)) return 'ltr';
+    const cleaned = stripTechnicalSpans(text);
+    return LTR_CHAR_RE.test(cleaned) ? 'ltr' : 'auto';
+  }
+
   const cleaned = stripTechnicalSpans(text);
   if (!cleaned) return 'auto';
 
@@ -113,8 +127,7 @@ export function detectBlockDirection(text: string): TextDirection {
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (!tok) continue;
-    const hasRtl = RTL_CHAR_RE.test(tok);
-    if (hasRtl) {
+    if (RTL_CHAR_RE.test(tok)) {
       rtlWords++;
       if (firstStrong === null) firstStrong = 'rtl';
       continue;
@@ -202,6 +215,30 @@ export function applyHtmlBlockDirections(
   defaultDir: 'rtl' | 'ltr' = 'ltr',
 ): string {
   if (!html) return html;
+
+  // Fast path: when defaultDir is 'ltr' and the HTML contains zero RTL characters,
+  // every prose block deterministically resolves to 'ltr'. Stamp opening tags in a
+  // single pass without buffering text chunks or running stripTechnicalSpans.
+  if (defaultDir === 'ltr' && !RTL_CHAR_RE.test(html)) {
+    let codeDepthFast = 0;
+    return html.replace(/<(\/?)([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>/g, (fullTag, slash: string, rawName: string, rest: string) => {
+      const tag = rawName.toLowerCase();
+      const isClosing = slash === '/';
+      if (tag === 'pre' || tag === 'code') {
+        if (isClosing) {
+          if (codeDepthFast > 0) codeDepthFast--;
+          return fullTag;
+        }
+        const selfClosing = /\/\s*$/.test(rest);
+        if (!selfClosing) codeDepthFast++;
+        return rewriteOpeningTag(fullTag, 'ltr', true);
+      }
+      if (!isClosing && codeDepthFast === 0 && PROSE_BLOCK_TAGS.has(tag)) {
+        return rewriteOpeningTag(fullTag, 'ltr', false);
+      }
+      return fullTag;
+    });
+  }
 
   const out: string[] = [];
   const stack: StackFrame[] = [];
@@ -347,9 +384,14 @@ export function applyDomBlockDirections(
   const blocks = root.querySelectorAll<HTMLElement>(
     'p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th',
   );
+  const allLtr = defaultDir === 'ltr' && !RTL_CHAR_RE.test(root.textContent ?? '');
   for (let i = 0; i < blocks.length; i++) {
     const el = blocks[i]!;
     if (el.closest('pre, code')) continue;
+    if (allLtr) {
+      el.setAttribute('dir', 'ltr');
+      continue;
+    }
     const clone = el.cloneNode(true) as HTMLElement;
     const nested = clone.querySelectorAll('pre, code, ul, ol, table');
     for (let j = 0; j < nested.length; j++) nested[j]!.remove();

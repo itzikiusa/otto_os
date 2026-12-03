@@ -575,6 +575,7 @@ pub async fn prepare_lsp_ws_session(
                 project_root: Some(norm_root),
                 zig_home: remote_zig_home,
                 vue_tsdk: remote_vue_tsdk,
+                root_resolved: true,
             },
             file_hint,
         });
@@ -778,6 +779,7 @@ pub async fn prepare_lsp_ws_session(
     let mut launch = SpawnLaunch::primary(launch_cmd, resolved_args);
     launch.project_root = Some(opened_root);
     launch.vue_tsdk = local_vue_tsdk;
+    launch.root_resolved = true;
     Ok(PreparedLspSession {
         key: PoolKey {
             owner: user.id.to_string(),

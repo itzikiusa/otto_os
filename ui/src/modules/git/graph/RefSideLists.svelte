@@ -162,19 +162,22 @@
   {/if}
 </SideSection>
 
-<!-- SUBMODULES — `git submodule status`; a click or right-click opens init / update. -->
+<!-- SUBMODULES — `git submodule status`; shows recorded SHA + checked-out describe/branch with Copy, and actions menu. -->
 {#if submodules.length > 0}
   <SideSection title="Submodules" count={submodules.length} bind:open={submodulesOpen}>
     <div role="tree" aria-label="Submodules">
       {#each submodules as sub (sub.path)}
-        <div class="side-row">
+        {@const shortSha = sub.sha.slice(0, 8)}
+        {@const revSummary = sub.describe && sub.describe !== shortSha ? `${shortSha} (${sub.describe})` : shortSha}
+        <div class="side-row ref-action-row">
           <button use:rowMenu
+            type="button"
             class="side-row-main ref-row stash-row"
             data-side-row
             role="treeitem"
             aria-selected={false}
             aria-level={1}
-            title={`${sub.path} @ ${sub.sha.slice(0, 10)}${sub.url ? ` · ${sub.url}` : ''}${sub.state !== 'ok' ? ` · ${sub.state}` : ''}`}
+            title={`${sub.path}\nRecorded SHA: ${sub.sha}${sub.describe ? `\nChecked-out / describe: ${sub.describe}` : ''}${sub.branch ? `\nBranch: ${sub.branch}` : ''}${sub.url ? `\nURL: ${sub.url}` : ''}${sub.state !== 'ok' ? `\nState: ${sub.state}` : ''}`}
             oncontextmenu={(e) => menus.subMenu(e, sub)}
             aria-label="Actions for submodule {sub.path}"
             aria-haspopup="menu"
@@ -182,11 +185,28 @@
           >
             <Icon name="shapes" size={12} />
             <span class="ref-name side-row-title stash-msg">{sub.path}</span>
+            <span class="sub-rev mono dim" title={`Recorded ${shortSha}${sub.describe ? ` · ${sub.describe}` : ''}`}>{revSummary}</span>
             {#if sub.state !== 'ok'}
               <span class="wt-flag mono" class:sub-warn={sub.state !== 'uninitialized'}>{sentenceCase(sub.state)}</span>
             {/if}
-            <Icon name="more" size={14} />
           </button>
+          <button
+            type="button"
+            class="icon-btn side-row-more ref-action"
+            tabindex="-1"
+            title="Copy submodule revision ({revSummary})"
+            aria-label="Copy revision for submodule {sub.path}"
+            onclick={() => void actions.clip(sub.describe ? `${sub.sha} (${sub.describe})` : sub.sha, revSummary)}
+          ><Icon name="copy" size={12} /></button>
+          <button
+            type="button"
+            class="icon-btn side-row-more ref-action"
+            tabindex="-1"
+            title="Actions for submodule {sub.path}"
+            aria-label="Actions for submodule {sub.path}"
+            aria-haspopup="menu"
+            onclick={(e) => menus.subMenu(e, sub)}
+          ><Icon name="more" size={14} /></button>
         </div>
       {/each}
     </div>
@@ -219,6 +239,15 @@
   }
   .wt-flag.sub-warn {
     color: var(--warning);
+  }
+  .sub-rev {
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 112px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--fs-xs);
   }
   .dim {
     color: var(--text-dim);

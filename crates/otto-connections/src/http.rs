@@ -67,7 +67,10 @@ impl ConnectionsCtx for Arc<dyn ConnectionsCtx> {
 /// set to `true`. Absent or non-boolean ⇒ `false` (default-off).
 pub async fn owner_private_enabled(ctx: &dyn ConnectionsCtx) -> bool {
     otto_state::SettingsRepo::new(ctx.pool())
-        .get("connections.owner_private")
+        .get_cached(
+            "connections.owner_private",
+            std::time::Duration::from_secs(10),
+        )
         .await
         .ok()
         .flatten()
@@ -286,7 +289,7 @@ async fn list_connections(
     ctx.roles()
         .check(&user, &ws_id, WorkspaceRole::Viewer)
         .await?;
-    Ok(Json(ctx.connections().list_for(&ws_id, &user.id).await?))
+    Ok(Json(ctx.connections().list_for_user(&ws_id, &user).await?))
 }
 
 /// #26 POST /workspaces/{id}/connections — editor
@@ -526,10 +529,13 @@ async fn open_connection(
     if conn.kind == ConnectionKind::Ssh {
         conn.first_command = first_command_in(req.cwd.as_deref(), conn.first_command.take());
     }
-    if owner_private_enabled(&ctx).await && !ctx.connections().is_enforced(&conn.id).await? {
+    let enforced = ctx.connections().is_enforced(&conn.id).await?;
+    if !enforced && owner_private_enabled(&ctx).await {
         require_conn_owner_or_root(&user, &conn)?;
     }
-    ctx.connections().authorize(&id, &user.id, "shell").await?;
+    ctx.connections()
+        .authorize_conn(&conn, &user.id, "shell")
+        .await?;
     let ws_id = conn
         .workspace_id
         .clone()
@@ -541,7 +547,7 @@ async fn open_connection(
         .check(
             &user,
             &ws_id,
-            if ctx.connections().is_enforced(&id).await? {
+            if enforced {
                 WorkspaceRole::Viewer
             } else {
                 WorkspaceRole::Editor
@@ -872,28 +878,38 @@ async fn sftp_download(
     let local = expand_home(&req.local_path)?;
     // If the destination is an existing directory, sftp `get` lands the file
     // under it using the remote basename; otherwise treat it as a full file
-    // path and ensure its parent dir exists.
-    let local_path = std::path::Path::new(&local);
-    let dest = if local_path.is_dir() {
-        let base = std::path::Path::new(&req.remote_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "download".to_string());
-        local_path.join(base)
-    } else {
-        if let Some(parent) = local_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| ApiErr(Error::Invalid(format!("create local dir: {e}"))))?;
+    // path and ensure its parent dir exists. Run filesystem syscalls off the
+    // Tokio worker thread.
+    let remote_path = req.remote_path.clone();
+    let dest = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, Error> {
+        let local_path = std::path::Path::new(&local);
+        if local_path.is_dir() {
+            let base = std::path::Path::new(&remote_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "download".to_string());
+            Ok(local_path.join(base))
+        } else {
+            if let Some(parent) = local_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| Error::Invalid(format!("create local dir: {e}")))?;
+                }
             }
+            Ok(local_path.to_path_buf())
         }
-        local_path.to_path_buf()
-    };
+    })
+    .await
+    .map_err(|e| ApiErr(Error::Internal(format!("prepare download path: {e}"))))?
+    .map_err(ApiErr)?;
     let dest_str = dest.to_string_lossy().into_owned();
     sftp.download(&req.remote_path, &dest_str)
         .await
         .map_err(ApiErr)?;
-    let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    let bytes = tokio::fs::metadata(&dest)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
     Ok(Json(SftpDownloadResp {
         local_path: dest_str,
         bytes,
@@ -1085,7 +1101,7 @@ async fn list_sections(
     if user.is_root {
         return Ok(Json(sections));
     }
-    let connections = ctx.connections().list_for(&ws_id, &user.id).await?;
+    let connections = ctx.connections().list_for_user(&ws_id, &user).await?;
     let mut visible: std::collections::HashSet<Id> = connections
         .into_iter()
         .filter_map(|c| c.section_id)

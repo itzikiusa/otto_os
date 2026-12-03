@@ -24,7 +24,13 @@ const checkGate = createLimiter(3);
 
 /** Ids per coalesced top-level request — the server's batch bound. */
 const TOP_BATCH = 1000;
-type TopWaiter = { resolve: (value: EffectiveAccess) => void; reject: (error: unknown) => void };
+type TopResult = { value: EffectiveAccess | null; committed: boolean };
+type TopWaiter = {
+  key: string;
+  generation: number;
+  resolve: (result: TopResult) => void;
+  reject: (error: unknown) => void;
+};
 type TopSlot = { background: boolean; waiters: TopWaiter[] };
 
 type Entry = {
@@ -81,9 +87,19 @@ class ResourceAccessStore {
     let task!: Promise<void>;
     task = (async () => {
       try {
-        const value = child === undefined
-          ? await this.top(kind, id, background)
-          : await checkGate(() => accessApi.capabilities(kind, id, child, background));
+        if (child === undefined) {
+          const res = await this.top(kind, id, key, generation, background);
+          if (res.committed) return;
+          if (generation !== this.generation || key !== this.key(kind, id, child)) return;
+          const before = this.entries[key]?.value ?? null;
+          this.entries = {
+            ...this.entries,
+            [key]: { value: res.value, expires: Date.now() + (res.value ? ttl() : 3000), kind, id, child },
+          };
+          if (res.value || before) this.notify({ type: 'decision', kind, id, child, before, after: res.value });
+          return;
+        }
+        const value = await checkGate(() => accessApi.capabilities(kind, id, child, background));
         if (generation !== this.generation || key !== this.key(kind, id, child)) return;
         const before = this.entries[key]?.value ?? null;
         this.entries = { ...this.entries, [key]: { value, expires: Date.now() + ttl(), kind, id, child } };
@@ -107,13 +123,13 @@ class ResourceAccessStore {
    *  to be ~100 GETs (each its own CORS preflight) every 5 minutes. */
   private topQueue = new Map<ResourceKind, Map<string, TopSlot>>();
   private topScheduled = false;
-  private top(kind: ResourceKind, id: string, background: boolean): Promise<EffectiveAccess> {
+  private top(kind: ResourceKind, id: string, key: string, generation: number, background: boolean): Promise<TopResult> {
     return new Promise((resolve, reject) => {
       let byId = this.topQueue.get(kind);
       if (!byId) this.topQueue.set(kind, (byId = new Map()));
       const slot = byId.get(id) ?? { background: true, waiters: [] };
       slot.background &&= background;
-      slot.waiters.push({ resolve, reject });
+      slot.waiters.push({ key, generation, resolve, reject });
       byId.set(id, slot);
       if (!this.topScheduled) {
         this.topScheduled = true;
@@ -132,19 +148,39 @@ class ResourceAccessStore {
       }
     }
   }
+  private commitTopBatch(kind: ResourceKind, pairs: Array<[string, EffectiveAccess | null]>, byId: Map<string, TopSlot>): void {
+    const now = Date.now();
+    const validTtl = ttl();
+    let next: Record<string, Entry> | null = null;
+    const changes: ResourceAccessChange[] = [];
+    for (const [id, value] of pairs) {
+      const waiters = byId.get(id)?.waiters ?? [];
+      for (const w of waiters) {
+        if (w.generation === this.generation && w.key === this.key(kind, id)) {
+          next ??= { ...this.entries };
+          const before = next[w.key]?.value ?? null;
+          next[w.key] = { value, expires: now + (value ? validTtl : 3000), kind, id, child: undefined };
+          if (value || before) changes.push({ type: 'decision', kind, id, child: undefined, before, after: value });
+        }
+        w.resolve({ value, committed: true });
+      }
+    }
+    if (next) this.entries = next;
+    for (const change of changes) this.notify(change);
+  }
   private async fetchTop(kind: ResourceKind, ids: string[], byId: Map<string, TopSlot>) {
-    const settle = (id: string, value: EffectiveAccess | null, error?: unknown) => {
+    const settleSingle = (id: string, value: EffectiveAccess | null, error?: unknown) => {
       for (const w of byId.get(id)?.waiters ?? []) {
-        if (value) w.resolve(value);
+        if (value) w.resolve({ value, committed: false });
         else w.reject(error ?? new Error('resource not visible'));
       }
     };
     const background = ids.every((id) => byId.get(id)?.background !== false);
     const single = async (id: string) => {
       try {
-        settle(id, await checkGate(() => accessApi.capabilities(kind, id, undefined, background)));
+        settleSingle(id, await checkGate(() => accessApi.capabilities(kind, id, undefined, background)));
       } catch (e) {
-        settle(id, null, e);
+        settleSingle(id, null, e);
       }
     };
     if (ids.length === 1) return single(ids[0]);
@@ -157,13 +193,19 @@ class ResourceAccessStore {
         await mapLimit(ids, 2, single);
         return;
       }
-      for (const id of ids) settle(id, null, e);
+      // Batch-apply null fallback in one map copy instead of N copies.
+      this.commitTopBatch(kind, ids.map((id) => [id, null]), byId);
       return;
     }
-    ids.forEach((id, i) => {
-      const value = values[i];
-      settle(id, value && value.resource_id === id ? value : null);
-    });
+    // Apply the whole batch response in ONE shallow copy instead of O(N²) copies.
+    this.commitTopBatch(
+      kind,
+      ids.map((id, i) => {
+        const value = values[i];
+        return [id, value && value.resource_id === id ? value : null];
+      }),
+      byId,
+    );
   }
   private batches = new Map<symbol, { kind: ResourceKind; id: string; children: string[]; names: Set<string> }>();
   private batchLoading = new Map<symbol, Promise<void>>();

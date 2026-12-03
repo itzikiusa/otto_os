@@ -8,6 +8,7 @@
   // double-click checks it out (or opens the worktree holding it), right-click
   // and ⋯ open its menu, and dragging a branch onto a local branch asks the
   // parent to merge (refDrag). It renders no graph state of its own.
+  import { SvelteSet } from 'svelte/reactivity';
   import type { RefBranch, RefsResp, RepoStatusResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../../lib/api/types';
   import { rowMenu } from '../../../lib/rowMenu';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -15,7 +16,7 @@
   import SideSection from '../../../lib/components/side/SideSection.svelte';
   import { gitPhoneMenu } from '../gitPhoneMenu.svelte';
   import { branchTracking } from '../refTracking';
-  import { planSection, type SectionPlan as Plan } from '../ref-budget';
+  import { planSection } from '../ref-budget';
   import { groupBranches, midParts, type BranchFolder, type BranchLeaf } from '../ref-menus';
   import RefSideLists from './RefSideLists.svelte';
   import RefDialogs from './RefDialogs.svelte';
@@ -88,15 +89,19 @@
   // Collapsed branch FOLDERS (e.g. "local:feature", "remote:release"). Default
   // expanded; a folder key here is collapsed. See groupBranches()/folderKey().
   // svelte-ignore state_referenced_locally
-  let collapsedFolders = $state(new Set<string>(initialState?.collapsedFolders ?? []));
+  const collapsedFolders = new SvelteSet<string>(initialState?.collapsedFolders ?? []);
   $effect(() => {
-    onstatechange?.({
+    const next: GraphSidebarState = {
       localOpen,
       remoteOpen,
       tagsOpen,
       collapsedFolders: [...collapsedFolders],
       filter,
-    });
+    };
+    const timer = setTimeout(() => {
+      onstatechange?.(next);
+    }, 150);
+    return () => clearTimeout(timer);
   });
   function clearFilter(): void {
     filter = '';
@@ -106,10 +111,8 @@
     return `${section}:${name}`;
   }
   function toggleFolder(key: string): void {
-    const next = new Set(collapsedFolders);
-    if (next.has(key)) next.delete(key);
-    else next.add(key);
-    collapsedFolders = next;
+    if (collapsedFolders.has(key)) collapsedFolders.delete(key);
+    else collapsedFolders.add(key);
   }
 
   const filterNeedle = $derived(filter.trim().toLowerCase());
@@ -135,8 +138,6 @@
   );
 
   // Grouped once per `refs` / filter change.
-  type Grouped = { loose: BranchLeaf[]; folders: BranchFolder[] };
-  type SectionPlan = Plan<BranchLeaf>;
   const groupedLocal = $derived(groupBranches(filteredLocal));
   const groupedRemote = $derived(groupBranches(filteredRemote));
 
@@ -163,6 +164,32 @@
       !filtering && collapsedFolders.has(folderKey('remote', n)),
     ),
   );
+
+  // Pre-slice visible branches and tags in $derived so templates never allocate
+  // fresh arrays with `.slice()` on re-render.
+  interface PreparedSection {
+    loose: BranchLeaf[];
+    folders: { folder: BranchFolder; leaves: BranchLeaf[] }[];
+    hidden: number;
+  }
+  const preparedLocal = $derived<PreparedSection>({
+    loose: groupedLocal.loose.slice(0, localPlan.loose),
+    folders: localPlan.folders.map(({ folder, shown }) => ({
+      folder,
+      leaves: shown > 0 ? folder.leaves.slice(0, shown) : [],
+    })),
+    hidden: localPlan.hidden,
+  });
+  const preparedRemote = $derived<PreparedSection>({
+    loose: groupedRemote.loose.slice(0, remotePlan.loose),
+    folders: remotePlan.folders.map(({ folder, shown }) => ({
+      folder,
+      leaves: shown > 0 ? folder.leaves.slice(0, shown) : [],
+    })),
+    hidden: remotePlan.hidden,
+  });
+  const visibleTags = $derived(filteredTags.slice(0, leafLimit('tags:')));
+  const hiddenTagCount = $derived(filteredTags.length - visibleTags.length);
 
   /** Local branch DOUBLE-click: open foreign worktree, else checkout. Never try
    *  to checkout a branch already held by another worktree (git errors hard). */
@@ -335,23 +362,23 @@
     disabled={list.length === 0 || checkoutBusy !== ''} onclick={() => actions.openBranchCleanup([], section)}><Icon name="trash" size={12} /></button>
 {/snippet}
 
-{#snippet branchRows(section: 'local' | 'remote', list: RefBranch[], grouped: Grouped, plan: SectionPlan)}
+{#snippet branchRows(section: 'local' | 'remote', list: RefBranch[], prepared: PreparedSection)}
   {#if list.length === 0}
     <div class="dim ref-empty">{section === 'local' ? 'No local branches' : 'No remote branches'}</div>
   {:else}
     <div role="tree" aria-label={section === 'local' ? 'Local branches' : 'Remote branches'}>
-      {#each grouped.loose.slice(0, plan.loose) as leaf (leaf.b.name)}
+      {#each prepared.loose as leaf (leaf.b.name)}
         {@render (section === 'local' ? localRow : remoteRow)(leaf, false)}
       {/each}
-      {#each plan.folders as { folder, shown } (folder.name)}
+      {#each prepared.folders as { folder, leaves } (folder.name)}
         {@render folderHeader(section, folder)}
-        {#if (filtering || !collapsedFolders.has(folderKey(section, folder.name))) && shown > 0}
-          {#each folder.leaves.slice(0, shown) as leaf (leaf.b.name)}
+        {#if (filtering || !collapsedFolders.has(folderKey(section, folder.name))) && leaves.length > 0}
+          {#each leaves as leaf (leaf.b.name)}
             {@render (section === 'local' ? localRow : remoteRow)(leaf, true)}
           {/each}
         {/if}
       {/each}
-      {@render moreLeaves(`${section}:`, plan.hidden)}
+      {@render moreLeaves(`${section}:`, prepared.hidden)}
     </div>
   {/if}
 {/snippet}
@@ -385,18 +412,18 @@
     <div class="refs-panel">
       <SideSection title="Local" count={filteredLocal.length} bind:open={() => (filtering ? filteredLocal.length > 0 : localOpen), (v) => { if (!filtering) localOpen = v; }}>
         {#snippet actions()}{@render cleanup('local', refs.local)}{/snippet}
-        {@render branchRows('local', filteredLocal, groupedLocal, localPlan)}
+        {@render branchRows('local', filteredLocal, preparedLocal)}
       </SideSection>
       <SideSection title="Remote" count={filteredRemote.length} bind:open={() => (filtering ? filteredRemote.length > 0 : remoteOpen), (v) => { if (!filtering) remoteOpen = v; }}>
         {#snippet actions()}{@render cleanup('remote', refs.remote)}{/snippet}
-        {@render branchRows('remote', filteredRemote, groupedRemote, remotePlan)}
+        {@render branchRows('remote', filteredRemote, preparedRemote)}
       </SideSection>
       <SideSection title="Tags" count={filteredTags.length} bind:open={() => (filtering ? filteredTags.length > 0 : tagsOpen), (v) => { if (!filtering) tagsOpen = v; }}>
         {#if filteredTags.length === 0}
           <div class="dim ref-empty">{filtering ? 'No matching tags' : 'No tags'}</div>
         {:else}
           <div role="tree" aria-label="Tags">
-            {#each filteredTags.slice(0, leafLimit('tags:')) as t (t.name)}
+            {#each visibleTags as t (t.name)}
               {@const key = `tag:${t.name}`}
               <div class="side-row ref-action-row" class:selected={picked === key}>
                 <button use:rowMenu
@@ -416,7 +443,7 @@
                 {@render more(`Actions for tag ${t.name}`, (e) => menus.tagMenu(e, t))}
               </div>
             {/each}
-            {@render moreLeaves('tags:', filteredTags.length - Math.min(filteredTags.length, leafLimit('tags:')))}
+            {@render moreLeaves('tags:', hiddenTagCount)}
           </div>
         {/if}
       </SideSection>

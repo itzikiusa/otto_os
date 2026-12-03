@@ -357,6 +357,7 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
     let capturedSource: ((ctx: unknown) => Promise<{ from: number; options: Array<{ label: string; apply: (v: unknown, c: unknown, from: number, to: number) => void }> } | null>) | null = null;
     const cmState = await import('@codemirror/state');
     const cmView = await import('@codemirror/view');
+    const cmLanguage = await import('@codemirror/language');
     const mod = loadSource(
       new URL('../src/lib/components/cm-ide-lsp-completion.ts', import.meta.url),
       {
@@ -367,6 +368,7 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
           },
           startCompletion: () => false,
         },
+        '@codemirror/language': cmLanguage,
         '@codemirror/state': cmState,
         '@codemirror/view': cmView,
       },
@@ -397,6 +399,7 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
         pos,
         explicit: true,
         matchBefore: () => null,
+        addEventListener: () => {},
       });
       assert.ok(res && res.options.length === 1);
       res.options[0].apply(fake.view, res.options[0], res.from, pos);
@@ -410,29 +413,35 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
       ],
     };
 
-    // Case 1: doc changed before async resolve settles -> must NOT dispatch stale edits.
+    // Case 1: doc changed before async resolve settles -> primary insert ran synchronously,
+    // but stale background additionalTextEdits must NOT dispatch onto the new doc.
     const docChanged = makeFakeEditorView('package main\n\nfunc main() { fmt.Pri }', 35);
     await runCompletion(docChanged);
+    assert.equal(docChanged.dispatches.length, 1);
     docChanged.view.setState(EditorState.create({ doc: 'package other\n// switched tab\n', selection: EditorSelection.cursor(5) }));
     resolveDeferred(resolvedPayload);
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(docChanged.dispatches.length, 0);
+    assert.equal(docChanged.dispatches.length, 1);
+    assert.ok(!docChanged.view.state.doc.toString().includes('import "fmt"'));
 
-    // Case 2: user moved cursor before async resolve settles -> must NOT yank cursor.
+    // Case 2: user moved cursor before async resolve settles -> must NOT dispatch late edits or yank cursor.
     const cursorMoved = makeFakeEditorView('package main\n\nfunc main() { fmt.Pri }', 35);
     await runCompletion(cursorMoved);
+    assert.equal(cursorMoved.dispatches.length, 1);
     cursorMoved.view.setState(cursorMoved.view.state.update({ selection: EditorSelection.cursor(8) }).state);
     resolveDeferred(resolvedPayload);
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(cursorMoved.dispatches.length, 0);
+    assert.equal(cursorMoved.dispatches.length, 1);
     assert.equal(cursorMoved.view.state.selection.main.head, 8);
 
-    // Case 3: doc & cursor untouched -> applies resolved edit + additionalTextEdits cleanly.
+    // Case 3: doc & cursor untouched -> applies primary edit synchronously + resolved additionalTextEdits cleanly.
     const intact = makeFakeEditorView('package main\n\nfunc main() { fmt.Pri }', 35);
     await runCompletion(intact);
+    assert.equal(intact.dispatches.length, 1);
+    assert.ok(intact.view.state.doc.toString().includes('fmt.Println'));
     resolveDeferred(resolvedPayload);
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(intact.dispatches.length, 1);
+    assert.equal(intact.dispatches.length, 2);
     assert.ok(intact.view.state.doc.toString().includes('import "fmt"'));
     assert.ok(intact.view.state.doc.toString().includes('fmt.Println'));
   });

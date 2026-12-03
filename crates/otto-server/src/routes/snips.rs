@@ -516,41 +516,46 @@ pub async fn upload_snip(
 
 /// `GET /snips` — newest first, capped at 100.
 pub async fn list_snips(State(ctx): State<ServerCtx>) -> ApiResult<Json<Vec<Snip>>> {
-    let mut snips = Vec::new();
-    if let Ok(mut entries) = tokio::fs::read_dir(snips_dir(&ctx)).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let name = entry.file_name();
-            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
-                continue;
-            };
-            if let Ok(snip) = load_snip(&ctx, id).await {
-                snips.push(snip);
+    let dir = snips_dir(&ctx);
+    let snips = tokio::task::spawn_blocking(move || {
+        #[allow(clippy::disallowed_methods)] // inside spawn_blocking
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut names = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id)) {
+                    ids.push(id.to_owned());
+                } else if name.ends_with(".annotated.png") {
+                    names.insert(name.to_owned());
+                }
             }
         }
-    }
-    snips.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    snips.truncate(100);
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        ids.truncate(100);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Ok(raw) = std::fs::read(dir.join(format!("{id}.json"))) else {
+                continue;
+            };
+            let Ok(mut snip) = serde_json::from_slice::<Snip>(&raw) else {
+                continue;
+            };
+            snip.has_annotated = names.contains(&format!("{id}.annotated.png"));
+            snip.path = dir.join(format!("{id}.png")).to_string_lossy().into_owned();
+            out.push(snip);
+        }
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(format!("list snips join: {e}"))))?;
     Ok(Json(snips))
 }
 
-/// Weak validator from size + mtime — enough to revalidate the annotated
-/// export (rewritten in place) without reading it.
-fn file_etag(meta: &std::fs::Metadata) -> String {
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("W/\"{:x}-{:x}\"", meta.len(), mtime)
-}
-
-fn etag_matches(headers: &HeaderMap, tag: &str) -> bool {
-    headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == tag))
-}
+use otto_sessions::host_util::{etag_matches, file_etag};
 
 /// Serve a stored PNG with caching: the original never changes after create
 /// (`immutable`); the annotated export is revalidated (`no-cache` + ETag →

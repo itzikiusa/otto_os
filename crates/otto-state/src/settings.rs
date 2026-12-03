@@ -74,12 +74,14 @@ pub fn pr_draft_model_from(value: Option<&serde_json::Value>) -> String {
 /// `otto_server::provider_resolve` on top of [`otto_core::provider`].
 pub const DEFAULT_PROVIDER_KEY: &str = "default_provider";
 
-type SettingsCache =
-    std::collections::HashMap<(u64, String), (std::time::Instant, Option<serde_json::Value>)>;
+type PoolSettingsCache =
+    std::collections::HashMap<String, (std::time::Instant, Option<serde_json::Value>)>;
+type SettingsCache = std::collections::HashMap<u64, PoolSettingsCache>;
 
 /// The process-wide cache behind [`SettingsRepo::get_cached`].
-fn settings_cache() -> &'static std::sync::Mutex<SettingsCache> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<SettingsCache>> = std::sync::OnceLock::new();
+fn settings_cache() -> &'static std::sync::RwLock<SettingsCache> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<SettingsCache>> =
+        std::sync::OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -116,32 +118,40 @@ impl SettingsRepo {
         key: &str,
         ttl: std::time::Duration,
     ) -> Result<Option<serde_json::Value>> {
-        let ck = (self.pool.id(), key.to_string());
+        let pool_id = self.pool.id();
         if let Some((at, v)) = settings_cache()
-            .lock()
+            .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&ck)
+            .get(&pool_id)
+            .and_then(|pool_map| pool_map.get(key))
         {
             if at.elapsed() < ttl {
                 return Ok(v.clone());
             }
         }
         let v = self.get(key).await?;
-        let mut cache = settings_cache().lock().unwrap_or_else(|p| p.into_inner());
+        let mut cache = settings_cache().write().unwrap_or_else(|p| p.into_inner());
         // Bounded: a handful of hot keys per database; drop everything rather
         // than grow if something starts caching unbounded keys.
-        if cache.len() > 256 {
+        let total: usize = cache.values().map(std::collections::HashMap::len).sum();
+        if total > 256 {
             cache.clear();
         }
-        cache.insert(ck, (std::time::Instant::now(), v.clone()));
+        cache
+            .entry(pool_id)
+            .or_default()
+            .insert(key.to_string(), (std::time::Instant::now(), v.clone()));
         Ok(v)
     }
 
     fn invalidate(&self, key: &str) {
-        settings_cache()
-            .lock()
+        if let Some(pool_map) = settings_cache()
+            .write()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&(self.pool.id(), key.to_string()));
+            .get_mut(&self.pool.id())
+        {
+            pool_map.remove(key);
+        }
     }
 
     pub async fn put(&self, key: &str, value: &serde_json::Value) -> Result<()> {

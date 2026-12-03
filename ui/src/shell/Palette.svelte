@@ -144,9 +144,36 @@
   // (lib/commandSearch.ts).
   // Threads first (lib/paletteThreads.svelte.ts): what needs you, frozen while open; "New thread: …" last.
   const threadPick = threadCommands(() => (ui.paletteOpen && mode === 'commands' ? query : null), () => close());
-  const filtered: { cmd: Command; score: number }[] = $derived(
-    [...threadPick.commands, ...rankCommands(registry.all, query, loadFrecency()).map((r) => r.cmd), ...threadPick.tail].map((cmd) => ({ cmd, score: 0 })),
-  );
+  const filtered: { cmd: Command; score: number; indices: number[]; recent?: boolean }[] = $derived.by(() => {
+    const emptyQuery = query.trim() === '';
+    const ranked = rankCommands(registry.all, query, loadFrecency());
+    return [
+      ...threadPick.commands.map((cmd) => ({ cmd, score: 0, indices: [] as number[] })),
+      ...ranked.map((r) => ({ cmd: r.cmd, score: r.score, indices: r.indices, recent: emptyQuery && r.score > 0 })),
+      ...threadPick.tail.map((cmd) => ({ cmd, score: 0, indices: [] as number[] })),
+    ];
+  });
+  const firstRecentIdx = $derived(query.trim() === '' ? filtered.findIndex((x) => x.recent) : -1);
+
+  /** Split a title into highlighted/plain runs from matched character indices. */
+  function titleSegments(title: string, indices: number[]): { text: string; hl: boolean }[] {
+    if (indices.length === 0) return [{ text: title, hl: false }];
+    const set = new Set(indices);
+    const segs: { text: string; hl: boolean }[] = [];
+    let cur = '';
+    let curHl = set.has(0);
+    for (let i = 0; i < title.length; i++) {
+      const hl = set.has(i);
+      if (hl !== curHl && cur) {
+        segs.push({ text: cur, hl: curHl });
+        cur = '';
+      }
+      curHl = hl;
+      cur += title[i];
+    }
+    if (cur) segs.push({ text: cur, hl: curHl });
+    return segs;
+  }
 
   // Fire a debounced cross-module search whenever the query changes in commands
   // mode. Using $effect ensures this tracks `query` and `mode` reactively.
@@ -280,6 +307,7 @@
   }
 
   async function run(cmd: Command): Promise<void> {
+    if (cmd.disabled) return;
     // Record this invocation before closing so loadFrecency() in the next open
     // already sees the updated entry.
     recordUsage(cmd.id);
@@ -295,21 +323,23 @@
     // An IME composition's Enter/arrows belong to the IME (CJK input), not
     // to the list — confirming a composition must not run the top command.
     if (e.isComposing || e.keyCode === 229) return;
+    const ctrlOnly = e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
     if (e.key === 'Tab') {
       e.preventDefault();
       toggleMode();
-    } else if (e.key === 'ArrowDown') {
+    } else if (e.key === 'ArrowDown' || (ctrlOnly && e.key.toLowerCase() === 'n')) {
       e.preventDefault();
-      selected = Math.min(selected + 1, totalRows - 1);
-    } else if (e.key === 'ArrowUp') {
+      selected = totalRows > 0 ? (selected + 1) % totalRows : 0;
+    } else if (e.key === 'ArrowUp' || (ctrlOnly && e.key.toLowerCase() === 'p')) {
       e.preventDefault();
-      selected = Math.max(selected - 1, 0);
+      selected = totalRows > 0 ? (selected - 1 + totalRows) % totalRows : 0;
     } else if (e.key === 'Enter') {
       e.preventDefault();
       const item = filtered[selected];
-      if (item && (e.metaKey || e.ctrlKey) && threadPick.openBeside(item.cmd.id)) return;
-      if (item) void run(item.cmd);
-      else if (askRow && selected === filtered.length) askOtto();
+      if (item && (e.metaKey || e.ctrlKey) && !item.cmd.disabled && threadPick.openBeside(item.cmd.id)) return;
+      if (item) {
+        if (!item.cmd.disabled) void run(item.cmd);
+      } else if (askRow && selected === filtered.length) askOtto();
       else if (searchHits[selected - hitBase]) hitDefault(searchHits[selected - hitBase], e);
     } else if (e.key === 'Escape') {
       e.preventDefault();
@@ -325,7 +355,9 @@
       toggleMode();
     } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      void submitEnglish();
+      // When a proposed plan is ready, ⌘↵ executes it instead of re-planning.
+      if (plan && plan.length > 0 && !busy) void executePlan();
+      else void submitEnglish();
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -476,7 +508,7 @@
       {#if mode === 'commands'}
         <div class="pal-input-row">
           <Icon name="search" size={14} />
-          <input dir="ltr"
+          <input dir="auto"
             bind:this={inputEl}
             bind:value={query}
             placeholder="Type a command…"
@@ -490,23 +522,42 @@
             aria-activedescendant={totalRows > 0 ? `pal-opt-${selected}` : undefined}
             aria-describedby="pal-status"
           />
+          {#if query}
+            <button
+              type="button"
+              class="icon-btn pal-clear"
+              aria-label="Clear search"
+              title="Clear search"
+              onclick={() => {
+                query = '';
+                inputEl?.focus();
+              }}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          {/if}
         </div>
         <div class="pal-status" id="pal-status" role="status" class:pal-error={!!searchError}>{#if searchError}{statusText} <button class="btn small" onclick={() => scheduleSearch(query)}>Retry</button>{:else if searchHits.length > 0 && !searchBusy}<span class="sr-only">{statusText}</span>{:else}{statusText}{/if}</div>
         <div class="pal-list" role="listbox" id="pal-listbox" aria-label="Commands" bind:this={listEl}>
           {#each filtered as item, i (item.cmd.id)}
             {#if i === 0 && item.cmd.id.startsWith('thread:') && item.cmd.id !== 'thread:new'}<div class="pal-section-header pal-first" aria-hidden="true">{threadPick.label}</div>{/if}
+            {#if i === firstRecentIdx}<div class="pal-section-header" class:pal-first={i === 0} aria-hidden="true">Recent</div>{/if}
             <button
               id="pal-opt-{i}"
               tabindex="-1"
               class="pal-item"
               class:selected={i === selected}
+              class:disabled={item.cmd.disabled}
               role="option"
               aria-selected={i === selected}
+              aria-disabled={item.cmd.disabled ? 'true' : undefined}
               data-cmd={item.cmd.id}
               onmouseenter={() => (selected = i)}
               onclick={() => run(item.cmd)}
             >
-              <span class="pal-item-title" title={item.cmd.title.length > 48 ? item.cmd.title : undefined}>{item.cmd.title}</span>
+              <span class="pal-item-title" title={item.cmd.title.length > 48 ? item.cmd.title : undefined}
+                >{#each titleSegments(item.cmd.title, item.indices) as seg, si (si)}{#if seg.hl}<mark class="pal-hl">{seg.text}</mark>{:else}{seg.text}{/if}{/each}</span
+              >
               {#if item.cmd.detail}<span class="pal-detail">{item.cmd.detail}</span>{/if}
               <span class="grow"></span>
               {#if item.cmd.group}<span class="pal-group" data-tone={threadPick.tone(item.cmd.id)}>{item.cmd.group}</span>{/if}
@@ -628,6 +679,7 @@
                 <button class="btn" onclick={cancelPlan}>Cancel</button>
                 <button class="btn primary" disabled={busy || plan.length === 0} onclick={executePlan}>
                   {busy ? 'Executing…' : 'Execute plan'}
+                  {#if !busy && plan.length > 0}<kbd class="pal-kbd-in">⌘↵</kbd>{/if}
                 </button>
               </div>
             </div>
@@ -721,6 +773,19 @@
   .pal-item.selected {
     background: var(--accent-soft);
   }
+  .pal-item.disabled {
+    opacity: var(--disabled-opacity);
+    cursor: default;
+  }
+  .pal-hl {
+    color: var(--accent-text);
+    font-weight: 600;
+    background: transparent;
+    padding: 0;
+  }
+  .pal-clear {
+    flex-shrink: 0;
+  }
   /* One line per row (30px): a long "Focus session: …" title ellipsizes
      instead of wrapping out of the row and shoving the group / shortcut. */
   .pal-item-title {
@@ -765,150 +830,31 @@
     border-radius: 0 0 var(--radius-s) var(--radius-s);
     color: var(--accent-text);
   }
-  /* The ⌘↵ hint inside the filled primary button reads in its own colour. */
-  .pal-kbd-in {
-    margin-inline-start: 6px;
-    background: transparent;
-    color: inherit;
-    border-color: color-mix(in srgb, currentColor 45%, transparent);
-  }
-  /* The combobox's live line: empty (hidden) until there is something to say. */
+  .pal-kbd-in { margin-inline-start: 6px; background: transparent; color: inherit; border-color: color-mix(in srgb, currentColor 45%, transparent); }
   .pal-status { padding: 0 14px 6px; font-size: var(--fs-xs); color: var(--text-dim); }
   .pal-status:empty { display: none; }
   .pal-status.pal-error { color: var(--danger); }
-  .pal-empty {
-    padding: 16px;
-    text-align: center;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .pal-english {
-    padding: 10px 12px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    overflow-y: auto;
-  }
-  .pal-english textarea {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface-2);
-    padding: 8px 10px;
-    font-size: var(--fs-m);
-    line-height: 1.5;
-    resize: vertical;
-    color: var(--text);
-  }
-  .pal-english textarea:focus {
-    outline: none;
-    border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong)
-  }
-  .pal-english-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .pal-optimized {
-    font-size: var(--fs-s);
-    padding: 8px 10px;
-    border-radius: var(--radius-s);
-    background: var(--accent-faint);
-    border: 1px solid var(--accent-soft-strong);
-  }
-  .pal-plan {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    padding: 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .pal-plan-title {
-    margin: 0;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-  }
-  /* A real <ol> (numbered by the list, not by hand) so each step is read as
-     "1 of N"; markers keep the list semantics VoiceOver drops on list-style: none. */
+  .pal-empty { padding: 16px; text-align: center; font-size: var(--fs-s); color: var(--text-dim); }
+  .pal-english { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; }
+  .pal-english textarea { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); padding: 8px 10px; font-size: var(--fs-m); line-height: 1.5; resize: vertical; color: var(--text); }
+  .pal-english textarea:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
+  .pal-english-row { display: flex; align-items: center; gap: 6px; }
+  .pal-optimized { font-size: var(--fs-s); padding: 8px 10px; border-radius: var(--radius-s); background: var(--accent-faint); border: 1px solid var(--accent-soft-strong); }
+  .pal-plan { border: 1px solid var(--border); border-radius: var(--radius-m); padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .pal-plan-title { margin: 0; font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); }
   .pal-plan-steps { margin: 0; padding-inline-start: 22px; display: flex; flex-direction: column; gap: 6px; }
   .pal-plan-item { font-size: var(--fs-m); padding: 4px 2px; }
   .pal-plan-item::marker { color: var(--text-dim); font-size: var(--fs-xs); }
-  .pal-plan-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 4px;
-  }
-  .pal-section-header {
-    padding: 6px 10px 2px;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--text-dim);
-    border-top: 1px solid var(--border);
-    margin-top: 4px;
-  }
-  .pal-hit {
-    padding-block: 4px; padding-inline: 10px 8px;
-    border-radius: var(--radius-s);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .pal-hit:hover {
-    background: var(--hover);
-  }
-  .pal-hit.selected {
-    background: var(--accent-soft);
-  }
-  .pal-hit-main {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--fs-m);
-    color: var(--text);
-    min-width: 0;
-  }
-  .pal-hit-title {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 220px;
-  }
-  .pal-hit-sub {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 140px;
-  }
-  .pal-hit-kind {
-    flex-shrink: 0;
-  }
-  .pal-hit-actions {
-    display: flex;
-    gap: 4px;
-    padding-inline-start: 18px;
-  }
-  .pal-hit-btn {
-    padding: 1px 6px;
-    font-family: inherit;
-    font-size: var(--fs-xs);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text);
-    cursor: pointer;
-    line-height: 1.6;
-  }
-  .pal-hit-btn:hover {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-    color: var(--accent-text);
-  }
+  .pal-plan-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+  .pal-section-header { padding: 6px 10px 2px; font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-dim); border-top: 1px solid var(--border); margin-top: 4px; }
+  .pal-hit { padding-block: 4px; padding-inline: 10px 8px; border-radius: var(--radius-s); display: flex; flex-direction: column; gap: 2px; }
+  .pal-hit:hover { background: var(--hover); }
+  .pal-hit.selected { background: var(--accent-soft); }
+  .pal-hit-main { display: flex; align-items: center; gap: 6px; font-size: var(--fs-m); color: var(--text); min-width: 0; }
+  .pal-hit-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+  .pal-hit-sub { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; }
+  .pal-hit-kind { flex-shrink: 0; }
+  .pal-hit-actions { display: flex; gap: 4px; padding-inline-start: 18px; }
+  .pal-hit-btn { padding: 2px 6px; font-family: inherit; font-size: var(--fs-xs); border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); cursor: pointer; line-height: 1.6; }
+  .pal-hit-btn:hover { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
 </style>

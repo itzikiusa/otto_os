@@ -16,7 +16,7 @@
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { toasts } from '../../lib/toast.svelte';
   import { remoteHost } from './gitUiHelpers';
-  import { readOverview } from '../../lib/api/gitOverview';
+  import { recentOverview } from '../../lib/api/gitOverview';
   import { prefetchFirstPage } from './graph/graphData.svelte';
   import { untrack } from 'svelte';
 
@@ -81,11 +81,19 @@
   // status at all — once any status exists, a later failure keeps the stale one.
   const statusError = $derived(status ? null : (git.statusErrorById[repo.id] ?? null));
   let statusLoading = $state(false);
-  /** First read: the repo's ONE overview (shared with the graph); a retry re-reads the status. */
+  /** Decoupled fast-path load: read `/status` directly (never blocking on slow
+   *  optional overview sub-parts like worktrees/submodules/stashes), while still
+   *  accepting an already-in-flight overview if it lands first. */
   function loadStatus(id: string, retry = false): void {
     statusLoading = true;
-    const read = retry ? git.refreshStatus(id) : readOverview(id).then((o) => void git.setStatus(id, o.status), () => git.refreshStatus(id));
-    void read.finally(() => {
+    const direct = git.refreshStatus(id, retry ? { force: true } : undefined);
+    const cachedOv = retry ? null : recentOverview(id);
+    if (cachedOv) {
+      void cachedOv.then((o) => {
+        if (id === repo.id && o?.status) git.setStatus(id, o.status);
+      }).catch(() => {});
+    }
+    void direct.finally(() => {
       if (id === repo.id) statusLoading = false;
     });
   }
@@ -96,12 +104,10 @@
     merging = false;
     mergeOp = null;
     mergeReq = null;
-    // Status lives in the store; (re)load it for this repo. The auto-fetch loop
-    // keeps it fresh thereafter, and the tab strip shares the same value.
+    // Start status + first graph page in parallel immediately so slow optional
+    // overview sub-parts (worktrees/submodules/stashes) never gate first paint.
     loadStatus(id);
-    // History mounts once the status is in: its first log page starts now,
-    // beside the overview (a known status mounts the graph at once).
-    if (untrack(() => effTab === 'graph' && !git.statusById[id])) prefetchFirstPage(id);
+    if (untrack(() => effTab === 'graph')) prefetchFirstPage(id);
   });
 
   // Unmerged paths as the status reports them. A merge in progress ALWAYS shows
@@ -230,6 +236,9 @@
   export function selectTab(id: string): void {
     resolving = false;
     onTab(id);
+  }
+  export function openRemotes(): void {
+    remotesOpen = true;
   }
 
 
