@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { daemonCall } from './ide-polyglot-fixtures';
 import { apiCtx } from './seed';
 
-// IDE (Beta) editor bug hunt, wave 2 — the UI-only fixes:
+// IDE editor bug hunt, wave 2 — the UI-only fixes:
 // E4) a binary / non-UTF-8 file is labelled, not just "Read-only";
 // E5) a Replace in Path preview is dropped as soon as the replacement or an option changes;
 // E8) Local History opens on the newest entry that differs from the file, and Revert is off

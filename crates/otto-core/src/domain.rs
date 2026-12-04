@@ -176,7 +176,7 @@ pub struct Session {
 /// kept byte-identical, and every engine that stamps a `meta.source` on the
 /// sessions it owns must list that source here — otherwise its sessions render
 /// as foreground agents AND become durable (exempt from volume cleanup).
-pub const BACKGROUND_SESSION_SOURCES: [&str; 27] = [
+pub const BACKGROUND_SESSION_SOURCES: [&str; 28] = [
     "channel",
     "review",
     "review_summarizer",
@@ -210,6 +210,8 @@ pub const BACKGROUND_SESSION_SOURCES: [&str; 27] = [
     // Smart mode's planner turn: one throwaway session per plan or steer,
     // owned by its production.
     "production_plan",
+    // Thread Flows orchestrator worker threads (owned by their flow run).
+    "thread_flow",
 ];
 
 impl Session {
@@ -3212,7 +3214,7 @@ mod tests {
         ] {
             assert!(BACKGROUND_SESSION_SOURCES.contains(&src), "{src}");
         }
-        assert_eq!(BACKGROUND_SESSION_SOURCES.len(), 27);
+        assert_eq!(BACKGROUND_SESSION_SOURCES.len(), 28);
     }
 
     /// Every `"source": "<literal>"` / `"source":"<literal>"` in `text`.

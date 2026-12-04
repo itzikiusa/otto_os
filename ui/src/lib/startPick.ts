@@ -20,6 +20,15 @@ export const startPickKey = (scope: string): string => `otto_start_pick:${scope}
 
 type PickStore = Pick<Storage, 'getItem' | 'setItem'>;
 
+/** localStorage, or null where it is missing or blocked. */
+export function startPickStore(): Storage | null {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
 /** The scope's remembered pick, if it still names an agent offered and
  *  installed now (else null: the default applies). Never throws. */
 export function readStartPick(

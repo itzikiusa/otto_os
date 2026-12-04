@@ -696,6 +696,20 @@ impl AgentRuntime {
         Ok(self.live(id).await?.lock().proc.is_some())
     }
 
+    /// Whether the current turn reports an executing foreground tool command.
+    /// An idle watchdog can defer its nudge while the hard deadline still applies.
+    pub async fn foreground_command_running(&self, id: &Id) -> Result<bool> {
+        let live = self.live(id).await?;
+        let state = live.lock();
+        Ok(state.turn.as_ref().is_some_and(|turn| {
+            state.proj.items.values().any(|item| {
+                item.turn_id.as_ref() == Some(&turn.id)
+                    && item.status == TurnItemStatus::Running
+                    && matches!(item.kind, TurnItemKind::CommandExecution { .. })
+            })
+        }))
+    }
+
     /// The thread's latest turn ordinal (a new turn gets the next one).
     pub async fn turn_ordinal(&self, id: &Id) -> Result<u32> {
         Ok(self.live(id).await?.lock().proj.next_turn_ordinal)

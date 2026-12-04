@@ -116,6 +116,13 @@ impl ServerCtx {
             Some(events.clone()),
         ));
         let scratches_home = crate::routes::scratches::default_home();
+        let flows = otto_flows::FlowsService::daemon(
+            pool.clone(),
+            events.clone(),
+            agent_runtime.clone(),
+            manager.clone(),
+            &data_dir,
+        );
         ServerCtx::new(ServerCtxInner {
             scratches_home,
             authenticator: Arc::new(authenticator),
@@ -199,6 +206,7 @@ impl ServerCtx {
             browser_credentials: otto_state::BrowserCredentialsRepo::new(pool.clone()),
             browser,
             ui_bridge: Default::default(),
+            flows,
             agent_runtime,
             ide,
             simulators,

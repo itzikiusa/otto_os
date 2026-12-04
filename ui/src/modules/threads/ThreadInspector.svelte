@@ -1,7 +1,7 @@
 <script lang="ts">
   // Thread details: the Threads Detail pane (design.md §3, DetailPane) as T3's
   // "Open a surface" (person-facing: "panel"): with nothing open it lists them
-  // (B F C P S while the panel has focus); opened ones are the pane's views
+  // (B F C P S O while the panel has focus); opened ones are the pane's views
   // (its header), with + (another) as its one action and Close <surface> /
   // Widen under ⋯. Inline while the conversation keeps its floor, else a right
   // sheet (a phone, a tablet): there the card folds to one line and the key
@@ -37,6 +37,7 @@
   const ConnectionsView = lazyComponent(() => import('./ThreadConnectionsTab.svelte'));
   const ThreadAgentsTasksView = lazyComponent(() => import('./runtime/ThreadAgentsTasks.svelte'));
   const RuntimeSubagentPaneView = lazyComponent(() => import('./runtime/RuntimeSubagentPane.svelte'));
+  const FlowMonitorView = lazyComponent(() => import('./flows/ThreadFlowMonitor.svelte'));
   // The Browser opens HERE, as an inspector tab — never the shell's Side
   // panel, which Threads hides (it would be a second right column).
   const BrowserTab = lazyComponent(loadBrowserView);
@@ -88,6 +89,7 @@
     connections: 'Connections',
     browser: 'Browser',
     subagent: 'Subagent',
+    flow: 'Flow Monitor',
   };
   const launcher = $derived<Surface[]>([
     { id: 'browser', label: 'Browser', key: 'B', icon: 'globe', prefetch: () => BrowserTab.prefetch() },
@@ -102,6 +104,7 @@
       prefetch: () => PrSurfaceView.prefetch(),
     },
     { id: 'side', label: 'Side chat', key: 'S', icon: 'comment', disabled: canSide ? null : 'Open an agent thread first', prefetch: () => SideChatView.prefetch() },
+    { id: 'flow', label: 'Flow Monitor', key: 'O', icon: 'split', prefetch: () => FlowMonitorView.prefetch() },
   ]);
 
   const open = $derived(threadsChrome.surfaces);
@@ -335,6 +338,11 @@
       {#if open.includes('connections')}
         <div class="ti-surface" hidden={active !== 'connections'} role="tabpanel" id="threads-insp-panel-connections" aria-labelledby="threads-insp-tab-connections">
           <LazyMount lazy={ConnectionsView} what="connections" variant="panel" props={{ workspaceId, focusedSessionId: threads.focusedSessionId }} />
+        </div>
+      {/if}
+      {#if open.includes('flow')}
+        <div class="ti-surface" hidden={active !== 'flow'} role="tabpanel" id="threads-insp-panel-flow" aria-labelledby="threads-insp-tab-flow">
+          <LazyMount lazy={FlowMonitorView} what="the flow monitor" variant="panel" props={{ sessionId: contextThreadId, workspaceId }} />
         </div>
       {/if}
       {#if open.includes('subagent') && threadsChrome.subagentId}

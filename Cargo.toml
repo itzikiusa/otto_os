@@ -43,6 +43,7 @@ members = [
     "crates/otto-transcript",
     "crates/otto-workflows",
     "crates/otto-agent-run",
+    "crates/otto-flows",
     "crates/otto-agent-protocol",
     "crates/otto-review",
     "crates/otto-rooms",
@@ -112,6 +113,7 @@ otto-sandbox = { path = "crates/otto-sandbox" }
 otto-browser = { path = "crates/otto-browser" }
 otto-transcript = { path = "crates/otto-transcript" }
 otto-workflows = { path = "crates/otto-workflows" }
+otto-flows = { path = "crates/otto-flows" }
 otto-rooms = { path = "crates/otto-rooms" }
 otto-ide = { path = "crates/otto-ide" }
 otto-security = { path = "crates/otto-security" }

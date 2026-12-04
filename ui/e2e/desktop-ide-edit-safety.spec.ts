@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { daemonCall } from './ide-polyglot-fixtures';
 import { apiCtx } from './seed';
 
-// IDE (Beta) never loses or corrupts a person's edits (round 4 review G1/G5/G6):
+// IDE never loses or corrupts a person's edits (round 4 review G1/G5/G6):
 // 1) ⌘S while the file is still loading, or after its read failed, leaves the file on disk
 //    untouched (no PUT at all — the placeholder is not the file);
 // 2) "Discard & switch" really discards: reopening the file shows the disk text, no draft;

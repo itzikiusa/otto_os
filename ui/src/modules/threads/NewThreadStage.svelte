@@ -32,6 +32,10 @@
   import { announceShown } from '../../lib/announce.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import type { FlowBarHandle } from './flows/flowModel';
+  import type { ComposerSlashCommand } from '../../lib/slashActions';
   import { saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
   import { threadRepos } from './threadRepos.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
@@ -57,6 +61,10 @@
   let wtError = $state<string | null>(null);
   let liveDraft = $state('');
   let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string): void } | null>(null);
+  // Thread Flows: the preset strip (lazy). While a preset is picked, send starts the flow.
+  const FlowBar = lazyComponent(() => import('./flows/FlowPresetBar.svelte'));
+  let flowBar: FlowBarHandle | null = null;
+  let flowSlash = $state.raw<ComposerSlashCommand[]>([]);
 
   const PROMPT_TEMPLATES = [
     { label: 'Review changes', text: 'Review the uncommitted changes and point out bugs, regressions, or missing tests.' },
@@ -323,6 +331,9 @@
     const launchWs = targetWs;
     const launchScratch = scratchActive;
     const submittedDraftKey = stageDraftKey;
+    // A picked flow preset takes this send (composer Enter and its own Launch alike).
+    const flow = flowBar?.active() && req.withPrompt ? flowBar : null;
+    if (flow && !flow.check(req.message)) return false;
     let dir = cwd.trim();
     if (homePath !== '~' && (dir === '~' || dir.startsWith('~/'))) dir = homePath + dir.slice(1);
     // Every provider starts after this: the worktree comes first.
@@ -339,6 +350,7 @@
         return false;
       }
     }
+    if (flow) return flow.launch(req.message, dir);
     const firstMsg = req.message;
     try {
       const meta: Record<string, unknown> = {
@@ -441,6 +453,7 @@
       prefill={threads.draftText}
       onprefilled={() => (threads.draftText = null)}
       onpromptchange={(t) => (liveDraft = t)}
+      {flowSlash}
     >
       {#snippet below(m)}
         <NewThreadMetaRow
@@ -482,6 +495,12 @@
         {/if}
       {/snippet}
     </RuntimeStartComposer>
+    <LazyMount
+      lazy={FlowBar}
+      what="flow presets"
+      quiet
+      props={{ draft: liveDraft, workspaceId: targetWs, onready: (h: FlowBarHandle | null) => (flowBar = h), onslash: (c: ComposerSlashCommand[]) => (flowSlash = c), onsubmit: () => composer?.retry() }}
+    />
     {#if !liveDraft.trim()}
       <div class="nt-starters" data-testid="new-thread-starters">
         {#each PROMPT_TEMPLATES as tpl (tpl.label)}

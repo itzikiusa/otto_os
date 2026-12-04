@@ -5,6 +5,17 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.7
+
+- **Thread Flows — native multi-agent orchestrator inside Threads.**
+  - *10 built-in editable presets + custom presets & shortcuts:* Feature Implementation (`/feat`), Performance Optimization (`/perf`, with structured Before/After metric comparison), PR Review Read-Only (`/review`), Test Coverage & Verification (`/tests`), Bug Hunt & Fix (`/bugfix`), Refactor & Migration (`/refactor`), Security Audit & Hardening (`/security`), Multi-Lens Review & Fix Loop (`/fixloop`), Architecture & Docs (`/docs`), and Release Readiness (`/release`). Override any built-in preset per workspace (with one-click **Reset to default**), create custom presets, and bind `/slash` commands or keyboard chords (e.g. `⌥⇧F`) directly from the New Thread stage.
+  - *Full end-to-end multi-agent pipeline with live controls:* multi-model planning and plan review, live task board, isolated parallel Git worktrees bounded by `max_parallel_agents` / `max_worktrees`, `new` (default) or `reuse` sessions, per-step skip and AI-delegation toggles (including delegating open questions to the AI conductor vs pausing for human input), required skills + skill evaluation evidence checks, per-task review/fix loops, build gates before review, multi-lens review with skeptic claim verification + fingerprint deduplication + work split, and configurable review-and-fix iterations always ending on a verified review.
+  - *Structural token efficiency without downgrading default models:* keeps your flagship/configured models by default while cutting duplicate token burn through a single 8 KiB-capped shared Context Digest per run, disjoint `owned_files` slice briefs, build/test gates before review lenses, cross-round near-line/symbol finding deduplication, fresh **delta-only** re-reviews on round 2+, and live input/output/cached/saved token & budget-cap tracking.
+  - *Zero-delay live Threads visualization:* WebSocket-driven (`thread_flow_updated`, with in-flight replay and zero polling/refresh) collapsible Flow Banner plus lazy-loaded Inspector **Flow Monitor** (`O`) with semantic-colored **Tasks**, **Questions**, **Findings & Live Agents**, and **Summary / Before-After / Health** views — adding only ~140 B gzip to `page:threads`.
+  - *Built-in operational reliability:* fair async FIFO **shared heavy-command lock** whose wait time dynamically extends each agent's and step's active budget (`effective_budget = budget_secs + lock_wait_secs`), foreground-tool-aware stuck-process watchdog with nudge/escalation, non-blocking Disk/CPU/RAM safety monitor that pauses new dispatches before disk exhaustion or memory pressure, and boot recovery for interrupted runs.
+  - *Outward MCP & contracts:* added 8 governed MCP tools (`otto_list_thread_flow_presets`, `otto_list_thread_flows`, `otto_get_thread_flow`, `otto_start_thread_flow`, `otto_control_thread_flow`, `otto_answer_flow_question`, `otto_update_flow_task`, `otto_report_flow_finding`), additive rollback-safe migrations (`0257`, `0258`), and the full [Thread Flows guide](docs/features/thread-flows.md).
+- **IDE graduated from Beta.** Removed `(Beta)` from IDE navigation, page headers, walkthroughs, and labels.
+
 ### What's new in 0.7.6
 
 - **Major daemon RAM & hot-path reductions (measured `--profile dist` vs `v0.7.5` on a real 991k-row live usage journal).**

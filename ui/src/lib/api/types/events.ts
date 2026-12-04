@@ -646,6 +646,18 @@ export type OttoEvent =
       failed_items: number;
     }
   | {
+      /** A Thread Flow run changed (run, step, task, question, finding, agent,
+       *  metrics or summary) — workspace-scoped; `payload` is that entity's
+       *  new row (`metrics`: FlowRunMetrics; `summary`: summary_markdown +
+       *  comparison). Patched in place by the Threads flow store. */
+      type: 'thread_flow_updated';
+      workspace_id: Id;
+      run_id: Id;
+      root_session_id?: Id | null;
+      kind: 'run' | 'step' | 'task' | 'question' | 'finding' | 'agent' | 'metrics' | 'summary';
+      payload: Record<string, unknown>;
+    }
+  | {
       type: 'db_mcp_activity';
       workspace_id: Id;
       connection_id: Id;

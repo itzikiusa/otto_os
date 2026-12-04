@@ -92,6 +92,7 @@ test('HIGH #7 NewThreadStage captures destination workspace & draftKey before ch
     cwd: '/repo-a',
     homePath: '/Users/me',
     newWt: null,
+    flowBar: null,
     cwdError: '',
     openInBeside: false,
     auth: { meta: null },

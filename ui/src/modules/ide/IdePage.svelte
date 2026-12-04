@@ -541,7 +541,7 @@
   <!-- A phone: the project switcher is the Files list's footer (its name heads the tree). -->
   {#snippet projectFooter()}<IdeWorkspaceSwitcher onpickfolder={(m) => (folderPickerMode = m)} />{/snippet}
   <PageHeader
-    title={stack ? (ide.activePath && pane === 'editor' ? ideBasename(ide.activePath) : 'IDE') : 'IDE (Beta)'}
+    title={stack ? (ide.activePath && pane === 'editor' ? ideBasename(ide.activePath) : 'IDE') : 'IDE'}
     tabs={stack ? (ide.hasTarget && phone.fileRowInHeader && pane === 'editor' ? phoneFiles : undefined) : projectTabsOn ? projectTabs : undefined}
   >
     {#snippet badge()}

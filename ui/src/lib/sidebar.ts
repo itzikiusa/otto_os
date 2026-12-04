@@ -105,7 +105,7 @@ export const SIDEBAR_MODULES: SidebarModuleDef[] = [
   // ── Build ──
   // IDE: projects and the built-in Scratches project (each user's scratch
   // folder, the same in every workspace; `#/workbench` forwards to it).
-  { id: 'ide', icon: 'ide', label: 'IDE (Beta)', group: 'build', feature: 'agents', keywords: 'ide editor code intellij goland debug breakpoints java go rust typescript javascript python lsp ssh refactor workbench scratch scratches scripts snippets format json markdown html mermaid d2 sql notes preview send' },
+  { id: 'ide', icon: 'ide', label: 'IDE', group: 'build', feature: 'agents', keywords: 'ide editor code intellij goland debug breakpoints java go rust typescript javascript python lsp ssh refactor workbench scratch scratches scripts snippets format json markdown html mermaid d2 sql notes preview send' },
   { id: 'git', icon: 'branch', label: 'Git', group: 'build', feature: 'git', keywords: 'repos prs pull requests diff commit' },
   {
     id: 'product',
@@ -668,7 +668,7 @@ export function moduleLabel(routerModule: string): string {
     design: 'Product',
     canvas: 'Whiteboard',
     'personal-agents': 'Personal Agents',
-    workbench: 'IDE (Beta)',
+    workbench: 'IDE',
     settings: 'Settings',
     walkthroughs: 'Help',
     plugin: 'Plugin',

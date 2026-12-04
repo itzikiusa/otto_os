@@ -149,3 +149,6 @@ fn every_integration_test_file_is_linked() {
 
 #[path = "draft_headless.rs"]
 mod draft_headless;
+
+#[path = "ws_events.rs"]
+mod ws_events;

@@ -6,6 +6,19 @@
 import type { RuntimeAccessMode } from '../../lib/api/types';
 import type { EffortLevel, InteractionMode } from '../../lib/providerModels';
 import type { ComposerFile } from '../../lib/stores/runtimeDrafts.svelte';
+import type { ComposerSlashCommand } from '../../lib/slashActions';
+
+/** True when the text starts with a flow preset's shortcut (`/review the auth module`). */
+export function isFlowCommand(text: string, flowSlash: readonly ComposerSlashCommand[]): boolean {
+  const head = text.split(/\s/)[0].toLowerCase();
+  return flowSlash.some((c) => `/${c.name}` === head);
+}
+
+/** The `/` popup's items for a typed prefix: flow shortcuts first, a built-in of the same name dropped. */
+export function stageSlashItems(prefix: string, flowSlash: readonly ComposerSlashCommand[], builtins: readonly ComposerSlashCommand[]): ComposerSlashCommand[] {
+  const names = new Set(flowSlash.map((f) => f.name));
+  return [...flowSlash, ...builtins.filter((c) => !names.has(c.name))].filter((c) => c.name.toLowerCase().includes(prefix));
+}
 
 /** One "start" from the composer. The host does the starting. */
 export interface StartLaunch {

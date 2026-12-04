@@ -51,4 +51,6 @@ export const LIVE_ONLY_EVENTS: readonly EventType[] = [
   'notifications_changed',
   'ide_fs_changed',
   'ide_db_watch_checkpoint',
+  // Threads' flow store patches its snapshots itself (modules/threads/flows).
+  'thread_flow_updated',
 ];

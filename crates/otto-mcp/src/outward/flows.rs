@@ -1,0 +1,206 @@
+//! Thread Flows tools reuse the REST role checks and the outward MCP governor.
+
+use otto_core::Error;
+use serde_json::{json, Value};
+
+use super::exec::{arg_str, opt_query, seg, SelfCall};
+
+pub fn specs() -> [Value; 8] {
+    [
+        json!({"name":"otto.list_thread_flow_presets","mutating":false,"category":"Agents",
+            "description":"List the built-in Thread Flow presets and any visible custom presets and overrides.",
+            "inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"}}}}),
+        json!({"name":"otto.list_thread_flows","mutating":false,"category":"Agents",
+            "description":"List Thread Flow runs in a workspace, optionally filtered by root thread and status.",
+            "inputSchema":{"type":"object","required":["workspace_id"],"properties":{
+                "workspace_id":{"type":"string"},"session_id":{"type":"string"},"status":{"type":"string","enum":["queued","running","waiting_input","paused","completed","failed","cancelled"]},"limit":{"type":"integer","minimum":0,"maximum":500}}}}),
+        json!({"name":"otto.get_thread_flow","mutating":false,"category":"Agents",
+            "description":"Read a Thread Flow run with its steps, tasks, questions, findings and agents.",
+            "inputSchema":{"type":"object","required":["run_id"],"properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."}}}}),
+        json!({"name":"otto.start_thread_flow","mutating":true,"category":"Agents",
+            "description":"Start a Thread Flow using a preset or shortcut. Can create a thread, run agents, and change files depending on the preset. Approval-gated.",
+            "inputSchema":{"type":"object","required":["workspace_id","preset_id","prompt","cwd"],"properties":{
+                "workspace_id":{"type":"string"},"preset_id":{"type":"string"},"root_session_id":{"type":["string","null"]},
+                "title":{"type":["string","null"]},"prompt":{"type":"string"},"cwd":{"type":"string"},
+                "skills":{"type":"array","items":{"type":"string"}},"external_links":{"type":"array","items":{"type":"string"}},
+                "instructions":{"type":"string"},"config_override":{"type":"object"}}}}),
+        json!({"name":"otto.control_thread_flow","mutating":true,"category":"Agents",
+            "description":"Pause, resume, cancel or skip a skippable step in a Thread Flow. Returns the flow snapshot. Approval-gated.",
+            "inputSchema":{"type":"object","required":["run_id","action"],"properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},
+                "action":{"type":"string","enum":["pause","resume","cancel","skip_step"]},"step_key":{"type":"string"},"reason":{"type":"string"}}}}),
+        json!({"name":"otto.answer_flow_question","mutating":true,"category":"Agents",
+            "description":"Answer or dismiss a Thread Flow clarification. The flow resumes when all blocking questions are resolved.",
+            "inputSchema":{"type":"object","required":["run_id","question_id","answer"],"properties":{
+                "run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"question_id":{"type":"string"},"answer":{"type":"string"},"dismiss":{"type":"boolean"}}}}),
+        json!({"name":"otto.update_flow_task","mutating":true,"category":"Agents",
+            "description":"Move an inactive Thread Flow task to pending, needs fixes or skipped, or update review notes and evidenced skill checks.",
+            "inputSchema":{"type":"object","required":["run_id","task_id"],"properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"task_id":{"type":"string"},
+                "status":{"type":"string","enum":["pending","needs_fixes","skipped"]},
+                "review_notes":{"type":["string","null"]},"skill_checks":{"type":"array","items":{"type":"object","required":["skill","passed"],"properties":{
+                    "skill":{"type":"string"},"kind":{"type":["string","null"]},"passed":{"type":["boolean","null"]},"detail":{"type":["string","null"]}}}}}}}),
+        json!({"name":"otto.report_flow_finding","mutating":true,"category":"Agents",
+            "description":"Report a review finding for fingerprint deduplication, or transition an existing finding and attach verifier evidence.",
+            "inputSchema":{"type":"object","required":["run_id"],"oneOf":[{"required":["lens","severity","title","claim"],"not":{"anyOf":[{"required":["finding_id"]},{"required":["status"]}]}},{"required":["finding_id","status"]}],
+                "properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"finding_id":{"type":"string"},"round":{"type":"integer","minimum":1},
+                "lens":{"type":"string"},"severity":{"type":"string","enum":["blocker","major","minor","note"]},
+                "title":{"type":"string"},"file_path":{"type":"string"},"line_start":{"type":["integer","null"]},"symbol":{"type":["string","null"]},
+                "claim":{"type":"string"},"evidence":{"type":"string"},"reviewer_session_id":{"type":["string","null"]},
+                "status":{"type":"string","enum":["verified","refuted","deduped","assigned","fixed","reverified"]},
+                "verifier_note":{"type":["string","null"]},"assigned_task_id":{"type":["string","null"],"description":"Required when assigning a finding. Must be a task in this run."},"duplicate_of":{"type":["string","null"],"description":"Required for deduped status. Must be a primary finding in this run."}}}}),
+    ]
+}
+
+pub(super) fn route_for(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
+    const TOOLS: &[&str] = &[
+        "list_thread_flow_presets",
+        "list_thread_flows",
+        "get_thread_flow",
+        "start_thread_flow",
+        "control_thread_flow",
+        "answer_flow_question",
+        "update_flow_task",
+        "report_flow_finding",
+    ];
+    TOOLS.contains(&tool).then(|| build_route(tool, args))
+}
+
+fn build_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
+    let field = |name| arg_str(args, name).map(|s| seg(&s));
+    let body = |keys: &[&str]| {
+        Value::Object(
+            keys.iter()
+                .filter_map(|&key| args.get(key).map(|v| (key.to_string(), v.clone())))
+                .collect(),
+        )
+    };
+    let query = |path: String, keys: &[(&str, &str)]| {
+        let q = opt_query(args, keys);
+        if q.is_empty() {
+            path
+        } else {
+            format!("{path}?{q}")
+        }
+    };
+    const ROOT: &str = "/api/v1/thread-flows";
+    let in_workspace = |path| query(path, &[("workspace_id", "workspace_id")]);
+    Ok(match tool {
+        "list_thread_flow_presets" => SelfCall::get(query(
+            format!("{ROOT}/presets"),
+            &[("workspace_id", "workspace_id")],
+        )),
+        "list_thread_flows" => SelfCall::get(query(
+            format!("/api/v1/workspaces/{}/thread-flows", field("workspace_id")?),
+            &[
+                ("session_id", "session_id"),
+                ("status", "status"),
+                ("limit", "limit"),
+            ],
+        )),
+        "get_thread_flow" => SelfCall::get(in_workspace(format!("{ROOT}/{}", field("run_id")?))),
+        "start_thread_flow" => SelfCall::post(
+            format!(
+                "/api/v1/workspaces/{}/thread-flows/start",
+                field("workspace_id")?
+            ),
+            body(&[
+                "preset_id",
+                "root_session_id",
+                "title",
+                "prompt",
+                "cwd",
+                "skills",
+                "external_links",
+                "instructions",
+                "config_override",
+            ]),
+        ),
+        "control_thread_flow" => SelfCall::post(
+            in_workspace(format!("{ROOT}/{}/control", field("run_id")?)),
+            body(&["action", "step_key", "reason"]),
+        ),
+        "answer_flow_question" => SelfCall::post(
+            in_workspace(format!(
+                "{ROOT}/{}/questions/{}/answer",
+                field("run_id")?,
+                field("question_id")?
+            )),
+            body(&["answer", "dismiss"]),
+        ),
+        "update_flow_task" => SelfCall::patch(
+            in_workspace(format!(
+                "{ROOT}/{}/tasks/{}",
+                field("run_id")?,
+                field("task_id")?
+            )),
+            body(&["status", "review_notes", "skill_checks"]),
+        ),
+        "report_flow_finding" if args.get("finding_id").is_some() => {
+            arg_str(args, "status")?;
+            SelfCall::patch(
+                in_workspace(format!(
+                    "{ROOT}/{}/findings/{}",
+                    field("run_id")?,
+                    field("finding_id")?
+                )),
+                body(&[
+                    "status",
+                    "verifier_note",
+                    "assigned_task_id",
+                    "duplicate_of",
+                ]),
+            )
+        }
+        "report_flow_finding" if args.get("status").is_some() => {
+            return Err(Error::Invalid(
+                "finding_id is required when changing finding status".into(),
+            ));
+        }
+        "report_flow_finding" => SelfCall::post(
+            in_workspace(format!("{ROOT}/{}/findings", field("run_id")?)),
+            body(&[
+                "round",
+                "lens",
+                "severity",
+                "title",
+                "file_path",
+                "line_start",
+                "symbol",
+                "claim",
+                "evidence",
+                "reviewer_session_id",
+            ]),
+        ),
+        _ => return Err(Error::NotFound(tool.into())),
+    })
+}
+
+pub(super) fn dangerous_detail(tool: &str, args: &Value) -> Option<String> {
+    let text = |name| args.get(name).and_then(Value::as_str).unwrap_or("?");
+    Some(match tool {
+        "start_thread_flow" => format!(
+            "Start Thread Flow '{}' in {}",
+            text("preset_id"),
+            text("cwd")
+        ),
+        "control_thread_flow" => format!(
+            "Apply '{}' to Thread Flow '{}'",
+            text("action"),
+            text("run_id")
+        ),
+        "answer_flow_question" => format!(
+            "Resolve question '{}' in Thread Flow '{}'",
+            text("question_id"),
+            text("run_id")
+        ),
+        "update_flow_task" => format!(
+            "Update task '{}' in Thread Flow '{}'",
+            text("task_id"),
+            text("run_id")
+        ),
+        "report_flow_finding" => format!(
+            "Record review evidence for Thread Flow '{}'",
+            text("run_id")
+        ),
+        _ => return None,
+    })
+}
