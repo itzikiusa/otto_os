@@ -33,9 +33,9 @@ export function createFlowPreset(req: CreateFlowPresetReq): Promise<FlowPreset> 
 export function updateFlowPreset(id: string, req: UpdateFlowPresetReq): Promise<FlowPreset> {
   return api.put(`/thread-flows/presets/${enc(id)}`, req);
 }
-/** Deletes a custom preset, or resets a built-in to its factory default. */
-export function deleteFlowPreset(id: string): Promise<DeleteFlowPresetResp> {
-  return api.del(`/thread-flows/presets/${enc(id)}`);
+/** Deletes a custom preset, or resets a built-in (its `workspace_id` override, else the global one). */
+export function deleteFlowPreset(id: string, workspaceId: string | null = null): Promise<DeleteFlowPresetResp> {
+  return api.del(`/thread-flows/presets/${enc(id)}${workspaceId ? `?workspace_id=${enc(workspaceId)}` : ''}`);
 }
 
 export function listFlowRuns(

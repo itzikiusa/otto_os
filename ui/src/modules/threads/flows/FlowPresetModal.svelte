@@ -91,7 +91,7 @@
       : await confirmer.ask(`“${d.name}” and its shortcut are removed. Flows already started keep running.`, { title: 'Delete preset?', confirmLabel: 'Delete', danger: true });
     if (!ok) return;
     try {
-      await threadFlows.deletePreset(d.id);
+      await threadFlows.deletePreset(d, workspaceId);
       const back = threadFlows.presets.find((p) => p.id === d.id) ?? threadFlows.presets[0] ?? null;
       draft = null;
       if (back) open(back);

@@ -7759,7 +7759,9 @@ and `unit`. Skill check rows contain `skill`, `kind`, `passed`, and `detail`.
 A null pass value marks a pending check. Task completion requires this attempt's
 skill evidence and, when enabled, its evaluation evidence. The engine assigns
 `ready_for_review` and `done` after integration and validation. A task PATCH can
-record notes and checks while it runs.
+record notes and checks while it runs. Status changes by callers are limited
+to `pending`, `needs_fixes` and `skipped` on tasks outside the active
+`in_progress` and `in_review` states and the settled `done` state.
 
 When `max_total_tokens` is configured, utilization measures reported input
 plus output against the cap. Cached tokens are a subset of input. The daemon
@@ -7789,7 +7791,11 @@ with 409. A missing run, task, question, finding, or lease returns 404.
 
 Finding reports take `{round?, lens, severity, title, file_path?, line_start?,
 symbol?, claim, evidence?, reviewer_session_id?}`. Severity is `blocker`,
-`major`, `minor`, or `note`. A heavy-lock holder identifies the `lease_id`,
+`major`, `minor`, or `note`. An `assigned` finding requires an
+`assigned_task_id` from the same run. A `deduped` finding links to a primary
+finding in the run through `duplicate_of`. A previously refuted report can be
+reopened as a new finding in a later round when the claim or evidence changes.
+A heavy-lock holder identifies the `lease_id`,
 `run_id`, `agent_id`, `command_label`, and `acquired_at`. A waiter identifies
 the run and agent, command label, and `enqueued_at`. Lock time counts toward
 `lock_wait_secs` and extends the active-time deadline. The run metrics count

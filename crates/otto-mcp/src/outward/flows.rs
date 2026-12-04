@@ -13,7 +13,7 @@ pub fn specs() -> [Value; 8] {
         json!({"name":"otto.list_thread_flows","mutating":false,"category":"Agents",
             "description":"List Thread Flow runs in a workspace, optionally filtered by root thread and status.",
             "inputSchema":{"type":"object","required":["workspace_id"],"properties":{
-                "workspace_id":{"type":"string"},"session_id":{"type":"string"},"status":{"type":"string","enum":["queued","running","waiting_input","paused","completed","failed","cancelled"]},"limit":{"type":"integer","minimum":1,"maximum":500}}}}),
+                "workspace_id":{"type":"string"},"session_id":{"type":"string"},"status":{"type":"string","enum":["queued","running","waiting_input","paused","completed","failed","cancelled"]},"limit":{"type":"integer","minimum":0,"maximum":500}}}}),
         json!({"name":"otto.get_thread_flow","mutating":false,"category":"Agents",
             "description":"Read a Thread Flow run with its steps, tasks, questions, findings and agents.",
             "inputSchema":{"type":"object","required":["run_id"],"properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."}}}}),
@@ -33,9 +33,9 @@ pub fn specs() -> [Value; 8] {
             "inputSchema":{"type":"object","required":["run_id","question_id","answer"],"properties":{
                 "run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"question_id":{"type":"string"},"answer":{"type":"string"},"dismiss":{"type":"boolean"}}}}),
         json!({"name":"otto.update_flow_task","mutating":true,"category":"Agents",
-            "description":"Update a Thread Flow task's status, review notes, or evidenced skill and evaluation checks.",
+            "description":"Move an inactive Thread Flow task to pending, needs fixes or skipped, or update review notes and evidenced skill checks.",
             "inputSchema":{"type":"object","required":["run_id","task_id"],"properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"task_id":{"type":"string"},
-                "status":{"type":"string","enum":["pending","in_progress","needs_input","ready_for_review","in_review","needs_fixes","done","skipped"]},
+                "status":{"type":"string","enum":["pending","needs_fixes","skipped"]},
                 "review_notes":{"type":["string","null"]},"skill_checks":{"type":"array","items":{"type":"object","required":["skill","passed"],"properties":{
                     "skill":{"type":"string"},"kind":{"type":["string","null"]},"passed":{"type":["boolean","null"]},"detail":{"type":["string","null"]}}}}}}}),
         json!({"name":"otto.report_flow_finding","mutating":true,"category":"Agents",
@@ -46,7 +46,7 @@ pub fn specs() -> [Value; 8] {
                 "title":{"type":"string"},"file_path":{"type":"string"},"line_start":{"type":["integer","null"]},"symbol":{"type":["string","null"]},
                 "claim":{"type":"string"},"evidence":{"type":"string"},"reviewer_session_id":{"type":["string","null"]},
                 "status":{"type":"string","enum":["verified","refuted","deduped","assigned","fixed","reverified"]},
-                "verifier_note":{"type":["string","null"]},"assigned_task_id":{"type":["string","null"]},"duplicate_of":{"type":["string","null"]}}}}),
+                "verifier_note":{"type":["string","null"]},"assigned_task_id":{"type":["string","null"],"description":"Required when assigning a finding. Must be a task in this run."},"duplicate_of":{"type":["string","null"],"description":"Required for deduped status. Must be a primary finding in this run."}}}}),
     ]
 }
 

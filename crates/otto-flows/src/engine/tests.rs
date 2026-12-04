@@ -14,7 +14,7 @@ type Script = dyn Fn(&FlowTurn, usize) -> Value + Send + Sync;
 struct MockFlowExecutor {
     calls: Mutex<Vec<FlowTurn>>,
     script: Box<Script>,
-    hold_first: bool,
+    hold_call: Option<usize>,
 }
 
 impl MockFlowExecutor {
@@ -22,13 +22,13 @@ impl MockFlowExecutor {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
             script: Box::new(script),
-            hold_first: false,
+            hold_call: None,
         })
     }
     fn with_held_first_turn() -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
-            hold_first: true,
+            hold_call: Some(1),
             script: Box::new(
                 |_, _| json!({"checks":[{"command":"check","passed":true,"evidence":"exit 0"}]}),
             ),
@@ -76,7 +76,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
         };
         let session = turn.thread.clone().unwrap_or_else(|| format!("worker-{n}"));
         let _ = progress.send(AgentProgress::Started(session.clone()));
-        if self.hold_first && n == 1 {
+        if self.hold_call == Some(n) {
             cancel.cancelled().await;
         }
         tokio::task::yield_now().await;
@@ -112,6 +112,12 @@ async fn setup(
         .unwrap();
     sqlx::raw_sql(include_str!(
         "../../../otto-state/migrations/0257_thread_flows.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
     ))
     .execute(&pool)
     .await
@@ -176,6 +182,57 @@ async fn until(service: &FlowsService, id: &Id, expected: RunStatus) -> FlowRunS
     })
     .await
     .expect("expected flow state")
+}
+
+#[test]
+fn json_reports_can_contain_markdown_code_fences() {
+    let summary = "Example:\n```json\n{\"ready\":true}\n```";
+    let report = json!({"summary":summary});
+    assert_eq!(parse_report(&report.to_string()).unwrap().summary, summary);
+    assert_eq!(
+        parse_report(&format!("```json\n{report}\n```"))
+            .unwrap()
+            .summary,
+        summary
+    );
+}
+
+#[tokio::test]
+async fn a_disconnected_answer_request_still_resumes_the_flow() {
+    let executor = MockFlowExecutor::new(|_, n| {
+        if n == 1 {
+            json!({"questions":[{"question":"Which branch?"}]})
+        } else {
+            json!({"summary":"answered"})
+        }
+    });
+    let (svc, _, fs) = setup(executor).await;
+    let started = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(fs.path(), vec![step("plan", StepKind::Plan)], json!({})),
+        )
+        .await
+        .unwrap();
+    let id = &started.run.id;
+    let waiting = until(&svc, id, RunStatus::WaitingInput).await;
+    let tx = svc.store.pool.begin().await.unwrap();
+    {
+        let mut answer = Box::pin(svc.answer(
+            id,
+            &waiting.questions[0].id,
+            "u",
+            AnswerFlowQuestionReq {
+                answer: "main".into(),
+                dismiss: false,
+            },
+        ));
+        assert!(futures_util::poll!(&mut answer).is_pending());
+    }
+    tx.rollback().await.unwrap();
+    let done = until(&svc, id, RunStatus::Completed).await;
+    assert_eq!(done.questions[0].answer.as_deref(), Some("main"));
 }
 
 #[tokio::test]
@@ -552,6 +609,27 @@ async fn fixture_repo(path: &Path) {
 }
 
 #[tokio::test]
+async fn escaped_git_paths_cannot_exceed_the_digest_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp
+        .path()
+        .join("\u{1}".repeat(235))
+        .join("\u{1}".repeat(235));
+    tokio::fs::create_dir_all(&parent).await.unwrap();
+    let repo = parent.join("\u{1}".repeat(235));
+    fixture_repo(&repo).await;
+    let root = repo.to_str().unwrap();
+    let digest = build_context_digest(root, Some(root)).await.unwrap();
+    assert!(digest.to_string().len() <= 8192);
+    assert!(
+        digest["cwd"]
+            .as_str()
+            .unwrap()
+            .starts_with(temp.path().to_str().unwrap())
+    );
+}
+
+#[tokio::test]
 async fn worktree_tasks_integrate_disjoint_changes_and_keep_the_callers_index() {
     let executor = MockFlowExecutor::new(|turn, _| match turn.role {
         AgentRole::Planner => json!({"tasks":[
@@ -912,6 +990,23 @@ async fn lock_wait_extends_the_budget_and_pause_releases_the_holder() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
+            if matches!(events.recv().await.unwrap(),
+                Event::ThreadFlowUpdated { run_id, kind, payload, .. }
+                if run_id == waiter.run.id && kind == "agent" && payload["status"] == "waiting_lock") {
+                break;
+            }
+        }
+    }).await.unwrap();
+    // The run can temporarily wait for a blocking clarification from a peer.
+    svc.store
+        .change(&waiter.run.id, |snap, _| {
+            snap.run.status = RunStatus::WaitingInput;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
             if let Event::ThreadFlowUpdated {
                 run_id,
                 kind,
@@ -929,6 +1024,13 @@ async fn lock_wait_extends_the_budget_and_pause_releases_the_holder() {
     })
     .await
     .unwrap();
+    svc.store
+        .change(&waiter.run.id, |snap, _| {
+            snap.run.status = RunStatus::Running;
+            Ok(())
+        })
+        .await
+        .unwrap();
     svc.control(
         &holder.run.id,
         ControlFlowReq {
@@ -1100,6 +1202,144 @@ async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_atte
 }
 
 #[tokio::test]
+async fn interrupted_task_fix_is_retried_before_review() {
+    let mut executor = MockFlowExecutor::new(|turn, n| match turn.role {
+        AgentRole::Planner => json!({"tasks":[{"title":"Update A","owned_files":["a.txt"]}]}),
+        AgentRole::Implementer | AgentRole::Fixer => json!({"summary":"implemented"}),
+        AgentRole::TaskReviewer => json!({"approved": n != 3, "summary":"review"}),
+        role => panic!("unexpected role: {role:?}"),
+    });
+    Arc::get_mut(&mut executor).unwrap().hold_call = Some(4);
+    let (svc, mut events, fs) = setup(executor.clone()).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![
+                    step("tasks", StepKind::TaskList),
+                    step("implement", StepKind::Implement),
+                    step("review", StepKind::TaskReview),
+                ],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                Event::ThreadFlowUpdated { kind, payload, .. }
+                    if kind == "agent" && payload["session_id"] == "worker-4"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    for action in [ControlAction::Pause, ControlAction::Resume] {
+        svc.control(
+            &run.run.id,
+            ControlFlowReq {
+                action,
+                step_key: None,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert_eq!(done.tasks[0].status, TaskStatus::Done);
+    assert_eq!(
+        executor
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|turn| turn.role)
+            .collect::<Vec<_>>(),
+        [
+            AgentRole::Planner,
+            AgentRole::Implementer,
+            AgentRole::TaskReviewer,
+            AgentRole::Fixer,
+            AgentRole::Fixer,
+            AgentRole::TaskReviewer
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_task_patch_cannot_enqueue_review_for_unintegrated_work() {
+    let mut executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => json!({"tasks":[
+            {"title":"Update A","owned_files":["a.txt"]},
+            {"title":"Update B","owned_files":["b.txt"]},
+        ]}),
+        _ => json!({"summary":"implemented"}),
+    });
+    Arc::get_mut(&mut executor).unwrap().hold_call = Some(2);
+    let (svc, mut events, fs) = setup(executor).await;
+    let mut task = None;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![
+                    step("tasks", StepKind::TaskList),
+                    step("implement", StepKind::Implement),
+                    step("review", StepKind::TaskReview),
+                ],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::ThreadFlowUpdated { kind, payload, .. } = events.recv().await.unwrap() {
+                if kind == "task" && payload["seq"] == 2 {
+                    task = payload["id"].as_str().map(str::to_string);
+                }
+                if kind == "agent" && payload["session_id"] == "worker-2" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let result = svc
+        .update_task(
+            &run.run.id,
+            &task.unwrap(),
+            UpdateFlowTaskReq {
+                status: Some(TaskStatus::InReview),
+                review_notes: None,
+                skill_checks: None,
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Conflict(_))));
+    svc.control(
+        &run.run.id,
+        ControlFlowReq {
+            action: ControlAction::Cancel,
+            step_key: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn hitting_the_token_cap_stops_new_turns_and_reports_the_token_percentage() {
     let executor = MockFlowExecutor::new(|_, _| json!({"summary":"ok"}));
     let (svc, _, fs) = setup(executor.clone()).await;
@@ -1180,7 +1420,7 @@ async fn closed_findings_dedup_across_line_buckets_and_rounds() {
                 lens: "tests".into(),
                 line_start: Some(21),
                 file_path: "a.txt".into(),
-                ..claim
+                ..claim.clone()
             },
         )
         .await
@@ -1190,6 +1430,50 @@ async fn closed_findings_dedup_across_line_buckets_and_rounds() {
         duplicate.duplicate_of.as_deref(),
         Some(original.id.as_str())
     );
+    let with_new_evidence = svc
+        .report_finding(
+            id,
+            ReportFlowFindingReq {
+                round: Some(2),
+                evidence: "The second write did not commit".into(),
+                ..claim
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_new_evidence.status, FindingStatus::Unverified);
+    assert!(with_new_evidence.duplicate_of.is_none());
+    let update = |status, duplicate_of| UpdateFlowFindingReq {
+        status,
+        verifier_note: None,
+        assigned_task_id: None,
+        duplicate_of,
+    };
+    assert!(matches!(
+        svc.update_finding(
+            id,
+            &with_new_evidence.id,
+            update(FindingStatus::Verified, Some(Some(original.id.clone())))
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    svc.update_finding(
+        id,
+        &with_new_evidence.id,
+        update(FindingStatus::Verified, None),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        svc.update_finding(
+            id,
+            &with_new_evidence.id,
+            update(FindingStatus::Assigned, None)
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
     svc.control(
         id,
         ControlFlowReq {
@@ -1291,7 +1575,7 @@ async fn answering_wakes_the_questioning_worker_while_a_peer_is_busy() {
             }
             json!({"summary":"ready"})
         }),
-        hold_first: true,
+        hold_call: Some(1),
     });
     let (svc, mut events, fs) = setup(executor.clone()).await;
     let mut plan = step("plan", StepKind::Plan);
@@ -1369,7 +1653,7 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
             std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
             json!({"summary":"updated"})
         }),
-        hold_first: true,
+        hold_call: Some(1),
     });
     let (svc, mut events, fs) = setup(executor).await;
     let repo = fs.path().join("repo");

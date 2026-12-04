@@ -97,6 +97,20 @@ pub(crate) async fn drive(
     if initial.run.status != RunStatus::Running || cancel.is_cancelled() {
         return Ok(());
     }
+    // Step rows and specs are immutable after insertion. Validate their
+    // alignment once before using the persisted order as an index.
+    if initial.steps.len() != initial.run.config.steps.len()
+        || initial
+            .steps
+            .iter()
+            .zip(&initial.run.config.steps)
+            .enumerate()
+            .any(|(index, (row, spec))| row.step_order != index || row.step_key != spec.key)
+    {
+        return Err(Error::Conflict(
+            "stored steps do not match the flow configuration".into(),
+        ));
+    }
     let resources =
         watchdog::sample(&initial.run.cwd, &service.worktrees, &initial.run.config).await?;
     let dispatch = service
@@ -526,14 +540,19 @@ fn parse_report(text: &str) -> Result<Report> {
         ));
     }
     let trimmed = text.trim();
-    let object = if let Some((_, fenced)) = trimmed.split_once("```json") {
-        fenced.split("```").next().unwrap_or_default().trim()
-    } else {
-        trimmed
-    };
-    let value: Value = serde_json::from_str(object).map_err(|_| {
-        Error::Upstream("the flow agent did not return the requested JSON report".into())
-    })?;
+    let value: Value = serde_json::from_str(trimmed)
+        .or_else(|error| {
+            let Some((_, fenced)) = trimmed.split_once("```json") else {
+                return Err(error);
+            };
+            let object = fenced
+                .rsplit_once("```")
+                .map_or(fenced, |(object, _)| object);
+            serde_json::from_str(object.trim())
+        })
+        .map_err(|_| {
+            Error::Upstream("the flow agent did not return the requested JSON report".into())
+        })?;
     if !value.is_object() {
         return Err(Error::Upstream(
             "the flow agent report must be an object".into(),

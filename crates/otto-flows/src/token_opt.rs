@@ -58,8 +58,12 @@ pub(crate) async fn git_root(cwd: &Path) -> Result<Option<String>> {
 
 /// Bound retained output even for repositories with very large path lists or diffs.
 async fn git_prefix(cwd: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
+    let subcommand = args
+        .first()
+        .copied()
+        .ok_or_else(|| Error::Internal("missing flow Git subcommand".into()))?;
     let mut cmd = command(cwd);
-    if args[0] == "status" {
+    if subcommand == "status" {
         cmd.env_remove("GIT_LITERAL_PATHSPECS");
     }
     let mut child = cmd
@@ -87,12 +91,11 @@ async fn git_prefix(cwd: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> 
             .wait()
             .await
             .map_err(|e| Error::Upstream(format!("waiting for flow git: {e}")))?;
-        if status.success() || (args[0] == "grep" && status.code() == Some(1)) {
+        if status.success() || (subcommand == "grep" && status.code() == Some(1)) {
             Ok(bytes)
         } else {
             Err(Error::Conflict(format!(
-                "flow git {} returned {status}",
-                args[0]
+                "flow git {subcommand} returned {status}"
             )))
         }
     })
@@ -109,8 +112,25 @@ fn digest_path(path: &str) -> bool {
 
 const DIGEST_MAX_BYTES: usize = 8_192;
 
+// Bound the JSON string on the wire, including quoting and escaping paths.
+fn digest_text(text: &str, limit: usize) -> &str {
+    let mut bytes = 2;
+    for (index, ch) in text.char_indices() {
+        bytes += match ch {
+            '"' | '\\' | '\t' | '\n' | '\r' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        if bytes > limit {
+            return &text[..index];
+        }
+    }
+    text
+}
+
 pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Result<Value> {
-    let mut digest = json!({"cwd":clip(cwd, 768), "branch":null, "repo_tree":[], "manifests":[]});
+    let mut digest =
+        json!({"cwd":digest_text(cwd, 768), "branch":null, "repo_tree":[], "manifests":[]});
     if let Some(root) = git_cwd {
         let path = Path::new(root);
         let excludes = private_excludes();
@@ -131,9 +151,9 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
                 64_000
             ),
         )?;
-        digest["branch"] = json!(clip(String::from_utf8_lossy(&branch).trim(), 160));
-        digest["git_root"] = json!(clip(root, 768));
-        digest["status"] = json!(clip(&String::from_utf8_lossy(&status), 2_000));
+        digest["branch"] = json!(digest_text(String::from_utf8_lossy(&branch).trim(), 160));
+        digest["git_root"] = json!(digest_text(root, 768));
+        digest["status"] = json!(digest_text(&String::from_utf8_lossy(&status), 2_000));
         let paths = String::from_utf8_lossy(&paths);
         let paths: Vec<_> = paths
             .split_inclusive('\0')
@@ -194,25 +214,23 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
 
 fn push_digest(digest: &mut Value, field: &str, value: &str) {
     let item = json!(clip(value, 240));
-    if digest.to_string().len() + item.to_string().len() < DIGEST_MAX_BYTES {
-        digest[field]
-            .as_array_mut()
-            .expect("digest path array")
-            .push(item);
+    if digest.to_string().len() + item.to_string().len() < DIGEST_MAX_BYTES
+        && let Some(items) = digest.get_mut(field).and_then(Value::as_array_mut)
+    {
+        items.push(item);
     }
 }
 
 pub(crate) fn task_digest(digest: &Value) -> String {
-    let mut compact = json!({"branch":digest["branch"], "manifests":[]});
-    if let Some(manifests) = digest["manifests"].as_array() {
-        for manifest in manifests.iter().take(5).filter_map(Value::as_str) {
-            compact["manifests"]
-                .as_array_mut()
-                .expect("manifest array")
-                .push(json!(clip(manifest, 100)));
-        }
-    }
-    compact.to_string()
+    let manifests: Vec<_> = digest["manifests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(5)
+        .filter_map(Value::as_str)
+        .map(|manifest| digest_text(manifest, 100))
+        .collect();
+    json!({"branch":digest["branch"], "manifests":manifests}).to_string()
 }
 
 pub(crate) fn slice_brief(run: &ThreadFlowRun, task: &ThreadFlowTask) -> String {

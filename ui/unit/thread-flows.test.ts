@@ -10,6 +10,7 @@ import { componentFunctions } from './componentFunctions.ts';
 
 const plural = loadSource(new URL('../src/lib/plural.ts', import.meta.url), {});
 const model = loadSource(new URL('../src/modules/threads/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
+const startComposer = loadSource(new URL('../src/modules/threads/startComposer.ts', import.meta.url), {});
 
 const plainOf = <V>(v: V): V => JSON.parse(JSON.stringify(v)); // vm-realm objects → this realm
 const ROLE = { provider: null, model: null, effort: null };
@@ -94,6 +95,15 @@ test('shortcuts: normalize, match the leading token, strip it, and refuse clashe
   assert.equal(model.shortcutProblem('/perf', presets, 'performance-optimization'), null, 'a preset keeps its own shortcut');
   assert.match(model.shortcutProblem('/has space!', presets, null), /Use \//);
   assert.equal(model.shortcutProblem('', presets, null), null);
+  const shadowed = [
+    preset('global-ship', '/ship', { builtin: false, workspace_id: null }),
+    preset('ws-ship', '/ship', { builtin: false, workspace_id: 'ws1' }),
+    preset('global-chord', 'alt+shift+s', { builtin: false, workspace_id: null }),
+    preset('ws-chord', 'alt+shift+s', { builtin: false, workspace_id: 'ws1' }),
+  ];
+  assert.equal(model.matchShortcut('/ship now', shadowed)?.id, 'ws-ship', 'workspace slash shortcut beats earlier global preset');
+  assert.equal(model.matchChord('alt+shift+s', shadowed)?.id, 'ws-chord', 'workspace chord beats earlier global preset');
+  assert.equal(model.flowSlashCommands(shadowed).filter((c: { name: string }) => c.name === 'ship').length, 1, 'slash popup dedupes workspace over global');
 });
 
 test('applyFlowEvent upserts entities into a NEW snapshot, ordered, without touching the old one', () => {
@@ -284,7 +294,7 @@ test('/review disambiguation in the composer: a flow token is sent as typed, and
   const runs: string[] = [];
   const parsed: string[] = [];
   const c = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url), ['launch', 'acceptStageCmd'], {
-    busy: false, cmdDismissed: false, prompt: '/review the auth module', flowSlash, files: { list: [] }, stageContext: [], councilOn: false, councilReady: false, composerEl: null,
+    busy: false, cmdDismissed: false, prompt: '/review the auth module', flowSlash, isFlowCommand: startComposer.isFlowCommand, files: { list: [] }, stageContext: [], councilOn: false, councilReady: false, composerEl: null,
     parseInteractiveSlashInput: (raw: string) => { parsed.push(raw); return { kind: 'send-prompt', prompt: 'Inspect git status…' }; },
     isImmediateSlashCommand: (name: string) => name === 'review',
     assembleComposerMessage: (s: string) => s,
@@ -392,4 +402,36 @@ test('comparisonTrend: improved / unchanged / regressed', () => {
   assert.equal(t({ delta: '0%', improved: false }), 'unchanged', 'a zero delta is unchanged');
   assert.equal(t({ baseline: 'n/a', after: 'n/a', delta: '—' }), 'unchanged');
   assert.equal(model.TREND.regressed.tone, 'danger');
+});
+
+test('composer slash helpers: flow shortcuts lead and shadow same-name built-ins; a flow token is recognised case-insensitively', () => {
+  const flow = [{ name: 'review', description: 'PR Review flow', group: 'Flow presets' }, { name: 'feat', description: 'Feature flow', group: 'Flow presets' }];
+  const builtins = [{ name: 'model', description: 'Model' }, { name: 'review', description: 'Review uncommitted git changes' }, { name: 'plan', description: 'Plan' }];
+  const names = (xs: { name: string; description: string }[]) => plainOf(xs).map((c) => `${c.name}:${c.description}`);
+  assert.deepEqual(names(startComposer.stageSlashItems('', flow, builtins)), ['review:PR Review flow', 'feat:Feature flow', 'model:Model', 'plan:Plan']);
+  assert.deepEqual(names(startComposer.stageSlashItems('re', flow, builtins)), ['review:PR Review flow']);
+  assert.deepEqual(names(startComposer.stageSlashItems('pl', [], builtins)), ['plan:Plan'], 'no flows: the built-ins as before');
+  assert.equal(startComposer.isFlowCommand('/Review the auth module', flow), true);
+  assert.equal(startComposer.isFlowCommand('/review', flow), true);
+  assert.equal(startComposer.isFlowCommand('/reviewer x', flow), false, 'a whole token, not a prefix');
+  assert.equal(startComposer.isFlowCommand('/model opus', flow), false);
+});
+
+test('store: a built-in override is saved and reset in the open workspace; a custom preset keeps its own scope', async () => {
+  const sent: unknown[] = [];
+  const { store } = makeStore({
+    updateFlowPreset: async (id: string, body: Record<string, unknown>) => { sent.push(['put', id, 'workspace_id' in body ? body.workspace_id : 'absent']); return { ...preset(id, '/feat'), ...body }; },
+    deleteFlowPreset: async (id: string, ws: string | null) => { sent.push(['del', id, ws]); return { deleted: true, reset_builtin: id === 'feature-implementation' }; },
+  });
+  await store.loadPresets('ws1');
+  await store.savePreset(preset('feature-implementation', '/feat'), 'ws1');
+  await store.savePreset(preset('custom-1', '/mine', { builtin: false, workspace_id: 'ws1' }), 'ws1');
+  await store.deletePreset({ id: 'feature-implementation', builtin: true }, 'ws1');
+  await store.deletePreset({ id: 'custom-1', builtin: false }, 'ws1');
+  assert.deepEqual(plainOf(sent), [
+    ['put', 'feature-implementation', 'ws1'],
+    ['put', 'custom-1', 'absent'],
+    ['del', 'feature-implementation', 'ws1'],
+    ['del', 'custom-1', null],
+  ]);
 });

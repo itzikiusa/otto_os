@@ -174,6 +174,13 @@ impl HeavyLockManager {
         true
     }
 
+    pub(crate) fn holds(&self, id: &str) -> bool {
+        self.state()
+            .holder
+            .as_ref()
+            .is_some_and(|holder| holder.lease_id == id)
+    }
+
     pub(crate) fn remove_run(&self, id: &str) {
         let mut st = self.state();
         st.waiting.retain(|(_, w)| w.run_id != id);
@@ -222,8 +229,10 @@ impl Ticket {
                     .iter()
                     .position(|(id, _)| id == &self.id)
                     .ok_or_else(|| Error::Conflict("heavy lock request was cancelled".into()))?;
-                if position == 0 && st.holder.is_none() {
-                    let (_, request) = st.waiting.pop_front().expect("queue head exists");
+                if position == 0
+                    && st.holder.is_none()
+                    && let Some((_, request)) = st.waiting.pop_front()
+                {
                     st.holder = Some(HeavyLockHolder {
                         lease_id: self.id.clone(),
                         run_id: request.run_id,

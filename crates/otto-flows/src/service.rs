@@ -461,6 +461,18 @@ impl FlowsService {
         req: ControlFlowReq,
     ) -> Result<FlowRunSnapshot> {
         self.initialize().await?;
+        let service = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move { service.apply_control(&id, req).await })
+            .await
+            .map_err(|error| Error::Internal(format!("controlling Thread Flow: {error}")))?
+    }
+
+    async fn apply_control(
+        self: &Arc<Self>,
+        id: &str,
+        req: ControlFlowReq,
+    ) -> Result<FlowRunSnapshot> {
         // Order the durable transition and its cancellation against the loop
         // that hands a stopped attempt to its replacement.
         let integration = self.integration.lock().await;
@@ -503,7 +515,12 @@ impl FlowsService {
                                 )
                             })
                             .ok_or_else(|| Error::NotFound("flow step".into()))?;
-                        if !snap.run.config.steps[index].skippable
+                        if !snap
+                            .run
+                            .config
+                            .steps
+                            .get(index)
+                            .is_some_and(|step| step.skippable)
                             || !matches!(
                                 snap.steps[index].status,
                                 StepStatus::Pending
@@ -533,6 +550,7 @@ impl FlowsService {
                                     q.answered_at = Some(Utc::now());
                                 }
                             }
+                            restore_answered_tasks(snap);
                         }
                         let step = &mut snap.steps[index];
                         step.status = StepStatus::Skipped;
@@ -566,6 +584,20 @@ impl FlowsService {
         actor: &str,
         req: AnswerFlowQuestionReq,
     ) -> Result<ThreadFlowQuestion> {
+        let service = self.clone();
+        let (id, qid, actor) = (id.to_string(), qid.to_string(), actor.to_string());
+        tokio::spawn(async move { service.apply_answer(&id, &qid, &actor, req).await })
+            .await
+            .map_err(|error| Error::Internal(format!("answering Thread Flow question: {error}")))?
+    }
+
+    async fn apply_answer(
+        self: &Arc<Self>,
+        id: &str,
+        qid: &str,
+        actor: &str,
+        req: AnswerFlowQuestionReq,
+    ) -> Result<ThreadFlowQuestion> {
         let (q, resume) = self
             .store
             .change(id, |snap, _| {
@@ -585,31 +617,8 @@ impl FlowsService {
                         QuestionStatus::AnsweredUser
                     },
                 )?;
-                let task_id = q.task_id.clone();
                 let result = q.clone();
-                if let Some(task) = snap
-                    .tasks
-                    .iter_mut()
-                    .find(|t| Some(&t.id) == task_id.as_ref())
-                    && task.status == TaskStatus::NeedsInput
-                    && !snap.questions.iter().any(|q| {
-                        q.task_id == task_id && q.status == QuestionStatus::Open && q.blocking
-                    })
-                {
-                    let was_review = snap
-                        .steps
-                        .iter()
-                        .find(|step| result.step_key.as_ref() == Some(&step.step_key))
-                        .is_some_and(|step| {
-                            snap.run.config.steps[step.step_order].kind == StepKind::TaskReview
-                        });
-                    task.status = if was_review {
-                        TaskStatus::ReadyForReview
-                    } else {
-                        TaskStatus::Pending
-                    };
-                    task.updated_at = Utc::now();
-                }
+                restore_answered_tasks(snap);
                 let resume =
                     snap.run.status == RunStatus::WaitingInput && !blocking_questions(snap);
                 if resume {
@@ -653,8 +662,13 @@ impl FlowsService {
                 }
                 if let Some(status) = req.status {
                     if status != task.status
-                        && (matches!(task.status, TaskStatus::InProgress | TaskStatus::InReview)
-                            || matches!(status, TaskStatus::Done | TaskStatus::ReadyForReview))
+                        && (matches!(
+                            task.status,
+                            TaskStatus::InProgress | TaskStatus::InReview | TaskStatus::Done
+                        ) || !matches!(
+                            status,
+                            TaskStatus::Pending | TaskStatus::NeedsFixes | TaskStatus::Skipped
+                        ))
                     {
                         return Err(Error::Conflict(
                             "the engine owns active task status and completion after integration"
@@ -743,13 +757,23 @@ impl FlowsService {
                 if let Some(duplicate) = req.duplicate_of {
                     f.duplicate_of = duplicate;
                 }
-                if f.status == FindingStatus::Deduped && f.duplicate_of.is_none() {
+                if (f.status == FindingStatus::Deduped) != f.duplicate_of.is_some() {
                     return Err(Error::Invalid(
-                        "a deduped finding needs duplicate_of".into(),
+                        "duplicate_of is required for deduped findings and reserved for that status".into(),
                     ));
                 }
+                if f.status == FindingStatus::Assigned && f.assigned_task_id.is_none() {
+                    return Err(Error::Invalid("an assigned finding needs assigned_task_id".into()));
+                }
                 f.updated_at = Utc::now();
-                Ok(f.clone())
+                let updated = f.clone();
+                if let Some(primary) = &updated.duplicate_of {
+                    for duplicate in snap.findings.iter_mut().filter(|f| f.duplicate_of.as_deref() == Some(fid)) {
+                        duplicate.duplicate_of = Some(primary.clone());
+                        duplicate.updated_at = updated.updated_at;
+                    }
+                }
+                Ok(updated)
             })
             .await
     }
@@ -822,7 +846,12 @@ impl FlowsService {
                 "the flow agent stopped during heavy lock admission".into(),
             ));
         }
-        if result.is_ok() {
+        if let Ok(lease) = &result {
+            if !self.lock.holds(&lease.lease_id) {
+                return Err(Error::Conflict(
+                    "the heavy lock lease expired before delivery".into(),
+                ));
+            }
             ticket.deliver();
         }
         result
@@ -896,8 +925,10 @@ impl LockAdmission<'_> {
                 let Some(agent) = snap.agents.iter_mut().find(|a| a.id == self.agent) else {
                     return Ok(false);
                 };
-                if snap.run.status != RunStatus::Running
-                    || agent.finished_at.is_some()
+                if !matches!(
+                    snap.run.status,
+                    RunStatus::Running | RunStatus::WaitingInput
+                ) || agent.finished_at.is_some()
                     || snap.run.current_step_id != self.step
                 {
                     return Ok(false);
@@ -925,9 +956,10 @@ impl LockAdmission<'_> {
                     .iter_mut()
                     .find(|s| Some(&s.id) == self.step.as_ref())
                 {
-                    step.lock_wait_secs += increment;
+                    step.lock_wait_secs = step.lock_wait_secs.saturating_add(increment);
                 }
-                snap.run.metrics.lock_wait_secs += increment;
+                snap.run.metrics.lock_wait_secs =
+                    snap.run.metrics.lock_wait_secs.saturating_add(increment);
                 snap.run.metrics.heavy_lock_holder = state
                     .holder
                     .filter(|h| h.run_id == snap.run.id)
@@ -958,6 +990,35 @@ pub(crate) fn blocking_questions(snap: &FlowRunSnapshot) -> bool {
         .any(|q| q.blocking && q.status == QuestionStatus::Open)
 }
 
+fn restore_answered_tasks(snap: &mut FlowRunSnapshot) {
+    for task in snap
+        .tasks
+        .iter_mut()
+        .filter(|task| task.status == TaskStatus::NeedsInput)
+    {
+        let questions = snap
+            .questions
+            .iter()
+            .filter(|q| q.task_id.as_ref() == Some(&task.id));
+        if !questions
+            .clone()
+            .any(|q| q.blocking && q.status == QuestionStatus::Open)
+            && let Some(worker) = snap
+                .agents
+                .iter()
+                .rev()
+                .find(|agent| agent.task_id.as_ref() == Some(&task.id))
+        {
+            task.status = match worker.role {
+                AgentRole::TaskReviewer => TaskStatus::ReadyForReview,
+                AgentRole::Fixer => TaskStatus::NeedsFixes,
+                _ => TaskStatus::Pending,
+            };
+            task.updated_at = Utc::now();
+        }
+    }
+}
+
 pub(crate) fn park(snap: &mut FlowRunSnapshot, status: RunStatus, reason: Option<String>) {
     let now = Utc::now();
     snap.run.status = status;
@@ -978,6 +1039,12 @@ pub(crate) fn park(snap: &mut FlowRunSnapshot, status: RunStatus, reason: Option
             step.finished_at = Some(now);
         }
     }
+    let retry_task_fix = snap
+        .steps
+        .iter()
+        .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
+        .and_then(|step| snap.run.config.steps.get(step.step_order))
+        .is_some_and(|step| step.kind == StepKind::TaskReview);
     for task in &mut snap.tasks {
         if status == RunStatus::Cancelled
             && !matches!(task.status, TaskStatus::Done | TaskStatus::Skipped)
@@ -987,6 +1054,7 @@ pub(crate) fn park(snap: &mut FlowRunSnapshot, status: RunStatus, reason: Option
             continue;
         }
         let retry = match task.status {
+            TaskStatus::InProgress if retry_task_fix => Some(TaskStatus::NeedsFixes),
             TaskStatus::InProgress => Some(TaskStatus::Pending),
             TaskStatus::InReview => Some(TaskStatus::ReadyForReview),
             _ => None,
@@ -1102,6 +1170,14 @@ pub(crate) fn record_finding(
         .find(|f| {
             f.round <= round
                 && f.duplicate_of.is_none()
+                && (f.round == round
+                    || match f.status {
+                        FindingStatus::Refuted => {
+                            f.claim == req.claim && f.evidence == req.evidence
+                        }
+                        FindingStatus::Reverified => false,
+                        _ => true,
+                    })
                 && (f.fingerprint == key || near_duplicate(f, &req))
         })
         .map(|f| f.id.clone());

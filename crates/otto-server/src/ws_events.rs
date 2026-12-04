@@ -31,6 +31,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::error::ApiError;
+use crate::feature_guard::HasGrants;
 use crate::state::ServerCtx;
 
 /// Fixed first subprotocol the browser offers alongside the token; echoed back
@@ -828,12 +829,7 @@ async fn allowed(ctx: &ServerCtx, user: &User, event: &Event, caches: &mut AuthC
     };
 
     let Some((session_id, owner)) = session else {
-        return otto_flows::can_view_event(
-            event,
-            user,
-            crate::feature_guard::HasGrants::grants(ctx),
-        )
-        .await;
+        return otto_flows::can_view_event(event, user, ctx.grants()).await;
     };
     let owner = match owner {
         Some(owner) => owner.clone(),

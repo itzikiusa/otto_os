@@ -1,11 +1,13 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
-import { apiCtx, seedWorkspace } from './seed';
+import { execFileSync } from 'node:child_process';
+import { apiCtx, seedWorkspace, tempDir } from './seed';
 import { isDesktopProject } from './perf';
 import { shoot } from './threadsReviewNotesFixture';
 import { expectNoHorizontalOverflow } from './helpers';
 
-// Thread Flows (v0.7.7) + IDE GA. The flow API is mocked at the route
-// boundary and /ws/events is a mock socket, so nothing launches: the 10
+// Thread Flows (v0.7.7) + IDE GA. The last test runs against the REAL daemon
+// (no mocks). The others mock the flow API at the route boundary and
+// /ws/events with a mock socket, so nothing launches: the 10
 // presets & shortcuts on the new-thread stage, creating and editing a custom
 // preset + shortcut, launching a flow by typing its shortcut, and live task /
 // question / finding updates arriving over the socket with no refetch.
@@ -358,4 +360,162 @@ test('/review via the slash popup, a key-combo preset, all four Flow Monitor tab
     await shoot(page, `thread-flows-${width}`);
   }
   expect(errors, 'no page errors or Svelte warnings').toEqual([]);
+});
+
+// REAL daemon end-to-end (no route mocks, a real /ws/events): ottod + SQLite +
+// REST. Run with a daemon built from this tree (OTTO_E2E_BIN=<repo>/target/debug/ottod).
+test('real daemon: 10 built-in presets, a custom preset + shortcut and a built-in override persist across reloads, reset and delete', async ({ page }) => {
+  test.setTimeout(180_000);
+  const { ctx, base } = await apiCtx();
+  // A git repo, like a real project (a plain folder fails the stage's repo detection).
+  const root = tempDir('otto-e2e-flows-');
+  execFileSync('git', ['init', '-q', root]);
+  const wsResp = await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Flows real daemon', root_path: root } });
+  expect(wsResp.ok()).toBe(true);
+  const workspaceId = (await wsResp.json()).id as string;
+  const presetsUrl = (ws?: string) => `${base}/api/v1/thread-flows/presets${ws ? `?workspace_id=${ws}` : ''}`;
+  const listed = async (ws?: string): Promise<any[]> => {
+    const r = await ctx.get(presetsUrl(ws));
+    expect(r.status(), `GET /thread-flows/presets → ${r.status()} (a daemon without otto-flows? set OTTO_E2E_BIN)`).toBe(200);
+    return (await r.json()).presets;
+  };
+  const factory = await listed(workspaceId);
+  expect(factory.filter((p) => p.builtin).map((p) => p.id).sort()).toEqual(BUILTINS.map(([id]) => id).sort());
+  expect((await ctx.get(`${base}/api/v1/thread-flows/heavy-lock/status`)).status()).toBe(200);
+  // A built-in with a step that may be skipped, and its factory values.
+  const target = factory.find((p) => p.builtin && p.config.steps.some((s: any) => s.skippable && s.enabled))!;
+  const step = target.config.steps.find((s: any) => s.skippable && s.enabled).key as string;
+  const parallel = target.config.max_parallel_agents as number;
+  const edited = parallel >= 12 ? parallel - 1 : parallel + 1;
+
+  const errors: string[] = [];
+  const bad: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error' || /svelte|ownership_invalid|state_unsafe|derived_inert|effect_update_depth/i.test(msg.text())) errors.push(`${msg.type()}: ${msg.text()}`);
+  });
+  page.on('response', (r) => { if (r.status() >= 400) bad.push(`${r.request().method()} ${r.url()} → ${r.status()}`); });
+  await page.addInitScript((id) => {
+    localStorage.setItem('otto_workspace', id);
+    localStorage.setItem('otto_firstrun_dismissed', '1');
+    if (!sessionStorage.getItem('flows-real-init')) {
+      sessionStorage.setItem('flows-real-init', '1');
+      localStorage.setItem('otto_threads_v1', JSON.stringify({ paneIds: [], focusedSessionId: null, rightOpen: false }));
+    }
+  }, workspaceId);
+
+  const bar = page.getByTestId('flow-preset-bar');
+  const modal = page.getByTestId('flow-preset-modal');
+  const openModal = async () => {
+    await expect(bar).toBeVisible({ timeout: 45_000 });
+    await bar.getByTestId('flow-presets-all').click();
+    await expect(modal).toBeVisible();
+  };
+  const closeModal = async () => {
+    await page.keyboard.press('Escape');
+    await expect(modal).toBeHidden();
+  };
+  const advanced = async () => {
+    const adv = page.getByTestId('flow-edit-advanced');
+    if (!(await adv.evaluate((d) => (d as HTMLDetailsElement).open))) await adv.locator('summary').click();
+  };
+  const confirm = async (title: string, button: string) => {
+    await page.getByRole('dialog').filter({ hasText: title }).getByRole('button', { name: button, exact: true }).click();
+  };
+  const reload = async () => {
+    await page.reload();
+    await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 45_000 });
+  };
+
+  // The daemon's presets reach the strip and the modal; IDE is GA.
+  const firstLoad = page.waitForResponse((r) => r.url().includes('/api/v1/thread-flows/presets') && r.request().method() === 'GET');
+  await page.goto('/#/threads');
+  expect((await firstLoad).status()).toBe(200);
+  await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 45_000 });
+  await expect(page.getByText('IDE (Beta)')).toHaveCount(0);
+  await expect(bar.getByTestId('flow-preset-feature-implementation')).toContainText(factory.find((p) => p.id === 'feature-implementation')!.shortcut);
+  await openModal();
+  for (const p of factory) {
+    const row = modal.getByTestId(`flow-preset-row-${p.id}`);
+    await expect(row).toContainText(p.name);
+    if (p.shortcut?.startsWith('/')) await expect(row).toContainText(p.shortcut);
+  }
+
+  // 1. A custom preset with its own shortcut, saved to SQLite.
+  await modal.getByTestId('flow-preset-new').click();
+  await page.getByTestId('flow-edit-name').fill('Real ship');
+  await page.getByTestId('flow-edit-shortcut').fill('realship');
+  const created = page.waitForResponse((r) => r.url().includes('/api/v1/thread-flows/presets') && r.request().method() === 'POST');
+  await page.getByTestId('flow-preset-save').click();
+  const createdResp = await created;
+  expect(createdResp.status()).toBe(201);
+  const customId = (await createdResp.json()).id as string;
+  await expect(modal.getByTestId(`flow-preset-row-${customId}`)).toContainText('/realship');
+  await expect(page.getByTestId('flow-preset-use')).toBeVisible();
+  await closeModal();
+  await reload();
+  // It survived the reload: its shortcut picks it on the stage, and it is listed.
+  await page.getByTestId('new-thread-input').fill('/realship ship it');
+  await expect(page.getByTestId('flow-quick-config')).toContainText('Real ship');
+  await expect(page.getByTestId('flow-quick-config')).toContainText('via /realship');
+  await page.getByTestId('new-thread-input').fill('');
+  await openModal();
+  await expect(modal.getByTestId(`flow-preset-row-${customId}`)).toContainText('/realship');
+
+  // 2. Override a built-in (parallel agents + a skipped step) in this workspace.
+  await modal.getByTestId(`flow-preset-row-${target.id}`).click();
+  await advanced();
+  await page.getByTestId('flow-edit-parallel').fill(String(edited));
+  await page.getByTestId('flow-edit-parallel').blur();
+  await page.getByTestId(`flow-step-${step}`).uncheck();
+  const put = page.waitForResponse((r) => r.url().includes(`/thread-flows/presets/${target.id}`) && r.request().method() === 'PUT');
+  await page.getByTestId('flow-preset-save').click();
+  expect((await put).status()).toBe(200);
+  await expect(page.getByTestId('flow-preset-use')).toBeVisible();
+  await closeModal();
+  await reload();
+  await openModal();
+  await modal.getByTestId(`flow-preset-row-${target.id}`).click();
+  await advanced();
+  await expect(page.getByTestId('flow-edit-parallel')).toHaveValue(String(edited));
+  await expect(page.getByTestId(`flow-step-${step}`)).not.toBeChecked();
+  // Scoped to this workspace: the global (and every other workspace's) copy is untouched.
+  const global = (await listed()).find((p) => p.id === target.id)!;
+  expect(global.config.max_parallel_agents).toBe(parallel);
+  expect((await listed(workspaceId)).find((p) => p.id === target.id)!.config.max_parallel_agents).toBe(edited);
+
+  // 3. Reset to default (shared confirmer): the factory values return, and stay after a reload.
+  const reset = page.waitForResponse((r) => r.url().includes(`/thread-flows/presets/${target.id}`) && r.request().method() === 'DELETE');
+  await page.getByTestId('flow-preset-remove').click();
+  await confirm('Reset built-in preset?', 'Reset');
+  expect((await reset).status()).toBe(200);
+  await advanced();
+  await expect(page.getByTestId('flow-edit-parallel')).toHaveValue(String(parallel));
+  await expect(page.getByTestId(`flow-step-${step}`)).toBeChecked();
+  await closeModal();
+  await reload();
+  await openModal();
+  await modal.getByTestId(`flow-preset-row-${target.id}`).click();
+  await advanced();
+  await expect(page.getByTestId('flow-edit-parallel')).toHaveValue(String(parallel));
+  await expect(page.getByTestId(`flow-step-${step}`)).toBeChecked();
+
+  // 4. Delete the custom preset (shared confirmer): gone, and still gone after a reload.
+  await modal.getByTestId(`flow-preset-row-${customId}`).click();
+  const del = page.waitForResponse((r) => r.url().includes(`/thread-flows/presets/${customId}`) && r.request().method() === 'DELETE');
+  await page.getByTestId('flow-preset-remove').click();
+  await confirm('Delete preset?', 'Delete');
+  expect((await del).status()).toBe(200);
+  await expect(modal.getByTestId(`flow-preset-row-${customId}`)).toHaveCount(0);
+  await closeModal();
+  await reload();
+  await openModal();
+  await expect(modal.getByTestId(`flow-preset-row-feature-implementation`)).toBeVisible();
+  await expect(modal.getByTestId(`flow-preset-row-${customId}`)).toHaveCount(0);
+  expect((await listed(workspaceId)).some((p) => p.id === customId)).toBe(false);
+  await closeModal();
+
+  await ctx.dispose();
+  expect(bad, 'no 4xx/5xx responses').toEqual([]);
+  expect(errors, 'no console errors or Svelte warnings').toEqual([]);
 });

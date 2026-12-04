@@ -195,26 +195,43 @@ export function shortcutProblem(raw: string, presets: readonly FlowPreset[], sel
   return clash ? `${s} already opens “${clash.name}”.` : null;
 }
 
-/** The preset a pressed key combo opens, else null. */
+function findByShortcut(presets: readonly FlowPreset[], pred: (p: FlowPreset) => boolean): FlowPreset | null {
+  let fallback: FlowPreset | null = null;
+  for (const p of presets) {
+    if (!pred(p)) continue;
+    if (p.workspace_id != null) return p;
+    fallback ??= p;
+  }
+  return fallback;
+}
+
+/** The preset a pressed key combo opens, else null. Workspace shortcuts take precedence over global ones. */
 export function matchChord(chord: string | null, presets: readonly FlowPreset[]): FlowPreset | null {
-  return chord ? (presets.find((p) => isChord(p.shortcut) && normalizeShortcut(p.shortcut) === chord) ?? null) : null;
+  return chord ? findByShortcut(presets, (p) => isChord(p.shortcut) && normalizeShortcut(p.shortcut) === chord) : null;
 }
 
 /** The presets' slash shortcuts as composer `/` commands: listed FIRST in the
  *  popup (a built-in with the same name drops out), and the composer leaves
  *  their token alone on send, so `/review …` always starts the flow. */
 export function flowSlashCommands(presets: readonly FlowPreset[]): ComposerSlashCommand[] {
-  return presets
-    .filter((p) => p.shortcut && !isChord(p.shortcut))
-    .map((p) => ({ name: normalizeShortcut(p.shortcut).slice(1), description: `${p.name} flow`, hint: '[what to do]', source: 'interactive' as const, group: 'Flow presets' }));
+  const byToken = new Map<string, FlowPreset>();
+  for (const p of presets) {
+    if (!p.shortcut || isChord(p.shortcut)) continue;
+    const token = normalizeShortcut(p.shortcut).slice(1);
+    const prev = byToken.get(token);
+    if (!prev || (prev.workspace_id == null && p.workspace_id != null)) byToken.set(token, p);
+  }
+  return [...byToken.entries()].map(([name, p]) => ({
+    name, description: `${p.name} flow`, hint: '[what to do]', source: 'interactive' as const, group: 'Flow presets',
+  }));
 }
 
-/** The preset whose slash shortcut opens the draft (`/feat add x`), else null. */
+/** The preset whose slash shortcut opens the draft (`/feat add x`), else null. Workspace shortcuts take precedence over global ones. */
 export function matchShortcut(draft: string, presets: readonly FlowPreset[]): FlowPreset | null {
   const m = /^\s*(\/[^\s/]+)(?:\s|$)/.exec(draft);
   if (!m) return null;
   const token = m[1].toLowerCase();
-  return presets.find((p) => normalizeShortcut(p.shortcut) === token) ?? null;
+  return findByShortcut(presets, (p) => normalizeShortcut(p.shortcut) === token);
 }
 
 /** The draft without its leading shortcut token. */

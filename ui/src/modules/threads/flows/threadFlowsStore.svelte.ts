@@ -143,19 +143,21 @@ class ThreadFlowsStore {
       shortcut: p.shortcut || null,
       config: p.config,
     };
+    // A built-in's override belongs to the workspace it was edited in (else it
+    // would be global: root-only, and leaking into every workspace).
     const saved = p.id
-      ? await flowsApi.updateFlowPreset(p.id, body)
+      ? await flowsApi.updateFlowPreset(p.id, p.builtin ? { ...body, workspace_id: workspaceId } : body)
       : await flowsApi.createFlowPreset({ ...body, workspace_id: workspaceId });
     const i = this.presets.findIndex((x) => x.id === saved.id);
     this.presets = i < 0 ? [...this.presets, saved] : this.presets.map((x, j) => (j === i ? saved : x));
     return saved;
   }
 
-  /** Delete a custom preset, or reset a built-in (then reload: the factory row returns). */
-  async deletePreset(id: string): Promise<boolean> {
-    const r = await flowsApi.deleteFlowPreset(id);
+  /** Delete a custom preset, or reset a built-in's override in this workspace (then reload: the default returns). */
+  async deletePreset(p: Pick<FlowPreset, 'id' | 'builtin'>, workspaceId: string | null): Promise<boolean> {
+    const r = await flowsApi.deleteFlowPreset(p.id, p.builtin ? workspaceId : null);
     if (r.reset_builtin) await this.loadPresets(this.presetsFor ?? null, true);
-    else this.presets = this.presets.filter((p) => p.id !== id);
+    else this.presets = this.presets.filter((x) => x.id !== p.id);
     return r.reset_builtin;
   }
 

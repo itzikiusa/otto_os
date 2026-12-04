@@ -45,8 +45,8 @@
   import StageAttach from './runtime/StageAttach.svelte';
   import { StageAttachments } from './runtime/stageAttachments.svelte';
   import { capsOf } from './runtime/attachmentSupport';
-  import { readStartPick, writeStartPick } from '../../lib/startPick';
-  import { initialProvider, startHarnesses, type StartLaunch, type StartMeta } from './startComposer';
+  import { readStartPick, startPickStore, writeStartPick } from '../../lib/startPick';
+  import { initialProvider, isFlowCommand, stageSlashItems, startHarnesses, type StartLaunch, type StartMeta } from './startComposer';
   import { MentionMenuView, StageSlashView } from './threadLazy.svelte';
   import { buildModeMenu } from './threadPickerMenus';
   import { harnessLabel } from './threadsHelpers';
@@ -177,20 +177,13 @@
 
   // The last pick for this scope, once the offered agents are known; then
   // every change is kept (an agent no longer installed falls back above).
-  const pickStore = (): Storage | null => {
-    try {
-      return typeof localStorage === 'undefined' ? null : localStorage;
-    } catch {
-      return null;
-    }
-  };
   let restoredScope = '';
   $effect(() => {
     const scope = rememberScope;
     const offered = harnesses;
     if (!scope || scope === restoredScope || offered.length === 0) return;
     restoredScope = scope;
-    const pick = readStartPick(pickStore(), scope, offered, ready);
+    const pick = readStartPick(startPickStore(), scope, offered, ready);
     if (pick) {
       provider = pick.provider;
       selectedModel = pick.model;
@@ -200,7 +193,7 @@
   $effect(() => {
     const scope = rememberScope;
     const pick = { provider, model: selectedModel, effort: selectedEffort };
-    if (scope && scope === restoredScope && pick.provider) writeStartPick(pickStore(), scope, pick);
+    if (scope && scope === restoredScope && pick.provider) writeStartPick(startPickStore(), scope, pick);
   });
 
   function selectProvider(next: string): void {
@@ -244,7 +237,6 @@
   function openModelMenu(): void {
     if (agentEl) pickerOpen = true;
   }
-  const openEffortMenu = openModelMenu;
   $effect(() => (pickerOpen && allowCouncil ? untrack(() => council.watchModifiers({ provider, model: selectedModel, effort: selectedEffort })) : undefined));
 
   function openModeMenu(anchor?: HTMLElement): void {
@@ -329,42 +321,33 @@
   async function launch(withPrompt: boolean, overridePrompt?: string, background = false): Promise<void> {
     if (busy) return;
     const rawPrompt = overridePrompt ?? (withPrompt ? prompt.trim() : '');
-    if (withPrompt && overridePrompt === undefined && !flowSlash.some((c) => `/${c.name}` === rawPrompt.split(/\s/)[0].toLowerCase())) {
-      const slash = parseInteractiveSlashInput(rawPrompt);
-      if (slash) {
-        switch (slash.kind) {
-          case 'open-model-picker':
-            prompt = '';
-            queueMicrotask(openModelMenu);
-            return;
-          case 'set-model':
-            prompt = '';
-            selectedModel = slash.model;
-            return;
-          case 'open-effort-picker':
-            prompt = '';
-            queueMicrotask(openEffortMenu);
-            return;
-          case 'set-effort':
-            prompt = '';
-            selectedEffort = slash.effort;
-            return;
-          case 'open-mode-picker':
-            prompt = '';
-            queueMicrotask(() => openModeMenu());
-            return;
-          case 'set-mode':
-            interactionMode = slash.mode;
-            if (slash.prompt) await launch(true, slash.prompt);
-            else prompt = '';
-            return;
-          case 'send-prompt':
-            await launch(true, slash.prompt);
-            return;
-          default:
-            break;
-        }
-      }
+    // A flow preset's shortcut is sent as typed, never read as a built-in.
+    const slash = withPrompt && overridePrompt === undefined && !isFlowCommand(rawPrompt, flowSlash) ? parseInteractiveSlashInput(rawPrompt) : null;
+    switch (slash?.kind) {
+      case 'open-model-picker':
+      case 'open-effort-picker': // one picker holds model and effort
+        prompt = '';
+        queueMicrotask(openModelMenu);
+        return;
+      case 'open-mode-picker':
+        prompt = '';
+        queueMicrotask(() => openModeMenu());
+        return;
+      case 'set-model':
+        prompt = '';
+        selectedModel = slash.model;
+        return;
+      case 'set-effort':
+        prompt = '';
+        selectedEffort = slash.effort;
+        return;
+      case 'set-mode':
+        interactionMode = slash.mode;
+        if (slash.prompt) await launch(true, slash.prompt);
+        else prompt = '';
+        return;
+      case 'send-prompt':
+        return launch(true, slash.prompt);
     }
     const rawTrimmed = rawPrompt.trim();
     if (withPrompt && !rawTrimmed && files.list.length === 0 && stageContext.length === 0) {
@@ -386,7 +369,7 @@
     const m = /^\/([\w:-]*)$/.exec(prompt);
     return m ? m[1].toLowerCase() : null;
   });
-  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : [...flowSlash, ...STAGE_SLASH_COMMANDS.filter((c) => !flowSlash.some((f) => f.name === c.name))].filter((c) => c.name.toLowerCase().includes(cmdPrefix)));
+  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : stageSlashItems(cmdPrefix, flowSlash, STAGE_SLASH_COMMANDS));
   const cmdOpen = $derived(slashSuggestions.length > 0);
   $effect(() => {
     void slashSuggestions.length;
@@ -398,15 +381,12 @@
   });
 
   function acceptStageCmd(c: ComposerSlashCommand): void {
-    if (isImmediateSlashCommand(c.name) && !flowSlash.includes(c)) {
-      prompt = `/${c.name}`;
-      cmdDismissed = true;
-      void launch(true);
-      return;
-    }
-    prompt = `/${c.name} `;
+    // A built-in that acts at once runs now; anything else (a flow preset too) waits for its text.
+    const now = isImmediateSlashCommand(c.name) && !flowSlash.includes(c);
+    prompt = now ? `/${c.name}` : `/${c.name} `;
     cmdDismissed = true;
-    focus(true);
+    if (now) void launch(true);
+    else focus(true);
   }
 
   function handleMentionFile(picked: PickedFileMention): void {
@@ -429,17 +409,10 @@
 
   function onComposerKeydown(e: KeyboardEvent): void {
     if (e.isComposing || mentionEl?.onKey(e) || emojiEl?.onKey(e)) return;
-    if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === 'P' || e.key === 'p' || e.code === 'KeyP') && !cmdOpen) {
-      if (modeSupported) {
-        e.preventDefault();
-        interactionMode = nextInteractionModeToggle(interactionMode);
-        return;
-      }
-      if (planSupported) {
-        e.preventDefault();
-        interactionMode = interactionMode === 'plan' ? 'full' : 'plan';
-        return;
-      }
+    if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === 'P' || e.key === 'p' || e.code === 'KeyP') && !cmdOpen && (modeSupported || planSupported)) {
+      e.preventDefault();
+      interactionMode = modeSupported ? nextInteractionModeToggle(interactionMode) : interactionMode === 'plan' ? 'full' : 'plan';
+      return;
     }
     if (cmdOpen && handleSlashMenuKey(e, slashSuggestions, cmdIdx, (i) => (cmdIdx = i), () => (cmdDismissed = true), acceptStageCmd)) {
       return;
@@ -629,14 +602,7 @@
   </div>
 </div>
 
-{@render below?.({
-  modeSupported,
-  accessShown,
-  planSupported,
-  interactionMode,
-  setMode: (m) => (interactionMode = m),
-  openModeMenu,
-})}
+{@render below?.({ modeSupported, accessShown, planSupported, interactionMode, setMode: (m) => (interactionMode = m), openModeMenu })}
 
 {#if pickerOpen && agentEl && ModelPicker.component}
   <ModelPicker.component
