@@ -15,9 +15,9 @@ pub(in crate::workflow_engine) struct RunBoard {
     /// The run row as the run started; every publish computes its overview
     /// from it and the current node states (engine.md §2.3).
     base: Option<WorkflowRun>,
-    /// Cached `goal_checkpoints` keyed by `checkpoint_write_generation()`.
+    /// Cached `goal_checkpoints` keyed by the run's checkpoint revision.
     goal_checkpoints:
-        std::sync::Mutex<Option<(u64, Vec<otto_core::workflows::WorkflowCheckpoint>)>>,
+        std::sync::Mutex<Option<(i64, Vec<otto_core::workflows::WorkflowCheckpoint>)>>,
 }
 
 impl RunBoard {
@@ -57,12 +57,11 @@ impl RunBoard {
         self.lock().clone()
     }
 
-    /// The step numbers of the given nodes (those that have one).
-    pub(in crate::workflow_engine) fn step_nos_of(&self, ids: &HashSet<String>) -> HashSet<u32> {
-        self.lock()
-            .iter()
-            .filter(|s| ids.contains(&s.node_id))
-            .filter_map(|s| s.step_no)
+    pub(in crate::workflow_engine) fn step_nos_of(&self, indices: HashSet<usize>) -> HashSet<u32> {
+        let states = self.lock();
+        indices
+            .into_iter()
+            .filter_map(|index| states[index].step_no)
             .collect()
     }
 
@@ -98,15 +97,14 @@ impl RunBoard {
         let checkpoints = if self.base.is_some()
             && otto_workflows::goal_progress::has_goal_checks(&cx.workflow.graph)
         {
-            let gen = otto_state::workflows::checkpoint_write_generation();
-            cp_gen = Some(gen);
+            cp_gen = cx.repo.checkpoint_revision(cx.run_id).await.ok();
             let hit = {
                 let mut g = self
                     .goal_checkpoints
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 g.as_ref()
-                    .is_some_and(|(k, _)| *k == gen)
+                    .is_some_and(|(k, _)| Some(*k) == cp_gen)
                     .then(|| g.take().map(|(_, cps)| cps))
                     .flatten()
             };

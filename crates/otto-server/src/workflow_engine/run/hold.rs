@@ -8,7 +8,6 @@ use super::super::*;
 use otto_core::api::{ExtendReq, VerifyCriterionReq};
 use otto_core::workflows::HoldKind;
 use otto_workflows::hold as rules;
-use otto_workflows::step_util::StepNote;
 
 /// Pause a pending or running run: the hold is durable before anything unwinds.
 pub(crate) async fn pause(ctx: &ServerCtx, run_id: &Id, by: &User) -> Result<WorkflowRun> {
@@ -66,6 +65,7 @@ pub(in crate::workflow_engine) async fn settle_held(
     run_id: &Id,
     states: &mut [NodeRunState],
     input: &Value,
+    pump: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> bool {
     let row = repo.get_run(run_id).await.ok();
     let paused = row
@@ -96,6 +96,8 @@ pub(in crate::workflow_engine) async fn settle_held(
     let at = (&workflow.workspace_id, run_id, status.as_str(), rev);
     emit_run_updated_with(ctx, at, None, None, states, false, ov.as_ref());
     // The seeded input: the Start step's result destinations are not on the row.
+    release_run_permit();
+    super::chat::drain(pump).await;
     deliver_run_result(ctx, workflow, run_id, states, status, input, None).await;
     clear_skip_markers(ctx, run_id);
     true
@@ -146,34 +148,19 @@ pub(crate) fn steering_queued(ctx: &ServerCtx, run_id: &Id) -> Vec<String> {
         .collect()
 }
 
-/// The starting agent step takes the queue: its `[steering]` section ("" for
-/// none), each note recorded on the node's `human_log`.
-pub(in crate::workflow_engine) fn take_steering(
-    env: &RunEnv,
-    session_tx: &tokio::sync::mpsc::UnboundedSender<AgentAssociation>,
-) -> String {
-    let Some(dir) = env.files.dir_str() else {
-        return String::new();
-    };
-    let (section, entries) = otto_workflows::steering::take_entries(std::path::Path::new(&dir));
-    for e in entries {
-        let _ = session_tx.send(AgentAssociation::Step(StepNote::Human(e)));
-    }
-    section
-}
-
 /// A person's record for the criterion a check is parked on (`node_id` =
 /// the check, or the loop around it; DR-107).
 pub(crate) async fn verify(
-    _ctx: &ServerCtx,
+    ctx: &ServerCtx,
     run_id: &Id,
     node_id: &str,
     criterion_id: &str,
     by: &User,
     req: &VerifyCriterionReq,
 ) -> Result<()> {
-    let (met, evidence, name) = (req.met, &req.evidence, &by.display_name);
-    otto_workflows::check_run::deliver(run_id, node_id, criterion_id, met, evidence, name)
+    let repo = WorkflowsRepo::new(ctx.pool.clone());
+    otto_workflows::check_run::deliver(&repo, run_id, node_id, criterion_id, req, &by.display_name)
+        .await
 }
 
 #[cfg(test)]

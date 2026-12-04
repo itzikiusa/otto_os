@@ -33,21 +33,20 @@ pub async fn start_built(
     let ws = ctx.workspaces.get(ws_id).await?;
     workflow_engine::ensure_run_location(ctx, &ws, &built.input).await?;
     let repo = WorkflowsRepo::new(ctx.pool.clone());
-    let wf = repo
-        .create(
+    let (wf, run, admitted) = repo
+        .create_goal_run(
             ws_id,
             &built.name,
             &built.description,
-            "",
             &built.graph,
+            &built.input,
             &user.id,
+            origin_ref,
         )
         .await?;
-    repo.set_origin(&wf.id, Some("goal"), origin_ref).await?;
-    let wf = repo.get(&wf.id).await?;
-    let run = repo
-        .create_run(&wf.id, ws_id, &built.input, Some(&user.id))
-        .await?;
+    if !admitted {
+        return Ok((wf, run));
+    }
     let id = run.id.clone();
     workflow_engine::spawn_run(
         ctx.clone(),
@@ -142,23 +141,17 @@ pub async fn continue_loop(
     mut spec: GoalSpec,
 ) -> Result<(Workflow, WorkflowRun)> {
     use GoalLoopStatus::*;
+    let ws_id = &loop_.workspace_id;
+    let origin_ref = format!("goal_loop:{}", loop_.id);
+    let repo = WorkflowsRepo::new(ctx.pool.clone());
+    if let Some(existing) = repo.existing_continuation(ws_id, &origin_ref).await? {
+        return Ok(existing);
+    }
     if !matches!(loop_.status, Draft | Paused | Blocked | Exhausted) {
         let status = loop_.status.as_str();
         return Err(Error::Conflict(format!(
             "A {status} goal loop cannot be continued"
         )));
-    }
-    let ws_id = &loop_.workspace_id;
-    let origin_ref = format!("goal_loop:{}", loop_.id);
-    let repo = WorkflowsRepo::new(ctx.pool.clone());
-    if repo
-        .find_goal_by_origin_ref(ws_id, &origin_ref)
-        .await?
-        .is_some()
-    {
-        return Err(Error::Conflict(
-            "This goal loop was already continued as a goal".into(),
-        ));
     }
     goal::validate_spec(&spec).map_err(Error::Invalid)?;
     otto_automation::goal_loop_history::cleanup_executor_sessions(ctx, ws_id, &loop_.id).await;
@@ -201,10 +194,5 @@ pub async fn continue_loop(
             }),
         )
     };
-    let (wf, run) = start_built(ctx, user, ws_id, built, Some(&origin_ref)).await?;
-    let summary = format!("Continued as a goal — run {}", run.id);
-    ctx.goal_loops_repo
-        .finalize(&loop_.id, Stopped, Some(&summary), None)
-        .await?;
-    Ok((wf, run))
+    start_built(ctx, user, ws_id, built, Some(&origin_ref)).await
 }

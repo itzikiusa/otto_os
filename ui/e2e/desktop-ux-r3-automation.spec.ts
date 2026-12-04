@@ -119,7 +119,8 @@ test('workflow instructions: late save cannot switch the active workflow', async
     const response = await r.fetch(); requested = true; await gate; await r.fulfill({ response });
   });
   await page.getByRole('textbox', { name: 'Instructions', exact: true }).fill('Alpha standing rules');
-  await page.getByRole('button', { name: 'Save instructions', exact: true }).click();
+  // Instructions save through the header Save (the panel's own Save was merged into it).
+  await page.getByTestId('page-header').getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => requested).toBe(true);
   await page.goto(`/#/workflows/${second}`);
   const discard = page.getByRole('button', { name: 'Discard', exact: true });
@@ -127,7 +128,7 @@ test('workflow instructions: late save cannot switch the active workflow', async
   const title = page.getByTestId('page-header').first().getByRole('heading', { level: 1 });
   await expect(title).toHaveText('Beta review');
   release();
-  await expect(page.getByText('Instructions saved', { exact: true })).toBeVisible();
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible();
   await expect(title).toHaveText('Beta review');
   await expect(page).toHaveURL(new RegExp(`#/workflows/${second}$`));
 });

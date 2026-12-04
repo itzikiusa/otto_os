@@ -85,10 +85,6 @@ pub(in crate::workflow_engine) async fn execute(
             truncate(&input.to_string(), 4000)
         ),
     );
-    let full = format!(
-        "{full}{}",
-        super::super::run::hold::take_steering(env, session_tx)
-    );
     let acwd = node_cwd(node, &input, run_cwd);
     let done = env
         .files
@@ -101,6 +97,14 @@ pub(in crate::workflow_engine) async fn execute(
     let (reply, sid, reused) = if let Some(reply) = cached {
         (reply, None, true)
     } else {
+        let steering = env
+            .files
+            .dir_str()
+            .and_then(|dir| otto_workflows::steering::claim(std::path::Path::new(&dir)));
+        let full = match &steering {
+            Some(queued) => format!("{full}{}", queued.section()),
+            None => full,
+        };
         let (reply, sid) = otto_core::heap(|| {
             run_node_agent(
                 ctx,
@@ -120,6 +124,20 @@ pub(in crate::workflow_engine) async fn execute(
             )
         })
         .await?;
+        if let Some(queued) = steering {
+            match queued.acknowledge() {
+                Ok(entries) => {
+                    for entry in entries {
+                        let _ = session_tx.send(AgentAssociation::Step(
+                            otto_workflows::step_util::StepNote::Human(entry),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(run_id = %env.run_id, "could not acknowledge steering notes: {e}")
+                }
+            }
+        }
         (reply, Some(sid), false)
     };
     // Publish WHERE the implementer worked (+ thread the ambient repo/base)

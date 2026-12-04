@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 /// output tail stored after it; signatures keep only the headline.
 pub const VERIFY_OUTPUT_MARKER: &str = "\n--- verify output ---\n";
 /// How much of a verify command's output a criterion keeps (its tail).
-pub const VERIFY_OUTPUT_TAIL_BYTES: usize = 8 * 1024;
+pub const VERIFY_OUTPUT_TAIL_BYTES: usize = 2 * 1024;
 /// Evidence for a criterion the evaluator called met without saying why.
 pub const NO_EVIDENCE: &str =
     "Marked met without evidence, so it counts as not met. The evaluator must cite what it checked.";
@@ -106,11 +106,22 @@ pub fn command_progress(exit_code: i32, output: &str) -> CriterionProgress {
     if let Some(ref line) = last_line {
         values.insert("last_line".into(), json!(line));
     }
+    // Cargo writes the failure counts to stdout and a generic rerun hint
+    // to stderr. Use the counts (without timing noise) when they are present.
+    let summary = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("test result:") && line.contains(" failed"))
+        .map(|line| line.split("; finished in ").next().unwrap_or(line));
     let label = if exit_code == 0 {
         None
     } else {
-        Some(match last_line {
-            Some(line) => format!("exit {exit_code} — {line}"),
+        Some(match summary.or(last_line.as_deref()) {
+            Some(line) => format!(
+                "exit {exit_code} — {}",
+                otto_core::agent_runtime::clip(line, 160)
+            ),
             None => format!("exit {exit_code}"),
         })
     };
@@ -205,39 +216,24 @@ pub fn evaluator_prompt(
     p
 }
 
-/// JSON objects in agent output: fenced ```json bodies first, then every
-/// balanced `{…}` span.
-fn json_candidates(text: &str) -> Vec<Value> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("```json") {
-        let body = &rest[start + 7..];
-        let Some(end) = body.find("```") else { break };
-        out.extend(serde_json::from_str::<Value>(body[..end].trim()).ok());
-        rest = &body[end + 3..];
-    }
-    let mut rest = text;
-    while let Some(span) = otto_core::text::find_json_object(rest) {
-        out.extend(serde_json::from_str::<Value>(span).ok());
-        let next = span.as_ptr() as usize - rest.as_ptr() as usize + span.len();
-        rest = &rest[next..];
-    }
-    out
-}
-
 /// The evaluator's verdict from its (possibly fenced or prose-wrapped)
 /// output: the first object with `verdict` and `criteria` that parses.
 pub fn parse_evaluation(text: &str) -> Option<Evaluation> {
-    json_candidates(text)
-        .into_iter()
-        .filter(|v| v.get("verdict").is_some() && v.get("criteria").is_some())
-        .find_map(|v| serde_json::from_value(v).ok())
+    let mut evaluation = None;
+    otto_core::text::extract_json_where(text, |value| {
+        if value.get("verdict").is_none() || value.get("criteria").is_none() {
+            return false;
+        }
+        evaluation = serde_json::from_value(value.clone()).ok();
+        evaluation.is_some()
+    });
+    evaluation
 }
 
 /// The completion review passes only with `approved == true` and no
 /// findings (DR-116); otherwise, or with no valid JSON, its findings block.
 pub fn review_passes(text: &str) -> (bool, Value) {
-    let review = json_candidates(text).into_iter().find(|v| {
+    let review = otto_core::text::extract_json_where(text, |v| {
         v.get("approved").and_then(Value::as_bool).is_some()
             && v.get("findings").and_then(Value::as_array).is_some()
     });
@@ -437,15 +433,21 @@ pub fn decide(
     Decision { eval, park_on }
 }
 
-/// The unmet criteria's signature (ids + evidence headlines — a verify
-/// command's output tail differs on every run and would hide a repeat) and
-/// the repeated-failure count after this check, from the previous check's.
+/// The unmet criteria's signature uses the evidence headline and the command's
+/// progress label. The full command tail would make incidental log changes
+/// reset the repeated-failure count.
 pub fn record_progress(previous: Option<(&str, u32)>, eval: &Evaluation) -> (String, u32) {
     let mut unmet: Vec<_> = eval
         .criteria
         .iter()
         .filter(|c| !c.met)
-        .map(|c| (c.id.as_str(), evidence_headline(&c.evidence).trim()))
+        .map(|c| {
+            (
+                c.id.as_str(),
+                evidence_headline(&c.evidence).trim(),
+                c.progress.as_ref().and_then(|p| p.label.as_deref()),
+            )
+        })
         .collect();
     if unmet.is_empty() {
         return (String::new(), 0);

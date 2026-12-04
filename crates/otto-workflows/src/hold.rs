@@ -78,13 +78,6 @@ pub fn settle_states(graph: &WorkflowGraph, states: &mut [NodeRunState], hold: &
     }
 }
 
-/// A loop's banked active time: the sum over its inner checkpoints (G6).
-/// Uses a single SQL `SUM(active_ms)` aggregate so checkpoint outputs and logs
-/// are never fetched or deserialized.
-pub async fn loop_active_ms(repo: &WorkflowsRepo, run_id: &Id, loop_id: &str) -> u64 {
-    repo.loop_active_ms(run_id, loop_id).await.unwrap_or(0)
-}
-
 /// What Resume re-enters with.
 pub struct Resume {
     pub run: WorkflowRun,
@@ -102,8 +95,12 @@ pub async fn prepare_resume(
     run_id: &Id,
     extend: (Option<u32>, Option<u64>),
 ) -> Result<Resume> {
-    let run = repo.get_run(run_id).await?;
-    let Some(hold) = run.hold.clone().filter(|h| h.is_effective(run.status)) else {
+    crate::checkpoint::flush_abandoned_time(run_id).await;
+    let (run, hold_snapshot) = repo.run_with_hold_snapshot(run_id).await?;
+    let (Some(hold), Some(hold_snapshot)) = (
+        run.hold.clone().filter(|h| h.is_effective(run.status)),
+        hold_snapshot,
+    ) else {
         return Err(Error::Conflict("the run is not held".into()));
     };
     let workflow = repo.definition_for_run(&run).await?;
@@ -111,17 +108,16 @@ pub async fn prepare_resume(
         let n = workflow.graph.nodes.iter().find(|n| &n.id == id);
         n.filter(|n| n.kind == "loop")
     });
+    let mut limits = run.limits.clone().unwrap_or_default();
     if let Some(node) = stopped {
-        let mut limits = run.limits.clone().unwrap_or_default();
         let used = (
             hold.iteration.unwrap_or(0),
-            loop_active_ms(repo, run_id, &node.id).await,
+            repo.loop_active_ms(run_id, &node.id).await?,
         );
         let prev = limits.loops.get(&node.id);
         let l = crate::criteria::resume_limits(&node.params, prev, &hold, used, extend)
             .map_err(Error::Conflict)?;
         limits.loops.insert(node.id.clone(), l);
-        repo.set_run_limits(run_id, &limits).await?;
     }
     let mut nodes = run.nodes.clone();
     for n in nodes.iter_mut().filter(|n| n.status == NodeStatus::Running) {
@@ -134,9 +130,9 @@ pub async fn prepare_resume(
         .collect();
     let scope = RunScope {
         continue_unfinished: true,
-        ..Default::default()
+        ..repo.run_scope(run_id).await?
     };
-    repo.prepare_retry(run_id, &unsettled, false, &scope)
+    repo.prepare_held_resume(run_id, &unsettled, &scope, &hold_snapshot, &limits)
         .await?;
     Ok(Resume {
         run,

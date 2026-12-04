@@ -470,6 +470,8 @@ export function reuseMergedNode(
   return { children: stableChildren, node };
 }
 
+const ATTEMPT_LINE = /^attempt\s+(\d+):\s*(.+)$/i;
+
 /** Parse `"attempt N: <reason>"` from a checkpoint or node log list. */
 function attemptReasonFromLogs(
   logs: readonly string[] | undefined,
@@ -478,15 +480,14 @@ function attemptReasonFromLogs(
 ): string | null {
   if (!logs?.length) return null;
   const tag = prefix ? `[${prefix.iteration}/${prefix.name}]` : null;
-  const re = new RegExp(`^attempt\\s+${attempt}:\\s*(.+)$`, 'i');
   for (const raw of logs) {
     let line = raw.trim();
     if (tag) {
       if (!line.startsWith(tag)) continue;
       line = line.slice(tag.length).trim();
     }
-    const m = re.exec(line);
-    if (m?.[1]?.trim()) return m[1].trim();
+    const m = ATTEMPT_LINE.exec(line);
+    if (m && Number(m[1]) === attempt && m[2].trim()) return m[2].trim();
   }
   return null;
 }

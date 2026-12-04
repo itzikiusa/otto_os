@@ -283,8 +283,8 @@ context for all agents; also how the PR is found when `PR:` is omitted.\n\
 
 /// Parse a short chat message into a control command. Whitespace is
 /// normalized, and only SHORT (≤ 48 char) command-like messages match — a
-/// synonym as the whole message or its leading word — so ordinary thread
-/// chatter is ignored. `None` ⇒ not a control command. Zero heap allocations.
+/// synonym as the whole message, with optional arguments for non-destructive
+/// commands and an explicit `skip <step name>`. Zero heap allocations.
 pub fn parse_wf_control(text: &str) -> Option<WfControl> {
     // 48 Unicode chars × max 4 UTF-8 bytes = 192 bytes; 256 leaves headroom.
     let mut buf = [0u8; 256];
@@ -320,10 +320,16 @@ pub fn parse_wf_control(text: &str) -> Option<WfControl> {
     let norm = std::str::from_utf8(&buf[..len]).ok()?;
     for op in WF_OPS {
         for syn in op.synonyms {
+            let accepts_suffix = match op.variant {
+                WfControl::Abort => false,
+                WfControl::Skip => *syn == "skip",
+                _ => true,
+            };
             if norm == *syn
-                || norm
-                    .strip_prefix(syn)
-                    .is_some_and(|rest| rest.starts_with(' '))
+                || (accepts_suffix
+                    && norm
+                        .strip_prefix(syn)
+                        .is_some_and(|rest| rest.starts_with(' ')))
             {
                 return Some(op.variant);
             }
@@ -962,8 +968,8 @@ impl ChatTrigger<'_> {
                 return rejected(
                     format!("workspace could not be loaded: {e}"),
                     format!(
-                        "⚠️ Can't start **{}**: its workspace (`{}`) could not be loaded: {e}.",
-                        wf.name, wf.workspace_id
+                        "⚠️ Can't start **{}**: its workspace could not be loaded. See the workflow in Otto.",
+                        wf.name
                     ),
                 );
             }
@@ -991,10 +997,15 @@ impl ChatTrigger<'_> {
         let names = self.ctx.origin_names(&input).await;
         let input = with_origin_names(input, names);
         // Read BEFORE the insert, so the new run doesn't count itself.
-        let cap = max_parallel_runs();
-        let outlook = slot_outlook_now(repo, cap, None).await;
+        let lane = crate::run_queue::lane_of(&wf.graph);
+        let cap = if lane.is_some() {
+            crate::run_queue::max_long_runs()
+        } else {
+            max_parallel_runs()
+        };
+        let outlook = slot_outlook_now(repo, cap, None, lane).await;
         let run = match repo
-            .create_run(&wf.id, &wf.workspace_id, &input, None)
+            .create_run_for_version(&wf, &input, None, &Default::default())
             .await
         {
             Ok(run) => run,
@@ -1007,7 +1018,7 @@ impl ChatTrigger<'_> {
                 return rejected(
                     format!("the run could not be created: {e}"),
                     format!(
-                        "⚠️ Can't start **{}** (workspace *{}*): the run could not be created: {e}.",
+                        "⚠️ Can't start **{}** (workspace *{}*): the run could not be created. See Otto's workflow log for details.",
                         wf.name, ws.name
                     ),
                 );
@@ -1067,7 +1078,7 @@ impl ChatTrigger<'_> {
                 "workflow chat: lookup for '{typed}' in workspace {workspace_id} failed: {e}"
             );
             Resolved::Failed(format!(
-                "⚠️ Couldn't look up workflow \"{}\" in this workspace: {e}.",
+                "⚠️ Couldn't look up workflow \"{}\" in this workspace. See Otto for details.",
                 typed.trim()
             ))
         };
@@ -1095,10 +1106,7 @@ impl ChatTrigger<'_> {
 
     /// Find the active (pending|running) run whose input thread matches this
     /// inbound message, matching the run input's channel/chat/thread (+ origin
-    /// workspace). An exact thread match wins; a channel/chat match on the same
-    /// workspace is the fallback (newest first), so control still finds the run
-    /// when the trigger was a top-level message and the reply is threaded. The
-    /// match runs in SQL and loads only the winning row (S3-09).
+    /// workspace). The match runs in SQL and loads only the winning row.
     async fn find_active_run_for_thread(
         &self,
         repo: &WorkflowsRepo,
@@ -1401,6 +1409,10 @@ impl ChatTrigger<'_> {
                 if !wfs.is_empty() {
                     reply.push_str("\n\n*3. Available workflows* (use as `Name:`):\n");
                     for w in wfs {
+                        if reply.len() >= 3600 {
+                            reply.push_str("… More workflows are listed in Otto.");
+                            break;
+                        }
                         // First line of the description as a one-line hint.
                         let hint = w
                             .description
@@ -1418,7 +1430,7 @@ impl ChatTrigger<'_> {
                 }
             }
             return Some(WorkflowChatAck {
-                reply: reply.trim_end().to_string(),
+                reply: otto_core::text::clip_bytes(reply.trim_end(), 3800).to_string(),
             });
         }
 
@@ -1436,16 +1448,23 @@ impl ChatTrigger<'_> {
             let previous = repo.get_run(&id).await.ok()?;
             let reply = match crate::rereview::start(self.ctx, &previous, None, true).await {
                 Ok(run) => format!("{ACK_PREFIX} re-review (run `{}`, previous `{}`). Refreshing the PR revision, checking every previous finding, then reviewing and scoring again. This repeats the workflow's configured notifications and PR-comment steps.", run.id, previous.id),
-                Err(error) => format!("Can't re-review: {error}"),
+                Err(error) => format!("Can't re-review: {}", error.public_message()),
             };
             return Some(WorkflowChatAck { reply });
         }
 
         // status / skip / abort target the run active on THIS thread.
         let repo = WorkflowsRepo::new(self.ctx.pool().clone());
-        let run = self
+        let Some(run) = self
             .find_active_run_for_thread(&repo, workspace_id, channel, chat, thread)
-            .await?;
+            .await
+        else {
+            // Consume recognized controls so a chat binding can't use them
+            // as the prompt for a new workflow.
+            return Some(refusal(
+                "No active workflow run in this conversation.".into(),
+            ));
+        };
         let short = short_id(&run.id);
         match control {
             WfControl::Status => {
@@ -1839,6 +1858,14 @@ mod tests {
 
     #[test]
     fn ignores_non_control_chatter() {
+        for text in [
+            "kill the flaky test too",
+            "next time use staging",
+            "stop after review",
+            "cancel the meeting",
+        ] {
+            assert_eq!(parse_wf_control(text), None, "{text}");
+        }
         // A longer sentence merely CONTAINING a keyword is not a command (length
         // guard + whole-word match), so ordinary thread chatter is left alone.
         assert_eq!(

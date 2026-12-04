@@ -5,6 +5,7 @@
 //! rebuilding otto-server. The engine (`otto_server::workflow_engine`) and the
 //! routes re-use these through `crate::workflow_*` aliases in otto-server.
 
+pub mod approval;
 pub mod attachments;
 pub mod catalog;
 pub mod chat;

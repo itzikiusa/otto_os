@@ -63,6 +63,12 @@ impl RunState {
         let Some(prior) = prior_nodes else {
             return;
         };
+        let positions: HashMap<String, usize> = self
+            .states
+            .iter()
+            .enumerate()
+            .map(|(index, state)| (state.node_id.clone(), index))
+            .collect();
         for ps in prior {
             let out_of_scope = run_set.is_some_and(|s| !s.contains(&ps.node_id));
             let settled = matches!(
@@ -75,7 +81,7 @@ impl RunState {
             if !(out_of_scope || continue_unfinished && (settled || interrupted)) {
                 continue;
             }
-            if let Some(idx) = self.states.iter().position(|s| s.node_id == ps.node_id) {
+            if let Some(&idx) = positions.get(&ps.node_id) {
                 // A step that succeeded with a JSON null output (a Start of a
                 // run with no input) is stored without one; it still produced
                 // it — without it the next step is "skipped (branch not taken)".

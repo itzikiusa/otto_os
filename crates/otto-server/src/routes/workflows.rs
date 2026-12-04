@@ -5,7 +5,7 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
-use otto_core::domain::WorkspaceRole;
+use otto_core::domain::{Capability, Feature, WorkspaceRole};
 use otto_core::event::Event;
 use otto_core::workflows::{
     ActiveWorkflowRun, CreateWorkflowReq, FromTemplateReq, NodeTypeSpec, RestoreVersionReq,
@@ -212,9 +212,8 @@ pub async fn restore_version(
         .await
         .map_err(ApiError)?
         .ok_or_else(|| ApiError(Error::NotFound(format!("version {v}"))))?;
-    let note = body
-        .and_then(|b| b.0.note)
-        .unwrap_or_else(|| format!("restored from v{v}"));
+    let Json(req) = body.unwrap_or_default();
+    let note = req.note.unwrap_or_else(|| format!("restored from v{v}"));
     // Preserve live labels, while the appended snapshot keeps historical labels.
     Ok(Json(
         repo(&ctx)
@@ -228,7 +227,7 @@ pub async fn restore_version(
                 &note,
                 Some(&user.id),
                 Some((&ver.name, &ver.description)),
-                None,
+                req.expected_version.or(Some(wf.version)),
             )
             .await
             .map_err(ApiError)?,
@@ -589,6 +588,14 @@ pub async fn run_workflow(
 ) -> ApiResult<Json<WorkflowRun>> {
     let wf = repo(&ctx).get(&id).await.map_err(ApiError)?;
     crate::auth::require_ws_role(&ctx, &user, &wf.workspace_id, WorkspaceRole::Editor).await?;
+    if req
+        .expected_version
+        .is_some_and(|version| version != wf.version)
+    {
+        return Err(ApiError(Error::Conflict(
+            "The workflow changed. Reload and review it before running.".into(),
+        )));
+    }
     // S3-301: a partial run that starts BELOW a `human_approval` gate skips
     // it — only a person may do that. (A fresh run never adopts an earlier
     // approval, so every upstream gate counts.)
@@ -647,21 +654,14 @@ pub async fn run_workflow(
             Value::String(user.display_name.clone()),
         );
     }
-    let run = repo(&ctx)
-        .create_run(&wf.id, &wf.workspace_id, &input, Some(&user.id))
-        .await
-        .map_err(ApiError)?;
-
     let scope = otto_core::workflows::RunScope {
         continue_unfinished: false,
         start_node: req.start_node.clone(),
         only_node: req.only_node,
         adopt_start: false,
     };
-    let scope_json =
-        serde_json::to_string(&scope).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-    repo(&ctx)
-        .set_run_resume_scope(&run.id, Some(&scope_json))
+    let run = repo(&ctx)
+        .create_run_for_version(&wf, &input, Some(&user.id), &scope)
         .await
         .map_err(ApiError)?;
 
@@ -706,9 +706,8 @@ pub async fn retry_run_node(
     CurrentUser(user): CurrentUser,
     Json(req): Json<RetryRunNodeReq>,
 ) -> ApiResult<Json<WorkflowRun>> {
-    let run = repo(&ctx).get_run(&id).await.map_err(ApiError)?;
-    crate::auth::require_ws_role(&ctx, &user, &run.workspace_id, WorkspaceRole::Editor).await?;
-    if matches!(run.status, RunStatus::Pending | RunStatus::Running) {
+    let head = authorized_run_head(&ctx, &user, &id).await?;
+    if matches!(head.status.as_str(), "pending" | "running") {
         return Err(ApiError(Error::Conflict(
             "run is still active — cancel it first or wait for it to finish".into(),
         )));
@@ -782,8 +781,12 @@ pub async fn retry_run_node(
         .get(&wf.workspace_id)
         .await
         .map_err(ApiError)?;
-    let (retry_nodes, scope, replay) =
-        retry_plan(&wf.graph, &run.nodes, node_id, req.include_downstream);
+    if !req.include_downstream && retry_has_blocked_descendants(&wf.graph, &run.nodes, node_id) {
+        return Err(ApiError(Error::Conflict(
+            "This step blocked later steps. Choose Re-run from here to include them.".into(),
+        )));
+    }
+    let (retry_nodes, scope, replay) = retry_plan(&wf.graph, node_id, req.include_downstream);
     repo(&ctx)
         .prepare_retry(&id, &retry_nodes, replay, &scope)
         .await
@@ -801,19 +804,12 @@ pub async fn retry_run_node(
     Ok(Json(run))
 }
 
-/// What a retry of `node_id` re-executes: the nodes to reset, the engine
-/// scope, and whether their checkpoints are REPLAYED (dropped). Replay is
-/// only for an explicit re-run from here: a single-step retry upgraded to
-/// cover the steps it blocked (see [`retry_includes_downstream`]) still keeps
-/// the target's successful inner work — a loop resumes at its failed
-/// iteration instead of starting over at iteration 1.
 fn retry_plan(
     graph: &otto_core::workflows::WorkflowGraph,
-    nodes: &[otto_core::workflows::NodeRunState],
     node_id: &str,
     requested: bool,
 ) -> (Vec<String>, otto_core::workflows::RunScope, bool) {
-    let include_downstream = retry_includes_downstream(graph, nodes, node_id, requested);
+    let include_downstream = requested;
     let retry_nodes: Vec<String> = if include_downstream {
         workflow_engine::descendants_inclusive(graph, node_id)
             .into_iter()
@@ -830,34 +826,38 @@ fn retry_plan(
     (retry_nodes, scope, requested)
 }
 
-/// Whether a retry re-executes `node_id`'s descendants too: when asked, and
-/// ALSO when any descendant never succeeded. A single-step retry of a failed
-/// middle step used to re-run only that step — its downstream steps kept
-/// their "skipped (upstream did not succeed)" state, no step was in error any
-/// more, and the run finished Success (✅ to chat/webhook) although the
-/// review / PR steps after it never ran.
-fn retry_includes_downstream(
+fn retry_has_blocked_descendants(
     graph: &otto_core::workflows::WorkflowGraph,
     nodes: &[otto_core::workflows::NodeRunState],
     node_id: &str,
-    requested: bool,
 ) -> bool {
     use otto_core::workflows::NodeStatus;
-    requested
-        || workflow_engine::descendants_inclusive(graph, node_id)
-            .iter()
-            .filter(|d| d.as_str() != node_id)
-            .any(|d| {
-                // Only steps the failure BLOCKED — not ones deliberately out
-                // of this run's scope (a run-only-this-node run) or pruned by
-                // a branch condition.
-                nodes.iter().any(|n| {
-                    &n.node_id == d
-                        && n.status == NodeStatus::Skipped
-                        && n.logs.first().map(String::as_str)
-                            == Some(workflow_engine::SKIPPED_UPSTREAM)
-                })
+    workflow_engine::descendants_inclusive(graph, node_id)
+        .iter()
+        .filter(|d| d.as_str() != node_id)
+        .any(|d| {
+            // Only steps the failure BLOCKED — not ones deliberately out
+            // of this run's scope (a run-only-this-node run) or pruned by
+            // a branch condition.
+            nodes.iter().any(|n| {
+                &n.node_id == d
+                    && n.status == NodeStatus::Skipped
+                    && n.logs.first().map(String::as_str) == Some(workflow_engine::SKIPPED_UPSTREAM)
             })
+        })
+}
+
+async fn authorized_run_head(
+    ctx: &ServerCtx,
+    user: &otto_core::domain::User,
+    id: &Id,
+) -> ApiResult<otto_state::workflows::RunHead> {
+    let head = repo(ctx)
+        .run_head(id, false)
+        .await?
+        .ok_or_else(|| ApiError(Error::NotFound("workflow run".into())))?;
+    crate::auth::require_ws_role(ctx, user, &head.workspace_id, WorkspaceRole::Editor).await?;
+    Ok(head)
 }
 
 /// `POST /workflow-runs/{id}/cancel` — request a running workflow to stop. Takes
@@ -867,9 +867,8 @@ pub async fn cancel_run(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<WorkflowRun>> {
-    let run = repo(&ctx).get_run(&id).await.map_err(ApiError)?;
-    crate::auth::require_ws_role(&ctx, &user, &run.workspace_id, WorkspaceRole::Editor).await?;
-    if matches!(run.status, RunStatus::Pending | RunStatus::Running) {
+    let run = authorized_run_head(&ctx, &user, &id).await?;
+    if matches!(run.status.as_str(), "pending" | "running") {
         // Status-only and conditional: never writes back the node snapshot
         // read above (a run that finished in between kept a step "running"
         // forever and had its success overwritten), and a no-op once the run
@@ -1050,12 +1049,14 @@ pub async fn get_run(
 ) -> ApiResult<Json<WorkflowRun>> {
     let mut run = repo(&ctx).get_run(&id).await.map_err(ApiError)?;
     crate::auth::require_ws_role(&ctx, &user, &run.workspace_id, WorkspaceRole::Viewer).await?;
-    run.checkpoints = repo(&ctx).checkpoints(&id).await.map_err(ApiError)?;
     crate::workflow_engine::fill_thread_available(&ctx, &mut run.nodes).await;
     run.steering_queued = crate::workflow_engine::hold::steering_queued(&ctx, &id);
     if run.overview.is_none() {
         run.overview = recompute_overview(&ctx, &run).await;
     }
+    run.checkpoints = otto_state::workflow_progress::checkpoint_previews(&ctx.pool, &id)
+        .await
+        .map_err(ApiError)?;
     // The origin from the input (ids, stored names), names filled on read
     // for a run from before they were stored.
     let mut origin =
@@ -1215,7 +1216,25 @@ pub async fn list_triggers(
 ) -> ApiResult<Json<Vec<WorkflowTrigger>>> {
     let wf = repo(&ctx).get(&id).await.map_err(ApiError)?;
     crate::auth::require_ws_role(&ctx, &user, &wf.workspace_id, WorkspaceRole::Viewer).await?;
-    Ok(Json(triggers(&ctx).list(&id).await.map_err(ApiError)?))
+    use crate::feature_guard::HasGrants as _;
+    let may_view_token =
+        crate::auth::require_ws_role(&ctx, &user, &wf.workspace_id, WorkspaceRole::Editor)
+            .await
+            .is_ok()
+            && ctx
+                .grants()
+                .capability_of(&user, Feature::Workflows)
+                .await
+                .is_ok_and(|cap| cap >= Capability::Edit);
+    let mut rows = triggers(&ctx).list(&id).await.map_err(ApiError)?;
+    if !may_view_token {
+        for trigger in rows.iter_mut().filter(|trigger| trigger.kind == "webhook") {
+            if let Some(spec) = trigger.spec.as_object_mut() {
+                spec.remove("token");
+            }
+        }
+    }
+    Ok(Json(rows))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1290,6 +1309,7 @@ fn generate_webhook_token() -> String {
 pub struct UpdateTriggerReq {
     pub spec: Option<Value>,
     pub enabled: Option<bool>,
+    pub expected_revision: Option<i64>,
 }
 
 /// `PATCH /workflow-triggers/{id}`
@@ -1308,7 +1328,13 @@ pub async fn update_trigger(
     // A spec change (prompt, destinations, schedule) makes the caller the
     // trigger's author for run identity (PC-3); enable/pause alone does not.
     let updated = triggers(&ctx)
-        .update_as(&id, req.spec, req.enabled, Some(&user.id))
+        .update_if_revision(
+            &id,
+            req.spec,
+            req.enabled,
+            Some(&user.id),
+            req.expected_revision.or(Some(t.admission_generation)),
+        )
         .await
         .map_err(ApiError)?;
     Ok(Json(updated))
@@ -1363,11 +1389,12 @@ pub async fn webhook_trigger(
         .await
         .map_err(ApiError)?;
 
-    // Parse the body as JSON input; fall back to null if empty/invalid.
+    // An absent body supplies no input. Malformed JSON is a request error.
     let mut input: Value = if body.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&body).unwrap_or(Value::Null)
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError(Error::Invalid("webhook body must be valid JSON".into())))?
     };
     // The body is UNTRUSTED (token-only, often a CI system or a URL that
     // leaked into logs): it may never choose whose integration posts, where
@@ -1402,8 +1429,8 @@ pub async fn webhook_trigger(
     // the same admission the schedule/event triggers and scheduled tasks use,
     // so a retrying CI caller can't stack concurrent runs (409 instead).
     let busy = "a run of this workflow is already in progress — retry once it finishes";
-    let admitted = repo(&ctx)
-        .admit_run_if_idle(&wf.id, &wf.workspace_id, &input, None)
+    let admitted = triggers(&ctx)
+        .claim_immediate_run(&trigger, &wf, &input)
         .await;
     let Some(run) = admitted.map_err(ApiError)? else {
         otto_workflows::trigger_outcome::stamp_rejected(&ctx.pool, &trigger.id, busy).await;
@@ -1462,8 +1489,7 @@ pub async fn approve_run(
     // workflow step's managed token authorizes as the run's owner, so the
     // Editor check alone would let the supervised agent approve itself.
     crate::auth::require_human(&auth.0)?;
-    let run = repo(&ctx).get_run(&id).await.map_err(ApiError)?;
-    crate::auth::require_ws_role(&ctx, &user, &run.workspace_id, WorkspaceRole::Editor).await?;
+    let run = authorized_run_head(&ctx, &user, &id).await?;
     let rev = repo(&ctx)
         .record_approval(
             &id,
@@ -1654,9 +1680,14 @@ mod tests {
                 repository.create_run(&wf.id, &wf.workspace_id, &input, None),
             );
             assert_eq!(a.0, StatusCode::OK);
-            assert_eq!(b.0, StatusCode::OK);
-            assert_ne!(a.1["version"], b.1["version"]);
-            for row in [&a.1, &b.1] {
+            let published = if restore && b.0 == StatusCode::CONFLICT {
+                vec![&a.1]
+            } else {
+                assert_eq!(b.0, StatusCode::OK);
+                assert_ne!(a.1["version"], b.1["version"]);
+                vec![&a.1, &b.1]
+            };
+            for row in &published {
                 let snapshot = repository
                     .get_version(&wf.id, row["version"].as_i64().unwrap())
                     .await
@@ -1677,7 +1708,10 @@ mod tests {
             assert_eq!(pinned.version, live.version);
             assert_eq!(pinned.instructions, live.instructions);
             assert_eq!(json!(pinned.graph), json!(live.graph));
-            assert_eq!(repository.list_versions(&wf.id).await.unwrap().len(), 4);
+            assert_eq!(
+                repository.list_versions(&wf.id).await.unwrap().len(),
+                2 + published.len()
+            );
         }
     }
 

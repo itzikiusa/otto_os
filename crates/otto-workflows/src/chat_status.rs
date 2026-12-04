@@ -706,6 +706,7 @@ impl ChatThread {
             Ok(moved) => moved,
             Err(e) => {
                 tracing::warn!("workflow chat: status message update failed: {e}");
+                self.pending = Some(text);
                 false
             }
         }

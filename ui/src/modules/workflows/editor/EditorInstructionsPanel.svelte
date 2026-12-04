@@ -1,14 +1,9 @@
 <script lang="ts">
-  // Instructions tab inside the workflow editor's inspector pane.
+  // Instructions tab inside the workflow editor's inspector pane. The header
+  // Save (⌘S) saves them with the rest of the workflow.
   import { plural } from '../../../lib/plural';
 
-  interface Props {
-    instructions: string;
-    savedInstructions: string;
-    saving: boolean;
-    onsave: () => void;
-  }
-  let { instructions = $bindable(), savedInstructions, saving, onsave }: Props = $props();
+  let { instructions = $bindable() }: { instructions: string } = $props();
 
   let instrMode = $state<'edit' | 'preview'>('edit');
   let instrHtml = $state('');
@@ -39,9 +34,6 @@
     {#if instructions.trim()}{@html instrHtml}{:else}<span class="node-hint">No instructions yet.</span>{/if}
   </div>
 {/if}
-<button type="button" class="btn small" disabled={saving || instructions === savedInstructions} onclick={onsave}>
-  {saving ? 'Saving…' : 'Save instructions'}
-</button>
 
 <style>
   .ed-instr-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; }

@@ -164,7 +164,7 @@
       lastFetchedNodeId = identity.nodeId;
       workflowNodeDetail(rid, identity.nodeId, ac.signal).then(
         (r) => {
-          detailCache.set(rid, r.body, identity.detailVersion);
+          detailCache.set(rid, r.body, r.detail_version);
           detail = r.body;
           detailError = null;
         },
@@ -256,6 +256,9 @@
     }
   }
 
+  // Retry needs a settled run; Skip a running step. Neither: no ⋯ at all.
+  const runLive = $derived(run.status === 'pending' || run.status === 'running');
+  const hasStepMenu = $derived(!!node && ((!runLive && node.status !== 'pending' && node.status !== 'running') || (node.status === 'running' && step?.kind !== 'human_approval')));
   function stepMenu(e: MouseEvent): void {
     if (!node) return;
     const id = node.node_id;
@@ -268,11 +271,7 @@
         items.push({ label: 'Retry from here', icon: 'refresh', action: () => void retryStep(run.id, id, true, { stepName: step?.name, canRetryOnly: false }) });
       }
     }
-    items.push({ label: 'Copy step output', icon: 'copy', action: async () => {
-      const d = body ?? (await workflowNodeDetail(run.id, id)).body;
-      void copyWithToast(typeof d.output === 'string' ? d.output : JSON.stringify(d.output ?? null, null, 2), 'Step output');
-    } });
-    if (node.status === 'running' && step?.kind !== 'human_approval') items.push({ separator: true }, { label: 'Skip this step', icon: 'stepOver', action: () => void skipStep(run.id, id) });
+    if (node.status === 'running' && step?.kind !== 'human_approval') items.push(...(items.length ? [{ separator: true }] : []), { label: 'Skip this step…', icon: 'stepOver', danger: true, action: () => void skipStep(run.id, id) });
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
 </script>
@@ -322,7 +321,7 @@
       {#if listDetail?.canHide}
         <button type="button" class="icon-btn" aria-label="Maximize conversation" title="Maximize conversation (⌘B)" onclick={() => listDetail.hide()}><Icon name="maximize" size={13} /></button>
       {/if}
-      {#if node && !child}
+      {#if node && !child && hasStepMenu}
         <button type="button" class="icon-btn" aria-label="Step actions" title="Step actions" onclick={stepMenu}><Icon name="more" size={14} /></button>
       {/if}
     </div>
@@ -371,7 +370,7 @@
     <Tabs label="Step details" tabs={tabItems} value={tab} onchange={pickTab} idBase="wf-step" />
   {/if}
 
-  <div class="body" class:conv={showingThread} data-conv-thread={showingThread ? '1' : undefined} role="tabpanel" id="wf-step-panel-{tab}" aria-labelledby="wf-step-tab-{tab}">
+  <div class="body" class:conv={showingThread} data-conv-thread={showingThread ? '1' : undefined} role={tabs.length > 1 ? 'tabpanel' : 'region'} id="wf-step-panel-{tab}" aria-labelledby={tabs.length > 1 ? `wf-step-tab-${tab}` : undefined} aria-label={tabs.length > 1 ? undefined : TAB_LABEL[tab]}>
     {#if tab === 'conversation'}
       <!-- A reviewer keeps no digest file of its own: no nodeId, so it never reads the step's. -->
       <StepConversation {thread} sessions={child ? EMPTY_SESSIONS : (node?.sessions ?? EMPTY_SESSIONS)} digest={child ? null : (body?.thread?.digest ?? null)} {workspaceId} runId={run.id} nodeId={child ? '' : (node?.node_id ?? '')} attempt={node?.attempts ?? 1} onselectthread={onselectchild ? selectThread : undefined} onunavailable={onConversationUnavailable} />
@@ -419,7 +418,7 @@
         <p class="none">{child?.status === 'success' ? 'This reviewer reported no findings.' : agent ? 'Findings appear when this reviewer finishes.' : 'No findings recorded for this reviewer.'}</p>
       {/if}
     {:else if tab === 'files'}
-      <StepFiles runId={run.id} contextDir={run.context_dir} stepFile={node?.step_file ?? null} />
+      <StepFiles runId={run.id} contextDir={run.context_dir} stepFile={node?.step_file ?? null} version={node?.detail_version ?? null} />
     {:else if tab === 'result'}
       <!-- A goal run whose card is taken by a hold, a person or an error: its criteria head the Result. -->
       {#if run.overview?.goal && cardKind(run, runState) !== 'goal'}<GoalCard goal={run.overview.goal} {run} {criteria} checkpoints={sync.checkpoints} />{/if}

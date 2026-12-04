@@ -13,7 +13,7 @@ use std::time::Duration;
 /// Upper bound (inclusive) for per-retry jitter passed to `retry_backoff` (ms).
 const MAX_RETRY_JITTER_MS: u64 = 5_000;
 /// Backstop DB re-check interval while sleeping in a retry backoff.
-const CANCEL_POLL_SLICE: Duration = Duration::from_secs(2);
+const CANCEL_POLL_SLICE: Duration = Duration::from_secs(30);
 
 /// Bounded, strictly non-zero jitter in `1..=MAX_RETRY_JITTER_MS` ms derived
 /// from the run/node/attempt tuple plus clock nanos so simultaneous retries
@@ -41,7 +41,7 @@ async fn is_run_canceled(repo: &WorkflowsRepo, run_id: &Id, cancel: Option<&Canc
 
 /// Sleep `delay` unless canceled via `cancel` or the run's cancel broadcast /
 /// DB status. Returns `true` when canceled so the caller aborts immediately.
-async fn sleep_or_canceled(
+pub async fn sleep_or_canceled(
     repo: &WorkflowsRepo,
     run_id: &Id,
     delay: Duration,
@@ -51,33 +51,38 @@ async fn sleep_or_canceled(
     // `is_canceled` is never missed.
     let mut cancels = otto_state::workflows::subscribe_cancels();
     let deadline = tokio::time::Instant::now() + delay;
+    let mut recheck = tokio::time::interval(CANCEL_POLL_SLICE);
+    let cancel_fut = async {
+        match cancel {
+            Some(sig) => sig.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(cancel_fut);
+    tokio::select! {
+        biased;
+        () = &mut cancel_fut => return true,
+        _ = recheck.tick() => {}
+    }
+    if is_run_canceled(repo, run_id, cancel).await {
+        return true;
+    }
     loop {
-        if is_run_canceled(repo, run_id, cancel).await {
-            return true;
-        }
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            return false;
-        }
-        let slice = left.min(CANCEL_POLL_SLICE);
-        let cancel_fut = async {
-            match cancel {
-                Some(sig) => sig.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
         tokio::select! {
             biased;
-            () = cancel_fut => return true,
-            msg = cancels.recv() => {
-                match msg {
-                    Ok(id) if id == *run_id => return true,
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+            () = &mut cancel_fut => return true,
+            msg = cancels.recv() => match msg {
+                Ok(id) if id == *run_id => return true,
+                Ok(_) => {}
+                Err(_) if is_run_canceled(repo, run_id, cancel).await => return true,
+                Err(_) => {}
+            },
+            () = tokio::time::sleep_until(deadline) => return false,
+            _ = recheck.tick() => {
+                if is_run_canceled(repo, run_id, cancel).await {
+                    return true;
                 }
             }
-            () = tokio::time::sleep(slice) => {}
         }
     }
 }
@@ -164,7 +169,7 @@ where
     run_checkpoint(
         repo,
         run_id,
-        checkpoint,
+        checkpoint.into(),
         policy,
         restart_safe,
         action,
@@ -210,6 +215,7 @@ pub fn continue_previous(params: &mut Value, prev: Option<&WorkflowCheckpoint>) 
 /// How often a running inner attempt banks its active time (DR-111): a crash
 /// loses at most this much of one attempt, and only ever undercounts.
 pub const HEARTBEAT: Duration = Duration::from_secs(60);
+pub const ACTIVE_LIMIT: &str = "loop active time budget exhausted";
 
 /// What a loop's inner attempt reports while it runs: time parked on a
 /// person (never active time) and the thread it works on. [`execute_timed`]
@@ -220,6 +226,7 @@ pub const HEARTBEAT: Duration = Duration::from_secs(60);
 pub struct AttemptClock {
     state: std::sync::Mutex<ClockState>,
     changed: tokio::sync::Notify,
+    park_changed: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -238,12 +245,14 @@ impl AttemptClock {
         self.lock()
             .parked_since
             .get_or_insert_with(std::time::Instant::now);
+        self.park_changed.notify_waiters();
     }
     /// The person answered.
     pub fn unpark(&self) {
         let mut s = self.lock();
         if let Some(t) = s.parked_since.take() {
             s.parked_ms += t.elapsed().as_millis() as u64;
+            self.park_changed.notify_waiters();
         }
     }
     /// The attempt's thread started (stamped and saved at once).
@@ -254,6 +263,34 @@ impl AttemptClock {
     fn parked_ms(&self) -> u64 {
         let s = self.lock();
         s.parked_ms + s.parked_since.map_or(0, |t| t.elapsed().as_millis() as u64)
+    }
+    /// Wait for this attempt's active allowance, excluding periods when the
+    /// node tells its monitor it is waiting for human input.
+    pub async fn active_deadline(&self, allowance: Option<Duration>) {
+        let Some(allowance) = allowance else {
+            return std::future::pending().await;
+        };
+        let start = std::time::Instant::now();
+        let parked_at_start = self.parked_ms();
+        loop {
+            let changed = self.park_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let parked = self.parked_ms().saturating_sub(parked_at_start);
+            let active = start
+                .elapsed()
+                .saturating_sub(Duration::from_millis(parked));
+            if self.lock().parked_since.is_some() {
+                changed.await;
+            } else if active >= allowance {
+                return;
+            } else {
+                tokio::select! {
+                    () = &mut changed => {}
+                    () = tokio::time::sleep(allowance - active) => {}
+                }
+            }
+        }
     }
 }
 
@@ -329,6 +366,24 @@ struct BankOnDrop<'a> {
     cp: Option<WorkflowCheckpoint>,
 }
 
+type BankWrites = std::collections::HashMap<Id, Vec<tokio::task::JoinHandle<()>>>;
+
+fn pending_banks() -> &'static std::sync::Mutex<BankWrites> {
+    static BANKS: std::sync::OnceLock<std::sync::Mutex<BankWrites>> = std::sync::OnceLock::new();
+    BANKS.get_or_init(Default::default)
+}
+
+/// Wait for the banks of dropped inner steps before making a run resumable.
+pub async fn flush_abandoned_time(run_id: &Id) {
+    let writes = pending_banks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(run_id);
+    for write in writes.into_iter().flatten() {
+        let _ = write.await;
+    }
+}
+
 impl Drop for BankOnDrop<'_> {
     fn drop(&mut self) {
         let (Some(mut cp), Ok(rt)) = (self.cp.take(), tokio::runtime::Handle::try_current()) else {
@@ -336,13 +391,38 @@ impl Drop for BankOnDrop<'_> {
         };
         self.bank.apply(&mut cp);
         let (repo, run_id, generation) = (self.repo.clone(), self.run_id.clone(), self.generation);
-        // Detached, so it can land after a Resume or Retry reset this
-        // checkpoint: the write is refused then (the generation moved on).
-        rt.spawn(async move {
-            let _ = repo
-                .save_checkpoint_at(&run_id, &cp, Some(generation))
-                .await;
+        let write = rt.spawn(async move {
+            for attempt in 0..3 {
+                match repo
+                    .save_checkpoint_at(&run_id, &cp, Some(generation))
+                    .await
+                {
+                    Ok(()) => return,
+                    Err(e) if attempt == 2 => {
+                        tracing::warn!(%run_id, "could not bank the interrupted attempt: {e}")
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
         });
+        let mut banks = pending_banks().lock().unwrap_or_else(|e| e.into_inner());
+        banks.retain(|_, writes| {
+            writes.retain(|write| !write.is_finished());
+            !writes.is_empty()
+        });
+        banks.entry(self.run_id.clone()).or_default().push(write);
+    }
+}
+
+/// An inner step may already have read its checkpoint to resume its thread.
+pub enum CheckpointStart {
+    Read(WorkflowCheckpoint),
+    Loaded(WorkflowCheckpoint),
+}
+
+impl From<WorkflowCheckpoint> for CheckpointStart {
+    fn from(checkpoint: WorkflowCheckpoint) -> Self {
+        Self::Read(checkpoint)
     }
 }
 
@@ -352,7 +432,7 @@ impl Drop for BankOnDrop<'_> {
 pub async fn execute_timed<F, Fut, O>(
     repo: &WorkflowsRepo,
     run_id: &Id,
-    checkpoint: WorkflowCheckpoint,
+    checkpoint: impl Into<CheckpointStart>,
     policy: &RetryPolicy,
     restart_safe: bool,
     action: F,
@@ -367,7 +447,7 @@ where
     run_checkpoint(
         repo,
         run_id,
-        checkpoint,
+        checkpoint.into(),
         policy,
         restart_safe,
         action,
@@ -433,7 +513,7 @@ where
 async fn run_checkpoint<F, Fut, O>(
     repo: &WorkflowsRepo,
     run_id: &Id,
-    mut checkpoint: WorkflowCheckpoint,
+    checkpoint: CheckpointStart,
     policy: &RetryPolicy,
     restart_safe: bool,
     mut action: F,
@@ -446,8 +526,16 @@ where
     Fut: Future<Output = Result<(Value, Vec<String>)>>,
     O: FnMut(String),
 {
-    if let Some(previous) = repo.checkpoint(run_id, &checkpoint.node_id).await? {
-        checkpoint = previous;
+    let (mut checkpoint, loaded) = match checkpoint {
+        CheckpointStart::Loaded(checkpoint) => (checkpoint, true),
+        CheckpointStart::Read(checkpoint) => {
+            match repo.checkpoint(run_id, &checkpoint.node_id).await? {
+                Some(previous) => (previous, true),
+                None => (checkpoint, false),
+            }
+        }
+    };
+    if loaded {
         if checkpoint.status == NodeStatus::Success
             || (checkpoint.status == NodeStatus::Error
                 && checkpoint
@@ -508,7 +596,10 @@ where
         repo.save_checkpoint(run_id, &checkpoint).await?;
         observe(format!(
             "{} — attempt {}/{} (iteration {})",
-            checkpoint.name, checkpoint.attempts, attempt_limit, checkpoint.iteration
+            checkpoint.name,
+            checkpoint.attempts,
+            attempt_limit.max(checkpoint.attempts),
+            checkpoint.iteration
         ));
         let result = match clock {
             Some(clock) => timed(repo, run_id, &mut checkpoint, clock, action()).await,
@@ -527,8 +618,7 @@ where
                     "✓ checkpoint saved after attempt {}",
                     checkpoint.attempts
                 ));
-                checkpoint.logs.extend(logs);
-                logs = checkpoint.logs.clone();
+                checkpoint.logs.extend(logs.iter().cloned());
                 checkpoint.updated_at = chrono::Utc::now();
                 // Failure to record success is an unknown outcome. Do not
                 // execute the operation again in this process.
@@ -546,14 +636,19 @@ where
                     .logs
                     .push(format!("attempt {}: {error}", checkpoint.attempts));
                 checkpoint.updated_at = chrono::Utc::now();
-                repo.save_checkpoint(run_id, &checkpoint).await?;
+                if matches!(&error, Error::Invalid(message) if message == ACTIVE_LIMIT) {
+                    repo.save_checkpoint(run_id, &checkpoint).await?;
+                    return Err(error);
+                }
                 if matches!(
                     checkpoint.kind.as_str(),
                     "human_approval" | "manual_trigger"
                 ) {
+                    repo.save_checkpoint(run_id, &checkpoint).await?;
                     return Err(error);
                 }
                 if is_run_canceled(repo, run_id, cancel).await {
+                    repo.save_checkpoint(run_id, &checkpoint).await?;
                     return Err(Error::Internal("run canceled".into()));
                 }
                 let backoff = (policy.backoff_ms as f64
@@ -569,6 +664,7 @@ where
                     backoff,
                     jitter,
                 ) else {
+                    repo.save_checkpoint(run_id, &checkpoint).await?;
                     return Err(error);
                 };
                 attempt_limit = max_eff + 1;

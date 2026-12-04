@@ -5,6 +5,8 @@
   interface Problem {
     text: string;
     nodeId: string | null;
+    /** A connection's problem (a bad condition, a dangling edge). */
+    edgeId?: string | null;
     warning: boolean;
   }
 
@@ -13,8 +15,9 @@
     onlyWarnings: boolean;
     showProblems: boolean;
     onfocusnode?: (nodeId: string) => void;
+    onfocusedge?: (edgeId: string) => void;
   }
-  let { problems, onlyWarnings, showProblems = $bindable(), onfocusnode }: Props = $props();
+  let { problems, onlyWarnings, showProblems = $bindable(), onfocusnode, onfocusedge }: Props = $props();
 </script>
 
 {#if problems.length}
@@ -29,6 +32,8 @@
           <li class:warn={p.warning}>
             {#if p.nodeId && onfocusnode}
               <button type="button" class="ed-prob-btn" onclick={() => onfocusnode(p.nodeId!)}>{p.warning ? 'Warning: ' : ''}{p.text}</button>
+            {:else if p.edgeId && onfocusedge}
+              <button type="button" class="ed-prob-btn" onclick={() => onfocusedge(p.edgeId!)}>{p.warning ? 'Warning: ' : ''}{p.text}</button>
             {:else}
               {p.warning ? 'Warning: ' : ''}{p.text}
             {/if}

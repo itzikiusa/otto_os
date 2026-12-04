@@ -90,6 +90,15 @@
     loadingMore = false;
     error = null;
     moreError = null;
+    // Running runs live in the Running / Needs you folds (from `active`);
+    // Recent only holds finished ones, so a Running filter fetches nothing.
+    if (statusFilter === 'running') {
+      recent = [];
+      recentKey = key;
+      next = null;
+      loading = false;
+      return;
+    }
     let firstFetch = true;
     const poller = liveQuery({
       on: ['workflow_run_updated'],
@@ -248,11 +257,9 @@
         >{c.label}</button>
       {/each}
     </div>
-    {#if !viewport.isPhone || workflowFilter}
-      <button type="button" class="chip wfchip" aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
-        <span class="ellipsis">{filterName}</span><Icon name="chevronDown" size={12} />
-      </button>
-    {/if}
+    <button type="button" class="chip wfchip" aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
+      <span class="ellipsis">{filterName}</span><Icon name="chevronDown" size={12} />
+    </button>
     {#if filtered}
       <button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>
     {/if}
@@ -287,7 +294,7 @@
         <LoadState what="runs" {loading} {error} empty={folds.recent.length === 0} onretry={() => reload++} rows={4}>
           {#snippet emptyView()}
             <p class="none">
-              {q ? `No runs match “${q}”.` : filtered ? 'No runs match these filters.' : next ? 'No finished runs in this batch.' : 'No finished runs yet.'}
+              {statusFilter === 'running' ? (folds.running.length + folds.needs.length ? 'Running runs show above.' : 'No runs are running.') : q ? `No runs match “${q}”.` : filtered ? 'No runs match these filters.' : next ? 'No finished runs in this batch.' : 'No finished runs yet.'}
               {#if filtered}<button type="button" class="btn small ghost" onclick={clearFilters}>Clear filters</button>{/if}
             </p>
           {/snippet}

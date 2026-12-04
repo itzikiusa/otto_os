@@ -484,6 +484,16 @@ pub async fn progress(pool: &DbPool, id: &Id, after_rev: Option<i64>) -> Result<
             .begin_read()
             .await
             .map_err(dberr("begin workflow progress"))?;
+        if let Some(after) = after_rev {
+            let rev = sqlx::query_scalar::<_, i64>("SELECT rev FROM workflow_runs WHERE id=?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(dberr("workflow progress revision"))?;
+            if after == rev {
+                return Ok(json!({"changed": false, "rev": rev}));
+            }
+        }
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {RUN_COLUMNS} FROM workflow_runs WHERE id=?"
         )))
@@ -504,10 +514,7 @@ pub async fn progress(pool: &DbPool, id: &Id, after_rev: Option<i64>) -> Result<
             continue;
         }
         let rev: i64 = row.get("rev");
-        if after_rev == Some(rev) {
-            return Ok(json!({"changed":false,"rev":rev}));
-        }
-        let counts=sqlx::query("SELECT COUNT(*) AS total, COALESCE(SUM(json_extract(summary_json,'$.status')='success'),0) AS done FROM workflow_checkpoints WHERE run_id=?").bind(id).fetch_one(&mut *tx).await.map_err(dberr("checkpoint counts"))?;
+        let counts=sqlx::query("SELECT COUNT(*) AS total, COALESCE(SUM((CASE WHEN json_valid(summary_json) THEN json_extract(summary_json, '$.status') END)='success'),0) AS done FROM workflow_checkpoints INDEXED BY idx_workflow_checkpoints_summary_status WHERE run_id=?").bind(id).fetch_one(&mut *tx).await.map_err(dberr("checkpoint counts"))?;
         let mut run = serde_json::Map::new();
         for key in [
             "id",
@@ -649,6 +656,12 @@ pub async fn checkpoint_page(
     )
 }
 
+/// The initial bounded set for callers of the ordinary run detail endpoint.
+pub async fn checkpoint_previews(pool: &DbPool, id: &Id) -> Result<Vec<WorkflowCheckpoint>> {
+    let mut page = checkpoint_page(pool, id, None, 0, 200).await?;
+    serde_json::from_value(page["items"].take()).map_err(json_error)
+}
+
 pub async fn detail(pool: &DbPool, id: &str, node: &str, checkpoint: bool) -> Result<Value> {
     let mut tx = pool
         .begin_read()
@@ -659,7 +672,7 @@ pub async fn detail(pool: &DbPool, id: &str, node: &str, checkpoint: bool) -> Re
         .fetch_one(&mut *tx)
         .await
         .map_err(dberr("workflow detail revision"))?;
-    let body = if checkpoint {
+    let raw = if checkpoint {
         let raw: String = sqlx::query_scalar(
             "SELECT checkpoint_json FROM workflow_checkpoints WHERE run_id=? AND node_id=?",
         )
@@ -668,38 +681,51 @@ pub async fn detail(pool: &DbPool, id: &str, node: &str, checkpoint: bool) -> Re
         .fetch_one(&mut *tx)
         .await
         .map_err(dberr("checkpoint detail"))?;
-        serde_json::from_str::<Value>(&raw).map_err(json_error)?
+        raw
     } else {
         let raw: String = sqlx::query_scalar("SELECT nodes_json FROM workflow_runs WHERE id=?")
             .bind(id)
             .fetch_one(&mut *tx)
             .await
             .map_err(dberr("node detail"))?;
-        // Split into raw per-node slices and build a `Value` only for the
-        // match: a run's nodes_json can be tens of MB, and this is fetched
-        // once per viewed log line.
-        #[derive(serde::Deserialize)]
-        struct NodeKey<'a> {
-            #[serde(borrow, default)]
-            node_id: Option<std::borrow::Cow<'a, str>>,
-        }
-        let nodes: Vec<&serde_json::value::RawValue> =
-            serde_json::from_str(&raw).map_err(json_error)?;
-        let hit = nodes
-            .into_iter()
-            .find(|r| {
-                serde_json::from_str::<NodeKey>(r.get())
-                    .is_ok_and(|k| k.node_id.as_deref() == Some(node))
-            })
-            .ok_or_else(|| Error::NotFound("workflow node not found".into()))?;
-        serde_json::from_str::<Value>(hit.get()).map_err(json_error)?
+        raw
     };
-    Ok(json!({"rev":rev,"detail_version":version(&body)?,"body":body}))
+    tx.commit()
+        .await
+        .map_err(dberr("close workflow detail snapshot"))?;
+    let node = node.to_string();
+    tokio::task::spawn_blocking(move || {
+        let body = if checkpoint {
+            serde_json::from_str::<Value>(&raw).map_err(json_error)?
+        } else {
+            // Split into raw per-node slices and build a `Value` only for the
+            // match: a run's nodes_json can be tens of MB, and this is fetched
+            // once per viewed log line.
+            #[derive(serde::Deserialize)]
+            struct NodeKey<'a> {
+                #[serde(borrow, default)]
+                node_id: Option<std::borrow::Cow<'a, str>>,
+            }
+            let nodes: Vec<&serde_json::value::RawValue> =
+                serde_json::from_str(&raw).map_err(json_error)?;
+            let hit = nodes
+                .into_iter()
+                .find(|r| {
+                    serde_json::from_str::<NodeKey>(r.get())
+                        .is_ok_and(|k| k.node_id.as_deref() == Some(node.as_str()))
+                })
+                .ok_or_else(|| Error::NotFound("workflow node not found".into()))?;
+            serde_json::from_str::<Value>(hit.get()).map_err(json_error)?
+        };
+        Ok(json!({"rev": rev, "detail_version": version(&body)?, "body": body}))
+    })
+    .await
+    .map_err(json_error)?
 }
 
 /// Run menu rows intentionally omit node/input/checkpoint bodies.
 pub async fn run_summaries(pool: &DbPool, workflow: &str) -> Result<Vec<Value>> {
-    let rows=sqlx::query("SELECT id,workflow_id,status,started_at,rev FROM workflow_runs WHERE workflow_id=? ORDER BY started_at DESC,id LIMIT 50").bind(workflow).fetch_all(pool).await.map_err(dberr("workflow run summaries"))?;
+    let rows=sqlx::query("SELECT id,workflow_id,status,started_at,rev FROM workflow_runs WHERE workflow_id=? ORDER BY started_at DESC,id DESC LIMIT 50").bind(workflow).fetch_all(pool).await.map_err(dberr("workflow run summaries"))?;
     Ok(rows.iter().map(|row|json!({"id":row.get::<String,_>("id"),"workflow_id":row.get::<String,_>("workflow_id"),"status":row.get::<String,_>("status"),"started_at":row.get::<String,_>("started_at"),"rev":row.get::<i64,_>("rev")})).collect())
 }
 

@@ -14,12 +14,13 @@
     currentVersion: number;
     currentGraph: WorkflowGraph;
     currentInstructions: string;
+    currentOnRestart?: string;
     /** Optional already-loaded workflow snapshot (used for save-conflict comparison). */
     theirs?: Workflow | null;
     onrestore?: (v: number) => void;
     onclose: () => void;
   }
-  let { workflowId, version, currentVersion, currentGraph, currentInstructions, theirs = null, onrestore, onclose }: Props = $props();
+  let { workflowId, version, currentVersion, currentGraph, currentInstructions, currentOnRestart, theirs = null, onrestore, onclose }: Props = $props();
 
   let loaded = $state<WorkflowVersion | null>(null);
   let error = $state<string | null>(null);
@@ -43,8 +44,8 @@
   });
 
   const target = $derived(theirs ?? loaded);
-  const oldText = $derived(target ? formatWorkflowText(target.graph, (target as { instructions?: string }).instructions ?? '') : '');
-  const newText = $derived(formatWorkflowText(currentGraph, currentInstructions));
+  const oldText = $derived(target ? formatWorkflowText(target.graph, target.instructions ?? '', target.on_restart ?? 'resume') : '');
+  const newText = $derived(formatWorkflowText(currentGraph, currentInstructions, currentOnRestart ?? 'resume'));
 </script>
 
 <Modal title={theirs ? `Compare saved v${theirs.version ?? version} with your unsaved draft` : `Compare version ${version} with current (v${currentVersion})`} width={920} {onclose}>

@@ -127,3 +127,15 @@ test('a used-up loop still continues with at least 1 iteration and 15 minutes; r
   assert.deepEqual(toSpec(f).work, { kind: 'research' });
 });
 
+
+test('continuing keeps criterion ids unique and carries the loop\'s restrictions in the goal', () => {
+  const base = loop();
+  const f = fromLoop(loop({ definition: { ...base.definition, constraints: ['No schema changes'], success_signal: 'CI is green',
+    acceptance_criteria: [
+      { id: 'Build OK', text: 'A', verify: '', verify_kind: 'agent' },
+      { id: 'build-ok', text: 'B', verify: '', verify_kind: 'agent' },
+      { id: 'build ok!', text: 'C', verify: '', verify_kind: 'agent' },
+    ] } }));
+  assert.deepEqual(f.criteria.map((c) => c.id), ['build-ok', 'build-ok-2', 'build-ok-3']);
+  assert.equal(f.goal, 'Keep the nightly build green\n\nConstraints:\n- No schema changes\n\nSuccess signal:\n- CI is green');
+});

@@ -27,8 +27,8 @@ test('running, failed and finished rows', () => {
   assert.equal(workflowRow(base, now).line3, '1 step · No runs yet');
 });
 
-test('goals fold apart, both sorted by name', () => {
+test('goals fold apart, both keeping the caller\'s sort (Last run / Name)', () => {
   const { workflows, goals } = splitGoals([{ name: 'b' }, { name: 'g', origin: 'goal' }, { name: 'a' }]);
-  assert.deepEqual(workflows.map((w) => w.name), ['a', 'b']);
+  assert.deepEqual(workflows.map((w) => w.name), ['b', 'a']);
   assert.deepEqual(goals.map((w) => w.name), ['g']);
 });

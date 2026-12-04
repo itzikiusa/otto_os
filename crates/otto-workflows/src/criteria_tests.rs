@@ -36,6 +36,18 @@ fn record(c: &Criterion, met: bool, iteration: Option<u32>) -> HumanEntry {
 }
 
 #[test]
+fn command_progress_tracks_test_counts_ahead_of_generic_stderr() {
+    let result = |failed, elapsed| {
+        format!(
+        "test result: FAILED. 5 passed; {failed} failed; 0 ignored; finished in {elapsed}s\n--- stderr ---\nerror: test failed, to rerun pass --lib"
+    )
+    };
+    let first = command_progress(101, &result(12, 1)).label;
+    assert_eq!(first, command_progress(101, &result(12, 2)).label);
+    assert_ne!(first, command_progress(101, &result(3, 2)).label);
+}
+
+#[test]
 fn model_cannot_satisfy_human_criterion() {
     let h = crit("h", VerifyKind::Human);
     let raw = eval(

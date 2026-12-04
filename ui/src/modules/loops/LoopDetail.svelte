@@ -19,7 +19,7 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { PHASE_LABEL, progressFill, criterionMark } from './loopPresentation';
+  import { PHASE_LABEL, progressFill, criterionMark, definitionNotes } from './loopPresentation';
   import LoadState from '../../lib/components/LoadState.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -73,7 +73,8 @@
     return Object.fromEntries((ev?.criteria ?? []).map((c) => [c.id, c.met])) as Record<string, boolean>;
   });
   const questions = $derived(loop?.ledger?.questions ?? []);
-  const cap = $derived(!loop ? null : loop.iterations_started >= loop.limits.max_iterations ? 'iterations' : loop.elapsed_secs >= loop.limits.max_runtime_secs ? 'runtime' : null);
+  // Only an exhausted loop stopped on its cap; one that succeeded on its last iteration did not.
+  const cap = $derived(loop?.status !== 'exhausted' ? null : loop.iterations_started >= loop.limits.max_iterations ? 'iterations' : loop.elapsed_secs >= loop.limits.max_runtime_secs ? 'runtime' : null);
   const continuable = $derived(!!loop && canContinue(loop));
 
   /** A person's recorded verification, only while it matches the criterion as written. */
@@ -121,7 +122,9 @@
   async function del(): Promise<void> {
     const loopId = id;
     const name = loop?.name ?? 'this goal loop';
-    if (!(await confirmer.ask(`Delete the history of “${name}”? Its kept work on disk stays.`, { title: 'Delete history', confirmLabel: 'Delete', danger: true }))) return;
+    // The history is the only record of where the kept work is: name it before it goes.
+    const kept = loop?.worktree_path ? ` Its kept work stays at ${loop.worktree_path}${loop.branch ? ` (branch ${loop.branch})` : ''}; remove it yourself when you no longer need it.` : '';
+    if (!(await confirmer.ask(`Delete the history of “${name}”?${kept}`, { title: 'Delete history', confirmLabel: 'Delete', danger: true }))) return;
     try {
       await loops.remove(loopId);
     } catch (e) {
@@ -173,13 +176,12 @@
       {/if}
       <div class="progress-row">
         <div class="bar" role="progressbar" aria-label="Progress toward the goal" aria-valuemin={0} aria-valuemax={100} aria-valuenow={loop.progress_pct}>
-          <span class="bar-fill {progressFill(loop.status)}" style:width={`${loop.progress_pct}%`}></span>
+          <span class="bar-fill {progressFill(loopStatusOf(loop).tone)}" style:width={`${loop.progress_pct}%`}></span>
         </div>
         <span class="pct">{loop.progress_pct}%</span>
       </div>
 
-      {#if !loop.config.graph}<IterationDiagram {loop} />
-      {:else if loop.phase !== 'done'}<p class="summary">Current phase: {loop.phase === 'waiting' ? 'Waiting on an agent' : PHASE_LABEL[loop.phase]}</p>{/if}
+      {#if loop.phase !== 'done'}<p class="summary">Current phase: {loop.phase === 'waiting' ? 'Waiting on an agent' : PHASE_LABEL[loop.phase]}</p>{/if}
 
       <dl class="stats">
         <div><dt>Iteration</dt><dd>{loop.current_iteration} <span class="of" class:cap-hit={cap === 'iterations'}>/ {loop.limits.max_iterations}</span>{#if cap === 'iterations'} <span class="cap-hit">cap reached</span>{/if}</dd></div>
@@ -197,7 +199,8 @@
       {/if}
     </section>
 
-    {#if loop.worktree_path}<LoopChanges loopId={id} />{/if}
+    <!-- The server has no diff for a research folder (it always answers "unavailable"). -->
+    {#if loop.worktree_path && loop.config.mode !== 'research'}<LoopChanges loopId={id} />{/if}
 
     {#if loop.config.graph}
       <div class="card-box">
@@ -205,6 +208,10 @@
       </div>
     {/if}
 
+
+    {#if !loop.config.graph}
+      <details class="how card-box"><summary>How goal loops worked</summary><IterationDiagram {loop} /></details>
+    {/if}
 
     {#if loop.ledger?.review_summary}
       <details class="review">
@@ -219,6 +226,9 @@
     <section class="goal">
       <h3 class="section-title">Goal</h3>
       <p class="goal-sum">{loop.definition.summary || loop.definition.title}</p>
+      {#each definitionNotes(loop.definition) as n (n.label)}
+        <p class="note"><strong>{n.label}:</strong> {n.items.join(' · ')}</p>
+      {/each}
       <ul class="crit-list" aria-label="Acceptance criteria">
         {#each loop.definition.acceptance_criteria as c (c.id)}
           {@const mark = criterionMark(latestMet[c.id])}
@@ -281,7 +291,7 @@
             iter={it}
             loopId={id}
             criteria={critText}
-            open={i === 0}
+            newest={i === 0}
             onopensession={(sid) => void openSession(sid)}
           />
         {/each}
@@ -294,7 +304,7 @@
 </div>
 
 <style>
-  /* Keep Resume and the overflow menu reachable beside a long goal name. */
+  /* Keep Continue and the overflow menu reachable beside a long goal name. */
   @media (max-width: 640px) {
     .detail-page :global(.loop-header .ph-title-block) { min-width: 0; max-width: 45%; }
   }
@@ -435,30 +445,20 @@
     white-space: nowrap;
     min-width: 0;
   }
-  .q {
-    font-size: var(--fs-m);
-    margin: 0 0 8px;
-  }
-  .resume-hint {
-    margin: -4px 0 8px;
-    font-size: var(--fs-s);
-    color: var(--text);
-  }
   .q-done {
     font-size: var(--fs-m);
     margin: 0 0 8px;
   }
-  .answer {
-    width: 100%;
-    box-sizing: border-box;
-  }
-  .row-end {
-    display: flex;
-    justify-content: flex-end;
-    margin-top: 6px;
-  }
-  .review {
+  .review,
+  .how {
     font-size: var(--fs-m);
+  }
+  .how summary {
+    cursor: pointer;
+    color: var(--text-dim);
+  }
+  .how[open] summary {
+    margin-block-end: 12px;
   }
   .review summary {
     cursor: pointer;
@@ -474,6 +474,11 @@
     white-space: pre-line;
     font-size: var(--fs-m);
     margin: 0 0 10px;
+  }
+  .note {
+    font-size: var(--fs-s);
+    margin: 0 0 8px;
+    overflow-wrap: anywhere;
   }
   .crit-list {
     list-style: none;

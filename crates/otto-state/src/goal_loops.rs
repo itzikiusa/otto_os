@@ -200,6 +200,25 @@ impl GoalLoopsRepo {
         rows.iter().map(row_to_loop).collect()
     }
 
+    /// Fields displayed by the historical list, without config prompts or ledger.
+    pub async fn list_summaries(&self, ws: &Id) -> Result<Vec<serde_json::Value>> {
+        let rows = sqlx::query_scalar::<_, String>(
+            r#"SELECT json_object(
+                'id', id, 'workspace_id', workspace_id, 'name', name, 'status', status,
+                'error', error, 'current_iteration', current_iteration, 'progress_pct', progress_pct,
+                'updated_at', updated_at, 'limits', json(limits_json),
+                'definition', json_object('title', json_extract(definition_json,'$.title'),
+                    'summary', json_extract(definition_json,'$.summary')),
+                'config', json_object('graph', json(CASE WHEN json_type(config_json,'$.graph')='object'
+                    THEN '{"nodes":[]}' ELSE 'null' END))
+             ) FROM goal_loops WHERE workspace_id=? ORDER BY created_at DESC"#,
+        )
+        .bind(ws).fetch_all(&self.pool).await.map_err(dberr("list goal loop summaries"))?;
+        rows.into_iter()
+            .map(|raw| serde_json::from_str(&raw).map_err(Error::from))
+            .collect()
+    }
+
     /// Loops the controller may currently own (running/paused/blocked) — used by
     /// the boot sweep.
     pub async fn list_running(&self) -> Result<Vec<GoalLoop>> {
@@ -732,12 +751,14 @@ impl GoalLoopsRepo {
     /// it "interrupted"/finished (S3-13). Each loop's elapsed banking, row
     /// flip and iteration sweep commit together in one transaction.
     pub async fn fail_running(&self, error: &str) -> Result<Vec<GoalLoop>> {
-        let loops: Vec<GoalLoop> = self
-            .list_running()
-            .await?
-            .into_iter()
-            .filter(|l| !(l.status == GoalLoopStatus::Paused && l.run_started_at.is_none()))
-            .collect();
+        let rows = sqlx::query(
+            "SELECT * FROM goal_loops
+             WHERE status = 'running' OR (status = 'paused' AND run_started_at IS NOT NULL)",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list interrupted goal loops"))?;
+        let loops: Vec<GoalLoop> = rows.iter().map(row_to_loop).collect::<Result<_>>()?;
         if loops.is_empty() {
             return Ok(loops);
         }
@@ -753,12 +774,9 @@ impl GoalLoopsRepo {
                 .await
                 .map_err(dberr("begin goal-loop boot sweep"))?;
             sqlx::query(
-                // A Blocked loop had no controller to lose: keep its own error
-                // and block time instead of re-stamping them every boot.
-                "UPDATE goal_loops SET status = CASE WHEN status = 'blocked' THEN 'blocked' ELSE 'paused' END,
-                 error = CASE WHEN status = 'blocked' THEN error ELSE ? END, phase = 'done',
+                "UPDATE goal_loops SET status = 'paused', error = ?,
                  elapsed_secs = elapsed_secs + ?, run_started_at = NULL,
-                 finished_at = CASE WHEN status = 'blocked' THEN finished_at ELSE ? END, updated_at = ? WHERE id = ?",
+                 finished_at = ?, updated_at = ? WHERE id = ?",
             )
             .bind(error)
             .bind(elapsed as i64)
@@ -1207,8 +1225,9 @@ mod tests {
             .await
             .unwrap();
         let before = repo.get(&l.id).await.unwrap();
-        assert_eq!(repo.fail_running("restart").await.unwrap().len(), 1);
+        assert!(repo.fail_running("restart").await.unwrap().is_empty());
         let after = repo.get(&l.id).await.unwrap();
+        assert_eq!(after.updated_at, before.updated_at);
         assert_eq!(after.status, GoalLoopStatus::Blocked);
         assert_eq!(after.error.as_deref(), Some("own error"));
         assert_eq!(after.finished_at, before.finished_at);

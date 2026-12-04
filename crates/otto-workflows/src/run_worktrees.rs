@@ -4,9 +4,30 @@
 //! startup sweep visits. Which repos, the reopen check and the run-status
 //! lookup stay in otto-server (`workflow_engine.rs`).
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 use crate::run_refs::{release_pr_heads, resolve_wf_base};
+
+/// Serializes provisioning and cleanup for one run.
+pub static WORKTREE_LOCKS: otto_core::keyed_lock::KeyedLocks<String> =
+    otto_core::keyed_lock::KeyedLocks::new();
+
+const REAP_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
+static REAP_RETRIES: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Default::default);
+
+fn defer_cleanup(path: PathBuf) {
+    let now = Instant::now();
+    let mut retries = REAP_RETRIES.lock().unwrap_or_else(|err| err.into_inner());
+    retries.retain(|_, retry_at| *retry_at > now);
+    if retries.len() < 1024 {
+        retries.insert(path, now + REAP_RETRY_DELAY);
+    }
+}
 
 /// Create the run's linked worktree of `repo_path` on a fresh
 /// `otto-wf/<run_id>` branch at `base` (the run-start sync's `synced` ref
@@ -21,7 +42,7 @@ pub async fn provision(
     data_dir: &Path,
     run_id: &str,
     repo_path: &str,
-    repo_name: &str,
+    (repo_id, repo_name): (&str, &str),
     base: &str,
     synced: Option<&str>,
 ) -> Result<String, String> {
@@ -42,10 +63,23 @@ pub async fn provision(
             "base branch '{base}' was not found in {repo_name} (neither locally nor as origin/{base}) — fetch it or fix the run's base"
         ));
     };
-    let wt_path = data_dir
-        .join("workflow-runs")
-        .join(run_id)
-        .join(crate::context::slug(repo_name));
+    let parent = data_dir.join("workflow-runs").join(run_id);
+    let legacy = parent.join(crate::context::slug(repo_name));
+    let key = otto_core::text::content_sha256(repo_id);
+    let unique = parent.join(format!(
+        "{}-{}",
+        crate::context::slug(repo_name),
+        &key[..16]
+    ));
+    let wt_path = if git.worktree_exists(&legacy.to_string_lossy()).await {
+        legacy
+    } else if tokio::fs::symlink_metadata(&legacy).await.is_ok()
+        || git.worktree_exists(&unique.to_string_lossy()).await
+    {
+        unique
+    } else {
+        legacy
+    };
     let wt_str = wt_path.to_string_lossy().to_string();
     let branch = format!("otto-wf/{run_id}");
     match git
@@ -53,6 +87,17 @@ pub async fn provision(
         .await
     {
         Ok(_) => {
+            let linked = otto_git::LocalGit::new(&wt_path);
+            let actual = linked.run(&["symbolic-ref", "--short", "HEAD"]).await;
+            if !actual.is_ok_and(|name| name.trim() == branch) {
+                return Err(format!(
+                    "Isolated worktree of {repo_name} is on an unexpected branch"
+                ));
+            }
+            REAP_RETRIES
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&wt_path);
             tracing::info!("wf worktree: {repo_name} @ {base} → {wt_str}");
             Ok(wt_str)
         }
@@ -101,8 +146,15 @@ pub async fn list_dirs(dir: &Path) -> Option<Vec<PathBuf>> {
 pub async fn reap(data_dir: &Path, run_id: &str, dir: &Path, worktrees: Vec<PathBuf>) {
     release_pr_heads(data_dir, run_id).await;
     let branch = format!("otto-wf/{run_id}");
-    let mut kept_any = false;
     for wt in worktrees {
+        if REAP_RETRIES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&wt)
+            .is_some_and(|retry_at| *retry_at > Instant::now())
+        {
+            continue;
+        }
         let wt_str = wt.to_string_lossy().to_string();
         // Owning repo root: the worktree's git-common-dir is `<root>/.git`.
         let wt_git = otto_git::LocalGit::new(&wt_str);
@@ -114,11 +166,10 @@ pub async fn reap(data_dir: &Path, run_id: &str, dir: &Path, worktrees: Vec<Path
             .await
         else {
             tracing::warn!("wf reap: {wt_str} is not a readable git worktree — keeping it");
-            kept_any = true;
+            defer_cleanup(wt);
             continue;
         };
         let Some(root) = Path::new(common.trim()).parent() else {
-            kept_any = true;
             continue;
         };
         match wt_git
@@ -136,20 +187,28 @@ pub async fn reap(data_dir: &Path, run_id: &str, dir: &Path, worktrees: Vec<Path
                 tracing::warn!(
                     "wf reap: could not commit leftovers in {wt_str}: {e} — keeping the worktree"
                 );
-                kept_any = true;
+                defer_cleanup(wt);
                 continue;
             }
         }
         let repo_git = otto_git::LocalGit::new(root);
-        let _ = repo_git.worktree_remove(&wt_str).await;
+        if let Err(e) = repo_git.worktree_remove_checked(&wt_str, false).await {
+            tracing::warn!("wf reap: could not safely remove {wt_str}: {e}");
+            defer_cleanup(wt);
+            continue;
+        }
         // Safe-delete the run branch: merged into HEAD OR pushed to origin.
+        let local = format!("refs/heads/{branch}");
+        let remote = format!("refs/remotes/origin/{branch}");
         let merged = repo_git
-            .run(&["branch", "--merged", "HEAD", "--list", &branch])
+            .run(&["merge-base", "--is-ancestor", &local, "HEAD"])
             .await
-            .map(|out| !out.trim().is_empty())
-            .unwrap_or(false);
-        // Quiet probe: a deleted remote ref is the common case, not an error.
-        if merged || repo_git.origin_branch_exists(&branch).await {
+            .is_ok();
+        let pushed = repo_git
+            .run(&["merge-base", "--is-ancestor", &local, &remote])
+            .await
+            .is_ok();
+        if merged || pushed {
             let _ = repo_git.run(&["branch", "-D", &branch]).await;
         } else {
             tracing::debug!(
@@ -158,9 +217,6 @@ pub async fn reap(data_dir: &Path, run_id: &str, dir: &Path, worktrees: Vec<Path
             );
         }
     }
-    // Only when every worktree was safely handled — a kept (unsweepable)
-    // worktree must not be bulldozed by the directory cleanup.
-    if !kept_any {
-        let _ = tokio::fs::remove_dir_all(dir).await;
-    }
+    // Retained worktrees and unexpected files keep the parent nonempty.
+    let _ = tokio::fs::remove_dir(dir).await;
 }

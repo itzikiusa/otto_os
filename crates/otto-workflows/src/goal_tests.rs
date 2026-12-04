@@ -366,7 +366,7 @@ fn continuing_a_loop_carries_its_digest_next_action_and_tasks() {
     );
     let mut s = spec();
     carry_loop_context(&mut s, &lp);
-    assert!(s.goal.ends_with("Tasks, in order:\n- Parse: parse it\n\nWhere the earlier loop got to: half done\n\nNext action: wire it"), "{}", s.goal);
+    assert!(s.goal.ends_with("Original task graph (complete dependencies first):\n- a · Parse: parse it\n\nWhere the earlier loop got to: half done\n\nNext action: wire it"), "{}", s.goal);
 }
 
 #[tokio::test]

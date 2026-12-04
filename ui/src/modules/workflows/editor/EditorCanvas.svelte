@@ -9,7 +9,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { rafCoalesce } from '../../../lib/rafCoalesce';
-  import type { NodeTypeSpec, WorkflowGraph, WorkflowNode, WorkflowTrigger } from '../../../lib/api/types';
+  import type { Connection, NodeTypeSpec, WorkflowGraph, WorkflowNode, WorkflowTrigger } from '../../../lib/api/types';
   import { nodeSideEffect } from '../sideEffects';
   import { autoLayout, openZoom, CARD_H, CARD_W } from './autoLayout';
   import { computeForbiddenTargets as calcForbiddenTargets, edgeConditionPill, edgeWorldBounds, isBoxInBounds, isNodeInBounds, panToRevealBox, worldViewportBounds, type WorldBounds } from './canvasViewport';
@@ -45,6 +45,8 @@
     readOnly?: boolean;
     /** A word on a card ("new", "changed"), which also outlines it. */
     marks?: Record<string, string>;
+    /** The workspace's DB connections, so a production `db_query` gets its outward mark. */
+    dbConnections?: readonly Connection[];
   }
   let {
     graph,
@@ -69,9 +71,12 @@
     focusRequest = null,
     readOnly = false,
     marks = {},
+    dbConnections,
   }: Props = $props();
 
   const PAD = 32;
+  /** Low enough that Fit shows a long graph whole. */
+  const MIN_ZOOM = 0.1;
   const layout = $derived(autoLayout(graph));
   const byId = $derived(new Map(graph.nodes.map((n) => [n.id, n])));
   const ctx = $derived({ nodes: graph.nodes, defaultProvider, triggerKinds: triggers.map((t) => t.kind) });
@@ -134,7 +139,7 @@
       .map((n) => {
         const p = layout.pos[n.id];
         if (!p) return null;
-        return { node: n, pos: p, summary: nodeSummary(n, ctx), sideEffect: nodeSideEffect(n) };
+        return { node: n, pos: p, summary: nodeSummary(n, ctx), sideEffect: nodeSideEffect(n, dbConnections) };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null),
   );
@@ -183,7 +188,7 @@
     syncViewport();
     const w = Math.max(1, layout.width);
     const h = Math.max(1, layout.height);
-    const next = Math.min(1, Math.max(0.25, Math.min((viewW - PAD * 2) / w, (viewH - PAD * 2) / h)));
+    const next = Math.min(1, Math.max(MIN_ZOOM, Math.min((viewW - PAD * 2) / w, (viewH - PAD * 2) / h)));
     zoom = next;
     tx = Math.round((viewW - w * next) / 2);
     ty = Math.round((viewH - h * next) / 2);
@@ -245,7 +250,7 @@
   function zoomBy(f: number): void {
     if (!surface) return;
     syncViewport();
-    const next = Math.min(2, Math.max(0.25, zoom * f));
+    const next = Math.min(2, Math.max(MIN_ZOOM, zoom * f));
     const cx = viewW / 2;
     const cy = viewH / 2;
     tx = cx - ((cx - tx) * next) / zoom;
@@ -264,7 +269,7 @@
       return;
     }
     const factor = Math.pow(0.996, w.dy);
-    const next = Math.min(2, Math.max(0.25, zoom * factor));
+    const next = Math.min(2, Math.max(MIN_ZOOM, zoom * factor));
     tx = w.px - ((w.px - tx) * next) / zoom;
     ty = w.py - ((w.py - ty) * next) / zoom;
     zoom = next;
@@ -344,13 +349,18 @@
     if (!drag) return;
     moveFrame.push({ x: e.clientX, y: e.clientY });
   }
+  /** Drop the gesture without connecting anything (Escape, pointercancel, lost capture). */
+  function cancelDrag(): void {
+    moveFrame.cancel();
+    drag = null;
+    dragRect = null;
+    connectForbidden = null;
+  }
   function endDrag(): void {
     moveFrame.flush();
     const d = drag;
     const target = dropTarget;
-    drag = null;
-    dragRect = null;
-    connectForbidden = null;
+    cancelDrag();
     if (d?.mode !== 'connect' || !d.moved) return;
     connectDragged = true;
     if (target?.valid) onconnect(d.from, target.id);
@@ -360,10 +370,13 @@
   function connectMenu(e: MouseEvent, n: WorkflowNode): void {
     if (connectDragged) return void (connectDragged = false);
     const targets = graph.nodes.filter((t) => t.id !== n.id && t.kind !== 'manual_trigger');
+    const forbidden = computeForbiddenTargets(n.id);
     const items: MenuItem[] = targets.length
       ? targets.map((t) => {
           const linked = graph.edges.some((x) => x.source === n.id && x.target === t.id);
-          return { label: label(t), checked: linked, disabled: linked, title: linked ? 'Already connected' : `Connect “${label(n)}” to “${label(t)}”`, action: () => onconnect(n.id, t.id) };
+          const loops = !linked && forbidden.has(t.id);
+          const title = linked ? 'Already connected' : loops ? `“${label(t)}” runs before “${label(n)}” — connecting it would make a loop` : `Connect “${label(n)}” to “${label(t)}”`;
+          return { label: label(t), checked: linked, disabled: linked || loops, title, action: () => onconnect(n.id, t.id) };
         })
       : [{ label: 'No other step to connect to', disabled: true }];
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { filter: items.length > 8, filterPlaceholder: 'Find a step…' });
@@ -407,10 +420,10 @@
     onedgeselect(null);
     const items: MenuItem[] = [];
     if (onduplicatenode) {
-      items.push({ label: 'Duplicate step', icon: 'copy', action: () => onduplicatenode(n.id) });
+      items.push({ label: 'Duplicate step', icon: 'copy', hint: '⌘D', action: () => onduplicatenode(n.id) });
     }
     // Instant & undoable (⌘Z) — no confirm dialog.
-    items.push({ label: 'Delete', icon: 'trash', danger: true, action: () => ondeletenode(n.id) }); // ui-guards: allow
+    items.push({ label: 'Delete', icon: 'trash', danger: true, hint: '⌫', action: () => ondeletenode(n.id) }); // ui-guards: allow
     ctxMenu.show(e, items);
   }
 
@@ -420,7 +433,7 @@
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (e.key === 'Escape') {
-      if (drag) { drag = null; dragRect = null; connectForbidden = null; return; }
+      if (drag) return cancelDrag();
       onselect(null);
       onedgeselect(null);
     } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -493,7 +506,7 @@
 <svelte:window onkeydown={onCanvasKey} />
 
 <div class="ec" class:connecting={drag?.mode === 'connect' && drag.moved} role="application" aria-label="Workflow canvas" tabindex="-1" data-testid="wf-editor-canvas" bind:this={surface}
-  onpointerdown={startPan} onpointermove={onMove} onpointerup={endDrag} onwheel={onWheel} oncontextmenu={onCanvasContextMenu} ondblclick={onCanvasDblClick}>
+  onpointerdown={startPan} onpointermove={onMove} onpointerup={endDrag} onpointercancel={cancelDrag} onlostpointercapture={cancelDrag} onwheel={onWheel} oncontextmenu={onCanvasContextMenu} ondblclick={onCanvasDblClick}>
   <!-- Graph coordinates are physical: the world layer stays LTR (card text reads in its own direction). -->
   <div class="ec-world" dir="ltr" style="transform: translate({tx}px, {ty}px) scale({zoom});">
     <svg class="ec-edges" width={layout.width + 400} height={layout.height + 200} aria-hidden="false">
@@ -561,7 +574,7 @@
       <div class="ec-node" class:selected={selectedId === n.id} class:invalid={!!bad} class:outward={!!se} class:marked={!!marks[n.id]} class:drop-target={dropTarget?.id === n.id && dropTarget.valid} class:drop-invalid={dropTarget?.id === n.id && !dropTarget.valid}
         style="inset-inline-start: {p.x}px; inset-block-start: {p.y}px;" data-testid="wf-node" data-node-id={n.id} data-kind={n.kind}>
         <button type="button" class="ec-main" aria-pressed={selectedId === n.id} aria-describedby="{hintId}-node"
-          aria-label="{label(n)}: {item.summary}{bad ? `. Problem: ${bad}` : ''}"
+          aria-label="{label(n)}: {item.summary}{bad ? `. Problem: ${bad}` : ''}{se ? `. Posts outside Otto: ${se.summary}` : ''}"
           onfocus={() => onNodeFocus(n.id)}
           onblur={() => { if (focusedNodeId === n.id) focusedNodeId = null; }}
           onclick={() => { onselect(n.id); onedgeselect(null); }} oncontextmenu={(e) => nodeContextMenu(e, n)} onkeydown={(e) => onNodeKey(e, n.id)}>
@@ -714,6 +727,7 @@
   .ec-bad { font-weight: 600; font-size: var(--fs-s); color: var(--danger); }
   .ec-port {
     position: absolute;
+    overflow: visible;
     inset-block-end: -6px;
     inset-inline-start: calc(50% - 6px);
     inline-size: 12px;
@@ -725,6 +739,8 @@
     cursor: crosshair;
     opacity: 0.45;
   }
+  /* A 24 px hit area around the 12 px dot. */
+  .ec-port::before { content: ''; position: absolute; inset: -8px; border-radius: 50%; }
   .ec.connecting .ec-port,
   .ec-node:hover .ec-port,
   .ec-node.selected .ec-port,

@@ -8,6 +8,7 @@
   const marker = `${componentId}-arrow`;
   const layout = $derived(diagramLayout(nodes, edges, width || 320, loop));
 
+  // One tab stop (roving tabindex on the selected node); arrows, Home and End move within.
   function moveFocus(event: KeyboardEvent): void {
     if (!['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
     const button = event.currentTarget as HTMLButtonElement;
@@ -30,7 +31,7 @@
     </svg>
     {#each layout.nodes as node (node.id)}
       <button type="button" class="diagram-node" class:selected={selected === node.id} class:running={node.tone === 'running'} class:passed={node.tone === 'passed'} class:blocked={node.tone === 'blocked'}
-        data-diagram-node={node.id} aria-pressed={selected === node.id} aria-label={`${node.title}${node.note ? ` — ${node.note}` : ''}`} title={node.title}
+        data-diagram-node={node.id} tabindex={selected === node.id ? 0 : -1} aria-current={selected === node.id ? 'true' : undefined} aria-label={`${node.title}${node.note ? ` — ${node.note}` : ''}`} title={node.title}
         style:inset-inline-start={`${node.x}px`} style:top={`${node.y}px`} style:width={`${node.width}px`} style:height={`${node.height}px`}
         onclick={() => onselect(node.id)} onkeydown={moveFocus}>
         <span class="diagram-title" dir="auto">{node.title}</span>

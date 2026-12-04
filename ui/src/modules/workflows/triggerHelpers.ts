@@ -1,4 +1,4 @@
-import { cadenceLabel } from '../../lib/cadence';
+import { cadenceLabel } from '../../lib/cadence.ts';
 import type { IconName } from '../../lib/components/Icon.svelte';
 import type { TriggerKind, WorkflowTrigger } from '../../lib/api/types';
 import type { TriggerFieldErrors } from './triggerForm';
@@ -46,6 +46,12 @@ export function webhookUrlFor(originBase: string, workflowId: string, t: Workflo
   return `${originBase}/api/v1/workflows/${encodeURIComponent(workflowId)}/webhook/${encodeURIComponent(tok)}`;
 }
 
+/** The daemon listens on loopback by default: a webhook URL on it works from
+ *  this Mac only, so GitHub/Jira can't call it. */
+export function isLoopbackBase(originBase: string): boolean {
+  return /^https?:\/\/(?:localhost|127\.|\[::1\])/i.test(originBase);
+}
+
 export function describeTriggerSpec(t: WorkflowTrigger): string {
   const s = t.spec as Record<string, unknown>;
   if (t.kind === 'schedule') {
@@ -72,6 +78,7 @@ export function describeTriggerSpec(t: WorkflowTrigger): string {
 
 export function mapTriggerServerError(msg: string): TriggerFieldErrors {
   const lower = msg.toLowerCase();
+  if (lower.includes('run_at')) return { runAt: msg };
   if (lower.includes('timezone') || lower.includes('zone')) return { timezone: msg };
   if (lower.includes('cron') || lower.includes('expr')) return { cron: msg };
   if (lower.includes('filter')) return { filter: msg };

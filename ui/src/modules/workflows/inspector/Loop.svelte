@@ -2,18 +2,40 @@
   // loop: max iterations / until, and a structured sub-step editor — the loop
   // body runs these in order each iteration. Agent sub-steps expose Provider +
   // Model + Prompt directly (no more raw-JSON editing to set a provider).
-  import type { WorkflowNode } from '../../../lib/api/types';
+  import type { NodeTypeSpec, WorkflowNode } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { announceShown } from '../../../lib/announce.svelte';
   import { agentProviders, defaultAgentProvider } from '../../../lib/providers';
   import JsonLabel from './JsonLabel.svelte';
   import {
-    LOOP_AGENT_KINDS, LOOP_STEP_KINDS, jsonValue, loopSteps as loopStepsOf, loopStepParam as stepParam, loopStepParamList as stepParamList,
+    LOOP_AGENT_KINDS, LOOP_STEP_KINDS, loopSteps as loopStepsOf, loopStepParam as stepParam, loopStepParamList as stepParamList,
     loopStepSummarizer as stepSummarizer, paramBool, paramJson, paramNum, paramStr, withLoopStepParam, withLoopStepSummarizer,
     type LoopStep, type SetParam,
   } from './util';
 
-  let { node, set, onzoom }: { node: WorkflowNode; set: SetParam; onzoom: (field: string, label: string) => void } = $props();
+  let { node, set, onzoom, types = [] }: { node: WorkflowNode; set: SetParam; onzoom: (field: string, label: string) => void; types?: readonly NodeTypeSpec[] } = $props();
   const steps = $derived(loopStepsOf(node));
+  /** The engine's cap: 10 rounds, 50 when an active-time budget bounds the loop (criteria.rs LoopBudget). */
+  const cap = $derived(typeof (node.params as Record<string, unknown> | null)?.max_active_s === 'number' ? 50 : 10);
+  const kindLabel = (k: string): string => types.find((t) => t.kind === k)?.label ?? k;
+  let stepsError = $state<string | null>(null);
+  /** The raw Steps JSON applies only once it parses to an array, so a typo never replaces the loop body. */
+  function setStepsJson(raw: string): void {
+    if (!raw.trim()) return void ((stepsError = null), set('steps', undefined));
+    try {
+      const v: unknown = JSON.parse(raw);
+      if (!Array.isArray(v)) throw new Error('Steps must be a JSON array');
+      stepsError = null;
+      set('steps', v);
+    } catch (e) {
+      stepsError = e instanceof Error ? e.message : 'Invalid JSON';
+    }
+  }
+  function moveLoopStep(i: number, by: -1 | 1): void {
+    const next = [...steps];
+    [next[i], next[i + by]] = [next[i + by], next[i]];
+    setLoopSteps(next);
+  }
   const providers = $derived(agentProviders());
   const defProvider = $derived(defaultAgentProvider());
   function setLoopSteps(next: LoopStep[]): void {
@@ -38,12 +60,12 @@
   }
 </script>
 
-<label for="np-maxiter">Max iterations (1–10)</label>
+<label for="np-maxiter">Max iterations (1–{cap})</label>
 <input
   id="np-maxiter"
   type="number"
   min="1"
-  max="10"
+  max={cap}
   value={paramNum(node, 'max_iterations', 3)}
   oninput={(e) => set('max_iterations', Number(e.currentTarget.value))}
 />
@@ -65,7 +87,7 @@
   </button>
 </div>
 {#if steps.length === 0}
-  <p class="insp-note">No steps yet — add one (e.g. a <code>review_run</code> then an <code>agent_prompt</code> “fix”).</p>
+  <p class="insp-note">No steps yet — add one (for example a review, then an agent step that fixes what it found).</p>
 {/if}
 {#each steps as step, i (i)}
   <div class="rv-row">
@@ -75,8 +97,8 @@
         value={step.kind}
         onchange={(e) => updateLoopStep(i, { kind: e.currentTarget.value })}
       >
-        {#each LOOP_STEP_KINDS as k (k)}<option value={k}>{k}</option>{/each}
-        {#if !LOOP_STEP_KINDS.includes(step.kind)}<option value={step.kind}>{step.kind}</option>{/if}
+        {#each LOOP_STEP_KINDS as k (k)}<option value={k}>{kindLabel(k)}</option>{/each}
+        {#if !LOOP_STEP_KINDS.includes(step.kind)}<option value={step.kind}>{kindLabel(step.kind)}</option>{/if}
       </select>
       <input dir="auto" aria-label="Step name"
         class="rv-lens"
@@ -85,6 +107,12 @@
         value={step.name ?? ''}
         oninput={(e) => updateLoopStep(i, { name: e.currentTarget.value || undefined })}
       />
+      <button class="ls-move" type="button" title="Move up" aria-label="Move step {i + 1} up" disabled={i === 0} onclick={() => moveLoopStep(i, -1)}>
+        <Icon name="chevronUp" size={12} />
+      </button>
+      <button class="ls-move" type="button" title="Move down" aria-label="Move step {i + 1} down" disabled={i === steps.length - 1} onclick={() => moveLoopStep(i, 1)}>
+        <Icon name="chevronDown" size={12} />
+      </button>
       <button class="rv-del" type="button" title="Remove step" aria-label="Remove step" onclick={() => removeLoopStep(i)}>
         <Icon name="trash" size={12} />
       </button>
@@ -131,7 +159,7 @@
       />
     {:else}
       <p class="insp-note">
-        <code>{step.kind}</code> takes no agent — edit its params in Advanced (JSON) below.
+        {kindLabel(step.kind)} takes no agent — edit its params in Advanced (JSON) below.
       </p>
     {/if}
   </div>
@@ -150,7 +178,17 @@
     id="np-steps"
     rows="5"
     placeholder={'[ { "kind": "agent_prompt", "params": {} } ]'}
+    aria-invalid={stepsError ? 'true' : undefined}
+    aria-describedby={stepsError ? 'np-steps-err' : undefined}
     value={paramJson(node, 'steps')}
-    oninput={(e) => set('steps', jsonValue(e.currentTarget.value))}
+    oninput={(e) => setStepsJson(e.currentTarget.value)}
   ></textarea>
+  {#if stepsError}<p class="np-err" id="np-steps-err" use:announceShown={{ text: stepsError, assertive: true }}>Not applied: {stepsError}</p>{/if}
 </details>
+
+<style>
+  .ls-move { background: none; border: none; color: var(--text-dim); cursor: pointer; padding: 2px; }
+  .ls-move:hover:not(:disabled) { color: var(--text); }
+  .ls-move:disabled { opacity: var(--disabled-opacity); cursor: default; }
+  .np-err { margin: 0; font-size: var(--fs-xs); color: var(--danger); }
+</style>

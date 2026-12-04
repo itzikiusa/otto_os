@@ -13,8 +13,10 @@ function formatRetryLine(n: WorkflowNode): string | null {
   return `retry: ${attempts} extra ${attempts === 1 ? 'attempt' : 'attempts'}, wait ${wait}, factor ${policy.factor}×`;
 }
 
-export function formatWorkflowText(g: WorkflowGraph, instr: string): string {
+export function formatWorkflowText(g: WorkflowGraph, instr: string, onRestart?: string): string {
   const lines: string[] = [];
+  // Restoring a version also restores its restart policy, so a change in it shows.
+  if (onRestart) lines.push(`# After a restart: ${onRestart === 'fail' ? 'fail the run' : 'resume the run'}`, '');
   if (instr.trim()) {
     lines.push('# Instructions', instr.trim(), '');
   }

@@ -95,7 +95,7 @@ pub async fn search_runs(pool: &DbPool, s: &RunSearch) -> Result<RunListPage> {
     let mut sql = String::from(
         "SELECT r.id, r.workflow_id, w.name AS workflow_name, r.status, r.started_at,
                 r.finished_at, r.error, r.input_json, r.overview_json, r.rev, r.created_by,
-                COALESCE(r.progress_json, r.nodes_json) AS nodes_json, w.graph_json
+                COALESCE(r.progress_json, r.nodes_json) AS nodes_json, COALESCE(v.graph_json, w.graph_json) AS graph_json
          FROM (SELECT * FROM workflow_runs WHERE workspace_id = ?",
     );
     if s.attention {
@@ -108,14 +108,15 @@ pub async fn search_runs(pool: &DbPool, s: &RunSearch) -> Result<RunListPage> {
                        AND json_extract(hold_json, '$.kind') IN ('blocked', 'exhausted')))",
         );
     }
+    if s.workflow_id.is_some() {
+        sql.push_str(" AND workflow_id = ?");
+    }
     sql.push_str(
         " ORDER BY started_at DESC, id DESC LIMIT ?) r
          JOIN workflows w ON w.id = r.workflow_id
+         LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.workflow_version
          WHERE 1 = 1",
     );
-    if s.workflow_id.is_some() {
-        sql.push_str(" AND r.workflow_id = ?");
-    }
     if !s.statuses.is_empty() {
         sql.push_str(" AND r.status IN (");
         sql.push_str(&vec!["?"; s.statuses.len()].join(","));
@@ -125,7 +126,7 @@ pub async fn search_runs(pool: &DbPool, s: &RunSearch) -> Result<RunListPage> {
         sql.push_str(
             " AND (w.name LIKE ?1x ESCAPE '\\' OR r.input_json LIKE ?1x ESCAPE '\\'
                    OR COALESCE(r.error, '') LIKE ?1x ESCAPE '\\'
-                   OR w.graph_json LIKE ?1x ESCAPE '\\'
+                   OR COALESCE(v.graph_json, w.graph_json) LIKE ?1x ESCAPE '\\'
                    OR COALESCE(r.progress_json, '') LIKE ?1x ESCAPE '\\')",
         );
     }
@@ -136,12 +137,11 @@ pub async fn search_runs(pool: &DbPool, s: &RunSearch) -> Result<RunListPage> {
     // One `?` per occurrence (sqlx binds positionally).
     let sql = sql.replace("?1x", "?");
     // Only fixed fragments and `?` placeholders are spliced; every value binds.
-    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(&s.workspace_id)
-        .bind(SEARCH_WINDOW);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&s.workspace_id);
     if let Some(w) = &s.workflow_id {
         q = q.bind(w);
     }
+    q = q.bind(SEARCH_WINDOW);
     for st in &s.statuses {
         q = q.bind(st);
     }

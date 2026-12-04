@@ -72,7 +72,7 @@ pub struct Attention {
     /// The thread whose card answers it (a sub-thread's id for its request).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<Id>,
-    /// The runtime request id, or the MCP approval id when `via` is `mcp`.
+    /// The runtime request, MCP approval, or workflow verification wait ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<Id>,
     /// `usage_limit`: when the provider's limit resets.

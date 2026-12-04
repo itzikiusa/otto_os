@@ -200,13 +200,17 @@
     }
   }
 
-  function clear(): void {
-    if (wf) clearDraft(wf.id);
+  /** Picking another workflow: the effect loads that workflow's kept draft. */
+  function resetChoices(): void {
     fromRun = false;
     sendTo = 'page';
     jsonDraft = null;
     jsonError = '';
     routingStrippedNotice = false;
+  }
+  function clear(): void {
+    if (wf) clearDraft(wf.id);
+    resetChoices();
     form = { values: {}, extra: {} };
   }
 
@@ -228,8 +232,8 @@
     // save/validation so mid-flight picker or field edits cannot cause a mismatch.
     const targetId = wf.id;
     const targetGraph = $state.snapshot(wf.graph);
-    const snapForm = structuredClone($state.snapshot(form));
-    const snapInput = structuredClone($state.snapshot(input));
+    const snapForm = $state.snapshot(form);
+    const snapInput = $state.snapshot(input);
     const snapReviewMode = reviewMode;
     busy = true;
     error = '';
@@ -276,7 +280,7 @@
         <select value={pickedId} disabled={busy} data-testid="wf-start-workflow" onchange={(e) => {
           if (e.currentTarget.value === '__goal') { onclose(); ongoal?.(); return; }
           pickedId = e.currentTarget.value;
-          clear();
+          resetChoices();
         }}>
           {#if ongoal}<option value="__goal">A goal…</option>{/if}
           {#each workflows as w (w.id)}<option value={w.id}>{w.name}</option>{/each}
@@ -292,10 +296,10 @@
         <span class="sr-label">{f.label}{#if (anyRequired && !f.required) || f.hint}<span class="sr-opt">{' · '}{[anyRequired && !f.required ? 'optional' : '', f.hint ?? ''].filter(Boolean).join(', ')}</span>{/if}</span>
         {#if f.multiline}
           <textarea dir="auto" rows="3" data-testid="wf-start-field-{f.key}" placeholder={f.placeholder ?? ''} value={form.values[f.key] ?? ''}
-            oninput={(e) => { form.values[f.key] = e.currentTarget.value; jsonDraft = null; }}></textarea>
+            oninput={(e) => { form.values[f.key] = e.currentTarget.value; jsonDraft = null; jsonError = ''; }}></textarea>
         {:else}
           <input dir="auto" type="text" data-testid="wf-start-field-{f.key}" placeholder={f.placeholder ?? ''} value={form.values[f.key] ?? ''}
-            required={f.required} oninput={(e) => { form.values[f.key] = e.currentTarget.value; jsonDraft = null; }} />
+            required={f.required} oninput={(e) => { form.values[f.key] = e.currentTarget.value; jsonDraft = null; jsonError = ''; }} />
         {/if}
       </label>
     {/each}

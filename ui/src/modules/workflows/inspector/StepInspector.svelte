@@ -48,11 +48,11 @@
   function openStepActions(e: MouseEvent): void {
     const items: MenuItem[] = [];
     if (onduplicate && node.kind !== 'manual_trigger') {
-      items.push({ label: 'Duplicate step', icon: 'copy', action: () => onduplicate(node.id) });
+      items.push({ label: 'Duplicate step', icon: 'copy', hint: '⌘D', action: () => onduplicate(node.id) });
     }
     items.push({ label: 'Copy step ID', icon: 'code', action: () => void copyWithToast(node.id, 'Step ID') });
     if (ondelete && node.kind !== 'manual_trigger') {
-      items.push({ separator: true }, { label: 'Delete step', icon: 'trash', danger: true, action: () => ondelete(node.id) }); // ui-guards: allow
+      items.push({ separator: true }, { label: 'Delete step', icon: 'trash', danger: true, hint: '⌫', action: () => ondelete(node.id) }); // ui-guards: allow
     }
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
@@ -79,7 +79,7 @@
   <label class="si-name-l" for="{ids}-name">Name</label>
   <input dir="auto" id="{ids}-name" class="si-name" type="text" value={node.name} oninput={(e) => { const v = e.currentTarget.value; onedit((n) => (n.name = v)); }} />
 
-  <NodeParams {node} {set} setParams={(p) => onedit((n) => (n.params = p))} {wsId} {pickers} {workflowName} {onzoom} {rawDraft} {onrawchange}
+  <NodeParams {node} {set} setParams={(p) => onedit((n) => (n.params = p))} {wsId} {pickers} {workflowName} {onzoom} {rawDraft} {onrawchange} {types}
     body={OWN.has(node.kind) ? editorForm : undefined} />
 
   {#if node.kind !== 'manual_trigger' && node.kind !== 'agent_prompt'}

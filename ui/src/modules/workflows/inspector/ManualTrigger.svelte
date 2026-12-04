@@ -39,8 +39,8 @@
 
 <p class="insp-note">
   These fields are the <strong>run input</strong> the workflow starts with — fill them
-  in here, then press <strong>Run</strong> (top-right). A Slack trigger or the
-  <strong>Run…</strong> editor override them per key.
+  in here, then press <strong>Run…</strong> in the toolbar. A Slack trigger or the
+  start form override them per key.
 </p>
 <label for="mt-msg">Message / prompt</label>
 <textarea dir="auto"

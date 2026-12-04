@@ -49,11 +49,10 @@
     // duplicate GET /goal-loops/{id} (Codex UX #141).
     selectedId = id;
   }
+  // The history is read-only and Delete already drops the row locally: no refetch.
   function back(): void {
     selectedId = null;
     loops.closeDetail();
-    const id = ws.currentId;
-    if (id) void loops.loadList(id);
   }
 
   // Agent UI control (lib/uiCommands/loops.ts) opens a loop's detail here.
@@ -104,20 +103,21 @@
       {/snippet}
       <ul class="cards">
         {#each list as l (l.id)}
+          {@const st = loopStatusOf(l)}
           <li>
-            <button class="loop-card" onclick={() => open(l.id)}>
-              <div class="card-top">
+            <button type="button" class="loop-card" aria-label={l.name} aria-describedby="{l.id}-st {l.id}-meta" onclick={() => open(l.id)}>
+              <span class="card-top">
                 <span class="name" title={l.name}>{l.name}</span>
-                <StatusBadge status={loopStatusOf(l)} />
-              </div>
+                <span id="{l.id}-st"><StatusBadge status={st} /></span>
+              </span>
               {#if l.definition?.summary}<span class="goal" title={l.definition.summary}>{l.definition.summary}</span>{/if}
-              <div class="bar" aria-hidden="true"><span class="bar-fill status-{l.status}" style:width={`${l.progress_pct}%`}></span></div>
-              <div class="card-meta">
+              <span class="bar" aria-hidden="true"><span class="bar-fill tone-{st.tone}" style:width={`${l.progress_pct}%`}></span></span>
+              <span class="card-meta" id="{l.id}-meta">
                 <span>{l.config.graph ? 'Engineering graph' : 'Goal loop'}</span>
                 <span>Iteration {l.current_iteration} of {l.limits.max_iterations}</span>
                 <span>{l.progress_pct}% complete</span>
                 {#if l.updated_at}<span class="when">Updated <RelTime iso={l.updated_at} /></span>{/if}
-              </div>
+              </span>
             </button>
           </li>
         {/each}
@@ -198,6 +198,7 @@
     overflow: hidden;
   }
   .bar {
+    display: block;
     height: 5px;
     border-radius: var(--radius-s);
     background: var(--surface-2);
@@ -208,22 +209,16 @@
     height: 100%;
     background: var(--text-dim);
   }
-  .bar-fill.status-running {
+  .bar-fill.tone-info {
     background: var(--info);
   }
-  .bar-fill.status-blocked,
-  .bar-fill.status-exhausted {
+  .bar-fill.tone-warning {
     background: var(--warning);
   }
-  .bar-fill.status-failed {
+  .bar-fill.tone-danger {
     background: var(--danger);
   }
-  .bar-fill.status-succeeded {
+  .bar-fill.tone-success {
     background: var(--success);
-  }
-  .bar-fill.status-paused,
-  .bar-fill.status-draft,
-  .bar-fill.status-stopped {
-    background: var(--text-dim);
   }
 </style>

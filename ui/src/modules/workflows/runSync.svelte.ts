@@ -80,6 +80,8 @@ export class RunSync {
   run = $state<WorkflowRun | null>(null);
   /** Revision- and generation-aware loop checkpoints shared by StepList and GoalCard (ARCH-1). */
   checkpoints = $state.raw<WorkflowCheckpoint[]>([]);
+  /** A failed checkpoint page read (a finished run has no poll to heal it): shown with Retry. */
+  checkpointsError = $state<string | null>(null);
   private cpStamp: CheckpointStamp | null = null;
   private cpObservedGen: string | null = null;
   private cpCache = new Map<string, WorkflowCheckpoint>();
@@ -239,9 +241,15 @@ export class RunSync {
     }
   };
 
-  /** Retry any checkpoint detail bodies that previously failed transiently (OBS-2). */
+  /** Retry a failed checkpoint traversal, or detail bodies that failed transiently (OBS-2). */
   retryCheckpoints(): void {
     const cur = this.run;
+    if (cur && this.checkpointsError) {
+      this.checkpointsError = null;
+      this.cpLoadingKey = '';
+      this.syncCheckpoints(cur);
+      return;
+    }
     if (!cur || !this.cpStamp || this.cpStamp.runId !== cur.id) return;
     if (this.cpPendingDetails.size > 0 && !this.cpHydrating) {
       void this.retryPendingCheckpointDetails(cur.id, this.cpStamp);
@@ -257,6 +265,7 @@ export class RunSync {
     this.cpHydrating = false;
     this.cpLoadingKey = '';
     this.checkpoints = [];
+    this.checkpointsError = null;
   }
 
   private syncCheckpoints(cur: WorkflowRun): void {
@@ -333,9 +342,11 @@ export class RunSync {
         this.cpStamp = finalStamp;
         this.cpObservedGen = `${cur.id}:${pageGen}`;
         this.checkpoints = merged;
+        this.checkpointsError = null;
         if (toFetch.length > 0) await this.hydrateCheckpointDetails(cur.id, finalStamp, merged, toFetch, seq);
-      } catch {
-        /* transient read or aborted traversal — next progress tick retries if still needed */
+      } catch (e) {
+        // A live run's next progress tick retries; say so for a finished one (Retry).
+        if (!stale() && !isLive(this.run?.status ?? '')) this.checkpointsError = loadErrorText(e);
       } finally {
         if (this.cpLoadingKey === key) this.cpLoadingKey = '';
       }
@@ -549,7 +560,7 @@ export class RunSync {
     }
   }
 
-  async loadFinalOutput(runId: string): Promise<void> {
+  async loadFinalOutput(runId: string, retried = false): Promise<void> {
     this.finalOutputRunId = runId; // mark attempted up front — no duplicate fetches
     this.finalOutputAvailable = false;
     this.finalOutputLoading = true;
@@ -573,6 +584,13 @@ export class RunSync {
       // Anything else (403, a timeout, a restarting daemon) says so with Retry,
       // and forgets the attempt so the next run update tries again.
       if (e instanceof ApiError && e.status === 404) {
+        // Success is recorded a moment before final-output.md is written: a
+        // read right at the finish tries once more before calling it missing.
+        const finished = Date.parse(this.run?.finished_at ?? '');
+        if (!retried && Date.now() - finished < 30_000) {
+          setTimeout(() => { if (!this.destroyed && this.run?.id === runId) void this.loadFinalOutput(runId, true); }, 3000);
+          return;
+        }
         this.finalOutputCheckedRunId = runId;
         return;
       }

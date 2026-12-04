@@ -44,6 +44,7 @@
   import type { RunSync } from '../runSync.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
+  import { toasts } from '../../../lib/toast.svelte';
   import { extendProblem, extendProposal } from '../goal/goalExtend';
   import type { ScopedCriterion } from '../goal/goalCheck';
   import { answerRequest, resumeRun, steerRun, verifyCriterion } from './runActions';
@@ -100,11 +101,16 @@
     busy = null;
   }
 
-  const where = $derived.by(() => {
+  // Where the gate's action lands and who sees it: a publish gate's own
+  // target (from its preview, shown once loaded), else the run's subject.
+  const dest = $derived.by((): { where: string; who: string } | null => {
+    const p = sync.approvalNeedsPreview ? sync.approvalPreview : null;
+    if (p?.kind === 'rfc') return { where: `Confluence space ${p.request.space_key}`, who: `people with access to space ${p.request.space_key}` };
+    if (p?.kind === 'jira') return { where: `Jira project ${p.request.project_key} (${p.request.issue_type})`, who: `people with access to project ${p.request.project_key}` };
+    if (sync.approvalNeedsPreview) return null;
     const s = run.overview?.subject;
-    if (s?.pr) return `${s.pr.repo} · PR #${s.pr.number}`;
-    if (s?.ticket) return s.ticket.key;
-    return s?.repo ?? null;
+    const where = s?.pr ? `${s.pr.repo} · PR #${s.pr.number}` : (s?.ticket?.key ?? s?.repo ?? null);
+    return where ? { where, who: 'people with access to it' } : null;
   });
 
   // Hold: Extend and resume… (caps +50 %, never at or below what is used).
@@ -140,11 +146,17 @@
   let evidence = $state('');
   async function record(met: boolean): Promise<void> {
     if (!wait?.criterion_id || actionBusy) return;
+    // The criterion asked about, fixed before the prompt: another client may answer it meanwhile.
+    const runId = run.id, nodeId = wait.node_id, criterionId = wait.criterion_id;
     const note = evidence.trim() || (met ? '' : ((await confirmer.promptText('The next iteration reads your note as the reason.', { title: 'Not met', confirmLabel: 'Record as not met', placeholder: 'What is still wrong' })) ?? '').trim());
     if (!note || actionBusy) return;
+    if (run.id !== runId || wait?.criterion_id !== criterionId || wait.node_id !== nodeId) {
+      toasts.info('Not recorded', 'That check was already answered.');
+      return;
+    }
     actionBusy = 'verify';
     try {
-      if (await verifyCriterion(run.id, wait.node_id, wait.criterion_id, met, note)) evidence = '';
+      if (await verifyCriterion(runId, nodeId, criterionId, met, note)) evidence = '';
     } finally {
       actionBusy = null;
     }
@@ -174,7 +186,7 @@
         <span dir="auto">{waitName || nodeName(run.approval_node_id ?? '')} asks to go ahead</span>
         {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
       </h3>
-      {#if where}<p class="meta">Where: <strong>{where}</strong> · Who sees it: everyone on it</p>{/if}
+      {#if dest}<p class="meta">Where: <strong dir="auto">{dest.where}</strong> · Who sees it: {dest.who}</p>{/if}
       {#if wait?.text}<p class="body" dir="auto">{wait.text}</p>{/if}
       {#if sync.approvalNeedsPreview}
         {#if sync.approvalPreviewLoading || sync.approvalPreviewError}

@@ -135,11 +135,7 @@ pub(in crate::workflow_engine) async fn execute(
     } else {
         None
     };
-    let run = repo.get_run(run_id).await.ok();
-    let mut records = run
-        .and_then(|r| r.nodes.into_iter().find(|n| n.node_id == top))
-        .map(|n| n.human_log)
-        .unwrap_or_default();
+    let mut records = repo.verification_records(run_id, &top).await?;
     let mut d = criteria::decide(raw.as_ref(), &cp.criteria, &decided, &records, iteration);
     let waits_on = |d: &criteria::Decision| {
         let id = d.park_on.as_ref()?;

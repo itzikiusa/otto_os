@@ -490,7 +490,9 @@ pub fn output(out: &criteria::CheckOutput) -> Value {
 }
 
 /// A check waiting for a person, keyed `(run, top-level node)` (DR-107).
+#[derive(Clone)]
 struct Parked {
+    wait_id: String,
     criterion: Criterion,
     iteration: Option<u32>,
     tx: tokio::sync::mpsc::UnboundedSender<HumanEntry>,
@@ -504,13 +506,13 @@ fn waiting() -> &'static Mutex<HashMap<Key, Parked>> {
 }
 
 /// Forgets a parked check when its wait ends (a record, or a cancel).
-pub struct Unpark(Key);
+pub struct Unpark(Key, String);
 impl Drop for Unpark {
     fn drop(&mut self) {
-        waiting()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
+        let mut waits = waiting().lock().unwrap_or_else(|e| e.into_inner());
+        if waits.get(&self.0).is_some_and(|p| p.wait_id == self.1) {
+            waits.remove(&self.0);
+        }
     }
 }
 
@@ -528,7 +530,9 @@ pub fn park(
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let key = (run_id.to_string(), node_id.to_string());
+    let wait_id = otto_core::new_id();
     let p = Parked {
+        wait_id: wait_id.clone(),
         criterion: c.clone(),
         iteration,
         tx,
@@ -540,20 +544,45 @@ pub fn park(
     let text = format!("Check that {} — record what you verified", c.text);
     let mut a = Attention::new(AttentionKind::Verify, &text, chrono::Utc::now());
     a.criterion_id = Some(c.id.clone());
-    (a, rx, Unpark(key))
+    a.request_id = Some(wait_id.clone());
+    (a, rx, Unpark(key, wait_id))
 }
 
 /// A person's record for the criterion a check is parked on, bound to the
 /// criterion's revision and the iteration. Conflict when that node's check
 /// is not parked on that criterion.
-pub fn deliver(
+pub async fn deliver(
+    repo: &otto_state::WorkflowsRepo,
     run_id: &str,
     node_id: &str,
     criterion_id: &str,
+    req: &otto_core::api::VerifyCriterionReq,
+    by: &str,
+) -> otto_core::Result<()> {
+    let (parked, entry) = decision(
+        run_id,
+        node_id,
+        criterion_id,
+        req.wait_id.as_deref(),
+        req.met,
+        &req.evidence,
+        by,
+    )?;
+    repo.record_verification(&run_id.to_string(), node_id, &parked.wait_id, &entry)
+        .await?;
+    let _ = parked.tx.send(entry);
+    Ok(())
+}
+
+fn decision(
+    run_id: &str,
+    node_id: &str,
+    criterion_id: &str,
+    wait_id: Option<&str>,
     met: bool,
     evidence: &str,
     by: &str,
-) -> otto_core::Result<()> {
+) -> otto_core::Result<(Parked, HumanEntry)> {
     let evidence = evidence.trim();
     if evidence.is_empty() || evidence.chars().count() > 2_000 {
         return Err(otto_core::Error::Invalid(
@@ -561,25 +590,26 @@ pub fn deliver(
         ));
     }
     let key = (run_id.to_string(), node_id.to_string());
-    let parked = {
-        let mut w = waiting().lock().unwrap_or_else(|e| e.into_inner());
-        let ours = w.get(&key).is_some_and(|p| p.criterion.id == criterion_id);
-        ours.then(|| w.remove(&key)).flatten()
-    };
-    let not_parked =
-        || otto_core::Error::Conflict("that step is not waiting for this criterion".into());
-    let p = parked.ok_or_else(not_parked)?;
+    let parked = waiting()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|p| p.criterion.id == criterion_id && wait_id.is_none_or(|id| id == p.wait_id))
+        .cloned()
+        .ok_or_else(|| {
+            otto_core::Error::Conflict("that step is not waiting for this criterion".into())
+        })?;
     let entry = HumanEntry {
         kind: "verify".into(),
         ask: Some(criterion_id.to_string()),
         text: evidence.to_string(),
         met: Some(met),
-        revision: Some(criteria::revision(&p.criterion)),
-        iteration: p.iteration,
+        revision: Some(criteria::revision(&parked.criterion)),
+        iteration: parked.iteration,
         by: by.to_string(),
         at: chrono::Utc::now(),
     };
-    p.tx.send(entry).map_err(|_| not_parked())
+    Ok((parked, entry))
 }
 
 #[cfg(test)]

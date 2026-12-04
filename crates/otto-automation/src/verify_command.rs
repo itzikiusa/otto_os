@@ -84,11 +84,14 @@ impl Finished {
     pub fn into_cmd_run(self, timeout: Duration) -> CmdRun {
         let (success, exit_code, output) = match self.end {
             End::Exited(c) => (c == 0, c, self.output),
-            End::TimedOut => (
-                false,
-                -1,
-                format!("verification timed out after {}s", timeout.as_secs()),
-            ),
+            End::TimedOut => {
+                let mut output = format!("verification timed out after {}s", timeout.as_secs());
+                if !self.output.is_empty() {
+                    output.push('\n');
+                    output.push_str(&self.output);
+                }
+                (false, -1, output)
+            }
             End::Canceled => (false, -1, "verification cancelled".into()),
             End::Failed(m) => (false, -1, m),
         };
@@ -217,26 +220,29 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
         }
         tokio::time::sleep(PIPE_GRACE).await;
     };
+    let mut out_tail = crate::command_output::Tail::default();
+    let mut err_tail = crate::command_output::Tail::default();
     let capture = async {
         tokio::try_join!(
             status,
-            crate::command_output::drain_tail(stdout, cap, log.as_ref(), orphaned()),
-            crate::command_output::drain_tail(stderr, cap, log.as_ref(), orphaned())
+            crate::command_output::drain_tail(stdout, &mut out_tail, cap, log.as_ref(), orphaned()),
+            crate::command_output::drain_tail(stderr, &mut err_tail, cap, log.as_ref(), orphaned())
         )
     };
-    let output = tokio::select! {
+    let end = tokio::select! {
         biased;
-        _ = &mut cancel => {
-            #[cfg(unix)]
-            drop(_group);
-            if let Some(log) = log.as_ref() {
-                use tokio::io::AsyncWriteExt;
-                let _ = log.lock().await.flush().await;
-            }
-            return done(End::Canceled, String::new());
-        }
-        result = tokio::time::timeout(spec.timeout, capture) => result,
+        _ = &mut cancel => End::Canceled,
+        result = tokio::time::timeout(spec.timeout, capture) => match result {
+            Ok(Ok((status, (), ()))) => End::Exited(status.code().unwrap_or(-1)),
+            Ok(Err(error)) => End::Failed(format!("verification failed: {error}")),
+            Err(_) => End::TimedOut,
+        },
     };
+    if matches!(end, End::Canceled | End::TimedOut) {
+        #[cfg(unix)]
+        drop(_group);
+        let _ = child.start_kill();
+    }
     if let Some(log) = log.as_ref() {
         use tokio::io::AsyncWriteExt;
         if let Err(e) = log.lock().await.flush().await {
@@ -246,21 +252,14 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
             );
         }
     }
-    match output {
-        Ok(Ok((status, stdout, stderr))) => {
-            let mut text = String::from_utf8_lossy(&stdout).into_owned();
-            if !stderr.is_empty() {
-                text.push_str("\n--- stderr ---\n");
-                text.push_str(&String::from_utf8_lossy(&stderr));
-            }
-            done(End::Exited(status.code().unwrap_or(-1)), text)
-        }
-        Ok(Err(error)) => done(
-            End::Failed(format!("verification failed: {error}")),
-            String::new(),
-        ),
-        Err(_) => done(End::TimedOut, String::new()),
+    let stdout = out_tail.finish(cap);
+    let stderr = err_tail.finish(cap);
+    let mut output = String::from_utf8_lossy(&stdout).into_owned();
+    if !stderr.is_empty() {
+        output.push_str("\n--- stderr ---\n");
+        output.push_str(&String::from_utf8_lossy(&stderr));
     }
+    done(end, output)
 }
 
 pub async fn run(cwd: &str, command: &str, timeout_secs: u64, cancelled: &AtomicBool) -> CmdRun {
@@ -311,6 +310,20 @@ mod tests {
             result.output.len()
         );
         assert!(result.output.contains("bytes omitted"));
+    }
+
+    #[tokio::test]
+    async fn timeout_retains_the_output_from_both_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = Spec::new(
+            dir.path().to_str().unwrap(),
+            "printf stdout; printf stderr >&2; sleep 10",
+            Duration::from_secs(1),
+        );
+        let result = execute(&spec, std::future::pending()).await;
+        assert_eq!(result.end, End::TimedOut);
+        assert_eq!(result.output, "stdout\n--- stderr ---\nstderr");
+        assert!(result.into_cmd_run(spec.timeout).output.contains("stderr"));
     }
 
     /// A child left in the background neither holds the command open nor

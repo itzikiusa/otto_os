@@ -766,9 +766,10 @@ async fn every_interrupted_step_with_a_finished_handoff_is_adopted() {
         .unwrap();
     let ctx_dir = dir.path().join("workflow-context").join(&run.id);
     std::fs::create_dir_all(&ctx_dir).unwrap();
-    for (file, who) in [("step2-alpha.md", "Alpha"), ("step3-beta.md", "Beta")] {
+    for (file, who, node) in [("step2-alpha", "Alpha", "a"), ("step3-beta", "Beta", "b")] {
         let body = format!("# {who} handoff\nThe step finished its work before the restart.\n");
-        std::fs::write(ctx_dir.join(file), body).unwrap();
+        std::fs::write(ctx_dir.join(format!("{file}.md")), body).unwrap();
+        repo.record_handoff(&run.id, node, file).await.unwrap();
     }
     assert_eq!(reconcile_interrupted_runs(&ctx).await, (1, 0));
     let started = Instant::now();

@@ -12,27 +12,27 @@
   let {
     iter,
     loopId,
-    open = false,
+    newest = false,
     criteria = {},
     onopensession,
   }: {
     iter: GoalLoopIteration;
     loopId: string;
-    open?: boolean;
+    /** The newest iteration: starts open, and the summary detail carries its bodies. */
+    newest?: boolean;
     /** Criterion id → text, so evaluation chips name what they judged. */
     criteria?: Record<string, string>;
     onopensession: (sessionId: string) => void;
   } = $props();
 
-  // Initial expand state from the `open` prop (newest iteration starts open);
-  // toggled independently thereafter.
+  // The newest iteration starts open; toggled independently thereafter.
   // svelte-ignore state_referenced_locally
-  let expanded = $state(open);
+  let expanded = $state(newest);
 
   // The loop detail is a SUMMARY: only the newest iteration carries its plan /
-  // context bodies. Expanding an older one reads it in full (cached per
-  // idx+status in the store, so a finished iteration is fetched once).
-  const needsBodies = $derived(!iter.plan && !iter.context_out && !iter.context_in);
+  // context bodies (blank ones may really be blank). Expanding an older one
+  // reads it in full, once (cached in the store).
+  const needsBodies = $derived(!newest);
   let bodyError = $state<string | null>(null);
   let bodyLoading = $state(false);
   /** Bumped by Retry to re-run the read for the same iteration. */
@@ -100,6 +100,7 @@
         </section>
       {/if}
 
+      {#if iter.agents.length}
       <section>
         <h4>Agents and roles</h4>
         {#each iter.agents as a, i (i)}
@@ -118,6 +119,7 @@
           </div>
         {/each}
       </section>
+      {/if}
 
       {#if iter.evaluation}
         <section>

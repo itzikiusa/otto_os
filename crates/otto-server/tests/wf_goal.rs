@@ -639,7 +639,7 @@ async fn older_loops_are_read_only_history_and_continue_as_a_goal_once() {
             body["run"]["id"].as_str().unwrap()
         )
     );
-    let (st, _) = d
+    let (st, again) = d
         .call(
             &d.root,
             "POST",
@@ -647,7 +647,11 @@ async fn older_loops_are_read_only_history_and_continue_as_a_goal_once() {
             Some(research_spec("again")),
         )
         .await;
-    assert_eq!(st, 409, "a loop is continued once");
+    assert_eq!(st, 200, "{again}");
+    assert_eq!(
+        again["run"]["id"], body["run"]["id"],
+        "a loop is continued once"
+    );
 
     let (st, _) = d
         .call(&d.root, "DELETE", &format!("/goal-loops/{}", l.id), None)
@@ -702,7 +706,7 @@ async fn a_loop_running_at_upgrade_is_paused_with_one_notice() {
     assert!(
         title
             .as_deref()
-            .is_some_and(|t| t.contains("paused by the update")),
+            .is_some_and(|t| t.contains("paused when Otto restarted")),
         "{title:?}"
     );
 }

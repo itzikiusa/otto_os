@@ -49,7 +49,7 @@ test('flow and I/O steps', () => {
   assert.equal(nodeSummary(n('condition', { expr: 'repos.count > 1' })), 'repos.count > 1');
   assert.equal(nodeSummary(n('loop', { max_iterations: 3, until: 'passed' })), 'Up to 3 times · until passed');
   assert.equal(nodeSummary(n('delay', { ms: 300_000 })), 'Waits 5m');
-  assert.equal(nodeSummary(n('human_approval', { message: 'Publish to Confluence?' })), 'Asks: Publish to Confluence?');
+  assert.equal(nodeSummary(n('human_approval', { prompt: 'Publish to Confluence?' })), 'Asks: Publish to Confluence?');
   assert.equal(nodeSummary(n('http_request', { method: 'post', url: 'https://api.example.com/x' })), 'POST api.example.com');
   assert.equal(nodeSummary(n('db_query', { statement: 'SELECT  id\nFROM orders' })), 'SELECT id FROM orders');
   assert.equal(nodeSummary(n('channel_notify', { channel: 'slack', message: 'Score {score}' })), 'Slack · Score {score}');

@@ -42,3 +42,8 @@ test('totals outside what a goal accepts are refused: 1–50 iterations, 15–48
   assert.match(extendProblem(g, 5, 5)!, /15 to 480 minutes/);
   assert.equal(extendProblem(g, 50, 480), null);
 });
+
+test('at the absolute maximum the dialog says so instead of asking for an impossible total', () => {
+  assert.match(extendProblem(goal(50, 50, 60, 120), 50, 180)!, /new goal/);
+  assert.match(extendProblem(goal(5, 6, 480, 480), 9, 480)!, /new goal/);
+});

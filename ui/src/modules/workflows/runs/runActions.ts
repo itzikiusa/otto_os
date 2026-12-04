@@ -73,8 +73,10 @@ export function cancelQueued(runId: string): Promise<boolean> {
   return attempt('cancel the run', 'Run canceled', () => api.post(`${run(runId)}/cancel`, {}));
 }
 
-export function skipStep(runId: string, nodeId: string): Promise<boolean> {
-  return attempt('skip the step', 'Step skipped', () => api.post(`${run(runId)}/nodes/${encodeURIComponent(nodeId)}/skip`, {}));
+/** Skip a running step, after a confirmation: its agent's work is lost. */
+export async function skipStep(runId: string, nodeId: string): Promise<boolean> {
+  const ok = await confirmer.ask('The step’s agent is stopped and the run continues without its output.', { title: 'Skip this step?', confirmLabel: 'Skip step', danger: true });
+  return ok && attempt('skip the step', 'Step skipped', () => api.post(`${run(runId)}/nodes/${encodeURIComponent(nodeId)}/skip`, {}));
 }
 
 export function pauseRun(runId: string): Promise<boolean> {

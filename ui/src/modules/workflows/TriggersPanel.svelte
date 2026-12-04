@@ -13,6 +13,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import { confirmOutward, destWho } from '../../lib/confirmOutward';
   import type { WorkflowTrigger } from '../../lib/api/types';
   import {
@@ -20,6 +21,7 @@
     chatBindingHow,
     clearTriggerDraft,
     defaultTriggerForm,
+    EVENT_FIELDS,
     EVENT_KINDS,
     formFromTrigger,
     getTriggerDraft,
@@ -31,6 +33,7 @@
   import {
     CRON_PRESETS,
     describeTriggerSpec,
+    isLoopbackBase,
     mapTriggerServerError,
     TRIGGER_KIND_LABEL,
     triggerKindIcon,
@@ -52,6 +55,8 @@
 
   let { workflowId, workflowName = '', triggers = $bindable([]), ontriggers, ondraftdirty }: Props = $props();
 
+  const uid = $props.id();
+  const errId = (field: keyof TriggerFieldErrors) => (fieldErrors[field] ? `${uid}-${field}` : undefined);
   let alive = true;
   onDestroy(() => {
     alive = false;
@@ -118,7 +123,8 @@
     return mapTriggerServerError(msg);
   }
 
-  function edit(t?: WorkflowTrigger): void {
+  async function edit(t?: WorkflowTrigger): Promise<void> {
+    if (draftDirty && !(await confirmer.ask('Discard the unsaved changes to this trigger?', { title: 'Discard changes', danger: true, confirmLabel: 'Discard' }))) return;
     editingId = t?.id ?? null;
     originalSpec = t ? { ...(t.spec as Record<string, unknown>) } : {};
     const nextForm = t ? formFromTrigger(t) : defaultTriggerForm();
@@ -181,6 +187,7 @@
       atTime: form.atTime,
       weekday: form.weekday,
       cron: form.cron,
+      runAt: form.runAt,
       timezone: form.timezone,
     });
     void sig;
@@ -195,7 +202,9 @@
     const timezone = form.timezone;
     let spec: Record<string, unknown>;
     try {
-      spec = buildSpec();
+      // Untracked: the spec also reads the prompt/result fields, which must not
+      // re-fire (and blank) the preview on every keystroke; `sig` lists what does.
+      spec = untrack(buildSpec);
     } catch {
       return;
     }
@@ -261,16 +270,18 @@
     if (workflowId) void load();
   });
 
-  // A trigger firing starts a run: refresh "Last fired" on run events instead
+  // A trigger firing starts a run: refresh "Last fired" on run starts instead
   // of only when the panel is reopened (events carry no workflow id, so any
-  // run of the workspace counts; rate-capped).
+  // run of the workspace counts; rate-capped). A start is a queued run or a
+  // run's first steps — not every later node update of every run.
   $effect(() => {
     const id = workflowId;
     const wid = ws.currentId;
     if (!id) return;
     const poller = liveQuery({
       on: ['workflow_run_updated'],
-      match: (ev: LiveEvent) => ev.workspace_id === wid,
+      match: (ev: LiveEvent) =>
+        ev.workspace_id === wid && (ev.status === 'pending' || (ev.status === 'running' && ev.nodes_done === 0 && Number(ev.nodes_total) > 0)),
       fallbackMs: 60_000,
       minIntervalMs: 5_000,
       immediate: false,
@@ -348,6 +359,19 @@
       });
       if (!ok || !alive) return;
     }
+    // A binding lets a chat start runs here and posts into it: say so once.
+    const bindKey = (s: Record<string, unknown>) => JSON.stringify([s.channel, s.chat, s.thread, s.mention_only]);
+    if (form.kind === 'chat' && (!editingId || bindKey(spec) !== bindKey(originalSpec))) {
+      const net = form.chatChannel === 'slack' ? 'Slack channel' : 'Telegram chat';
+      const ok = await confirmOutward({
+        verb: editingId ? 'Save binding' : 'Add binding',
+        title: 'Let a chat start this workflow?',
+        where: `${net} ${String(spec.chat)}${spec.thread ? ` (thread ${String(spec.thread)})` : ''}`,
+        what: `${chatBindingHow(spec)} Each run of “${workflowName || 'this workflow'}” runs agents on this Mac and posts its progress and each step’s file in the thread.`,
+        who: `Everyone in that ${net.split(' ')[1]} can start runs and sees what is posted.`,
+      });
+      if (!ok || !alive) return;
+    }
     saving = true;
     try {
       const t = editingId
@@ -422,6 +446,8 @@
 
   {#if adding}
     <div class="add-form">
+      <!-- Read-only while saving: an edit typed then would be lost when the save closes the form. -->
+      <fieldset class="add-fs" disabled={saving}>
       <label class="fl">
         <span>Kind</span>
         <select
@@ -444,17 +470,21 @@
             <option value="daily">Daily</option>
             <option value="weekly">Weekly</option>
             <option value="cron">Cron</option>
+            <option value="once">Once</option>
           </select>
         </label>
         {#if form.cadence === 'interval'}
           <label class="fl">
             <span>Every (minutes, min 5)</span>
-            <input type="number" min="5" max="10080" aria-invalid={fieldErrors.everyMin ? 'true' : undefined} bind:value={form.everyMin} />
+            <input type="number" min="5" max="10080" aria-invalid={fieldErrors.everyMin ? 'true' : undefined} aria-describedby={errId('everyMin')} bind:value={form.everyMin} />
           </label>
-          {#if fieldErrors.everyMin}<p class="field-err">{fieldErrors.everyMin}</p>{/if}
+          {#if fieldErrors.everyMin}<p class="field-err" id={errId('everyMin')}>{fieldErrors.everyMin}</p>{/if}
+        {:else if form.cadence === 'once'}
+          <label class="fl"><span>On (in the timezone below)</span><input type="datetime-local" aria-invalid={fieldErrors.runAt ? 'true' : undefined} aria-describedby={errId('runAt')} bind:value={form.runAt} /></label>
+          {#if fieldErrors.runAt}<p class="field-err" id={errId('runAt')}>{fieldErrors.runAt}</p>{/if}
         {:else if form.cadence === 'cron'}
-          <label class="fl"><span>Cron (5 fields)</span><input dir="ltr" aria-invalid={fieldErrors.cron ? 'true' : undefined} bind:value={form.cron} placeholder="0 9 * * 1-5" /></label>
-          {#if fieldErrors.cron}<p class="field-err">{fieldErrors.cron}</p>{/if}
+          <label class="fl"><span>Cron (5 fields)</span><input dir="ltr" aria-invalid={fieldErrors.cron ? 'true' : undefined} aria-describedby={errId('cron')} bind:value={form.cron} placeholder="0 9 * * 1-5" /></label>
+          {#if fieldErrors.cron}<p class="field-err" id={errId('cron')}>{fieldErrors.cron}</p>{/if}
           <div class="preset-row" role="group" aria-label="Cron presets">
             {#each CRON_PRESETS as p (p.expr)}
               <button type="button" class="preset-chip" class:on={form.cron.trim() === p.expr} aria-pressed={form.cron.trim() === p.expr} onclick={() => (form.cron = p.expr)}>{p.label}</button>
@@ -464,9 +494,9 @@
         {:else}
           <label class="fl">
             <span>At (HH:MM, in the timezone below)</span>
-            <input dir="ltr" type="text" placeholder="09:00" aria-invalid={fieldErrors.atTime ? 'true' : undefined} bind:value={form.atTime} />
+            <input dir="ltr" type="text" placeholder="09:00" aria-invalid={fieldErrors.atTime ? 'true' : undefined} aria-describedby={errId('atTime')} bind:value={form.atTime} />
           </label>
-          {#if fieldErrors.atTime}<p class="field-err">{fieldErrors.atTime}</p>{/if}
+          {#if fieldErrors.atTime}<p class="field-err" id={errId('atTime')}>{fieldErrors.atTime}</p>{/if}
           {#if form.cadence === 'weekly'}
             <label class="fl">
               <span>Weekday</span>
@@ -478,17 +508,17 @@
             </label>
           {/if}
         {/if}
-        <label class="fl"><span>Timezone (IANA)</span><input dir="auto" aria-invalid={fieldErrors.timezone ? 'true' : undefined} bind:value={form.timezone} placeholder="Asia/Jerusalem" /></label>
-        {#if fieldErrors.timezone}<p class="field-err">{fieldErrors.timezone}</p>{/if}
+        <label class="fl"><span>Timezone (IANA)</span><input dir="auto" aria-invalid={fieldErrors.timezone ? 'true' : undefined} aria-describedby={errId('timezone')} bind:value={form.timezone} placeholder="Asia/Jerusalem" /></label>
+        {#if fieldErrors.timezone}<p class="field-err" id={errId('timezone')}>{fieldErrors.timezone}</p>{/if}
         <label class="fl"><span>Run prompt</span><textarea dir="auto" bind:value={form.prompt} rows="3"></textarea></label>
       {:else if form.kind === 'event'}
         <label class="fl">
           <span>Event kind</span>
           <select bind:value={form.eventKind}>{#each EVENT_KINDS as [value, label] (value)}<option {value}>{label}</option>{/each}</select>
         </label>
-        <label class="fl"><span>Match fields (JSON)</span><textarea dir="ltr" rows="3" aria-invalid={fieldErrors.filter ? 'true' : undefined} bind:value={form.filter}></textarea></label>
-        {#if fieldErrors.filter}<p class="field-err">{fieldErrors.filter}</p>{/if}
-        <p class="hint">All specified fields must match the event.</p>
+        <label class="fl"><span>Match fields (JSON)</span><textarea dir="ltr" rows="3" aria-invalid={fieldErrors.filter ? 'true' : undefined} aria-describedby={errId('filter')} bind:value={form.filter}></textarea></label>
+        {#if fieldErrors.filter}<p class="field-err" id={errId('filter')}>{fieldErrors.filter}</p>{/if}
+        <p class="hint">All specified fields must match the event. Fields: {(EVENT_FIELDS[form.eventKind] ?? []).join(', ')}.</p>
       {:else if form.kind === 'chat'}
         <label class="fl">
           <span>Channel</span>
@@ -524,8 +554,8 @@
       {:else}
         <p class="hint">
           A unique token will be auto-generated. Call
-          <code>POST /workflows/{workflowId}/webhook/&#123;token&#125;</code>
-          from any external system to start a run.
+          <code>POST {baseUrl()}/api/v1/workflows/{workflowId}/webhook/&#123;token&#125;</code>
+          to start a run.{isLoopbackBase(baseUrl()) ? ' This address works only on this Mac: GitHub, Jira and other external systems can’t reach it unless Otto’s network listener or Phone access is on.' : ''}
         </p>
       {/if}
 
@@ -535,13 +565,14 @@
         <label class="fl"><span>Thread (optional)</span><input dir="auto" bind:value={form.resultThread} /></label>
       {/if}
       <label class="fl"><span>Result webhook (optional)</span><input dir="ltr" type="url" bind:value={form.resultWebhook} placeholder="https://example.com/result" /></label>
+      </fieldset>
       <button class="btn small" disabled={previewing || Object.keys(localErrors).length > 0} onclick={previewTrigger}>{previewing ? 'Checking…' : 'Preview / validate'}</button>
       {#if previewTransportError}
         <LoadState what="trigger preview" variant="compact" error={previewTransportError} empty onretry={() => void previewTrigger()} />
       {:else if preview}
         <div class="hint">{#if preview.length}Next fires ({previewTimezone.trim() || 'UTC'}):<ul>{#each preview as at, i (`${i}:${at}`)}<li>{formatPreviewTime(at, previewTimezone)}</li>{/each}</ul>{:else}Trigger configuration is valid.{/if}</div>
       {/if}
-      {#if saveError}<p class="field-err">{saveError}</p>{/if}
+      {#if saveError}<p class="field-err" use:announceShown={{ text: saveError, assertive: true }}>{saveError}</p>{/if}
       {#if saveTransportError}
         <LoadState what="saving the trigger" variant="compact" error={saveTransportError} empty onretry={() => void addTrigger()} />
       {/if}
@@ -625,6 +656,7 @@
     flex-direction: column;
     gap: 8px;
   }
+  .add-fs { display: contents; }
   .fl {
     display: flex;
     flex-direction: column;

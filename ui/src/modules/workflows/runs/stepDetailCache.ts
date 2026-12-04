@@ -26,7 +26,13 @@ const TERMINAL_NODE_STATUS = new Set(['success', 'error', 'skipped']);
 const DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES = 64;
 
-const estimateBytes = (body: unknown): number => 2 * (JSON.stringify(body)?.length ?? 2);
+// Logs are the bulk of a live body (refetched every second): sum their lengths
+// instead of re-serializing them; the rest is small and stringified once.
+const estimateBytes = (body: NodeRunState): number => {
+  let chars = JSON.stringify({ ...body, logs: undefined })?.length ?? 2;
+  for (const line of body.logs ?? []) chars += line.length + 3;
+  return 2 * chars;
+};
 
 /** Delay before fetching a step detail body: 0 ms on step switch, throttled only
  *  when refetching the SAME node on live ticks. */

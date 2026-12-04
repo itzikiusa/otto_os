@@ -254,9 +254,10 @@
                       <span class="why" dir="auto">{c.why}</span>
                       <span class="chips">
                         {#each c.nodes as id (id)}
-                          <button type="button" class="chip chip-btn" class:active={selectedNodeId === id} onclick={(e) => { e.preventDefault(); e.stopPropagation(); focusNodeChip(id); }}>
+                          {#if phone}<span class="chip">{names.get(id) ?? id}</span>
+                          {:else}<button type="button" class="chip chip-btn" class:active={selectedNodeId === id} onclick={(e) => { e.preventDefault(); e.stopPropagation(); focusNodeChip(id); }}>
                             {names.get(id) ?? id}
-                          </button>
+                          </button>{/if}
                         {/each}
                       </span>
                     </span>
@@ -288,10 +289,8 @@
         {:else}
           <Tabs label="Before or after" tabs={[{ id: 'before', label: 'Before' }, { id: 'after', label: 'After' }]} value={view} onchange={(v) => (view = v)} idBase="wf-opt" />
           <div class="canvas" role="tabpanel" id="wf-opt-panel-{view}" aria-labelledby="wf-opt-tab-{view}" data-testid="wf-opt-canvas" data-view={view}>
-            {#key view}
-              <EditorCanvas graph={view === 'after' ? draft.draft_graph : wf.graph} readOnly marks={view === 'after' ? marks : {}} selectedId={selectedNodeId} selectedEdgeId={null} {focusRequest}
-                defaultProvider={defaultAgentProvider()} onselect={(id) => (selectedNodeId = id)} onedgeselect={() => {}} onconnect={() => {}} ondeletenode={() => {}} ondeleteedge={() => {}} />
-            {/key}
+            <EditorCanvas graph={view === 'after' ? draft.draft_graph : wf.graph} readOnly marks={view === 'after' ? marks : {}} selectedId={selectedNodeId} selectedEdgeId={null} {focusRequest}
+              defaultProvider={defaultAgentProvider()} onselect={(id) => (selectedNodeId = id)} onedgeselect={() => {}} onconnect={() => {}} ondeletenode={() => {}} ondeleteedge={() => {}} />
           </div>
         {/if}
         <h3>What each step reads and writes</h3>

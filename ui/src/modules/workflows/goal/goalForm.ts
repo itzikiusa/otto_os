@@ -155,10 +155,14 @@ export function fromStaged(draft: { title: string; prompt: string }): GoalFields
   return draft.title.trim() ? { ...f, title: draft.title.trim().slice(0, 120), titleEdited: true, from: 'insights' } : { ...f, from: 'insights' };
 }
 
-/** A criterion id the goal accepts (`[a-z0-9-]{1,64}`). */
-function criterionId(raw: string, i: number): string {
-  const id = raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
-  return id || `c${i + 1}`;
+/** A criterion id the goal accepts (`[a-z0-9-]{1,64}`), unique among `taken`
+ *  ("Build OK" and "build-ok" both normalise to `build-ok`). */
+function criterionId(raw: string, i: number, taken: Set<string>): string {
+  const base = raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || `c${i + 1}`;
+  let id = base;
+  for (let n = 2; taken.has(id); n += 1) id = `${base.slice(0, 63 - String(n).length)}-${n}`;
+  taken.add(id);
+  return id;
 }
 
 /** Continue an older loop as a goal (goal.md §5.3, mirrors the server's
@@ -170,12 +174,20 @@ export function fromLoop(loop: GoalLoop, repos: readonly Pick<Repo, 'id' | 'path
   const exec = loop.config.executors[0];
   const ev = loop.config.evaluator;
   const research = loop.config.mode === 'research';
+  const taken = new Set<string>();
+  // The loop's restrictions travel in the goal text (a goal has no fields for them).
+  const sections: [string, string[] | undefined][] = [['Objectives', d.objectives], ['Constraints', d.constraints], ['Out of scope', d.out_of_scope], ['Success signal', [d.success_signal ?? '']]];
+  const notes: string[] = [];
+  for (const [label, xs] of sections) {
+    const items = (xs ?? []).map((x) => x.trim()).filter(Boolean);
+    if (items.length) notes.push(`${label}:\n${items.map((x) => `- ${x}`).join('\n')}`);
+  }
   return {
-    goal: (d.summary || d.title || loop.name).trim(),
+    goal: [(d.summary || d.title || loop.name).trim(), ...notes].join('\n\n'),
     title: (loop.name || d.title).slice(0, 120),
     titleEdited: true,
     criteria: d.acceptance_criteria.map((c, i): Criterion => {
-      const id = criterionId(c.id, i);
+      const id = criterionId(c.id, i, taken);
       if (c.verify_kind === 'command') return { id, text: c.text, verify: 'command', how: '', command: c.verify_cmd ?? '' };
       return { id, text: c.text, verify: c.verify_kind === 'human' ? 'human' : 'agent', how: c.verify };
     }),

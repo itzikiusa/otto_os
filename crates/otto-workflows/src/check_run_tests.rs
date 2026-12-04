@@ -119,25 +119,32 @@ fn the_previous_iterations_check_and_the_evaluators_answer() {
 #[tokio::test]
 async fn a_person_records_only_the_criterion_the_check_waits_for() {
     let c = crit("look", "human", json!({}));
-    let (a, mut rx, guard) = park("r1", "goal", &c, Some(2));
+    let (a, _rx, guard) = park("r1", "goal", &c, Some(2));
+    let wait = a.request_id.as_deref();
     assert_eq!(a.criterion_id.as_deref(), Some("look"));
-    assert!(deliver("r1", "goal", "other", true, "x", "Ann").is_err());
-    assert!(deliver("r1", "goal", "look", true, "  ", "Ann").is_err());
-    deliver("r1", "goal", "look", true, "Saw it", "Ann").unwrap();
-    let e = rx.recv().await.unwrap();
+    assert!(decision("r1", "goal", "other", wait, true, "x", "Ann").is_err());
+    assert!(decision("r1", "goal", "look", wait, true, "  ", "Ann").is_err());
+    let (_, e) = decision("r1", "goal", "look", wait, true, "Saw it", "Ann").unwrap();
     assert_eq!(
         (e.met, e.iteration, e.by.as_str()),
         (Some(true), Some(2), "Ann")
     );
     assert_eq!(e.revision.as_deref(), Some(criteria::revision(&c).as_str()));
-    assert!(deliver("r1", "goal", "look", true, "again", "Ann").is_err());
-    let (_a, _rx, guard2) = park("r1", "goal", &c, Some(2));
-    drop(guard2);
-    assert!(
-        deliver("r1", "goal", "look", true, "late", "Ann").is_err(),
-        "the wait ended"
-    );
+    let (a2, _rx, guard2) = park("r1", "goal", &c, Some(3));
     drop(guard);
+    assert!(decision("r1", "goal", "look", wait, true, "late", "Ann").is_err());
+    assert!(decision(
+        "r1",
+        "goal",
+        "look",
+        a2.request_id.as_deref(),
+        true,
+        "new",
+        "Ann"
+    )
+    .is_ok());
+    drop(guard2);
+    assert!(decision("r1", "goal", "look", None, true, "late", "Ann").is_err());
 }
 
 #[tokio::test]

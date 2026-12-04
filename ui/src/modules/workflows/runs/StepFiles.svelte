@@ -25,8 +25,10 @@
     contextDir: string | null | undefined;
     /** `step3-checkout-pr-branch`; null lists every top-level file. */
     stepFile: string | null;
+    /** The step's detail version: a change (it is running) re-reads the list. */
+    version?: string | number | null;
   }
-  let { runId, contextDir, stepFile }: Props = $props();
+  let { runId, contextDir, stepFile, version = null }: Props = $props();
 
   let all = $state(false);
   /** The folder "All run files" shows ('' = the run's root). */
@@ -47,21 +49,38 @@
     all = false;
     dir = '';
   });
+  // A new folder/step/Retry lists at once (loading state); a running step's
+  // version change re-reads in place, at most every 2 s, keeping the list shown.
+  let listedKey = '';
+  let listedAt = 0;
+  let listAc: AbortController | null = null;
+  onDestroy(() => listAc?.abort());
   $effect(() => {
     const id = currentRunId;
     const prefix = all ? null : currentStepFile;
     const path = all ? dir : '';
-    void reload;
-    files = null;
-    error = null;
-    const ac = new AbortController();
-    browseRunContext(id, path, ac.signal).then(
-      (b) => (files = b.entries.filter((e) => (prefix ? !e.is_dir && e.name.startsWith(prefix) : !e.name.startsWith('.')))),
-      (e) => {
-        if (!ac.signal.aborted) error = loadErrorText(e);
-      },
-    );
-    return () => ac.abort();
+    const key = `${id}\0${prefix}\0${path}\0${reload}`;
+    void version;
+    const fresh = key !== listedKey;
+    listedKey = key;
+    if (fresh) {
+      listAc?.abort();
+      files = null;
+      error = null;
+    }
+    const t = setTimeout(() => {
+      listedAt = Date.now();
+      const ac = (listAc = new AbortController());
+      browseRunContext(id, path, ac.signal).then(
+        (b) => {
+          if (listedKey === key) files = b.entries.filter((e) => (prefix ? !e.is_dir && e.name.startsWith(prefix) : !e.name.startsWith('.')));
+        },
+        (e) => {
+          if (!ac.signal.aborted && listedKey === key && files === null) error = loadErrorText(e);
+        },
+      );
+    }, fresh ? 0 : Math.max(0, listedAt + 2000 - Date.now()));
+    return () => clearTimeout(t);
   });
 
   let showAc: AbortController | null = null;

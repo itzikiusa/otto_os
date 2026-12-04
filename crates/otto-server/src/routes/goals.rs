@@ -89,13 +89,13 @@ async fn list(
         .collect();
     let loops = ctx
         .goal_loops_repo
-        .list_by_workspace(&wid)
+        .list_summaries(&wid)
         .await
         .map_err(ApiError)?;
     items.extend(
-        loops
-            .iter()
-            .map(|l| json!({"id": l.id, "name": l.name, "status": l.status, "legacy": true})),
+        loops.iter().map(
+            |l| json!({"id": l["id"], "name": l["name"], "status": l["status"], "legacy": true}),
+        ),
     );
     Ok(Json(items))
 }
@@ -207,17 +207,28 @@ async fn loop_for(
     Ok(loop_)
 }
 
+#[derive(serde::Deserialize)]
+struct LoopsQuery {
+    #[serde(default)]
+    full: bool,
+}
+
 async fn loops(
     Path(ws): Path<Id>,
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<Vec<GoalLoop>>> {
+    Query(query): Query<LoopsQuery>,
+) -> ApiResult<Json<Value>> {
     require_ws_role(&ctx, &user, &ws, WorkspaceRole::Viewer).await?;
-    ctx.goal_loops_repo
-        .list_by_workspace(&ws)
-        .await
-        .map(Json)
-        .map_err(ApiError)
+    if query.full {
+        let rows = ctx.goal_loops_repo.list_by_workspace(&ws).await?;
+        let rows = serde_json::to_value(rows).map_err(otto_core::Error::from)?;
+        Ok(Json(rows))
+    } else {
+        Ok(Json(Value::Array(
+            ctx.goal_loops_repo.list_summaries(&ws).await?,
+        )))
+    }
 }
 
 #[derive(Default, serde::Deserialize)]

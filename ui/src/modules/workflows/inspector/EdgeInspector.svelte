@@ -4,6 +4,7 @@
   // and Remove connection.
   import type { WorkflowEdge, WorkflowGraph } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { BRANCH_CONDITIONS, branchSide } from '../editor/canvasViewport';
 
   interface Props {
     edge: WorkflowEdge;
@@ -18,18 +19,18 @@
   const target = $derived(graph.nodes.find((n) => n.id === edge.target) ?? null);
   const sourceLabel = $derived(source ? (source.name || source.kind) : edge.source);
   const targetLabel = $derived(target ? (target.name || target.kind) : edge.target);
-  const branchable = $derived(source?.kind === 'condition' || source?.kind === 'check');
+  const branch = $derived(source ? BRANCH_CONDITIONS[source.kind] : undefined);
 
   const normalized = $derived((edge.condition ?? '').replace(/\s+/g, ' ').trim());
   const isAlways = $derived(!normalized);
-  const isYes = $derived(/^(output\.)?result == true$/.test(normalized));
-  const isNo = $derived(/^(output\.)?result == false$/.test(normalized));
+  const side = $derived(branchSide(source?.kind, normalized));
 
   const fieldChips = $derived.by(() => {
     switch (source?.kind) {
       case 'condition':
+        return [...BRANCH_CONDITIONS.condition];
       case 'check':
-        return ['result == true', 'result == false'];
+        return [...BRANCH_CONDITIONS.check, 'all_met == true'];
       case 'script':
         return ['exit_code == 0', 'exit_code != 0'];
       case 'review_run':
@@ -62,9 +63,9 @@
     <span class="ei-label">When to follow</span>
     <div class="ei-presets" role="group" aria-label="Branch condition presets">
       <button type="button" class="btn small" class:active={isAlways} aria-pressed={isAlways} data-testid="wf-edge-preset-always" onclick={() => setCondition('')}>Always</button>
-      {#if branchable}
-        <button type="button" class="btn small" class:active={isYes} aria-pressed={isYes} data-testid="wf-edge-preset-yes" onclick={() => setCondition('result == true')}>Yes (result == true)</button>
-        <button type="button" class="btn small" class:active={isNo} aria-pressed={isNo} data-testid="wf-edge-preset-no" onclick={() => setCondition('result == false')}>No (result == false)</button>
+      {#if branch}
+        <button type="button" class="btn small" class:active={side === 'yes'} aria-pressed={side === 'yes'} data-testid="wf-edge-preset-yes" onclick={() => setCondition(branch[0])}>Yes ({branch[0]})</button>
+        <button type="button" class="btn small" class:active={side === 'no'} aria-pressed={side === 'no'} data-testid="wf-edge-preset-no" onclick={() => setCondition(branch[1])}>No ({branch[1]})</button>
       {/if}
     </div>
   </div>

@@ -118,7 +118,35 @@ pub(in crate::workflow_engine) async fn admit(
     .await?;
     otto_workflows::review_history::write_previous_context(&ctx.pool, workflow, &input, &files)
         .await;
-    let prepared = prepare_input(ctx, ws, workflow, input, &files).await;
+    let prepared = match prepare_input(ctx, ws, workflow, input, &files).await {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            let msg = e.to_string();
+            if let Ok(Some(rev)) = write_terminal(
+                repo,
+                run_id,
+                &[RunStatus::Pending],
+                RunStatus::Error,
+                prior_nodes.unwrap_or(&[]),
+                Some(&msg),
+            )
+            .await
+            {
+                emit_run_updated(
+                    ctx,
+                    &workflow.workspace_id,
+                    run_id,
+                    "error",
+                    None,
+                    rev,
+                    None,
+                    &[],
+                    false,
+                );
+            }
+            return None;
+        }
+    };
     otto_workflows::run_state::write_brief(
         workflow,
         run_id,
@@ -402,7 +430,7 @@ async fn prepare_input(
     workflow: &Workflow,
     input: Value,
     files: &crate::workflow_context::RunContextFiles,
-) -> PreparedInput {
+) -> Result<PreparedInput> {
     // Fill `prompt` from a chat `msg` when the run didn't set one explicitly —
     // `prompt.md` and every agent-facing step want `prompt`; the trigger only
     // guarantees `msg`. Then write the two standing-context files this run
@@ -441,11 +469,20 @@ async fn prepare_input(
     let mut research =
         otto_workflows::goal::research_cwd(&input, dir.as_deref(), &ctx.data_dir).await;
     // A kept folder that is gone or refused: a fresh one, never the workspace root.
-    if research.is_none() && input.get("research_dir").is_some() {
+    let research_requested = input
+        .get("research_dir")
+        .is_some_and(|value| value == true || value.is_string());
+    if research.is_none() && research_requested {
         let fresh = json!({"research_dir": true});
         research = otto_workflows::goal::research_cwd(&fresh, dir.as_deref(), &ctx.data_dir).await;
     }
-    let run_cwd = research.unwrap_or(run_cwd);
+    let run_cwd = if research_requested {
+        research.ok_or_else(|| {
+            otto_core::Error::Internal("Could not create an isolated research directory".into())
+        })?
+    } else {
+        run_cwd
+    };
     // Run-level base branch: the ambient PR/review base for the whole run, so a
     // `review_run`/`git_pr` is aware of the run's base even after intervening
     // agent nodes (which return `{reply}`) drop it from the data flow. Per-node
@@ -477,13 +514,13 @@ async fn prepare_input(
             }
         }
     }
-    PreparedInput {
+    Ok(PreparedInput {
         input,
         has_instructions,
         has_prompt,
         run_cwd,
         run_base,
-    }
+    })
 }
 
 /// The per-node execution environment (run identity + ambient cwd/base +
@@ -536,7 +573,8 @@ pub(in crate::workflow_engine) async fn mark_running(
     workflow: &Workflow,
     run_id: &Id,
     rs: &mut RunState,
-) {
+) -> bool {
+    let _ = repo.set_run_version(run_id, workflow.version).await;
     match write_status_retrying(
         repo,
         run_id,
@@ -566,8 +604,12 @@ pub(in crate::workflow_engine) async fn mark_running(
             tracing::info!(%run_id, "workflow run canceled during startup — not executing");
             rs.canceled = true;
         }
-        Err(e) => tracing::warn!(%run_id, "workflow run start write failed: {e}"),
+        Err(e) => {
+            tracing::warn!(%run_id, "workflow run start write failed: {e}");
+            return false; // The orphan sweep handles the unclaimed pending row.
+        }
     }
+    true
 }
 
 /// Live progress: if this run was triggered from a chat thread, stream brief

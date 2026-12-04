@@ -1,6 +1,6 @@
 <script lang="ts">
   // Step log viewer with a compact toolbar: bounded count summary, live line
-  // filter, line-wrap toggle, auto-tail Follow toggle, and 1-click Copy log.
+  // filter, line-wrap toggle, auto-tail Follow (live steps), and one Copy.
   import Icon from '../../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
 
@@ -31,8 +31,6 @@
   });
   const filtered = $derived(matchInfo.lines);
   const text = $derived(filtered.join('\n'));
-  const hasHiddenLines = $derived(matchInfo.active || logs.length > WINDOW);
-  const fullText = $derived(hasHiddenLines ? logs.join('\n') : text);
   const summary = $derived.by(() => {
     if (matchInfo.active) {
       if (matchInfo.totalMatches > WINDOW) {
@@ -49,6 +47,13 @@
     if (!follow || !preEl) return;
     preEl.scrollTop = preEl.scrollHeight;
   });
+
+  /** The whole log, or every matching line while filtering (not just the shown window). */
+  function copyLog(): void {
+    const q = query.trim().toLowerCase();
+    const lines = q ? logs.filter((line) => line.toLowerCase().includes(q)) : logs;
+    void copyWithToast(lines.join('\n'), q ? 'Matching log lines' : 'Step log');
+  }
 
   function onScroll(): void {
     if (!preEl || !live) return;
@@ -71,15 +76,10 @@
         onkeydown={(e) => { if (e.key === 'Escape' && query) { e.stopPropagation(); query = ''; } }}
       />
       <button type="button" class="btn small" aria-pressed={wrap} onclick={() => (wrap = !wrap)}>Wrap</button>
-      <button type="button" class="btn small" aria-pressed={follow} onclick={() => (follow = !follow)}>Follow</button>
-      <button type="button" class="btn small" disabled={filtered.length === 0} onclick={() => void copyWithToast(text, 'Shown log lines')}>
-        <Icon name="copy" size={12} />Copy shown lines
+      {#if live}<button type="button" class="btn small" aria-pressed={follow} onclick={() => (follow = !follow)}>Follow</button>{/if}
+      <button type="button" class="btn small" disabled={filtered.length === 0} title={matchInfo.active ? 'Copy every matching line' : 'Copy the whole log'} onclick={copyLog}>
+        <Icon name="copy" size={12} />Copy
       </button>
-      {#if hasHiddenLines}
-        <button type="button" class="btn small" onclick={() => void copyWithToast(fullText, 'Full step log')}>
-          <Icon name="copy" size={12} />Copy full log
-        </button>
-      {/if}
     </div>
     {#if filtered.length}
       <pre class="log-pre" class:nowrap={!wrap} bind:this={preEl} onscroll={onScroll}>{text}</pre>

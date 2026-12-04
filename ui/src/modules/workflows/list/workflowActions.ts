@@ -2,7 +2,7 @@
 // rename, delete — shared by the Workflows tab's row menu, the editor's ⋯
 // and ⌘K. Each asks and reports for itself (confirm, toast) and resolves what
 // changed, so the caller only updates its list and route.
-import { api } from '../../../lib/api/client';
+import { api, ApiError } from '../../../lib/api/client';
 import { scheduledTasksApi } from '../../../lib/api/scheduledTasks';
 import { patchWorkflow } from '../../../lib/api/workflows';
 import type { RunListItem, ScheduledTask, Workflow } from '../../../lib/api/types';
@@ -45,14 +45,17 @@ export async function duplicateWorkflow(wsId: string, wf: Pick<Workflow, 'id'>):
   }
 }
 
-/** Chat triggers match workflows by name, so each copy needs its own. */
-export async function renameWorkflow(wf: Pick<Workflow, 'id' | 'name'>): Promise<Workflow | null> {
+/** Chat triggers match workflows by name, so each copy needs its own. The
+ *  editor passes the version its graph was loaded at, so a rename never
+ *  quietly moves that baseline past someone else's save (409 instead). */
+export async function renameWorkflow(wf: Pick<Workflow, 'id' | 'name'>, expectedVersion?: number): Promise<Workflow | null> {
   const name = (await confirmer.promptText('Name', { title: 'Rename workflow', initial: wf.name, confirmLabel: 'Rename' }))?.trim();
   if (!name || name === wf.name) return null;
   try {
-    return await patchWorkflow(wf.id, { name });
+    return await patchWorkflow(wf.id, { name, expected_version: expectedVersion });
   } catch (e) {
-    toastError('Couldn’t rename the workflow', e);
+    if (e instanceof ApiError && e.status === 409) toasts.error('Not renamed — this workflow was saved elsewhere', 'Save or reload your changes first, then rename it.');
+    else toastError('Couldn’t rename the workflow', e);
     return null;
   }
 }

@@ -199,13 +199,13 @@ pub async fn worktree_diff(loop_: &GoalLoop, max_patch_bytes: usize) -> Result<G
         run_git(
             wt,
             &[],
-            &["ls-files", "--others", "--exclude-standard"],
+            &["ls-files", "-z", "--others", "--exclude-standard"],
             64 * 1024,
         ),
     )?;
     let untracked = String::from_utf8_lossy(&untracked_bytes)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
+        .split_terminator('\0')
+        .filter(|l| !l.is_empty())
         .take(501)
         .map(str::to_string)
         .collect::<Vec<_>>();
@@ -227,12 +227,13 @@ const CLEANUP_GRACE: Duration = Duration::from_secs(10);
 pub async fn cleanup_executor_sessions(ctx: &dyn AutomationCtx, ws_id: &Id, loop_id: &Id) {
     let _ = tokio::time::timeout(
         CLEANUP_GRACE,
-        cleanup_executor_sessions_inner(ctx, ws_id, loop_id),
+        cleanup_executors(ctx, ws_id, std::slice::from_ref(loop_id)),
     )
     .await;
 }
 
-async fn cleanup_executor_sessions_inner(ctx: &dyn AutomationCtx, ws_id: &Id, loop_id: &Id) {
+async fn cleanup_executors(ctx: &dyn AutomationCtx, ws_id: &Id, loop_ids: &[Id]) {
+    let loop_ids: std::collections::HashSet<_> = loop_ids.iter().map(String::as_str).collect();
     // `meta.source` narrows in SQL (indexed); only the loop id is checked here
     // — the workspace's whole session history is never decoded.
     let scope = otto_state::SessionScope {
@@ -248,10 +249,11 @@ async fn cleanup_executor_sessions_inner(ctx: &dyn AutomationCtx, ws_id: &Id, lo
         Err(_) => return,
     };
     let mut workers = tokio::task::JoinSet::new();
-    for session in sessions
-        .into_iter()
-        .filter(|s| s.meta["loop_id"].as_str() == Some(loop_id.as_str()))
-    {
+    for session in sessions.into_iter().filter(|s| {
+        s.meta["loop_id"]
+            .as_str()
+            .is_some_and(|id| loop_ids.contains(id))
+    }) {
         if workers.len() >= 8 {
             let _ = workers.join_next().await;
         }
@@ -278,33 +280,54 @@ const RESTART_NOTICE_KIND: &str = "goal_loop_restart";
 /// paused, post one notice that opens it.
 /// `swept` is what `fail_running` returned (their pre-sweep rows).
 pub async fn announce_restart_pause(ctx: &dyn AutomationCtx, swept: &[GoalLoop]) {
+    let mut by_workspace = std::collections::HashMap::<Id, Vec<Id>>::new();
     for l in swept {
-        cleanup_executor_sessions(ctx, &l.workspace_id, &l.id).await;
-        if !paused_by_restart(l.status) {
-            continue;
-        }
-        let (title, body) = restart_notice(l);
-        ctx.run_notice(
-            RESTART_NOTICE_KIND,
-            &l.id,
-            Some((title, body)),
-            format!("loops/{}", l.id),
-            Some(l.workspace_id.clone()),
-            Some(l.created_by.clone()),
-        )
-        .await;
+        by_workspace
+            .entry(l.workspace_id.clone())
+            .or_default()
+            .push(l.id.clone());
     }
+    let clean = async {
+        let mut workers = tokio::task::JoinSet::new();
+        for (workspace, ids) in by_workspace {
+            if workers.len() >= 4 {
+                let _ = workers.join_next().await;
+            }
+            let ctx = ctx.clone_arc();
+            workers.spawn(async move {
+                let _ = tokio::time::timeout(
+                    CLEANUP_GRACE,
+                    cleanup_executors(ctx.as_ref(), &workspace, &ids),
+                )
+                .await;
+            });
+        }
+        while workers.join_next().await.is_some() {}
+    };
+    let notify = async {
+        for l in swept.iter().filter(|l| paused_by_restart(l.status)) {
+            let (title, body) = restart_notice(l);
+            ctx.run_notice(
+                RESTART_NOTICE_KIND,
+                &l.id,
+                Some((title, body)),
+                format!("loops/{}", l.id),
+                Some(l.workspace_id.clone()),
+                Some(l.created_by.clone()),
+            )
+            .await;
+        }
+    };
+    tokio::join!(clean, notify);
 }
 
-/// The sweep keeps a Blocked loop Blocked (its question already raised a
-/// notice); everything else it returns was running and is now Paused.
 fn paused_by_restart(pre_sweep: GoalLoopStatus) -> bool {
-    pre_sweep != GoalLoopStatus::Blocked
+    matches!(pre_sweep, GoalLoopStatus::Running | GoalLoopStatus::Paused)
 }
 
 fn restart_notice(l: &GoalLoop) -> (String, String) {
     (
-        format!("Goal loop “{}” was paused by the update", l.name),
+        format!("Goal loop “{}” paused when Otto restarted", l.name),
         format!(
             "Otto restarted while this loop was running (iteration {}, {}% done). \
              Its work is kept: open it and continue it as a goal.",
@@ -413,7 +436,7 @@ mod tests {
     fn the_restart_notice_names_the_loop_and_says_how_to_continue() {
         let (title, body) = restart_notice(&swept("running"));
         assert!(title.contains("Nightly fix"), "{title}");
-        assert!(title.contains("paused by the update"), "{title}");
+        assert!(title.contains("paused when Otto restarted"), "{title}");
         assert!(body.contains("iteration 2, 40% done"), "{body}");
         assert!(body.contains("continue it as a goal"), "{body}");
         assert!(RESTART_PAUSE_NOTE.contains("daemon restart"));

@@ -60,7 +60,7 @@
     const kinds = new Set((t.graph?.nodes ?? []).map((n) => n.kind));
     const hay = `${t.name} ${t.description}`.toLowerCase();
     if (kinds.has('review_run') || kinds.has('post_review_comments') || hay.includes('review')) return 'Review';
-    if (kinds.has('git_pr') || kinds.has('git_checkout') || hay.includes('pr') || hay.includes('git')) return 'Git & PR';
+    if (kinds.has('git_pr') || kinds.has('git_checkout') || /\b(pr|prs|pull request|git)\b/.test(hay)) return 'Git & PR';
     if (kinds.has('agent_prompt')) return 'Agent';
     return 'Automation';
   }

@@ -227,11 +227,12 @@ async fn old_rows_decode() {
     );
     let cps = repo.checkpoints(&"run".into()).await.unwrap();
     assert_kept(&v(&vec![old_checkpoint()]), &v(&cps), "checkpoints");
-    let interrupted = repo.interrupted_runs().await.unwrap();
+    let interrupted = repo.interrupted_run_headers().await.unwrap();
     assert_eq!(interrupted.len(), 1);
+    let (id, _) = &interrupted[0];
     assert_kept(
         &v(&old_nodes()),
-        &v(&interrupted[0].0.nodes),
+        &v(&repo.get_run(id).await.unwrap().nodes),
         "interrupted nodes",
     );
 }

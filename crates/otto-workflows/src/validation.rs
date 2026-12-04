@@ -343,6 +343,52 @@ const ENUMS: &[(&str, &str, &[&str])] = &[
 /// Kinds that run an agent: `timeout_s` 60–36,000 s.
 const AGENT_KINDS: &[&str] = &["agent_prompt", "prepare_context", "review_run", "canvas"];
 
+/// The name is also a key in `steps` and `_steps` expression contexts.
+pub fn loop_step_name(value: &Value, index: usize) -> String {
+    value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("step{index}"))
+}
+
+pub fn loop_steps(params: &Value) -> otto_core::Result<&[Value]> {
+    let steps = params
+        .get("steps")
+        .and_then(Value::as_array)
+        .filter(|steps| !steps.is_empty())
+        .ok_or_else(|| {
+            otto_core::Error::Invalid("Add at least one inner step to the loop.".into())
+        })?;
+    let mut names = std::collections::HashSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        let name = loop_step_name(step, index);
+        if !names.insert(name.clone()) {
+            return Err(otto_core::Error::Invalid(format!(
+                "Loop step names must be unique: {name}"
+            )));
+        }
+        if step.get("kind").and_then(Value::as_str) == Some("loop") {
+            return Err(otto_core::Error::Invalid(
+                "Nested loops are not supported.".into(),
+            ));
+        }
+    }
+    Ok(steps)
+}
+
+pub fn duplicate_loop_slugs(steps: &[Value]) -> std::collections::HashSet<usize> {
+    let mut first = std::collections::HashMap::new();
+    let mut duplicates = std::collections::HashSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        let slug = crate::context::slug(&loop_step_name(step, index));
+        if let Some(other) = first.insert(slug, index) {
+            duplicates.extend([other, index]);
+        }
+    }
+    duplicates
+}
+
 fn validate_node(node: &WorkflowNode, root_id: &str, depth: usize, push: &mut Push<'_>) {
     let mut issue = |field: &str, message: String, class: IssueClass| {
         push(Some(root_id), None, field, message, class)

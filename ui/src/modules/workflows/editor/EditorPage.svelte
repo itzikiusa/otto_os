@@ -25,6 +25,7 @@
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
   import { nextEdgeId } from '../canvasGeometry';
+  import { graphHasDbQuery } from '../sideEffects';
   import { clearTriggerDraft } from '../triggerForm';
   import TriggersPanel from '../TriggersPanel.svelte';
   import EdgeInspector from '../inspector/EdgeInspector.svelte';
@@ -66,6 +67,7 @@
   let loadError = $state<string | null>(null);
   let dirty = $state(false);
   let editSeq = 0;
+  let validateSeq = 0;
   let loadSeq = 0;
   let loadAc: AbortController | null = null;
   let phoneDraft = $state<WorkflowNode | null>(null);
@@ -164,6 +166,8 @@
     void workflowId;
     untrack(() => void load());
   });
+  // A production db_query gets its outward mark on the canvas.
+  $effect(() => { if (wf && graphHasDbQuery(graph)) pickers.dbConnections.ensure(wf.workspace_id); });
   const instructionsDirty = $derived(!!wf && instructions !== (wf.instructions ?? ''));
   const hasRawError = $derived(Object.keys(rawDrafts).length > 0);
   const phoneSheetDirty = $derived(phoneDraftDirty || (!!phoneDraft && !!rawDrafts[phoneDraft.id]));
@@ -173,11 +177,12 @@
   const selected = $derived(selectedId ? graph.nodes.find((n) => n.id === selectedId) ?? null : null);
   const activeStep = $derived(phone && phoneDraft ? phoneDraft : selected);
   const selectedEdge = $derived(selectedEdgeId ? graph.edges.find((e) => e.id === selectedEdgeId) ?? null : null);
-  const zoomText = $derived(zoom && activeStep ? String((activeStep.params as Record<string, unknown> | null)?.[zoom.field] ?? '') : '');
+  const zoomValue = $derived(zoom && activeStep ? (activeStep.params as Record<string, unknown> | null)?.[zoom.field] : undefined);
+  const zoomText = $derived(typeof zoomValue === 'string' ? zoomValue : zoomValue == null ? '' : JSON.stringify(zoomValue, null, 2));
   const invalid = $derived(Object.fromEntries(issues.filter((i) => i.node_id).map((i) => [i.node_id!, i.message])));
   const problems = $derived([
     ...blockers.map((b) => ({ text: b.text, nodeId: b.nodeId, warning: false })),
-    ...issues.map((i) => ({ text: i.message, nodeId: i.node_id ?? null, warning: i.class === 'warning' })),
+    ...issues.map((i) => ({ text: i.message, nodeId: i.node_id ?? null, edgeId: i.edge_id ?? null, warning: i.class === 'warning' })),
   ]);
   const onlyWarnings = $derived(problems.every((p) => p.warning));
 
@@ -195,14 +200,20 @@
     history.pushLazy(() => $state.snapshot(graph), { coalesceKey: `node:${selected.id}` });
     histVer++;
     mutate(selected);
+    clearIssues((i) => i.node_id === selected.id);
     editSeq++;
     dirty = true;
+  }
+  /** A changed step or connection drops its validation marks until the next check. */
+  function clearIssues(match: (i: WorkflowValidationIssue) => boolean): void {
+    if (issues.some(match)) issues = issues.filter((i) => !match(i));
   }
   function editEdge(mutate: (e: WorkflowEdge) => void): void {
     if (!selectedEdge) return;
     history.pushLazy(() => $state.snapshot(graph), { coalesceKey: `edge:${selectedEdge.id}` });
     histVer++;
     mutate(selectedEdge);
+    clearIssues((i) => i.edge_id === selectedEdge.id);
     editSeq++;
     dirty = true;
   }
@@ -318,7 +329,7 @@
   function restoreGraphSnapshot(next: WorkflowGraph | null): void {
     histVer++;
     if (!next) return;
-    rawDrafts = {};
+    rawDrafts = Object.fromEntries(Object.entries(rawDrafts).filter(([id]) => next.nodes.some((n) => n.id === id)));
     graph = next;
     if (selectedId && !next.nodes.some((n) => n.id === selectedId)) selectedId = null;
     if (selectedEdgeId && !next.edges.some((e) => e.id === selectedEdgeId)) selectedEdgeId = null;
@@ -330,6 +341,13 @@
   }
   function redoGraph(): void {
     restoreGraphSnapshot(history.redo($state.snapshot(graph)));
+  }
+  function focusEdgeProblem(edgeId: string): void {
+    const e = graph.edges.find((x) => x.id === edgeId);
+    if (!e) return;
+    focusProblem(e.source);
+    selectedId = null;
+    selectedEdgeId = edgeId;
   }
   function focusProblem(nodeId: string): void {
     selectedId = nodeId;
@@ -376,12 +394,14 @@
     const seqAtSave = editSeq;
     const expectedVersion = wf.version;
     const submittedInstructions = instructionsDirty ? instructions : undefined;
+    const seq = ++validateSeq;
     try {
       const check = await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${id}/validate`, { graph: submitted });
       if (workflowId !== id) return false;
-      issues = check.issues ?? [];
+      const found = check.issues ?? [];
+      if (seq === validateSeq) issues = found; // else a newer check's marks stay
       // A draft saves with its run issues (DR-028); only a save issue stops it.
-      if (issues.some((i) => issueBlocks(i, 'save'))) {
+      if (found.some((i) => issueBlocks(i, 'save'))) {
         showProblems = true;
         toasts.error(phone ? 'Not saved — resolve the problems shown' : 'Not saved — resolve the problems above the canvas');
         return false;
@@ -416,13 +436,14 @@
   }
   function onKey(e: KeyboardEvent): void {
     if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
-    if (hasOpenModal()) return;
     const key = e.key.toLowerCase();
-    if (key === 's') {
+    // The prompt zoom is part of editing: ⌘S saves there too.
+    if (key === 's' && (zoom !== null || !hasOpenModal())) {
       e.preventDefault();
       void save();
       return;
     }
+    if (hasOpenModal()) return;
     if (isEditableTarget(e.target)) return;
     if (key === 'z' && !e.shiftKey) {
       e.preventDefault();
@@ -443,24 +464,6 @@
     }
   }
 
-  async function saveInstructions(): Promise<void> {
-    if (!wf || saving) return;
-    const { id, version } = wf;
-    const submitted = instructions;
-    saving = true;
-    try {
-      const ok = await workflowsUi.saveInstructions(
-        id,
-        submitted,
-        version,
-        (updated) => { if (workflowId === id) wf = updated; },
-        (theirs) => { if (workflowId === id) apply(theirs); },
-        { oncompare: (theirs) => (conflictTheirs = theirs), oncopy: copyLocalDraft },
-      );
-      if (ok) toasts.success('Instructions saved');
-    } catch (e) { toastError('Couldn’t save the instructions', e); }
-    finally { saving = false; }
-  }
   let versions = $state<WorkflowVersionSummary[] | null>(null);
   let versionsError = $state<string | null>(null);
   let versionsMoreError = $state<string | null>(null);
@@ -533,7 +536,7 @@
     }
   }
   async function rename(): Promise<void> {
-    const w = wf && (await renameWorkflow(wf));
+    const w = wf && (await renameWorkflow(wf, wf.version));
     if (w && wf) wf = { ...wf, name: w.name, version: w.version ?? wf.version };
   }
   async function duplicate(): Promise<void> {
@@ -553,6 +556,7 @@
     { label: 'Delete workflow…', icon: 'trash', danger: true, action: async () => { if (wf && (await deleteWorkflow(wf))) { clearTriggerDraft(wf.id); dirty = false; phoneDraftDirty = false; triggerDraftDirty = false; rawDrafts = {}; ondeleted?.(); } } },
   ];
   async function validate(): Promise<void> {
+    const seq = ++validateSeq, id = workflowId;
     let targetGraph = graph;
     if (phone && phoneDraft) {
       const draftSnap = $state.snapshot(phoneDraft);
@@ -565,7 +569,9 @@
     }
     blockers = localBlockers(targetGraph);
     try {
-      issues = (await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${workflowId}/validate`, { graph: targetGraph })).issues ?? [];
+      const found = (await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${id}/validate`, { graph: targetGraph })).issues ?? [];
+      if (seq !== validateSeq || id !== workflowId) return; // a newer check or save answers instead
+      issues = found;
       if (!problems.length) toasts.success('No problems found');
       else showProblems = true;
     } catch (e) {
@@ -614,12 +620,14 @@
         const liveIdx = graph.nodes.findIndex((n) => n.id === draftSnap.id);
         if (liveIdx >= 0) { pushHistory($state.snapshot(graph)); graph.nodes[liveIdx] = draftSnap; editSeq++; }
         if (editSeq === seqAtSave + 1) dirty = false;
+        // Edits typed while saving stay open and unsaved.
+        if (phoneDraft && JSON.stringify($state.snapshot(phoneDraft)) !== JSON.stringify(draftSnap)) return;
         phoneDraftDirty = false; phoneDraft = null; selectedId = null;
         return;
       }
     }
     phoneDraftDirty = false;
-    if (!hasUnsaved || (await save())) { phoneDraft = null; selectedId = null; }
+    if ((!hasUnsaved || (await save())) && !phoneDraftDirty) { phoneDraft = null; selectedId = null; }
   }
 </script>
 
@@ -653,7 +661,7 @@
         </div>
       {:else}
         <div class="ed-main">
-          <EditorProblemsBar {problems} {onlyWarnings} bind:showProblems onfocusnode={focusProblem} />
+          <EditorProblemsBar {problems} {onlyWarnings} bind:showProblems onfocusnode={focusProblem} onfocusedge={focusEdgeProblem} />
           {#if triggersError}
             <div class="ed-trig-err">
               <LoadState what="triggers" variant="compact" error={triggersError} empty onretry={() => void reloadTriggers()} />
@@ -664,7 +672,8 @@
             onaddstep={addStep} oninsertonedge={insertOnEdge}
             onselect={(id) => { selectedId = id; if (id) { panel = null; inspectorOpen = true; } }}
             onedgeselect={(id) => { selectedEdgeId = id; if (id) { panel = null; inspectorOpen = true; } }}
-            onconnect={connect} ondeletenode={deleteNode} onduplicatenode={duplicateNode} ondeleteedge={deleteEdge} />
+            onconnect={connect} ondeletenode={deleteNode} onduplicatenode={duplicateNode} ondeleteedge={deleteEdge}
+            dbConnections={pickers.dbConnections.rows(wf.workspace_id) ?? undefined} />
         </div>
       {/if}
       <DetailPane
@@ -688,7 +697,7 @@
           {#if panel === 'triggers'}
             <TriggersPanel {workflowId} workflowName={wf.name} bind:triggers ondraftdirty={(d) => (triggerDraftDirty = d)} />
           {:else if panel === 'instructions'}
-            <EditorInstructionsPanel bind:instructions savedInstructions={wf.instructions ?? ''} {saving} onsave={() => void saveInstructions()} />
+            <EditorInstructionsPanel bind:instructions />
           {:else if panel === 'versions'}
             <LoadState what="the versions" variant="compact" loading={!versions && !versionsError} error={versionsError} onretry={() => void openVersions()}>
               <ol class="ed-versions">
@@ -740,7 +749,10 @@
 {#if zoom && activeStep}
   <Modal title={`${zoom.label} · ${activeStep.name}`} width={900} onclose={() => (zoom = null)}>
     <textarea dir="auto" class="ed-instr" rows="28" aria-label={zoom.label} value={zoomText}
-      oninput={(e) => { const v = e.currentTarget.value; const f = zoom!.field; edit((n) => (n.params = withParam(n.params, f, v))); }}></textarea>
+      oninput={(e) => { const v = e.currentTarget.value, f = zoom!.field; let val: unknown = v;
+        // A JSON field stores the parsed value; half-typed JSON never replaces an object/array (loop steps).
+        if (zoom!.label.includes('JSON') && v.trim()) { try { val = JSON.parse(v); } catch { if (zoomValue && typeof zoomValue === 'object') return; } }
+        edit((n) => (n.params = withParam(n.params, f, val))); }}></textarea>
   </Modal>
 {/if}
 
@@ -751,6 +763,7 @@
     currentVersion={wf.version ?? 1}
     currentGraph={graph}
     currentInstructions={instructions}
+    currentOnRestart={wf.on_restart}
     theirs={conflictTheirs}
     onrestore={(v) => void restore(v)}
     onclose={() => { compareVersion = null; conflictTheirs = null; }}

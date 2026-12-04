@@ -357,7 +357,7 @@ fn spawn_event_trigger_listener_erased(
         let workflows_repo = WorkflowsRepo::new(ctx.pool().clone());
         let mut cached_by_kind: std::collections::HashMap<
             String,
-            Vec<otto_state::WorkflowTrigger>,
+            Vec<(otto_state::WorkflowTrigger, otto_core::Id)>,
         > = std::collections::HashMap::new();
         let mut cached_at: Option<std::time::Instant> = None;
         let mut cached_gen: u64 = 0;
@@ -396,12 +396,15 @@ fn spawn_event_trigger_listener_erased(
             let stale = cached_at.is_none_or(|t| t.elapsed() >= EVENT_TRIGGERS_CACHE_TTL)
                 || cached_gen != cur_gen;
             if stale {
-                match triggers_repo.list_enabled_by_kind("event").await {
+                match triggers_repo.event_subscriptions().await {
                     Ok(triggers) => {
                         cached_by_kind.clear();
-                        for t in triggers {
+                        for (t, workspace) in triggers {
                             if let Some(ek) = t.spec.get("event_kind").and_then(Value::as_str) {
-                                cached_by_kind.entry(ek.to_string()).or_default().push(t);
+                                cached_by_kind
+                                    .entry(ek.to_string())
+                                    .or_default()
+                                    .push((t, workspace));
                             }
                         }
                         cached_at = Some(std::time::Instant::now());
@@ -418,13 +421,14 @@ fn spawn_event_trigger_listener_erased(
                 continue;
             };
 
-            // Serialized once — and only when at least one enabled trigger
-            // listens for `kind_str`.
+            let workspace = event_workspace(&event);
+            // Serialized once when at least one trigger listens for this event kind.
             let event_payload = serde_json::to_value(&event).unwrap_or(Value::Null);
             let matching: Vec<_> = kind_triggers
                 .iter()
-                .filter(|t| filter_matches(t.spec.get("filter_json"), &event_payload))
-                .cloned()
+                .filter(|(_, target)| workspace.is_none_or(|ws| ws == target))
+                .filter(|(t, _)| filter_matches(t.spec.get("filter_json"), &event_payload))
+                .map(|(t, _)| t.clone())
                 .collect();
 
             if matching.is_empty() {
@@ -455,14 +459,6 @@ fn spawn_event_trigger_listener_erased(
                 let Some(wf) = wf else {
                     continue;
                 };
-                // Workspace scoping: the event must belong to THIS workflow's
-                // workspace (a review in workspace A must not fire workspace
-                // B's triggers). Workspace-less events match anywhere.
-                if let Some(ev_ws) = event_workspace(&event) {
-                    if ev_ws != &wf.workspace_id {
-                        continue;
-                    }
-                }
                 // In-flight cap: one live run per workflow — an event storm
                 // queues nothing and cannot stack concurrent runs.
                 match workflows_repo.has_active_run(&wf.id).await {
@@ -512,8 +508,8 @@ fn spawn_event_trigger_listener_erased(
                 if cancel.is_cancelled() {
                     return;
                 }
-                let run = match workflows_repo
-                    .admit_run_if_idle(&wf.id, &wf.workspace_id, &input, None)
+                let run = match triggers_repo
+                    .claim_immediate_run(&trigger, &wf, &input)
                     .await
                 {
                     Ok(Some(r)) => r,

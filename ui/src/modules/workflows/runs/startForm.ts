@@ -126,7 +126,8 @@ function split(fields: readonly StartField[], input: Input, drop: (k: string) =>
     } else {
       const text = typeof v === 'object' ? JSON.stringify(v) : String(v);
       values[k] = text;
-      typed[k] = { raw: structuredClone(v), text };
+      // A JSON copy, not structuredClone: `v` can be a Svelte state proxy.
+      typed[k] = { raw: typeof v === 'object' ? JSON.parse(text) : v, text };
     }
   }
   // The message doubles as the prompt: the prompt is not a key of its own.
@@ -158,7 +159,9 @@ export function fromJson(fields: readonly StartField[], text: string): FormState
 }
 
 function resolveTypedValue(raw: string, entry: TypedFieldEntry): unknown {
-  if (raw === entry.text.trim()) return structuredClone(entry.raw);
+  // Parse the text, not structuredClone(raw): the form is deep $state, so
+  // `raw` is a proxy the browser refuses to clone.
+  if (raw === entry.text.trim()) return typeof entry.raw === 'object' ? JSON.parse(entry.text) : entry.raw;
   if (typeof entry.raw === 'boolean') {
     if (raw === 'true') return true;
     if (raw === 'false') return false;

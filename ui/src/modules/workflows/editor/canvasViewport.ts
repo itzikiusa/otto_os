@@ -103,12 +103,24 @@ export function panToRevealBox(
 }
 
 /** "yes" / "no" for a condition/check's `== true` / `== false` edge, else the expression's start. */
+/** A branching step's Yes / No conditions: a condition returns `result`; a
+ *  check returns `verdict` ("achieved" only when every criterion is met and
+ *  any final review passed). */
+export const BRANCH_CONDITIONS: Record<string, readonly [yes: string, no: string]> = {
+  condition: ['result == true', 'result == false'],
+  check: ['verdict == "achieved"', 'verdict != "achieved"'],
+};
+
+/** "yes" / "no" when `c` is `kind`'s branch condition (an `output.` prefix allowed), else null. */
+export function branchSide(kind: string | undefined, c: string): 'yes' | 'no' | null {
+  const pair = kind ? BRANCH_CONDITIONS[kind] : undefined;
+  const t = c.replace(/\s+/g, ' ').trim().replace(/^output\./, '');
+  return !pair ? null : t === pair[0] ? 'yes' : t === pair[1] ? 'no' : null;
+}
+
 export function edgeConditionPill(source: WorkflowNode | undefined, c: string): string {
   const t = c.replace(/\s+/g, ' ').trim();
-  const isBranch = source?.kind === 'condition' || source?.kind === 'check';
-  if (isBranch && /^(output\.)?result == true$/.test(t)) return 'yes';
-  if (isBranch && /^(output\.)?result == false$/.test(t)) return 'no';
-  return t.length > 24 ? `${t.slice(0, 23)}…` : t;
+  return branchSide(source?.kind, t) ?? (t.length > 24 ? `${t.slice(0, 23)}…` : t);
 }
 
 /** Precompute every target node that `fromId` cannot connect to (self, trigger, duplicate, or cycle ancestor). */

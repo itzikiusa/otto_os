@@ -199,9 +199,18 @@ export function groupLoopRounds(
   const threadToSlot = new Map<string, { iteration: number; stepIndex: number }>();
   const cpBySlot = new Map<string, WorkflowCheckpoint>();
   const iterations = new Set<number>();
+  // First step index per (iteration, thread) and (iteration, lower-cased name): one
+  // lookup per child instead of a checkpoint scan (+ regex test) per child.
+  const stepByIterThread = new Map<string, number>();
+  const stepByIterName = new Map<string, number>();
 
   for (const cp of loopCps) {
     const assoc = reviewAssocRe.exec(cp.node_id);
+    if (!assoc) {
+      if (cp.thread_id && !stepByIterThread.has(`${cp.iteration}\0${cp.thread_id}`)) stepByIterThread.set(`${cp.iteration}\0${cp.thread_id}`, cp.step_index);
+      const nameKey = `${cp.iteration}\0${cp.name.toLowerCase()}`;
+      if (!stepByIterName.has(nameKey)) stepByIterName.set(nameKey, cp.step_index);
+    }
     if (assoc) {
       const iter = Number(assoc[1]);
       const sidx = Number(assoc[2]);
@@ -233,6 +242,12 @@ export function groupLoopRounds(
         }
       }
     }
+  }
+  const cpsByIter = new Map<number, WorkflowCheckpoint[]>();
+  for (const cp of cpBySlot.values()) {
+    const list = cpsByIter.get(cp.iteration);
+    if (list) list.push(cp);
+    else cpsByIter.set(cp.iteration, [cp]);
   }
 
   const children = (step.node.children ?? []) as StepChild[];
@@ -299,11 +314,8 @@ export function groupLoopRounds(
 
   const findStepIndexByName = (iter: number, name: string): number => {
     const lower = name.toLowerCase();
-    for (const cp of loopCps) {
-      if (cp.iteration === iter && !reviewAssocRe.test(cp.node_id) && cp.name.toLowerCase() === lower) {
-        return cp.step_index;
-      }
-    }
+    const fromCp = stepByIterName.get(`${iter}\0${lower}`);
+    if (fromCp !== undefined) return fromCp;
     const tmpl = templateSteps.find((t) => t.name.toLowerCase() === lower);
     if (tmpl) return tmpl.stepIndex;
     let idx = Math.max(templateSteps.length, 10);
@@ -323,12 +335,8 @@ export function groupLoopRounds(
   };
 
   const findStepIndexInRound = (iter: number, threadId: string | undefined, name: string | null): number => {
-    if (threadId) {
-      const exact = loopCps.find(
-        (cp) => cp.iteration === iter && !reviewAssocRe.test(cp.node_id) && cp.thread_id === threadId,
-      );
-      if (exact) return exact.step_index;
-    }
+    const exact = threadId ? stepByIterThread.get(`${iter}\0${threadId}`) : undefined;
+    if (exact !== undefined) return exact;
     return name ? findStepIndexByName(iter, name) : 0;
   };
 
@@ -360,7 +368,7 @@ export function groupLoopRounds(
       continue;
     }
     if (step.node.status === 'running') {
-      const runningCp = [...cpBySlot.values()].find((cp) => cp.iteration === latestIter && cp.status === 'running');
+      const runningCp = cpsByIter.get(latestIter)?.find((cp) => cp.status === 'running');
       const sidx = runningCp?.step_index ?? templateSteps.find((t) => t.kind === 'agent_prompt')?.stepIndex ?? 0;
       pushSlot(latestIter, sidx, c);
       continue;
@@ -372,7 +380,7 @@ export function groupLoopRounds(
   if (step.node.status === 'running') {
     for (let i = sortedIters.length - 1; i >= 0; i--) {
       const iter = sortedIters[i];
-      const hasLiveCp = [...cpBySlot.values()].some((cp) => cp.iteration === iter && cp.status === 'running');
+      const hasLiveCp = !!cpsByIter.get(iter)?.some((cp) => cp.status === 'running');
       const hasLiveKid = [...childrenBySlot.entries()].some(
         ([k, kids]) => k.startsWith(`${iter}:`) && kids.some((c) => c.status === 'running' || c.status === 'needs_you'),
       );
@@ -386,7 +394,7 @@ export function groupLoopRounds(
   const rounds: LoopRound[] = sortedIters.map((iteration) => {
     const isCurrent = iteration === currentIteration;
     const stepIndices = new Set<number>();
-    for (const [k] of cpBySlot) if (k.startsWith(`${iteration}:`)) stepIndices.add(Number(k.split(':')[1]));
+    for (const cp of cpsByIter.get(iteration) ?? []) stepIndices.add(cp.step_index);
     for (const [k] of childrenBySlot) if (k.startsWith(`${iteration}:`)) stepIndices.add(Number(k.split(':')[1]));
     if (isCurrent) for (const t of templateSteps) stepIndices.add(t.stepIndex);
     const orderedIndices = [...stepIndices].sort((a, b) => a - b);

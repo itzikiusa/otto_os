@@ -1,8 +1,9 @@
 use super::*;
+use otto_workflows::triggers::schedule::admit_schedule_run;
 
 #[tokio::test]
 async fn cancelled_schedule_tick_preserves_unclaimed_occurrence() {
-    let (_tmp, ctx, captured, _workspace) = admission_fixture().await;
+    let (_tmp, ctx, captured, _workflow) = admission_fixture().await;
     let repo = TriggersRepo::new(ctx.pool.clone());
     let mut due = captured.spec.clone();
     due["run_at"] = json!("2000-01-01T00:00:00Z");
@@ -22,7 +23,7 @@ async fn cancelled_schedule_tick_preserves_unclaimed_occurrence() {
 
 #[tokio::test]
 async fn schedule_tick_cancelled_during_database_wait_does_not_admit() {
-    let (_tmp, ctx, captured, _workspace) = admission_fixture().await;
+    let (_tmp, ctx, captured, _workflow) = admission_fixture().await;
     let repo = TriggersRepo::new(ctx.pool.clone());
     let mut due = captured.spec.clone();
     due["run_at"] = json!("2000-01-01T00:00:00Z");
@@ -63,7 +64,7 @@ async fn admission_fixture() -> (
     tempfile::TempDir,
     ServerCtx,
     otto_state::WorkflowTrigger,
-    otto_core::Id,
+    otto_core::workflows::Workflow,
 ) {
     use crate::routes::browser::tests::{mem_pool, seed_workspace, test_ctx};
     let tmp = tempfile::TempDir::new().unwrap();
@@ -84,14 +85,14 @@ async fn admission_fixture() -> (
         .await
         .unwrap();
     let trigger=TriggersRepo::new(pool).create(otto_state::NewWorkflowTrigger {
-        workflow_id:wf.id,kind:"schedule".into(),enabled:true,
+        workflow_id:wf.id.clone(),kind:"schedule".into(),enabled:true,
         spec:json!({"cadence":"once","run_at":"2099-10-05T10:00:00Z","prompt":"original prompt"}),
     }).await.unwrap();
-    (tmp, ctx, trigger, wf.workspace_id)
+    (tmp, ctx, trigger, wf)
 }
 
 async fn stale_admission_after_edit(change: &str) {
-    let (_tmp, ctx, captured, workspace) = admission_fixture().await;
+    let (_tmp, ctx, captured, workflow) = admission_fixture().await;
     let now = "2099-10-05T10:01:00Z".parse().unwrap();
     assert!(is_due_armed(
         &captured.spec,
@@ -125,7 +126,7 @@ async fn stale_admission_after_edit(change: &str) {
     let admitted = admit_schedule_run(
         &ctx,
         &captured,
-        &workspace,
+        &workflow,
         &json!({"trigger":"schedule"}),
         now,
     )
@@ -167,12 +168,12 @@ async fn review4_trigger_admission_rejects_disable_enable() {
 
 #[tokio::test]
 async fn review4_trigger_admission_failure_does_not_consume_occurrence() {
-    let (_tmp, ctx, captured, workspace) = admission_fixture().await;
+    let (_tmp, ctx, captured, workflow) = admission_fixture().await;
     sqlx::query("CREATE TRIGGER reject_scheduled_queue BEFORE INSERT ON workflow_runs BEGIN SELECT RAISE(ABORT,'injected queue failure'); END;").execute(&ctx.pool).await.unwrap();
     assert!(admit_schedule_run(
         &ctx,
         &captured,
-        &workspace,
+        &workflow,
         &json!({"trigger":"schedule"}),
         "2099-10-05T10:01:00Z".parse().unwrap()
     )
@@ -195,12 +196,12 @@ async fn review4_trigger_admission_failure_does_not_consume_occurrence() {
 
 #[tokio::test]
 async fn review4_trigger_same_snapshot_concurrent_admission_queues_once() {
-    let (_tmp, ctx, captured, workspace) = admission_fixture().await;
+    let (_tmp, ctx, captured, workflow) = admission_fixture().await;
     let input = json!({"trigger":"schedule"});
     let now = "2099-10-05T10:01:00Z".parse().unwrap();
     let (a, b) = tokio::join!(
-        admit_schedule_run(&ctx, &captured, &workspace, &input, now),
-        admit_schedule_run(&ctx, &captured, &workspace, &input, now)
+        admit_schedule_run(&ctx, &captured, &workflow, &input, now),
+        admit_schedule_run(&ctx, &captured, &workflow, &input, now)
     );
     let count = usize::from(a.unwrap().is_some()) + usize::from(b.unwrap().is_some());
     assert_eq!(count, 1, "one captured occurrence admits exactly one run");
@@ -216,7 +217,7 @@ async fn review4_trigger_same_snapshot_concurrent_admission_queues_once() {
 
 #[tokio::test]
 async fn review4_trigger_current_due_admission_preserves_pinned_definition() {
-    let (_tmp, ctx, captured, workspace) = admission_fixture().await;
+    let (_tmp, ctx, captured, workflow) = admission_fixture().await;
     let now = "2099-10-05T10:01:00Z".parse().unwrap();
     assert!(is_due_armed(
         &captured.spec,
@@ -227,7 +228,7 @@ async fn review4_trigger_current_due_admission_preserves_pinned_definition() {
     let run = admit_schedule_run(
         &ctx,
         &captured,
-        &workspace,
+        &workflow,
         &json!({"trigger":"schedule"}),
         now,
     )
@@ -262,7 +263,7 @@ async fn review4_trigger_current_due_admission_preserves_pinned_definition() {
 
 #[tokio::test]
 async fn review4_trigger_overlap_is_checked_inside_admission_transaction() {
-    let (_tmp, ctx, first, workspace) = admission_fixture().await;
+    let (_tmp, ctx, first, workflow) = admission_fixture().await;
     let repo = TriggersRepo::new(ctx.pool.clone());
     let second = repo
         .create(otto_state::NewWorkflowTrigger {
@@ -276,8 +277,8 @@ async fn review4_trigger_overlap_is_checked_inside_admission_transaction() {
     let input = json!({"trigger":"schedule"});
     let now = "2099-10-05T10:01:00Z".parse().unwrap();
     let (a, b) = tokio::join!(
-        admit_schedule_run(&ctx, &first, &workspace, &input, now),
-        admit_schedule_run(&ctx, &second, &workspace, &input, now)
+        admit_schedule_run(&ctx, &first, &workflow, &input, now),
+        admit_schedule_run(&ctx, &second, &workflow, &input, now)
     );
     assert_eq!(
         usize::from(a.unwrap().is_some()) + usize::from(b.unwrap().is_some()),
@@ -302,11 +303,76 @@ async fn review4_trigger_overlap_is_checked_inside_admission_transaction() {
 }
 
 #[tokio::test]
+async fn prompt_only_edit_invalidates_a_captured_schedule_tick() {
+    let (_tmp, ctx, captured, workflow) = admission_fixture().await;
+    let repo = otto_state::TriggersRepo::new(ctx.pool.clone());
+    let mut updated = captured.spec.clone();
+    updated["prompt"] = json!("new prompt");
+    updated["result_chat"] = json!("new destination");
+    let saved = repo
+        .update_as(&captured.id, Some(updated), None, None)
+        .await
+        .unwrap();
+    assert!(saved.admission_generation > captured.admission_generation);
+    let now = "2099-10-05T10:01:00Z".parse().unwrap();
+    let stale = json!({"prompt":"out of date"});
+    assert!(admit_schedule_run(&ctx, &captured, &workflow, &stale, now)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn trigger_admission_rejects_a_replaced_workflow_definition() {
+    let (_tmp, ctx, schedule, workflow) = admission_fixture().await;
+    let workflows = WorkflowsRepo::new(ctx.pool.clone());
+    let triggers = TriggersRepo::new(ctx.pool.clone());
+    let event = triggers
+        .create(otto_state::NewWorkflowTrigger {
+            workflow_id: workflow.id.clone(),
+            kind: "event".into(),
+            enabled: true,
+            spec: json!({"event":"review_changed"}),
+        })
+        .await
+        .unwrap();
+    let updated = workflows
+        .update(
+            &workflow.id,
+            None,
+            None,
+            Some("new instructions"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let input = json!({});
+    let now = "2099-10-05T10:01:00Z".parse().unwrap();
+    assert!(admit_schedule_run(&ctx, &schedule, &workflow, &input, now)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        triggers
+            .claim_immediate_run(&event, &workflow, &input)
+            .await,
+        Err(otto_core::Error::Conflict(_))
+    ));
+    assert!(workflows.list_runs(&workflow.id).await.unwrap().is_empty());
+    let run = admit_schedule_run(&ctx, &schedule, &updated, &input, now)
+        .await
+        .unwrap()
+        .expect("the captured occurrence remains due with the current definition");
+    assert_eq!(run.workflow_version, Some(updated.version));
+}
+
+#[tokio::test]
 async fn review4_trigger_captured_cursor_stays_stale_after_run_finishes() {
-    let (_tmp, ctx, captured, workspace) = admission_fixture().await;
+    let (_tmp, ctx, captured, workflow) = admission_fixture().await;
     let input = json!({"trigger":"schedule"});
     let now = "2099-10-05T10:01:00Z".parse().unwrap();
-    let run = admit_schedule_run(&ctx, &captured, &workspace, &input, now)
+    let run = admit_schedule_run(&ctx, &captured, &workflow, &input, now)
         .await
         .unwrap()
         .unwrap();
@@ -321,7 +387,7 @@ async fn review4_trigger_captured_cursor_stays_stale_after_run_finishes() {
         .await
         .unwrap();
     assert!(
-        admit_schedule_run(&ctx, &captured, &workspace, &input, now)
+        admit_schedule_run(&ctx, &captured, &workflow, &input, now)
             .await
             .unwrap()
             .is_none(),

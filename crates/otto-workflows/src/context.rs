@@ -49,11 +49,44 @@ pub fn is_utility_kind(kind: &str) -> bool {
     )
 }
 
-/// Cap for `*.output.json` — loop outputs embed full iteration history and a
-/// runaway node must not fill the disk. A truncated file gets an explicit
-/// trailing marker (it stops being strict JSON; the file targets humans and
-/// agents, which is why the marker is loud instead of silent).
-const OUTPUT_JSON_CAP: usize = 5 * 1024 * 1024;
+/// Read a capped chat attachment, leaving the complete file in the run folder.
+pub async fn read_chat_file(path: &std::path::Path, cap: usize) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing run folder"))?;
+    let (file, parent) = tokio::try_join!(
+        tokio::fs::canonicalize(path),
+        tokio::fs::canonicalize(parent)
+    )?;
+    if !file.starts_with(&parent) || !tokio::fs::metadata(&file).await?.is_file() {
+        return Err(std::io::Error::other(
+            "attachment must be a file inside the run folder",
+        ));
+    }
+    let file = tokio::fs::File::open(file).await?;
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    let truncated = bytes.len() > cap;
+    bytes.truncate(cap);
+    if truncated {
+        if let Err(e) = std::str::from_utf8(&bytes) {
+            if e.error_len().is_none() {
+                bytes.truncate(e.valid_up_to());
+            }
+        }
+    }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        text.push_str("\n… [truncated for chat — the full file is in the run's context directory]");
+    }
+    Ok(text)
+}
+
+/// Cap generated JSON previews with an explicit truncation marker.
+pub(crate) const OUTPUT_JSON_CAP: usize = 5 * 1024 * 1024;
 
 /// One declared (or discovered) repo the run operates on. Serialized verbatim
 /// into `repos.json`. The user-facing input schema is
@@ -110,6 +143,17 @@ pub fn is_bare_name(name: &str) -> bool {
 /// The step number of a step file name (`step12-review-iter2.md` → 12).
 pub fn step_no_of(name: &str) -> Option<u32> {
     name.strip_prefix("step")?.split('-').next()?.parse().ok()
+}
+
+pub fn is_iteration_handoff(base_name: &str) -> bool {
+    base_name
+        .rsplit_once("-iter")
+        .is_some_and(|(_, tail)| tail.parse::<u64>().is_ok())
+}
+
+fn handoff_iteration(name: &str) -> Option<(&str, u64)> {
+    let (base, iteration) = name.strip_suffix(".md")?.rsplit_once("-iter")?;
+    Some((base, iteration.parse().ok()?))
 }
 
 /// Parse the run input's `repos` array (tolerant: non-object items and
@@ -375,22 +419,35 @@ pub fn render_step_md(
         md.push_str("## Output\n\n");
         // An agent reply is the payload — inline it as text, full length.
         if let Some(reply) = out.get("reply").and_then(Value::as_str) {
-            md.push_str(reply);
+            md.push_str(&otto_core::text::clip_bytes(reply, OUTPUT_JSON_CAP));
             md.push_str("\n\n");
-            let mut rest = out.clone();
-            if let Some(m) = rest.as_object_mut() {
-                m.remove("reply");
-                if !m.is_empty() {
-                    md.push_str(&format!(
-                        "```json\n{}\n```\n",
-                        serde_json::to_string_pretty(&rest).unwrap_or_default()
-                    ));
+            if let Some(map) = out.as_object().filter(|map| map.len() > 1) {
+                struct WithoutReply<'a>(&'a serde_json::Map<String, Value>);
+                impl serde::Serialize for WithoutReply<'_> {
+                    fn serialize<S: serde::Serializer>(
+                        &self,
+                        serializer: S,
+                    ) -> Result<S::Ok, S::Error> {
+                        // Mirror the original map's removal order while borrowing
+                        // potentially large values from the step's output.
+                        let mut keys: serde_json::Map<String, Value> = self
+                            .0
+                            .keys()
+                            .map(|key| (key.clone(), Value::Null))
+                            .collect();
+                        keys.remove("reply");
+                        serializer.collect_map(keys.keys().map(|key| (key, &self.0[key])))
+                    }
                 }
+                md.push_str(&format!(
+                    "```json\n{}\n```\n",
+                    RunContextFiles::bounded_pretty_json(&WithoutReply(map), OUTPUT_JSON_CAP)
+                ));
             }
         } else {
             md.push_str(&format!(
                 "```json\n{}\n```\n",
-                serde_json::to_string_pretty(out).unwrap_or_default()
+                RunContextFiles::bounded_pretty_json(out, OUTPUT_JSON_CAP)
             ));
         }
     }
@@ -716,6 +773,11 @@ impl RunContextFiles {
 
     #[allow(clippy::disallowed_methods)] // pre-existing sync fs reached from async code without offload (perf2 N3 follow-up)
     pub fn list_step_mds(&self) -> Vec<String> {
+        self.collect_step_mds(|_| true)
+    }
+
+    #[allow(clippy::disallowed_methods)] // synchronous context file helper
+    fn collect_step_mds(&self, include: impl Fn(&str) -> bool) -> Vec<String> {
         let Some(dir) = &self.dir else { return vec![] };
         let Ok(rd) = std::fs::read_dir(dir) else {
             return vec![];
@@ -723,7 +785,7 @@ impl RunContextFiles {
         let mut out: Vec<String> = rd
             .filter_map(|e| e.ok())
             .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.starts_with("step") && n.ends_with(".md"))
+            .filter(|n| n.starts_with("step") && n.ends_with(".md") && include(n))
             .collect();
         out.sort_by_key(|n| {
             let num: u64 = n
@@ -742,9 +804,7 @@ impl RunContextFiles {
     /// graph the ancestors are every earlier step, so this equals
     /// [`RunContextFiles::list_step_mds`] at that point.
     pub fn list_step_mds_of(&self, step_nos: &std::collections::HashSet<u32>) -> Vec<String> {
-        let mut out = self.list_step_mds();
-        out.retain(|n| step_no_of(n).is_some_and(|k| step_nos.contains(&k)));
-        out
+        self.collect_step_mds(|n| step_no_of(n).is_some_and(|k| step_nos.contains(&k)))
     }
 
     /// Engine-side persistence after a node attempt concludes. Always writes
@@ -796,24 +856,33 @@ impl RunContextFiles {
         lines
     }
 
-    /// Copy the highest-numbered content-bearing, error-free step's `.md` to
-    /// `FINAL_OUTPUT_FILE`. `None` when disabled, no qualifying step ran yet,
-    /// or the source file is unreadable — best-effort, like every write here.
-    /// Returns the copied bytes (the caller uses them for delivery) on success.
+    /// Publish the complete local deliverable atomically. Only the bounded
+    /// attachment preview is copied into memory.
     pub fn write_final_output(&self) -> Option<Vec<u8>> {
+        use std::io::Read as _;
         let dir = self.dir.as_ref()?;
         let (_, base) = self.content_step.lock().unwrap().clone()?;
-        let bytes = match std::fs::read(dir.join(format!("{base}.md"))) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    "workflow-context({}): read {base}.md for final-output failed: {e}",
-                    self.run_id
-                );
-                return None;
-            }
-        };
-        self.write_bytes(FINAL_OUTPUT_FILE, &bytes);
+        let target = dir.join(FINAL_OUTPUT_FILE);
+        let source = otto_core::paths::resolves_under(dir, &dir.join(format!("{base}.md")))?;
+        if !source.is_file() {
+            return None;
+        }
+        let result = self.atomic_write(&target, |tmp| std::fs::copy(&source, tmp).map(|_| ()));
+        if let Err(e) = result {
+            tracing::warn!("workflow-context({}): final output: {e}", self.run_id);
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let file = std::fs::File::open(&target).ok()?;
+        file.take((OUTPUT_JSON_CAP + 1) as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > OUTPUT_JSON_CAP {
+            bytes.truncate(OUTPUT_JSON_CAP);
+            bytes.extend_from_slice(
+                b"\n[Attachment truncated. See final-output.md in Otto for the full file.]",
+            );
+        }
         Some(bytes)
     }
 
@@ -839,6 +908,22 @@ impl RunContextFiles {
             Some(set) => self.list_step_mds_of(&set),
             None => self.list_step_mds(),
         };
+        let mut latest = std::collections::HashMap::new();
+        for name in &prior {
+            if let Some((base, i)) = handoff_iteration(name) {
+                latest
+                    .entry(base)
+                    .and_modify(|newest: &mut u64| *newest = (*newest).max(i))
+                    .or_insert(i);
+            }
+        }
+        let prior: Vec<_> = prior
+            .iter()
+            .filter(|name| {
+                handoff_iteration(name).is_none_or(|(base, i)| latest.get(base) == Some(&i))
+            })
+            .cloned()
+            .collect();
         self.preamble_listing(step_no, display_name, iter, inner_idx, &prior)
     }
 
@@ -890,7 +975,7 @@ impl RunContextFiles {
     }
 
     /// Pretty-print `value` up to `cap` bytes without allocating past the cap.
-    fn bounded_pretty_json(value: &Value, cap: usize) -> String {
+    pub(crate) fn bounded_pretty_json(value: &impl serde::Serialize, cap: usize) -> String {
         struct CapWriter {
             buf: Vec<u8>,
             cap: usize,
@@ -945,20 +1030,7 @@ impl RunContextFiles {
     fn write_bytes(&self, name: &str, content: &[u8]) -> bool {
         let Some(dir) = &self.dir else { return false };
         let target = dir.join(name);
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = target.with_file_name(format!(
-            ".{}.tmp-{}-{seq}",
-            target
-                .file_name()
-                .map(|f| f.to_string_lossy())
-                .unwrap_or_default(),
-            std::process::id()
-        ));
-        let res = std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, &target));
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        match res {
+        match self.atomic_write(&target, |tmp| std::fs::write(tmp, content)) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(
@@ -968,6 +1040,27 @@ impl RunContextFiles {
                 false
             }
         }
+    }
+
+    fn atomic_write(
+        &self,
+        target: &Path,
+        write: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = target.with_file_name(format!(
+            ".{}.tmp-{}-{seq}",
+            target
+                .file_name()
+                .map(|f| f.to_string_lossy())
+                .unwrap_or_default(),
+            std::process::id()
+        ));
+        let result = write(&tmp).and_then(|()| std::fs::rename(&tmp, target));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 }
 

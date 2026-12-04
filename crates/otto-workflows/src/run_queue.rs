@@ -99,12 +99,13 @@ pub async fn slot_outlook_now(
     repo: &WorkflowsRepo,
     cap: usize,
     exclude: Option<&str>,
+    lane: Option<&str>,
 ) -> Option<SlotOutlook> {
     let rows = repo.active_run_queue_snapshot().await.ok()?;
     let mut queued = 0usize;
     let mut executing = 0usize;
     for r in rows {
-        if r.lane.as_deref() == Some("long") || Some(r.id.as_str()) == exclude {
+        if r.lane.as_deref() != lane || Some(r.id.as_str()) == exclude {
             continue;
         }
         if r.is_queued {
@@ -122,6 +123,7 @@ pub async fn slot_outlook_now(
 pub struct QueuedPlace {
     pub run_id: String,
     pub position: usize,
+    pub lane: Option<String>,
 }
 
 /// `GET /workspaces/{wid}/workflow-runs/queue`: the parallel-run cap and the
@@ -131,6 +133,7 @@ pub struct QueuedPlace {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct QueueView {
     pub max_parallel_runs: usize,
+    pub max_long_runs: usize,
     pub queued: Vec<QueuedPlace>,
 }
 
@@ -142,6 +145,7 @@ pub fn places(line: &[String], mine: &std::collections::HashSet<String>) -> Vec<
         .map(|(i, id)| QueuedPlace {
             run_id: id.clone(),
             position: i + 1,
+            lane: None,
         })
         .collect()
 }
@@ -170,11 +174,13 @@ pub async fn queue_view(
             queued.push(QueuedPlace {
                 run_id: r.id,
                 position,
+                lane: r.lane,
             });
         }
     }
     Ok(QueueView {
         max_parallel_runs: max_parallel_runs(),
+        max_long_runs: max_long_runs(),
         queued,
     })
 }
@@ -390,11 +396,13 @@ mod tests {
             vec![
                 QueuedPlace {
                     run_id: "b".into(),
-                    position: 2
+                    position: 2,
+                    lane: None,
                 },
                 QueuedPlace {
                     run_id: "d".into(),
-                    position: 4
+                    position: 4,
+                    lane: None,
                 },
             ]
         );

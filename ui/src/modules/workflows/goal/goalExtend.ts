@@ -20,6 +20,9 @@ export function extendProposal(goal: GoalProgress | undefined): { iterations: nu
  *  both, so both must leave room (the server's resume_limits refuses either). */
 export function extendProblem(goal: GoalProgress | undefined, iterations: number, minutes: number): string | null {
   if (!goal) return null;
+  if (goal.iteration >= MAX_ITERATIONS || goal.active_ms >= MAX_MINUTES * 60_000) {
+    return `This goal used the most a goal can have (${MAX_ITERATIONS} iterations or ${MAX_MINUTES / 60} hours of active time). Continue the work in a new goal.`;
+  }
   if (!(iterations >= 1 && iterations <= MAX_ITERATIONS)) return `Choose 1 to ${MAX_ITERATIONS} iterations.`;
   if (!(minutes >= MIN_MINUTES && minutes <= MAX_MINUTES)) return `Choose ${MIN_MINUTES} to ${MAX_MINUTES} minutes of active time.`;
   if (iterations > goal.iteration && minutes * 60_000 > goal.active_ms) return null;

@@ -5,6 +5,7 @@
   import type { EvalCriterion } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
   import { splitEvidence } from './loopStatus';
+  import { criterionMark } from './loopPresentation';
 
   let { criteria, names = {} }: {
     criteria: EvalCriterion[];
@@ -16,11 +17,12 @@
 <ul class="ev-list" aria-label="Criteria and evidence">
   {#each criteria as c (c.id)}
     {@const ev = splitEvidence(c.evidence ?? '')}
+    {@const mark = criterionMark(c.met)}
     <li class="ev">
-      <span class="crit-chip" class:met={c.met}>
-        <Icon name={c.met ? 'check' : 'dot'} size={12} />
+      <span class="crit-chip {mark.kind}">
+        <Icon name={mark.icon} size={12} />
         <span class="crit-label" title={names[c.id] || c.id}>{names[c.id] || c.id}</span>
-        <span class="sr-only">{c.met ? 'met' : 'not met'}</span>
+        <span class="sr-only">{mark.label}</span>
       </span>
       {#if ev.headline}<span class="ev-text" dir="auto">{ev.headline}</span>{/if}
       {#if ev.output}
@@ -64,6 +66,10 @@
   .crit-chip.met {
     background: var(--success-soft);
     color: var(--success);
+  }
+  .crit-chip.unmet {
+    background: var(--danger-soft);
+    color: var(--danger);
   }
   .crit-label {
     overflow: hidden;
