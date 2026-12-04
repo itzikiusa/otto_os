@@ -480,7 +480,7 @@ impl LiveRuntime {
             s.insert(session.tab_id.clone(), session.clone());
         }
         if let Some(url) = initial_url {
-            session.start_initial_navigation(url);
+            drop(session.start_initial_navigation(url));
         }
         drop(serial);
         self.ensure_janitor();

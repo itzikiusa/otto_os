@@ -28,7 +28,7 @@ function setup(overrides: Record<string, unknown> = {}) {
   warned.length = 0; stored.length = 0;
   const source = readFileSync(new URL('../src/modules/vault/vault.svelte.ts', import.meta.url), 'utf8');
   const context = {
-    exports: {} as Record<string, any>, $state: (v: unknown) => v,
+    exports: {} as Record<string, any>, $state: Object.assign((v: unknown) => v, { raw: (v: unknown) => v }),
     require: strictRequire([
       ['/treeRefresh', {refreshVisibleTree}],
       ['/backlinkPaging', backlinkPaging],

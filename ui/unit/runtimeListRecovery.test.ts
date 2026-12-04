@@ -97,6 +97,12 @@ test('live session.deleted, session.closed, and turn.terminal update the Threads
   assert.equal(runtimeThreads.byId['t-close'].status, 'closed');
   assert.equal(runtimeThreads.byId['t-close'].background_tasks.length, 0);
 
+  // patchMeta replaces the $state.raw map reference so Svelte subscribers wake up.
+  const beforeMap = runtimeThreads.byId;
+  runtimeThreads.patchMeta('t-stop', { resume_at: '2026-12-04T06:00:00Z' });
+  assert.notEqual(runtimeThreads.byId, beforeMap);
+  assert.equal((runtimeThreads.get('t-stop')?.meta as Record<string, unknown> | null)?.resume_at, '2026-12-04T06:00:00Z');
+
   // session.deleted removes thread from byId and closes open pane.
   emit({ event: { session_id: 't-del', sequence: 4, ts: '2026-12-02T12:03:00Z', type: 'session.deleted' } });
   assert.equal(runtimeThreads.byId['t-del'], undefined);

@@ -212,6 +212,8 @@ pub struct LiveSession {
     inner: StdMutex<Inner>,
     emulation_lock: AsyncMutex<()>,
     devtools_lock: AsyncMutex<()>,
+    initial_navigation: otto_core::cancel_signal::CancelSignal,
+    initial_navigation_lock: AsyncMutex<()>,
     viewers: StdMutex<HashMap<u64, Viewer>>,
     input_budget: Arc<tokio::sync::Semaphore>,
     next_viewer: AtomicU64,
@@ -322,6 +324,8 @@ impl LiveSession {
             }),
             emulation_lock: AsyncMutex::new(()),
             devtools_lock: AsyncMutex::new(()),
+            initial_navigation: Default::default(),
+            initial_navigation_lock: AsyncMutex::new(()),
             viewers: StdMutex::new(HashMap::new()),
             input_budget: Arc::new(tokio::sync::Semaphore::new(2 * 1024 * 1024)),
             next_viewer: AtomicU64::new(1),
@@ -1381,10 +1385,19 @@ impl LiveSession {
 
     // ------------------------------------------------------------ navigation
 
-    pub(super) fn start_initial_navigation(self: &Arc<Self>, url: String) {
+    pub(super) fn start_initial_navigation(self: &Arc<Self>, url: String) -> JoinHandle<()> {
         let session = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = session.navigate(NavAction::Goto, Some(url)).await {
+            let _initial = session.initial_navigation_lock.lock().await;
+            let result = tokio::select! {
+                biased;
+                _ = session.initial_navigation.cancelled() => return,
+                result = session.navigate_inner(NavAction::Goto, Some(url)) => result,
+            };
+            if session.initial_navigation.is_cancelled() {
+                return;
+            }
+            if let Err(e) = result {
                 let msg = match e {
                     LiveError::Blocked(host) => ServerMsg::Blocked {
                         host,
@@ -1397,10 +1410,22 @@ impl LiveSession {
                 }
                 session.broadcast_msg(msg);
             }
-        });
+        })
     }
 
     pub async fn navigate(&self, action: NavAction, url: Option<String>) -> Result<(), LiveError> {
+        self.initial_navigation.cancel();
+        // Wait only for the initial future to observe cancellation. Any CDP
+        // command it already sent precedes the person's command in the pipe.
+        drop(self.initial_navigation_lock.lock().await);
+        self.navigate_inner(action, url).await
+    }
+
+    async fn navigate_inner(
+        &self,
+        action: NavAction,
+        url: Option<String>,
+    ) -> Result<(), LiveError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(LiveError::NotFound);
         }
@@ -2221,6 +2246,7 @@ impl LiveSession {
     pub async fn close(self: &Arc<Self>, reason: &'static str) {
         let mut done = self.close_done.subscribe();
         if !self.closed.swap(true, Ordering::SeqCst) {
+            self.initial_navigation.cancel();
             let session = self.clone();
             tokio::spawn(async move {
                 session.teardown(reason).await;
@@ -2572,6 +2598,8 @@ mod tests {
             }),
             emulation_lock: AsyncMutex::new(()),
             devtools_lock: AsyncMutex::new(()),
+            initial_navigation: Default::default(),
+            initial_navigation_lock: AsyncMutex::new(()),
             viewers: StdMutex::new(HashMap::new()),
             input_budget: Arc::new(tokio::sync::Semaphore::new(2 * 1024 * 1024)),
             next_viewer: AtomicU64::new(1),
@@ -2602,6 +2630,34 @@ mod tests {
 
     fn test_session() -> (Arc<LiveSession>, tokio::io::DuplexStream) {
         build_test_session(false)
+    }
+
+    #[tokio::test]
+    async fn an_explicit_navigation_discards_the_initial_failure() {
+        let (session, mut read, mut write) = test_live_session();
+        let initial_navigation = session.start_initial_navigation("https://8.8.8.8/".into());
+        let initial = read_cdp_frame(&mut read).await;
+        assert_eq!(initial["method"], "Page.navigate");
+        let explicit = tokio::spawn({
+            let session = session.clone();
+            async move {
+                session
+                    .navigate(NavAction::Goto, Some("https://1.1.1.1/".into()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let command = read_cdp_frame(&mut read).await;
+        assert_eq!(command["params"]["url"], "https://1.1.1.1/");
+        write_cdp_frame(&mut write, json!({"id":command["id"], "result":{}})).await;
+        explicit.await.unwrap();
+        write_cdp_frame(
+            &mut write,
+            json!({"id":initial["id"], "result":{"errorText":"net::ERR_FAILED"}}),
+        )
+        .await;
+        initial_navigation.await.unwrap();
+        assert!(session.inner.lock().unwrap().initial_error.is_none());
     }
 
     #[tokio::test]

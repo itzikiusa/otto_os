@@ -242,6 +242,7 @@ pub fn spawn_post_listen_work<F>(
     ready.as_mut().enable();
     otto_core::supervise::spawn_boxed(async move {
         ready.await;
+        ctx.agent_runtime.arm_resumes();
         let t = std::time::Instant::now();
         tokio::join!(
             ctx.plugins.start_enabled(),

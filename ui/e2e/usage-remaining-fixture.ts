@@ -113,13 +113,20 @@ export function cannedLimits(now = Date.now()): unknown {
   };
 }
 
-/** Answer GET /usage/limits from the page with `body` (or a 500). */
+const isLimitsUrl = (url: URL) => url.pathname.endsWith('/api/v1/usage/limits');
+
+/** Answer GET /usage/limits (including `?refresh=1`) from the page with `body` (or a 500). */
 export async function routeLimits(page: Page, body: unknown | 'error'): Promise<void> {
-  await page.route('**/api/v1/usage/limits', (route) =>
+  await page.route(isLimitsUrl, (route) =>
     body === 'error'
       ? route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ code: 'internal', message: 'read provider limits: e2e failure' }) })
       : route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) }),
   );
+}
+
+/** Remove the route installed by {@link routeLimits}. */
+export async function unrouteLimits(page: Page): Promise<void> {
+  await page.unroute(isLimitsUrl);
 }
 
 export const remaining = (page: Page) => page.getByTestId('usage-remaining');

@@ -657,11 +657,8 @@ impl UsageTailer {
     /// responses and correction baselines, so cursors can safely point past a
     /// held response and late corrections remain exact after restart.
     ///
-    /// Once a full state is stored, the four big parts go in only when their
-    /// dirty flag says they changed; the journal keeps the stored rows of the
-    /// parts left out. `native` alone is ~95% of a real journal's rows, and a
-    /// Claude-only pass never touches it. The small parts have no flags and
-    /// always go in (the journal still writes only their changed rows).
+    /// Once initialized, native records go in by dirty key, while other
+    /// changed parts are diffed by the journal.
     fn checkpoint(&self) -> serde_json::Value {
         let all = !self.checkpoint_initialized;
         let mut state = serde_json::json!({
@@ -677,7 +674,7 @@ impl UsageTailer {
         if all || self.codex_counters_dirty {
             state["codex"] = self.codex_counters.checkpoint();
         }
-        if all || self.native.dirty {
+        if all {
             state["native"] = serde_json::json!(self.native);
         }
         state
@@ -731,17 +728,26 @@ impl UsageTailer {
             return Ok(());
         }
         // Serialization of the bounded state runs off the runtime worker too.
-        let checkpoint = blocking_io(|| self.checkpoint());
+        let (checkpoint, edits) = blocking_io(|| {
+            let edits = if self.checkpoint_initialized && self.native.dirty {
+                self.native.checkpoint_edits()
+            } else {
+                Vec::new()
+            };
+            (self.checkpoint(), edits)
+        });
         self.commit_failed = true;
         self.usage
-            .commit_ingestion(checkpoint, &self.pending_events)
+            .commit_ingestion_with_edits(checkpoint, edits, &self.pending_events)
             .await
             .map_err(|e| e.to_string())?;
         self.pending_events.clear();
         self.cursors.checkpoint_committed();
         self.seen.checkpoint_committed();
         self.codex_counters_dirty = false;
-        self.native.dirty = false;
+        if self.native.dirty || !self.checkpoint_initialized {
+            self.native.checkpoint_committed();
+        }
         self.commit_failed = false;
         self.checkpoint_initialized = true;
         Ok(())

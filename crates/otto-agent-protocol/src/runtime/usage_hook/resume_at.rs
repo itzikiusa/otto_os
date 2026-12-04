@@ -6,7 +6,7 @@
 //! was changed or cleared meanwhile or the thread was closed.
 
 use chrono::{DateTime, Utc};
-use otto_core::agent_runtime::RuntimeSession;
+use otto_core::agent_runtime::{RuntimeSession, RuntimeSessionStatus};
 use otto_core::{Id, Result};
 use serde_json::Value;
 
@@ -31,6 +31,14 @@ pub fn resume_at_in(meta: Option<&Value>) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
+pub(in crate::runtime) fn clear_resume_meta(session: &mut RuntimeSession) {
+    if let Some(Value::Object(meta)) = session.meta.as_mut() {
+        if meta.remove(RESUME_AT).is_some() && meta.is_empty() {
+            session.meta = None;
+        }
+    }
+}
+
 impl AgentRuntime {
     /// Arm the thread's one resume at `at`, or cancel it (`None`).
     pub async fn set_resume_at(
@@ -46,10 +54,13 @@ impl AgentRuntime {
         // Under the timers' lock: the old timer goes, and none of them can
         // check-and-clear between this write and the new arm.
         let mut timers = self.inner.resume_timers.lock().await;
+        if at.is_some() && self.get(id).await?.status == RuntimeSessionStatus::Closed {
+            return Err(otto_core::Error::Conflict("the session is closed".into()));
+        }
+        let s = self.update_thread_meta(id, patch).await?;
         if let Some(old) = timers.remove(id) {
             old.abort();
         }
-        let s = self.update_thread_meta(id, patch).await?;
         if let Some(t) = at {
             timers.insert(id.clone(), self.arm_resume(id.clone(), t));
         }
@@ -62,13 +73,6 @@ impl AgentRuntime {
     pub(in crate::runtime) async fn cancel_resume(&self, id: &Id) {
         if self.get(id).await.is_ok_and(|s| resume_at_of(&s).is_some()) {
             let _ = self.set_resume_at(id, None).await;
-        }
-    }
-
-    /// Drop the thread's armed timer (it closed or was deleted).
-    pub(in crate::runtime) async fn drop_resume_timer(&self, id: &Id) {
-        if let Some(t) = self.inner.resume_timers.lock().await.remove(id) {
-            t.abort();
         }
     }
 
@@ -107,12 +111,12 @@ impl AgentRuntime {
         .abort_handle()
     }
 
-    /// After `recover`: re-arm every stored resume (one already due fires
-    /// now). Returns `touched` unchanged, so `recover` can hand it on.
-    pub(in crate::runtime) fn arm_resumes(&self, touched: usize) -> usize {
+    /// Re-arm persisted resumes after recovery. An overdue timer fires now,
+    /// so the daemon calls this once it can issue new session credentials.
+    pub fn arm_resumes(&self) {
         let rt = self.clone();
         tokio::spawn(async move {
-            let Ok(ids) = rt.inner.repo.session_ids().await else {
+            let Ok(ids) = rt.inner.repo.armed_resume_ids().await else {
                 return;
             };
             for sid in ids {
@@ -127,7 +131,6 @@ impl AgentRuntime {
                 }
             }
         });
-        touched
     }
 }
 

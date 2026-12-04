@@ -77,12 +77,18 @@
   });
 
   // Structured threads come from the Threads runtime store — its own chunk,
-  // loaded after first paint so the terminal is never behind it.
+  // loaded after first paint so the terminal is never behind it (and skipped
+  // entirely while Hide threads is on, loading on demand if turned back off).
   let rt = $state<RuntimeStore | null>(null);
   let nav = $state<ThreadNav | null>(null);
   let live = $state<InboxLive | null>(null);
   let meterReady = $state(false);
-  onMount(() => {
+  // Grouping, folded workspaces, and Hide threads belong to the signed-in
+  // person across workspace switches, sidebar remounts, and AgentsPage (⌥⌘N).
+  const preferences = $derived(agentsInboxState.preferences);
+  const hideThreads = $derived(preferences.hideThreads);
+  $effect(() => {
+    if (hideThreads || rt) return;
     let gone = false;
     const cancel = whenIdle(() => {
       void startThreadFeeds().then(([m, n, i]) => {
@@ -100,16 +106,11 @@
   // Mount the footer usage meter only after the initial session list settles so
   // an empty workspace (which hides this pane) never fires a throwaway /usage/limits GET.
   $effect(() => {
-    if (meterReady || !ws.listSettled || !rt) return;
+    if (meterReady || !ws.listSettled || (!rt && !hideThreads)) return;
     return whenIdle(() => {
       meterReady = true;
     }, 300);
   });
-
-  // Grouping, folded workspaces, and Hide threads belong to the signed-in
-  // person across workspace switches, sidebar remounts, and AgentsPage (⌥⌘N).
-  const preferences = $derived(agentsInboxState.preferences);
-  const hideThreads = $derived(preferences.hideThreads);
   const collapsed = $derived(new Set(preferences.collapsed));
   function isFiltering(): boolean {
     return query.trim() !== '' || ws.needsYouFilter;

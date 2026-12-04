@@ -41,6 +41,12 @@ export interface PersonalAgent {
   updated_at: string;
 }
 
+/** `GET /workspaces/{id}/personal-agents?include_details=true` list item. */
+export interface PersonalAgentListItem extends PersonalAgent {
+  autonomy?: PersonalAgentAutonomy;
+  schedules?: PersonalAgentSchedule[];
+}
+
 /** `GET /personal-agents/templates` — one New-agent template (the one source
  *  is `docs/contracts/personal-agent-templates.json`). */
 export interface PersonalAgentTemplate {

@@ -4,6 +4,7 @@
 //! source advancement and ClickHouse visibility. Never delete/recreate a corrupt
 //! journal: a failure must stop ingestion, preserving evidence for recovery.
 
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -35,8 +36,14 @@ pub(crate) const OUTBOX_MAX: u64 = 100_000;
 /// below SQLite's variable limit while cutting per-row round-trips ~50×).
 const BATCH_ROWS: usize = 50;
 
+/// Replace or remove a checkpoint subtree. Paths retain the old journal
+/// encoding, so previous builds can read these rows too.
+pub(crate) type CheckpointEdits = Vec<(Vec<String>, Option<Value>)>;
+
 pub(crate) struct IngestionJournal {
     pool: SqlitePool,
+    // Small top-level parts are still diffed here. The native ledger is
+    // already held by the tailer and updates SQLite by dirty key.
     parts: tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
 }
 
@@ -67,7 +74,9 @@ impl IngestionJournal {
             )));
         }
         let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT path,payload FROM checkpoint_parts")
+            sqlx::query_as("SELECT path,payload FROM checkpoint_parts WHERE path < ? OR path >= ?")
+                .bind(top_prefix("native"))
+                .bind(format!("{}~", top_prefix("native")))
                 .fetch_all(&pool)
                 .await?;
         Ok(Self {
@@ -77,20 +86,48 @@ impl IngestionJournal {
     }
 
     pub async fn checkpoint(&self) -> Result<Option<Value>, sqlx::Error> {
-        let parts = self.parts.lock().await;
-        if parts.is_empty() {
-            return Ok(None);
-        }
-        inflate(&parts).map(Some)
+        let pool = self.pool.clone();
+        let runtime = tokio::runtime::Handle::current();
+        // Stream into one decoded tree. A legacy journal can have about a
+        // million rows and should not need a second serialized heap copy.
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(async move {
+                let mut root = None;
+                let mut rows = sqlx::query_as::<_, (String, String)>(
+                    "SELECT path,payload FROM checkpoint_parts ORDER BY path",
+                )
+                .fetch(&pool);
+                while let Some((path, payload)) = rows.try_next().await? {
+                    inflate_row(
+                        root.get_or_insert_with(|| serde_json::json!({})),
+                        &path,
+                        &payload,
+                    )?;
+                }
+                Ok(root)
+            })
+        })
+        .await
+        .map_err(|e| sqlx::Error::Protocol(format!("checkpoint reader: {e}")))?
     }
 
     /// `checkpoint` carries only the top-level parts that may have changed;
     /// stored rows under any other top-level key stay as they are. Rebuilding
     /// and diffing the whole state (~400k rows on a real journal) on every
     /// commit held ~650 MB resident and cost ~350 ms a pass.
+    #[cfg(test)]
     pub async fn commit(
         &self,
         checkpoint: Value,
+        events: &[crate::UsageEvent],
+    ) -> Result<(), sqlx::Error> {
+        self.commit_with_edits(checkpoint, Vec::new(), events).await
+    }
+
+    pub async fn commit_with_edits(
+        &self,
+        mut checkpoint: Value,
+        edits: CheckpointEdits,
         events: &[crate::UsageEvent],
     ) -> Result<(), sqlx::Error> {
         // Pre-serialize outbox payloads before locking `parts` or opening the
@@ -108,12 +145,39 @@ impl IngestionJournal {
         }
         // Only changed leaves/chunks hit disk. Flattening a bounded checkpoint
         // runs on a blocking pool, not on a Tokio worker; idle scans skip commit.
-        let (tops, next) = tokio::task::spawn_blocking(move || {
+        let (tops, next, deletes, native_rows) = tokio::task::spawn_blocking(move || {
+            let mut deletes = Vec::new();
+            let mut native_rows = std::collections::BTreeMap::new();
+            if let Some(native) = checkpoint.as_object_mut().and_then(|m| m.remove("native")) {
+                deletes.push(top_prefix("native"));
+                native_rows = flatten(&serde_json::json!({"native": native}));
+            }
+            for (path, value) in edits {
+                let mut key = serde_json::to_string(&path).expect("string path");
+                // An exact deletion clears an empty map marker before its
+                // first child arrives. A subtree deletion also clears old
+                // releases' individual fields under an updated record.
+                if path.len() > 2 {
+                    key.pop();
+                    deletes.push(key.clone());
+                    key.push(']');
+                }
+                if let Some(value) = value {
+                    native_rows.insert(key, value.to_string());
+                } else if path.len() <= 2 {
+                    deletes.push(key);
+                }
+            }
             let tops: Vec<String> = checkpoint
                 .as_object()
                 .map(|m| m.keys().map(|k| top_prefix(k)).collect())
                 .unwrap_or_default();
-            (tops, flatten(&checkpoint))
+            let next = if tops.is_empty() {
+                Default::default()
+            } else {
+                flatten(&checkpoint)
+            };
+            (tops, next, deletes, native_rows)
         })
         .await
         .map_err(|e| sqlx::Error::Protocol(format!("checkpoint worker: {e}")))?;
@@ -135,7 +199,12 @@ impl IngestionJournal {
             .filter(|(key, value)| previous.get(*key) != Some(*value))
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        if stale.is_empty() && changed.is_empty() && serialized_events.is_empty() {
+        if stale.is_empty()
+            && changed.is_empty()
+            && deletes.is_empty()
+            && native_rows.is_empty()
+            && serialized_events.is_empty()
+        {
             return Ok(());
         }
         let mut tx = self.pool.begin().await?;
@@ -161,7 +230,27 @@ impl IngestionJournal {
             qb.push(")");
             qb.build().execute(&mut *tx).await?;
         }
-        for chunk in changed.chunks(BATCH_ROWS) {
+        for chunk in deletes.chunks(BATCH_ROWS) {
+            let mut qb = sqlx::QueryBuilder::new("DELETE FROM checkpoint_parts WHERE ");
+            let mut clauses = qb.separated(" OR ");
+            for prefix in chunk {
+                clauses
+                    .push("(path >= ")
+                    .push_bind_unseparated(prefix)
+                    .push_unseparated(" AND path < ")
+                    .push_bind_unseparated(format!("{prefix}~"))
+                    .push_unseparated(")");
+            }
+            qb.build().execute(&mut *tx).await?;
+        }
+        let native_rows: Vec<_> = native_rows
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        for chunk in [&changed[..], &native_rows[..]]
+            .into_iter()
+            .flat_map(|rows| rows.chunks(BATCH_ROWS))
+        {
             let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
                 sqlx::QueryBuilder::new("INSERT INTO checkpoint_parts(path, payload) ");
             qb.push_values(chunk, |mut b, (key, value)| {
@@ -323,24 +412,30 @@ fn flatten(value: &Value) -> std::collections::BTreeMap<String, String> {
     out
 }
 
+fn inflate_row(root: &mut Value, path: &str, payload: &str) -> Result<(), sqlx::Error> {
+    let path: Vec<String> =
+        serde_json::from_str(path).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let value = serde_json::from_str(payload).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let mut cursor = root;
+    for key in path {
+        if !cursor.is_object() {
+            *cursor = serde_json::json!({});
+        }
+        cursor = cursor
+            .as_object_mut()
+            .expect("object")
+            .entry(key)
+            .or_insert(Value::Null);
+    }
+    *cursor = value;
+    Ok(())
+}
+
+#[cfg(test)]
 fn inflate(parts: &std::collections::BTreeMap<String, String>) -> Result<Value, sqlx::Error> {
     let mut root = serde_json::json!({});
     for (path, payload) in parts {
-        let path: Vec<String> =
-            serde_json::from_str(path).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        let value = serde_json::from_str(payload).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        let mut cursor = &mut root;
-        for key in path {
-            if !cursor.is_object() {
-                *cursor = serde_json::json!({});
-            }
-            cursor = cursor
-                .as_object_mut()
-                .expect("object")
-                .entry(key)
-                .or_insert(Value::Null);
-        }
-        *cursor = value;
+        inflate_row(&mut root, path, payload)?;
     }
     Ok(root)
 }
@@ -541,6 +636,50 @@ mod tests {
         let reopened = IngestionJournal::open(&path).await.unwrap();
         assert_eq!(reopened.checkpoint().await.unwrap().as_ref(), states.last());
         assert!(reopened.pending(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_edits_replace_legacy_subtrees_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite3");
+        let journal = IngestionJournal::open(&path).await.unwrap();
+        let old = json!({"version":1,"native":{"totals":{"key":{"usage":{"output":1}},"key-long":{"usage":{"output":7}}},"aliases":{}}});
+        journal.commit(old.clone(), &[]).await.unwrap();
+        let edits = || {
+            vec![
+                (
+                    vec!["native".into(), "totals".into(), "key".into()],
+                    Some(json!({"usage":{"output":2},"seq":1})),
+                ),
+                (vec!["native".into(), "aliases".into()], None),
+                (
+                    vec!["native".into(), "aliases".into(), "a".into()],
+                    Some(json!("key")),
+                ),
+            ]
+        };
+        sqlx::query("CREATE TRIGGER fail_outbox BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'simulated disk full'); END")
+            .execute(&journal.pool).await.unwrap();
+        assert!(journal
+            .commit_with_edits(json!({"version":1}), edits(), &[event()])
+            .await
+            .is_err());
+        assert_eq!(journal.checkpoint().await.unwrap(), Some(old));
+        sqlx::query("DROP TRIGGER fail_outbox")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        journal
+            .commit_with_edits(json!({"version":1}), edits(), &[event()])
+            .await
+            .unwrap();
+        journal.pool.close().await;
+        let journal = IngestionJournal::open(&path).await.unwrap();
+        let expected = json!({"version":1,"native":{"totals":{"key":{"usage":{"output":2},"seq":1},"key-long":{"usage":{"output":7}}},"aliases":{"a":"key"}}});
+        assert_eq!(journal.checkpoint().await.unwrap(), Some(expected.clone()));
+        // The previous reader still reconstructs the same state from these rows.
+        assert_eq!(inflate(&stored_rows(&journal).await).unwrap(), expected);
+        assert_eq!(journal.pending(10).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

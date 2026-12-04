@@ -73,14 +73,6 @@ const VIEW_MODE_KEY = 'otto_vault_view';
 const TABS_KEY = 'otto_vault_tabs';
 const RECENTS_KEY = 'otto_vault_recents';
 
-// Unit-test shim: `vaultStore.test.ts` runs this file in a VM with a plain
-// `$state = (v) => v` stub (no `.raw`). In Vite/Svelte builds `$state.raw` is
-// compiled away before runtime and `globalThis['$state']` is undefined.
-const _vaultGlobal = globalThis as Record<string, unknown>;
-if (typeof _vaultGlobal['$state'] === 'function' && !('raw' in _vaultGlobal['$state'])) {
-  (_vaultGlobal['$state'] as { raw?: <T>(v: T) => T }).raw = (v) => v;
-}
-
 class VaultStore {
   vaults = $state.raw<Vault[]>([]);
   current = $state.raw<Vault | null>(null);

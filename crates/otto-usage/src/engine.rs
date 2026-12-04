@@ -975,6 +975,16 @@ impl UsageEngine {
         checkpoint: serde_json::Value,
         events: &[UsageEvent],
     ) -> Result<()> {
+        self.commit_ingestion_with_edits(checkpoint, Vec::new(), events)
+            .await
+    }
+
+    pub(crate) async fn commit_ingestion_with_edits(
+        &self,
+        checkpoint: serde_json::Value,
+        edits: crate::ingestion::CheckpointEdits,
+        events: &[UsageEvent],
+    ) -> Result<()> {
         let mut accepted = if self.config().enabled {
             events.to_vec()
         } else {
@@ -985,7 +995,7 @@ impl UsageEngine {
         }
         self.ingestion()
             .await?
-            .commit(checkpoint, &accepted)
+            .commit_with_edits(checkpoint, edits, &accepted)
             .await
             .map_err(journal_error)?;
         if !accepted.is_empty() {

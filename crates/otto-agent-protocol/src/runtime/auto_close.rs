@@ -200,6 +200,7 @@ impl AgentRuntime {
         let live = if let Some(entry) = self.inner.live.get(id) {
             Arc::clone(entry.value())
         } else {
+            let mut timers = self.inner.resume_timers.lock().await;
             let load_lock = self.inner.loading.handle(id);
             let _loading = load_lock.lock().await;
             if let Some(entry) = self.inner.live.get(id) {
@@ -227,8 +228,12 @@ impl AgentRuntime {
                     let seq = rec.seq_reserved.max(rec.session.last_sequence) + 1;
                     self.inner.repo.reserve_seq(id, seq).await?;
                     self.inner.repo.set_closed(id).await?;
+                    if let Some(timer) = timers.remove(id) {
+                        timer.abort();
+                    }
                     retire(&self.inner, &rec.session);
                     let mut session = rec.session;
+                    super::usage_hook::resume_at::clear_resume_meta(&mut session);
                     session.status = RuntimeSessionStatus::Closed;
                     session.last_sequence = seq;
                     let ev = Arc::new(RuntimeEvent {
@@ -241,15 +246,20 @@ impl AgentRuntime {
                     return Ok(true);
                 }
                 drop(_loading);
+                drop(timers);
                 self.live(id).await?
             }
         };
         let closed = {
             let _prompt = live.prompt_lock.lock().await;
+            let mut timers = self.inner.resume_timers.lock().await;
             let mut st = live.lock();
             if !idle_enough(&st, cutoff) {
                 false
             } else {
+                if let Some(timer) = timers.remove(id) {
+                    timer.abort();
+                }
                 close_locked(&self.inner, &live, &mut st);
                 true
             }

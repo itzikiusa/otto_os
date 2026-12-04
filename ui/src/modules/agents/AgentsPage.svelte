@@ -85,9 +85,10 @@
     }),
   );
   // The per-session task roll-up (row tooltips, pane header); live from events after.
+  // Skip when the workspace has no sessions yet (saves a cold-boot HTTP fetch).
   $effect(() => {
     const w = ws.currentId;
-    if (w) activity.ensureSummary(w);
+    if (w && ws.sessions.length > 0) activity.ensureSummary(w);
   });
 
   // First-run coach: a guided path from a fresh account to a launched agent.

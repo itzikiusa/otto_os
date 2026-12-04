@@ -126,10 +126,10 @@ test('workflow instructions: late save cannot switch the active workflow', async
   const discard = page.getByRole('button', { name: 'Discard', exact: true });
   if (await discard.isVisible()) await discard.click();
   const title = page.getByTestId('page-header').first().getByRole('heading', { level: 1 });
-  await expect(title).toHaveText('Beta review');
+  await expect(title).toHaveAttribute('title', 'Beta review');
   release();
   await expect(page.getByText('Saved', { exact: true })).toBeVisible();
-  await expect(title).toHaveText('Beta review');
+  await expect(title).toHaveAttribute('title', 'Beta review');
   await expect(page).toHaveURL(new RegExp(`#/workflows/${second}$`));
 });
 
@@ -140,9 +140,16 @@ test('personal agent: failed save preserves form and a retry creates the agent',
     ? r.fulfill({ status: 503, json: { code: 'upstream', message: 'Agent storage temporarily unavailable' } }) : r.continue());
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto('/#/personal-agents');
-  // The rail's "+" opens the quick create.
-  const add = page.getByTestId('pa-rail-add').or(page.getByRole('button', { name: 'Set up your main agent', exact: true }));
-  await add.first().click();
+  // Seeded workspaces open on the switcher; empty workspaces show the setup CTA.
+  const switcher = page.getByTestId('pa-agent-switcher');
+  const setupBtn = page.getByRole('button', { name: 'Set up your main agent', exact: true });
+  await expect(switcher.or(setupBtn).first()).toBeVisible({ timeout: 15_000 });
+  if (await switcher.isVisible()) {
+    await switcher.click();
+    await page.getByRole('menuitem', { name: 'New agent…', exact: true }).click();
+  } else {
+    await setupBtn.click();
+  }
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('Name', { exact: true }).fill('Offline review assistant');
   await dialog.getByRole('button', { name: 'Create', exact: true }).click();
@@ -153,8 +160,8 @@ test('personal agent: failed save preserves form and a retry creates the agent',
   fail = false;
   await dialog.getByRole('button', { name: 'Create', exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  // On a phone the rail is a strip of faces; each keeps its name as its label.
-  await expect(page.getByRole('button', { name: 'Offline review assistant', exact: true }).first()).toBeVisible();
+  // Creating selects the new agent in the conversation switcher.
+  await expect(page.getByTestId('pa-agent-switcher')).toContainText('Offline review assistant');
 });
 
 test('workflow graph: completing Save retains edits made while saving', async ({ page }) => {

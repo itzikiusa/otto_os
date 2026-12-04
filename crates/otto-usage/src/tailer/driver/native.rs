@@ -25,6 +25,12 @@ pub(super) struct NativeState {
     next_seq: u64,
     #[serde(skip)]
     pub(super) dirty: bool,
+    #[serde(skip)]
+    totals_changed: HashSet<String>,
+    #[serde(skip)]
+    aliases_changed: HashSet<String>,
+    #[serde(skip)]
+    agy_files_changed: HashSet<String>,
     /// Per Antigravity DB (keyed by its lossy path): the fingerprint it was
     /// last read at and the incremental read mark. Persisted so a restart
     /// does not re-read every DB; older checkpoints lack it, which costs one
@@ -47,6 +53,46 @@ fn is_zero(n: &u64) -> bool {
 }
 
 impl NativeState {
+    pub(super) fn checkpoint_edits(&self) -> crate::ingestion::CheckpointEdits {
+        fn collect<T: serde::Serialize>(
+            name: &str,
+            map: &HashMap<String, T>,
+            changed: &HashSet<String>,
+            edits: &mut crate::ingestion::CheckpointEdits,
+        ) {
+            edits.push((
+                vec!["native".into(), name.into()],
+                map.is_empty().then(|| serde_json::json!({})),
+            ));
+            for key in changed {
+                edits.push((
+                    vec!["native".into(), name.into(), key.clone()],
+                    map.get(key).map(|value| serde_json::json!(value)),
+                ));
+            }
+        }
+        let mut edits = vec![(
+            vec!["native".into(), "next_seq".into()],
+            Some(serde_json::json!(self.next_seq)),
+        )];
+        collect("totals", &self.totals, &self.totals_changed, &mut edits);
+        collect("aliases", &self.aliases, &self.aliases_changed, &mut edits);
+        collect(
+            "agy_files",
+            &self.agy_files,
+            &self.agy_files_changed,
+            &mut edits,
+        );
+        edits
+    }
+
+    pub(super) fn checkpoint_committed(&mut self) {
+        self.totals_changed.clear();
+        self.aliases_changed.clear();
+        self.agy_files_changed.clear();
+        self.dirty = false;
+    }
+
     /// Drop every baseline (and alias) whose key starts with one of
     /// `prefixes` — the records of a source that no longer exists.
     fn forget_prefixes(&mut self, prefixes: &[String]) {
@@ -55,8 +101,20 @@ impl NativeState {
         }
         let gone = |k: &str| prefixes.iter().any(|p| k.starts_with(p.as_str()));
         let before = self.totals.len() + self.aliases.len();
-        self.totals.retain(|k, _| !gone(k));
-        self.aliases.retain(|k, v| !gone(k) && !gone(v));
+        self.totals.retain(|k, _| {
+            if gone(k) {
+                self.totals_changed.insert(k.clone());
+                return false;
+            }
+            true
+        });
+        self.aliases.retain(|k, v| {
+            if gone(k) || gone(v) {
+                self.aliases_changed.insert(k.clone());
+                return false;
+            }
+            true
+        });
         if self.totals.len() + self.aliases.len() != before {
             self.dirty = true;
         }
@@ -96,13 +154,19 @@ impl NativeState {
             }
             !drop
         });
-        self.aliases
-            .retain(|k, v| !removed.contains(k) && !removed.contains(v));
+        self.aliases.retain(|k, v| {
+            if removed.contains(k) || removed.contains(v) {
+                self.aliases_changed.insert(k.clone());
+                return false;
+            }
+            true
+        });
         self.dirty = true;
         tracing::debug!(
             "usage tailer: evicted {} native baseline(s) past the cap",
             removed.len()
         );
+        self.totals_changed.extend(removed);
     }
 
     /// A provider can add response ids after its first usage snapshot. Retain
@@ -126,6 +190,7 @@ impl NativeState {
         for alias in std::iter::once(key).chain(aliases.iter().map(String::as_str)) {
             if self.aliases.get(alias) != Some(&canonical) {
                 self.aliases.insert(alias.to_owned(), canonical.clone());
+                self.aliases_changed.insert(alias.to_owned());
                 self.dirty = true;
             }
         }
@@ -138,10 +203,14 @@ impl NativeState {
         usage: &ParsedUsage,
         cost: Option<f64>,
     ) -> Option<(ParsedUsage, Option<f64>)> {
-        if !self.totals.contains_key(key) {
+        let new = !self.totals.contains_key(key);
+        if new {
             self.enforce_cap();
         }
         let old = self.totals.entry(key.to_owned()).or_default();
+        if new || old.usage.model != usage.model {
+            self.totals_changed.insert(key.to_owned());
+        }
         let delta = ParsedUsage {
             model: usage.model.clone(),
             input: usage.input.saturating_sub(old.usage.input),
@@ -177,6 +246,7 @@ impl NativeState {
         // commit with the owed event: the journal stores `native` only when
         // it is dirty.
         self.dirty = true;
+        self.totals_changed.insert(key.to_owned());
         self.next_seq += 1;
         old.seq = self.next_seq;
         Some((delta, cost_delta))
@@ -456,6 +526,7 @@ impl super::UsageTailer {
             if snapshot.mark != mark {
                 self.native.dirty = true;
             }
+            self.native.agy_files_changed.insert(key.clone());
             self.native.agy_files.insert(
                 key,
                 agy::FileState {
@@ -498,6 +569,7 @@ impl super::UsageTailer {
         let mut prefixes = Vec::new();
         for key in gone {
             self.native.agy_files.remove(&key);
+            self.native.agy_files_changed.insert(key.clone());
             self.native.dirty = true;
             if let Some(stem) = std::path::Path::new(&key).file_stem() {
                 if !live_stems.contains(stem) {

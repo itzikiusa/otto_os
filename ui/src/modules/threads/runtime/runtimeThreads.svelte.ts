@@ -113,7 +113,7 @@ class RuntimeThreads {
   /** Per-parent index of live child threads (oldest first) so callers avoid
    *  scanning `Object.values(byId)` on every unrelated thread tick. */
   childrenByParentId = $state.raw<Record<string, RuntimeSession[]>>({});
-  get byId(): Record<string, RuntimeSession> { return this.allById; }
+  get byId(): Readonly<Record<string, RuntimeSession>> { return this.allById; }
   set byId(next: Record<string, RuntimeSession>) { this.commitPartitioned(next); }
   /** Threads in Plan mode: every prompt asks for a plan until the person
    *  leaves it (the daemon's `plan` is per prompt). This window only. */
@@ -212,11 +212,11 @@ class RuntimeThreads {
     for (const pid of Object.keys(nextChildren)) nextChildren[pid].sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
     this.allById = all; this.liveById = nextLive; this.closedById = nextClosed; this.childrenByParentId = nextChildren;
   }
-  /** All child threads (live + closed) of `parentId` (oldest first), O(1) indexed lookup. */
+  /** Child threads of `parentId` (oldest first), O(1) indexed lookup. */
   allChildrenOf(parentId: string | null | undefined): RuntimeSession[] { return parentId ? (this.childrenByParentId[parentId] ?? []) : []; }
-  /** Live child threads of `parentId` (oldest first), indexed lookup. */
   childrenOf(parentId: string | null | undefined): RuntimeSession[] { return parentId ? (this.childrenByParentId[parentId] ?? []).filter((s) => s.status !== 'closed') : []; }
   patchUiControl(id: string, grant: RuntimeSession['ui_control']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, ui_control: grant }); }
+  patchMeta(id: string, meta: RuntimeSession['meta']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, meta }); }
   constructor() { if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('otto:auth-changed', () => this.unreadable.clear()); }
   markGone(id: string): void { this.gone.add(id); this.unreadable.delete(id); this.releaseQueued(id, null); this.markRead(id); noteRuntimeWaiting(id, false); delete this.seen[id]; this.deleteRow(id); }
   markUnreadable(id: string): void { this.unreadable.add(id); }

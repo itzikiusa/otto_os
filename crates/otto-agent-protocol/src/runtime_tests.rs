@@ -1511,8 +1511,28 @@ async fn a_resume_re_arm_cancel_or_close_ends_the_earlier_timer() {
     assert!(timers(0).await, "a cancel ends the timer");
     rt.set_resume_at(&sid, Some(at)).await.unwrap();
     assert!(timers(1).await);
-    rt.close(&sid).await.unwrap();
+    let closed = rt.close(&sid).await.unwrap();
     assert!(timers(0).await, "a close ends the timer");
+    let disarmed = |s: &RuntimeSession| {
+        s.meta
+            .as_ref()
+            .is_none_or(|m| m.get(otto_core::agent_runtime::RESUME_AT).is_none())
+    };
+    assert!(disarmed(&closed));
+    assert!(disarmed(&rt.repo().get(&sid).await.unwrap().session));
+    assert!(matches!(
+        rt.set_resume_at(&sid, Some(at)).await,
+        Err(otto_core::Error::Conflict(_))
+    ));
+    // Previous builds could persist the timer after close. Reopening that
+    // row must discard it too, so the UI never shows an inactive timer.
+    rt.repo()
+        .patch_meta(&sid, &serde_json::json!({"resume_at": at}))
+        .await
+        .unwrap();
+    let reopened = rt.reopen_dormant(&sid).await.unwrap();
+    assert!(disarmed(&reopened));
+    assert!(disarmed(&rt.repo().get(&sid).await.unwrap().session));
 }
 
 /// Review R3-001: startup's re-arm reads the stored time under the timers'
@@ -1564,7 +1584,7 @@ async fn a_resume_set_while_startup_re_arms_stays_armed() {
     let stale = Utc::now() - chrono::Duration::minutes(1);
     rt.update_thread_meta(&sid, meta(stale)).await.unwrap();
     let mut timers = rt.inner.resume_timers.lock().await;
-    rt.arm_resumes(0);
+    rt.arm_resumes();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let later = Utc::now() + chrono::Duration::hours(2);
     rt.update_thread_meta(&sid, meta(later)).await.unwrap();

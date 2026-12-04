@@ -246,9 +246,27 @@ class PersonalAgentsStore {
     this.loadingAgents = true;
     this.agentsError = null;
     try {
-      const list = await personalAgentsApi.list(workspaceId);
+      const list = await personalAgentsApi.list(workspaceId, { includeDetails: true });
       if (!current()) return;
-      this.agents = list;
+      const nextSchedules = { ...this.schedulesByAgent };
+      const nextAutonomy = { ...this.autonomyById };
+      let hydratedSchedules = false;
+      let hydratedAutonomy = false;
+      this.agents = list.map((item) => {
+        const { schedules, autonomy, ...agent } = item;
+        if (schedules !== undefined) {
+          nextSchedules[agent.id] = schedules;
+          hydratedSchedules = true;
+        }
+        if (autonomy !== undefined) {
+          nextAutonomy[agent.id] = autonomy;
+          hydratedAutonomy = true;
+        }
+        if (schedules !== undefined && autonomy !== undefined) this.staleDetails.delete(agent.id);
+        return agent;
+      });
+      if (hydratedSchedules) this.schedulesByAgent = nextSchedules;
+      if (hydratedAutonomy) this.autonomyById = nextAutonomy;
     } catch (e) {
       if (!current()) return;
       this.agentsError = loadErrorText(e);

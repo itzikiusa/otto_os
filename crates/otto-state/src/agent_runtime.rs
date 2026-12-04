@@ -580,6 +580,17 @@ impl AgentRuntimeRepo {
             .map_err(dberr("list runtime session ids"))
     }
 
+    /// The open sessions with an armed resume, without hydrating their history.
+    pub async fn armed_resume_ids(&self) -> Result<Vec<Id>> {
+        sqlx::query_scalar(
+            "SELECT id FROM agent_runtime_sessions WHERE closed = 0 AND \
+             CASE WHEN json_valid(meta) THEN json_type(meta, '$.resume_at') = 'text' ELSE 0 END",
+        )
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(dberr("list armed runtime resumes"))
+    }
+
     pub async fn set_native_thread_id(&self, id: &Id, native: &str) -> Result<()> {
         sqlx::query("UPDATE agent_runtime_sessions SET native_thread_id = ? WHERE id = ?")
             .bind(native)
@@ -696,11 +707,16 @@ impl AgentRuntimeRepo {
     }
 
     pub async fn set_closed(&self, id: &Id) -> Result<()> {
-        sqlx::query("UPDATE agent_runtime_sessions SET closed = 1 WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(dberr("close runtime session"))?;
+        sqlx::query(
+            "UPDATE agent_runtime_sessions SET closed = 1, meta = CASE \
+             WHEN json_valid(meta) THEN CASE WHEN json_type(meta, '$.resume_at') IS NOT NULL \
+             THEN NULLIF(json_remove(meta, '$.resume_at'), '{}') ELSE meta END \
+             ELSE meta END WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("close runtime session"))?;
         Ok(())
     }
 
@@ -888,6 +904,25 @@ impl AgentRuntimeRepo {
             }
         }
         Ok(out)
+    }
+
+    /// Read one entity by its primary key without fetching sibling payloads.
+    pub async fn entity_payload(
+        &self,
+        session_id: &Id,
+        kind: &str,
+        entity_id: &Id,
+    ) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT payload_json FROM agent_runtime_entities \
+             WHERE session_id = ? AND kind = ? AND entity_id = ?",
+        )
+        .bind(session_id)
+        .bind(kind)
+        .bind(entity_id)
+        .fetch_optional(self.pool.reader())
+        .await
+        .map_err(dberr("get runtime entity"))
     }
 
     /// Every entity of a session as raw JSON text, oldest update first.

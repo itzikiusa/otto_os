@@ -1330,7 +1330,8 @@ mod tests {
             .patch_meta(&s.id, &serde_json::json!({ "resume_at": past }))
             .await
             .unwrap();
-        rt.recover().await.unwrap();
+        rt.recover_and_adopt().await.unwrap();
+        rt.arm_resumes();
         for _ in 0..100 {
             let meta = rt.repo().get(&s.id).await.unwrap().session.meta;
             if meta.as_ref().and_then(|m| m.get("resume_at")).is_none() {

@@ -437,7 +437,9 @@ impl AgentRuntime {
     /// sessions touched.
     pub async fn recover(&self) -> Result<usize> {
         let none = std::collections::HashSet::new();
-        Ok(self.arm_resumes(self.recover_excluding(&none).await?)) // + "Resume at reset"
+        let touched = self.recover_excluding(&none).await?;
+        self.arm_resumes();
+        Ok(touched)
     }
 
     /// Evict idle cached projections and reconcile non-live sessions in SQLite
@@ -1828,10 +1830,13 @@ impl AgentRuntime {
     /// Close the session: end any turn as interrupted, stop the child, refuse
     /// further prompts. Idempotent.
     pub async fn close(&self, id: &Id) -> Result<RuntimeSession> {
-        self.drop_resume_timer(id).await;
         let s = {
             let live = self.live(id).await?;
             let _prompt = live.prompt_lock.lock().await;
+            let mut timers = self.inner.resume_timers.lock().await;
+            if let Some(timer) = timers.remove(id) {
+                timer.abort();
+            }
             let mut st = live.lock();
             close_locked(&self.inner, &live, &mut st)
         };
@@ -1854,16 +1859,11 @@ impl AgentRuntime {
                         Error::NotFound(format!("turn item '{item_id}' not found"))
                     });
                 }
-                let _ = self.inner.repo.get(id).await?;
-                let rows = self.inner.repo.raw_entities(id).await?;
-                let Some(row) = rows
-                    .into_iter()
-                    .rev()
-                    .find(|r| r.kind == K_ITEM && r.entity_id == *item_id)
+                let Some(payload) = self.inner.repo.entity_payload(id, K_ITEM, item_id).await?
                 else {
                     return Err(Error::NotFound(format!("turn item '{item_id}' not found")));
                 };
-                serde_json::from_str::<TurnItem>(&row.payload_json)
+                serde_json::from_str::<TurnItem>(&payload)
                     .map_err(|e| Error::Internal(format!("bad runtime item '{item_id}': {e}")))
             })
             .await;
@@ -2131,6 +2131,7 @@ fn close_locked(inner: &Arc<Inner>, live: &Arc<Live>, st: &mut State) -> Runtime
     if st.session.status == RuntimeSessionStatus::Closed {
         return st.session.clone();
     }
+    usage_hook::resume_at::clear_resume_meta(&mut st.session);
     cancel_pending(inner, live, st, CancelReason::Closed);
     client_calls::drop_session(&st.session.id);
     finish_turn(
