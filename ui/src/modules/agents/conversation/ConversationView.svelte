@@ -1076,14 +1076,6 @@
     --agent: var(--text-dim);
     /* Code surfaces + an editor-like palette from the theme's own tones (no hex for code). */
     --code-bg: color-mix(in srgb, var(--surface-2) 70%, var(--bg));
-    --code-kw: color-mix(in srgb, var(--cat-4) 78%, var(--text));
-    --code-str: var(--success);
-    --code-num: color-mix(in srgb, var(--cat-2) 80%, var(--text));
-    --code-fn: var(--info);
-    --code-type: color-mix(in srgb, var(--cat-6) 72%, var(--text));
-    --code-attr: color-mix(in srgb, var(--cat-5) 70%, var(--text));
-    --code-var: color-mix(in srgb, var(--danger) 75%, var(--text));
-    --code-meta: color-mix(in srgb, var(--text-dim) 80%, var(--cat-4));
     display: flex;
     flex-direction: column;
     height: 100%;
@@ -1172,18 +1164,6 @@
     height: 1px;
     background: var(--border);
   }
-  /* Editor-like token colours for every code surface in the chat. */
-  .conv :global(.hljs :is(.hljs-keyword, .hljs-selector-tag, .hljs-built_in.hljs-keyword, .hljs-doctag)) { color: var(--code-kw); }
-  .conv :global(.hljs :is(.hljs-string, .hljs-regexp, .hljs-template-tag, .hljs-addition)) { color: var(--code-str); }
-  .conv :global(.hljs :is(.hljs-number, .hljs-literal, .hljs-symbol, .hljs-bullet)) { color: var(--code-num); }
-  .conv :global(.hljs :is(.hljs-title, .hljs-title.function_, .hljs-function, .hljs-section)) { color: var(--code-fn); }
-  .conv :global(.hljs :is(.hljs-type, .hljs-built_in, .hljs-title.class_, .hljs-selector-class)) { color: var(--code-type); }
-  .conv :global(.hljs :is(.hljs-attr, .hljs-attribute, .hljs-name, .hljs-selector-id, .hljs-tag)) { color: var(--code-attr); }
-  .conv :global(.hljs :is(.hljs-variable, .hljs-template-variable, .hljs-params, .hljs-deletion)) { color: var(--code-var); }
-  .conv :global(.hljs :is(.hljs-comment, .hljs-quote)) { color: var(--text-dim); font-style: italic; }
-  .conv :global(.hljs :is(.hljs-meta, .hljs-subst, .hljs-punctuation)) { color: var(--code-meta); }
-  .conv :global(.hljs .hljs-emphasis) { font-style: italic; }
-  .conv :global(.hljs .hljs-strong) { font-weight: 600; }
   .earlier {
     display: flex;
     justify-content: center;

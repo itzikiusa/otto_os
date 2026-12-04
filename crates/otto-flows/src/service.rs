@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt, stream};
 use otto_agent_protocol::AgentRuntime;
 use otto_core::{Error, Id, Result, cancel_signal::CancelSignal, event::Event, new_id};
 use otto_sessions::SessionManager;
@@ -24,6 +24,7 @@ pub struct FlowsService {
     pub(crate) executor: Arc<dyn FlowAgentExecutor>,
     pub(crate) lock: Arc<HeavyLockManager>,
     pub(crate) worktrees: PathBuf,
+    presets_seeded: OnceCell<()>,
     ready: OnceCell<()>,
     jobs: Mutex<HashMap<Id, CancelSignal>>,
     pub(crate) preset_writes: Mutex<()>,
@@ -42,6 +43,7 @@ impl FlowsService {
             executor,
             lock: Arc::default(),
             worktrees,
+            presets_seeded: OnceCell::new(),
             ready: OnceCell::new(),
             jobs: Mutex::new(HashMap::new()),
             preset_writes: Mutex::new(()),
@@ -91,27 +93,40 @@ impl FlowsService {
             pool.clone(),
             events.clone(),
         ));
-        let service = Self::with_executor(
+        // Initialization (seeding built-in presets and recovering stale runs)
+        // is awaited deterministically by `boot::recover_before_serve` before
+        // the server listens, and lazily on first service call via `self.ready`.
+        // Spawning a detached writer here raced with fresh-profile state
+        // archive preview/restore and tests.
+        Self::with_executor(
             pool,
             events,
             executor,
             data_dir.join("otto-runs").join("thread-flow-worktrees"),
-        );
-        let weak = Arc::downgrade(&service);
-        tokio::spawn(async move {
-            if let Some(service) = weak.upgrade()
-                && let Err(error) = service.initialize().await
-            {
-                tracing::error!(%error, "initializing Thread Flows");
-            }
-        });
-        service
+        )
     }
 
-    pub async fn initialize(&self) -> Result<()> {
-        self.ready
+    /// Fast idempotent preset seeding — safe to await before serving so
+    /// built-in rows are present before any archive preview/restore without
+    /// blocking startup on stale worker teardown or worktree cleanup.
+    pub async fn seed_presets(&self) -> Result<()> {
+        self.presets_seeded
             .get_or_try_init(|| async {
                 self.store.seed_presets(&presets::builtins()).await?;
+                Ok(())
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// Settle interrupted runs left over from a previous daemon life and clean
+    /// up worktrees of completed/cancelled runs. Intended to run after session
+    /// adoption completes (never blocking daemon startup).
+    pub async fn recover_stale_runs(&self) -> Result<()> {
+        self.seed_presets().await?;
+        self.ready
+            .get_or_try_init(|| async {
+                let mut stale_threads: Vec<Id> = Vec::new();
                 for id in self.store.stale_runs().await? {
                     let stale = self
                         .store
@@ -139,23 +154,29 @@ impl FlowsService {
                             Ok(stale)
                         })
                         .await?;
-                    for thread in stale {
+                    stale_threads.extend(stale);
+                }
+                stream::iter(stale_threads)
+                    .for_each_concurrent(8, |thread| async move {
                         let _ = tokio::time::timeout(
                             Duration::from_secs(3),
                             self.executor.stop(&thread),
                         )
                         .await;
-                    }
-                }
-                // Retry cleanup if the daemon stopped after committing a terminal status.
+                    })
+                    .await;
+                // Retry cleanup for Completed/Cancelled runs and garbage-collect
+                // abandoned Failed runs' worktrees older than 7 days so disk
+                // space cannot grow unbounded.
+                let gc_cutoff = Utc::now() - chrono::Duration::days(7);
                 if let Ok(mut dirs) = tokio::fs::read_dir(&self.worktrees).await {
                     while let Ok(Some(dir)) = dirs.next_entry().await {
                         if let Some(id) = dir.file_name().to_str()
-                            && self
-                                .store
-                                .run(id)
-                                .await
-                                .is_ok_and(|run| run.status.terminal())
+                            && self.store.run(id).await.is_ok_and(|run| {
+                                matches!(run.status, RunStatus::Completed | RunStatus::Cancelled)
+                                    || (run.status == RunStatus::Failed
+                                        && run.finished_at.unwrap_or(run.updated_at) < gc_cutoff)
+                            })
                             && let Err(error) = self.cleanup_worktrees(id).await
                         {
                             tracing::warn!(%id, %error, "recovering Thread Flow worktrees");
@@ -166,6 +187,10 @@ impl FlowsService {
             })
             .await
             .map(|_| ())
+    }
+
+    pub async fn initialize(&self) -> Result<()> {
+        self.recover_stale_runs().await
     }
 
     pub async fn snapshot(&self, id: &str) -> Result<FlowRunSnapshot> {
@@ -434,11 +459,13 @@ impl FlowsService {
             }
             self.lock.remove_run(&id);
             let _ = self.lock_metrics(&id).await;
+            // Clean up worktrees on final Completed/Cancelled runs; preserve
+            // Failed runs' worktrees so Continue/Resume can pick up cleanly.
             if self
                 .store
                 .run(&id)
                 .await
-                .is_ok_and(|run| run.status.terminal())
+                .is_ok_and(|run| matches!(run.status, RunStatus::Completed | RunStatus::Cancelled))
                 && let Err(error) = self.cleanup_worktrees(&id).await
             {
                 tracing::warn!(%id, %error, "cleaning up Thread Flow worktrees");
@@ -473,11 +500,70 @@ impl FlowsService {
         id: &str,
         req: ControlFlowReq,
     ) -> Result<FlowRunSnapshot> {
+        // When resuming a failed flow, inspect recent manual replies OUTSIDE
+        // the global integration/jobs locks so slow transcript replays never
+        // block other flows. Re-verify the failed step inside the lock below.
+        let adopted_for_step = if req.action == ControlAction::Resume {
+            let current_snap = self.store.snapshot(id).await?;
+            if current_snap.run.status == RunStatus::Failed {
+                let failed_idx = current_snap.steps.iter().position(|s| {
+                    s.status == StepStatus::Failed
+                        || Some(&s.id) == current_snap.run.current_step_id.as_ref()
+                });
+                let failed_step = failed_idx.map(|i| &current_snap.steps[i]);
+                let failed_step_id = failed_step.map(|s| s.id.clone());
+                let failed_at = current_snap.run.finished_at;
+                let since = failed_at.unwrap_or(current_snap.run.updated_at);
+                // `adopt_reply: true` ("Use reply") explicitly imports ONLY from
+                // the shared root thread; plain Resume (`adopt_reply: false`)
+                // inspects ONLY the failed step's own worker session.
+                let mut candidates: Vec<Id> = Vec::new();
+                if req.adopt_reply {
+                    if let Some(root) = &current_snap.run.root_session_id {
+                        candidates.push(root.clone());
+                    }
+                } else {
+                    let step_started = failed_step.and_then(|s| s.started_at);
+                    if let Some(worker) = current_snap
+                        .agents
+                        .iter()
+                        .rev()
+                        .filter(|a| step_started.is_none_or(|st| a.started_at >= st))
+                        .find_map(|a| a.session_id.clone())
+                    {
+                        candidates.push(worker);
+                    }
+                }
+                let mut found = None;
+                for sid in candidates {
+                    if let Some(reply) = self.executor.latest_reply_after(&sid, since).await
+                        && let Ok(report) = crate::engine::parse_report_strict(&reply)
+                        && (!report.questions.is_empty() || !report.summary.trim().is_empty())
+                    {
+                        found = failed_step_id
+                            .clone()
+                            .map(|step_id| (step_id, failed_at, report));
+                        break;
+                    }
+                }
+                if req.adopt_reply && found.is_none() {
+                    return Err(Error::Conflict(
+                        "No completed JSON report was found in the thread after this step failed."
+                            .into(),
+                    ));
+                }
+                found
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // Order the durable transition and its cancellation against the loop
         // that hands a stopped attempt to its replacement.
         let integration = self.integration.lock().await;
         let jobs = self.jobs.lock().await;
-        let restart = self
+        let (restart, was_failed_cancel) = self
             .store
             .change(id, |snap, _| {
                 let status = snap.run.status;
@@ -489,28 +575,138 @@ impl FlowsService {
                         ) =>
                     {
                         park(snap, RunStatus::Paused, req.reason);
-                        Ok(true)
+                        Ok((true, false))
                     }
-                    ControlAction::Resume if status == RunStatus::Paused => {
+                    ControlAction::Resume
+                        if matches!(status, RunStatus::Paused | RunStatus::Failed) =>
+                    {
+                        let prior_finished_at = snap.run.finished_at;
                         snap.run.error_message = None;
+                        snap.run.finished_at = None;
+                        if status == RunStatus::Failed {
+                            let failed_idx = snap.steps.iter().position(|s| {
+                                s.status == StepStatus::Failed
+                                    || Some(&s.id) == snap.run.current_step_id.as_ref()
+                            });
+                            if let Some(idx) = failed_idx {
+                                let step_id = snap.steps[idx].id.clone();
+                                let step_key = snap.steps[idx].step_key.clone();
+                                let step_kind = snap.run.config.steps.get(idx).map(|s| s.kind);
+                                let report = adopted_for_step
+                                    .as_ref()
+                                    .filter(|(sid, fat, _)| {
+                                        *sid == step_id && *fat == prior_finished_at
+                                    })
+                                    .map(|(_, _, r)| r);
+                                if let Some(report) = report {
+                                    // Validate and deduplicate question drafts
+                                    // first: only enter WaitingInput if at
+                                    // least one new open blocking question is
+                                    // actually added.
+                                    let now = Utc::now();
+                                    let mut added_questions = 0usize;
+                                    for draft in report.questions.iter().take(10) {
+                                        let q_text = draft.question.trim();
+                                        if q_text.is_empty() {
+                                            continue;
+                                        }
+                                        if snap.questions.iter().any(|q| {
+                                            q.step_key.as_deref() == Some(step_key.as_str())
+                                                && q.question.trim() == q_text
+                                        }) {
+                                            continue;
+                                        }
+                                        snap.questions.push(ThreadFlowQuestion {
+                                            id: new_id(),
+                                            run_id: snap.run.id.clone(),
+                                            task_id: None,
+                                            step_key: Some(step_key.clone()),
+                                            question: q_text.to_string(),
+                                            context: draft.context.clone(),
+                                            options: draft.options.clone(),
+                                            status: QuestionStatus::Open,
+                                            answer: None,
+                                            answered_by: None,
+                                            blocking: true,
+                                            created_at: now,
+                                            answered_at: None,
+                                        });
+                                        added_questions += 1;
+                                    }
+                                    if added_questions > 0 {
+                                        snap.steps[idx].status = StepStatus::WaitingInput;
+                                        snap.steps[idx].finished_at = None;
+                                        snap.steps[idx].active_secs = 0;
+                                        snap.run.current_step_id = Some(step_id);
+                                        snap.run.status = RunStatus::WaitingInput;
+                                        return Ok((false, false));
+                                    }
+                                    // Only adopt a summary on steps whose sole
+                                    // durable output is `output_summary`:
+                                    // never drop findings on `security_scan`
+                                    // or tasks on `Plan` steps.
+                                    let summary_only_step = match step_kind {
+                                        Some(StepKind::Scan) => {
+                                            step_key != "security_scan"
+                                                && report.findings.is_empty()
+                                        }
+                                        Some(StepKind::PlanReview | StepKind::Summary) => {
+                                            report.findings.is_empty()
+                                        }
+                                        _ => false,
+                                    };
+                                    if summary_only_step && !report.summary.trim().is_empty() {
+                                        snap.steps[idx].status = StepStatus::Completed;
+                                        snap.steps[idx].output_summary =
+                                            Some(report.summary.clone());
+                                        snap.steps[idx].finished_at = Some(Utc::now());
+                                        if step_kind == Some(StepKind::Summary) {
+                                            snap.run.summary_markdown =
+                                                Some(report.summary.clone());
+                                            if snap.run.config.capture_before_after
+                                                && !report.comparison.is_empty()
+                                            {
+                                                snap.run.comparison =
+                                                    Some(report.comparison.clone());
+                                            }
+                                        }
+                                        snap.run.status = RunStatus::Running;
+                                        return Ok((false, false));
+                                    }
+                                }
+                                if req.adopt_reply {
+                                    return Err(Error::Conflict(
+                                        "The thread reply did not contain adoptable questions or a summary for this step."
+                                            .into(),
+                                    ));
+                                }
+                                let step = &mut snap.steps[idx];
+                                step.status = StepStatus::Pending;
+                                step.finished_at = None;
+                                step.active_secs = 0;
+                            }
+                        }
                         snap.run.status = if blocking_questions(snap) {
                             RunStatus::WaitingInput
                         } else {
                             RunStatus::Running
                         };
-                        Ok(false)
+                        Ok((false, false))
                     }
-                    ControlAction::Cancel if !status.terminal() => {
+                    ControlAction::Cancel if !status.terminal() || status == RunStatus::Failed => {
                         park(snap, RunStatus::Cancelled, req.reason);
-                        Ok(true)
+                        Ok((true, status == RunStatus::Failed))
                     }
-                    ControlAction::SkipStep if !status.terminal() => {
+                    ControlAction::SkipStep
+                        if !status.terminal() || status == RunStatus::Failed =>
+                    {
                         let index = snap
                             .steps
                             .iter()
                             .position(|s| {
                                 req.step_key.as_deref().map_or(
-                                    Some(&s.id) == snap.run.current_step_id.as_ref(),
+                                    Some(&s.id) == snap.run.current_step_id.as_ref()
+                                        || s.status == StepStatus::Failed,
                                     |key| s.step_key == key,
                                 )
                             })
@@ -526,22 +722,25 @@ impl FlowsService {
                                 StepStatus::Pending
                                     | StepStatus::Running
                                     | StepStatus::WaitingInput
+                                    | StepStatus::Failed
                             )
                         {
                             return Err(Error::Conflict("this step cannot be skipped".into()));
                         }
-                        let current =
-                            snap.run.current_step_id.as_ref() == Some(&snap.steps[index].id);
+                        let current = snap.run.current_step_id.as_ref()
+                            == Some(&snap.steps[index].id)
+                            || status == RunStatus::Failed;
                         if current {
                             park(
                                 snap,
-                                if status == RunStatus::WaitingInput {
+                                if matches!(status, RunStatus::WaitingInput | RunStatus::Failed) {
                                     RunStatus::Running
                                 } else {
                                     status
                                 },
                                 None,
                             );
+                            snap.run.finished_at = None;
                             for q in &mut snap.questions {
                                 if q.status == QuestionStatus::Open
                                     && q.step_key.as_ref() == Some(&snap.steps[index].step_key)
@@ -556,7 +755,7 @@ impl FlowsService {
                         step.status = StepStatus::Skipped;
                         step.output_summary = req.reason;
                         step.finished_at = Some(Utc::now());
-                        Ok(current)
+                        Ok((current, false))
                     }
                     _ => Err(Error::Conflict(format!(
                         "cannot {:?} a {:?} flow",
@@ -571,6 +770,15 @@ impl FlowsService {
         drop(jobs);
         drop(integration);
         let status = self.store.run(id).await?.status;
+        // For runs that were already Failed (no active job running inside the
+        // worktrees), clean up immediately; cancelling a live run lets its
+        // supervisor loop remove worktrees once agents finish stopping.
+        if was_failed_cancel
+            && status == RunStatus::Cancelled
+            && let Err(error) = self.cleanup_worktrees(id).await
+        {
+            tracing::warn!(%id, %error, "cleaning up cancelled Thread Flow worktrees");
+        }
         if matches!(status, RunStatus::Running | RunStatus::Cancelled) {
             self.launch(id).await;
         }

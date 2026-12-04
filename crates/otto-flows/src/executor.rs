@@ -91,6 +91,17 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
     async fn nudge(&self, _id: &Id) -> Result<()> {
         Ok(())
     }
+
+    /// Return the latest completed assistant message text on `id` updated after
+    /// `since`, if any. Used when resuming a failed flow whose thread was
+    /// manually continued by the user.
+    async fn latest_reply_after(
+        &self,
+        _id: &Id,
+        _since: chrono::DateTime<chrono::Utc>,
+    ) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -122,9 +133,21 @@ impl RuntimeFlowExecutor {
         }
     }
 
+    /// Metadata for the flow's main root thread: foreground in the main
+    /// Threads list (`flow_root: true`, `surface: "threads"`, no background
+    /// `source` so it is never hidden under Helpers).
+    fn root_meta(&self, run: &ThreadFlowRun, slug: &str, read_only: bool) -> Value {
+        json!({
+            "surface": "threads", "flow_root": true, "run_id": run.id,
+            "read_only": read_only, "project_settings": !read_only, PROVIDER_SLUG_META_KEY: slug,
+        })
+    }
+
+    /// Metadata for background child worker threads opened by the flow engine.
     fn meta(&self, run: &ThreadFlowRun, slug: &str, read_only: bool) -> Value {
         json!({
-            "source": "thread_flow", "run_id": run.id, "root_session_id": run.root_session_id,
+            "source": "thread_flow", "surface": "threads", "flow_root": false,
+            "run_id": run.id, "root_session_id": run.root_session_id,
             "read_only": read_only, "project_settings": !read_only, PROVIDER_SLUG_META_KEY: slug,
         })
     }
@@ -257,7 +280,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                     cwd: Some(run.cwd.clone()),
                     title: Some(run.title.clone()),
                     model: role.model.clone(),
-                    meta: Some(self.meta(run, slug, run.config.read_only)),
+                    meta: Some(self.root_meta(run, slug, run.config.read_only)),
                     ..Default::default()
                 },
             )
@@ -432,7 +455,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
     async fn command_running(&self, id: &Id) -> bool {
         tokio::time::timeout(
             Duration::from_secs(2),
-            self.runtime.foreground_command_running(id),
+            self.runtime.turn_has_active_work(id),
         )
         .await
         .is_ok_and(|result| result.unwrap_or(false))
@@ -446,6 +469,76 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         )
         .await
         .map_err(|_| Error::Upstream("thread progress check timed out".into()))?
+    }
+
+    async fn latest_reply_after(
+        &self,
+        id: &Id,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Option<String> {
+        let replay = tokio::time::timeout(Duration::from_secs(3), self.runtime.replay(id, 0))
+            .await
+            .ok()?
+            .ok()?;
+        let (turns, items): (Vec<otto_core::agent_runtime::ProviderTurn>, Vec<TurnItem>) =
+            match replay {
+                RuntimeReplay::Snapshot { snapshot, .. } => (snapshot.turns, snapshot.turn_items),
+                RuntimeReplay::Events { events, .. } => {
+                    let mut turn_map = std::collections::BTreeMap::new();
+                    let mut item_map = std::collections::BTreeMap::new();
+                    for event in events {
+                        match event.body {
+                            RuntimeEventBody::ProviderTurnUpdated { provider_turn } => {
+                                turn_map.insert(provider_turn.id.clone(), provider_turn);
+                            }
+                            RuntimeEventBody::TurnItemUpdated { turn_item } => {
+                                item_map.insert(turn_item.id.clone(), turn_item);
+                            }
+                            _ => {}
+                        }
+                    }
+                    (
+                        turn_map.into_values().collect(),
+                        item_map.into_values().collect(),
+                    )
+                }
+            };
+        // Only adopt a reply from a COMPLETED user-initiated manual turn that
+        // started (or completed, when started_at is absent) after the failure,
+        // so in-progress turns or background/stale replies are never adopted.
+        let qualifying_turn_ids: std::collections::HashSet<&Id> = turns
+            .iter()
+            .filter(|t| {
+                t.status == otto_core::agent_runtime::ProviderTurnStatus::Completed
+                    && t.origin == otto_core::agent_runtime::TurnOrigin::User
+                    && t.started_at
+                        .or(t.completed_at)
+                        .is_some_and(|at| at >= since)
+            })
+            .map(|t| &t.id)
+            .collect();
+        if qualifying_turn_ids.is_empty() {
+            return None;
+        }
+        items
+            .into_iter()
+            .filter(|item| {
+                item.updated_at > since
+                    && item
+                        .turn_id
+                        .as_ref()
+                        .is_some_and(|tid| qualifying_turn_ids.contains(tid))
+            })
+            .filter_map(|item| match item.kind {
+                TurnItemKind::AssistantMessage {
+                    text,
+                    streaming: false,
+                    ..
+                } if !text.trim().is_empty() => Some((item.ordinal, text)),
+                _ => None,
+            })
+            .max_by_key(|(ordinal, _)| *ordinal)
+            .map(|(_, text)| text)
     }
 }
 

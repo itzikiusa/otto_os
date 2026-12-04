@@ -205,6 +205,34 @@ pub fn snapshot_pod(item: &Value) -> PodSnap {
     }
 }
 
+/// Derive a display version from pod metadata when no HTTP probe reported one:
+/// standard version labels first (`app.kubernetes.io/version`, `version`,
+/// `msversion`), then the first container image's `:tag` (skipping `latest`
+/// and bare digests).
+pub fn fallback_version(pod: &PodSnap) -> String {
+    for key in ["app.kubernetes.io/version", "version", "msversion"] {
+        if let Some(v) = pod
+            .labels
+            .get(key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return v.to_string();
+        }
+    }
+    if let Some(img) = pod.images.first() {
+        let without_digest = img.split('@').next().unwrap_or(img);
+        if let Some((_, tag)) = without_digest.rsplit_once(':') {
+            // Ignore registry port (`registry:5000/app` has `/` after `:`).
+            let tag = tag.trim();
+            if !tag.is_empty() && !tag.contains('/') && !tag.eq_ignore_ascii_case("latest") {
+                return tag.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 /// `kubectl get pods -o json` TEXT → snapshot, deserializing only the parts
 /// of `spec` that [`snapshot_pod`] reads (serde skips env, volumes, probes…
 /// without building them). As one `Value` a 100-pod list is ~0.7 MB of JSON
@@ -916,5 +944,23 @@ mod tests {
             workload_of("ReplicaSet", "api-5d8f9c7b6", "x", &rl).0,
             "rollout"
         );
+    }
+
+    #[test]
+    fn fallback_version_reads_labels_then_image_tag() {
+        let mut pod = PodSnap::default();
+        pod.labels
+            .insert("msversion".into(), "26.10.26-118-208aa95".into());
+        assert_eq!(fallback_version(&pod), "26.10.26-118-208aa95");
+
+        pod.labels.clear();
+        pod.images = vec!["123456.dkr.ecr.eu-west-1.amazonaws.com/alea:v1.2.3".into()];
+        assert_eq!(fallback_version(&pod), "v1.2.3");
+
+        pod.images = vec!["registry:5000/app:latest".into()];
+        assert_eq!(fallback_version(&pod), "");
+
+        pod.images = vec!["registry:5000/app".into()];
+        assert_eq!(fallback_version(&pod), "");
     }
 }

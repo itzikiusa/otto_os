@@ -35,6 +35,7 @@ test('path rule mirrors the daemon', () => {
 
 test('workload kinds and default port', () => {
   assert.equal(workloadKindFor('deployments'), 'deployment');
+  assert.equal(workloadKindFor('rollouts'), 'rollout');
   assert.equal(workloadKindFor('services'), null);
   assert.equal(defaultPort({ spec: { containers: [{ ports: [{ name: 'grpc', containerPort: 9090 }, { name: 'management', containerPort: 8081 }] }] } }), 8081);
   assert.equal(defaultPort({ spec: { template: { spec: { containers: [{ ports: [{ name: 'http', containerPort: 8000 }] }] } } } }), 8000);

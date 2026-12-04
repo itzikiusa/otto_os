@@ -710,6 +710,31 @@ impl AgentRuntime {
         }))
     }
 
+    /// Whether the current turn has an actively running tool/command item
+    /// (shell command, MCP/dynamic tool, web search, file change, or subagent).
+    /// Deliberately excludes `AssistantMessage`/`Reasoning` `streaming: true`
+    /// items so a dead/hung provider stream with no arriving deltas is still
+    /// caught by the flow stall watchdog (live deltas reset the heartbeat via
+    /// `Activity` events).
+    pub async fn turn_has_active_work(&self, id: &Id) -> Result<bool> {
+        let live = self.live(id).await?;
+        let state = live.lock();
+        Ok(state.turn.as_ref().is_some_and(|turn| {
+            state.proj.items.values().any(|item| {
+                item.turn_id.as_ref() == Some(&turn.id)
+                    && item.status == TurnItemStatus::Running
+                    && matches!(
+                        item.kind,
+                        TurnItemKind::CommandExecution { .. }
+                            | TurnItemKind::DynamicTool { .. }
+                            | TurnItemKind::WebSearch { .. }
+                            | TurnItemKind::FileChange { .. }
+                            | TurnItemKind::Subagent { .. }
+                    )
+            })
+        }))
+    }
+
     /// The thread's latest turn ordinal (a new turn gets the next one).
     pub async fn turn_ordinal(&self, id: &Id) -> Result<u32> {
         Ok(self.live(id).await?.lock().proj.next_turn_ordinal)

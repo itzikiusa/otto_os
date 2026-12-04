@@ -452,8 +452,10 @@
   .logs {
     display: flex;
     flex-direction: column;
+    flex: 1;
     height: 100%;
     min-height: 0;
+    overflow: hidden;
   }
   .logs-bar {
     display: flex;
@@ -462,6 +464,7 @@
     padding: 6px 10px;
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
   .input.sm {
     height: 24px;

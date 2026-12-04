@@ -25,8 +25,9 @@
     selector: string;
     canEdit: boolean;
     onopenpod: (pod: string, tab?: K8sDrawerTab) => void;
+    onshowinpods?: () => void;
   }
-  let { clusterId, ns, selector, canEdit, onopenpod }: Props = $props();
+  let { clusterId, ns, selector, canEdit, onopenpod, onshowinpods }: Props = $props();
 
   const ROW_H = 28;
   let pods = $state.raw<K8sRow[]>([]);
@@ -118,6 +119,9 @@
     <span class:warn={totals.restarts > 0}><b>{totals.restarts}</b> restarts</span>
     {#if hasMetrics}<span class="mono">{formatMillicores(totals.cpu)} · {formatBytes(totals.mem)}</span>{/if}
     <span class="spacer"></span>
+    {#if onshowinpods}
+      <button class="btn small ghost" onclick={onshowinpods} title="Open matching pods in the Pods table">Show in Pods</button>
+    {/if}
     <button class="icon-btn" onclick={() => void load(true)} title="Refresh" aria-label="Refresh pods"><Icon name="refresh" size={13} /></button>
   </div>
   <!-- A failed poll never replaces good data: with pods on screen it becomes the
@@ -164,8 +168,10 @@
   .wp {
     display: flex;
     flex-direction: column;
+    flex: 1;
     height: 100%;
     min-height: 0;
+    overflow: hidden;
     font-size: var(--fs-s);
   }
   .wp-body {
@@ -186,6 +192,7 @@
     padding: 8px 12px;
     border-bottom: 1px solid var(--border);
     color: var(--text-dim);
+    flex-shrink: 0;
   }
   .wp-sum b {
     color: var(--text);
@@ -215,6 +222,7 @@
     color: var(--text-dim);
     border-bottom: 1px solid var(--border);
     min-height: 24px;
+    flex-shrink: 0;
   }
   .wp-row {
     border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);

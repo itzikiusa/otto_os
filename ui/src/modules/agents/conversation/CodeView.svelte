@@ -6,7 +6,7 @@
   // no wrapping) so a 10k-line file mounts a screenful, not 10k nodes.
   import { tick } from 'svelte';
   import VirtualList from '../../../lib/components/VirtualList.svelte';
-  import { ensureHljs, highlightLine, highlightLines } from '../../../lib/hl';
+  import { ensureHljs, highlightLine, highlightLines, onHljsLanguageLoaded } from '../../../lib/hl';
 
   interface Props {
     text: string;
@@ -22,10 +22,15 @@
   const WINDOW_AT = 1000;
   const ROW_H = 19;
   let hlReady = $state(false);
+  let hlGen = $state(0);
   $effect(() => {
-    void ensureHljs().then(() => (hlReady = true));
+    void ensureHljs().then(() => (hlReady = true)).catch(() => {});
   });
-  const activeLang = $derived(hlReady ? lang : null);
+  $effect(() => onHljsLanguageLoaded(() => (hlGen += 1)));
+  const activeLang = $derived.by(() => {
+    void hlGen;
+    return hlReady ? lang : null;
+  });
   const plain = $derived(text.replace(/\n$/, '').split('\n'));
   const windowed = $derived(plain.length > WINDOW_AT);
   const lines = $derived(windowed ? [] : highlightLines(text.replace(/\n$/, ''), activeLang));

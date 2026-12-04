@@ -246,6 +246,10 @@ impl Stage<'_> {
         checks.skill_checks.clear();
         merge_checks(&mut checks, receipt.report.skill_checks.clone());
         if !skills_passed(&checks, self.run.config.enforce_skill_evals) {
+            // Invalidate the failed attempt's cached receipt so a subsequent
+            // Continue/retry runs a fresh agent instead of replaying this
+            // rejected receipt. Completed sibling tasks keep their checkpoints.
+            self.mark(&key, serde_json::Value::Null).await?;
             self.edit_task(id, |row| {
                 row.skill_checks = checks.skill_checks;
                 row.status = TaskStatus::NeedsFixes;

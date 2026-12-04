@@ -17,6 +17,8 @@ export interface MdCacheOptions {
 export interface MdCache {
   /** Cached html for `md`, rendering (and caching, when `cacheable`) on a miss. */
   get(md: string, cacheable?: boolean): string;
+  /** Drop all cached entries (e.g. after an on-demand highlight grammar loads). */
+  clear(): void;
   readonly size: number;
   readonly chars: number;
   /** Renders (cache misses) so far — the perf spec's "≤ 1 parse per delta". */
@@ -50,6 +52,10 @@ export function createMdCache(render: (md: string) => string, opts: MdCacheOptio
         evict();
       }
       return html;
+    },
+    clear(): void {
+      map.clear();
+      chars = 0;
     },
     get size() {
       return map.size;

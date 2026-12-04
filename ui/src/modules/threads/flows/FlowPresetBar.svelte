@@ -9,6 +9,7 @@
   import { onMount } from 'svelte';
   import type { FlowPreset } from '../../../lib/api/types';
   import type { ComposerSlashCommand } from '../../../lib/slashActions';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
@@ -28,11 +29,12 @@
     onslash?: (cmds: ComposerSlashCommand[]) => void;
     /** Send the composer (the stage's launch path) — "Launch flow". */
     onsubmit?: () => void;
+    /** Notifies the stage when a preset is selected so plain starter chips hide. */
+    onselected?: (active: boolean) => void;
   }
-  let { draft, workspaceId, onready, onslash, onsubmit }: Props = $props();
+  let { draft, workspaceId, onready, onslash, onsubmit, onselected }: Props = $props();
 
   const PresetModal = lazyComponent(() => import('./FlowPresetModal.svelte'));
-  const QUICK = ['feature-implementation', 'performance-optimization', 'pr-review-readonly', 'review-fix-loop'];
 
   let selectedId = $state<string | null>(null);
   let viaShortcut = $state(false);
@@ -42,13 +44,26 @@
 
   const presets = $derived(threadFlows.presets);
   const selected = $derived(presets.find((p) => p.id === selectedId) ?? null);
-  const quickPresets = $derived([
-    ...QUICK.map((id) => presets.find((p) => p.id === id)).filter((p): p is FlowPreset => !!p),
-    ...presets.filter((p) => !p.builtin).slice(0, 2),
-  ]);
 
   $effect(() => void threadFlows.loadPresets(workspaceId));
   $effect(() => onslash?.(flowSlashCommands(presets)));
+  $effect(() => onselected?.(selected !== null));
+
+  function openPicker(e: MouseEvent): void {
+    const items: MenuItem[] = presets.map((p): MenuItem => ({
+      label: p.name,
+      icon: presetIcon(p.icon),
+      hint: p.shortcut ? shortcutLabel(p.shortcut) : undefined,
+      title: p.description || undefined,
+      checked: selectedId ? selectedId === p.id : undefined,
+      action: () => pick(selectedId === p.id ? null : p),
+    }));
+    items.push(
+      { separator: true },
+      { label: 'Manage presets…', icon: 'settings', pinned: true, action: () => (modal = { id: null }) },
+    );
+    ctxMenu.show(e, items, { filter: presets.length > 8, filterPlaceholder: 'Find a flow…' });
+  }
 
   // Typing a shortcut picks its preset; deleting it lets go (a clicked pick stays).
   $effect(() => {
@@ -136,36 +151,34 @@
 
 {#if presets.length > 0}
   <div class="fpb" data-testid="flow-preset-bar">
-    <div class="fpb-row" role="group" aria-label="Flow presets">
-      <span class="fpb-lead"><Icon name="split" size={12} />Flows</span>
-      {#each quickPresets as p (p.id)}
-        <button
-          type="button"
-          class="fpb-pill"
-          class:on={selectedId === p.id}
-          aria-pressed={selectedId === p.id}
-          title="{p.description}{p.shortcut ? ` — ${shortcutLabel(p.shortcut)}` : ''}"
-          data-testid="flow-preset-{p.id}"
-          onclick={() => pick(selectedId === p.id ? null : p)}
-        >
-          <Icon name={presetIcon(p.icon)} size={12} /><span class="ellipsis">{p.name}</span>
-          {#if p.shortcut}<kbd class="fpb-key">{shortcutLabel(p.shortcut)}</kbd>{/if}
-        </button>
-      {/each}
-      <button type="button" class="fpb-pill fpb-all" data-testid="flow-presets-all" onclick={() => (modal = { id: null })}>
-        All {presets.length} presets &amp; shortcuts…
-      </button>
-    </div>
     {#if selected}
       <FlowQuickConfig
         preset={selected}
         bind:quick
         {busy}
         {viaShortcut}
+        onpick={openPicker}
         onedit={() => (modal = { id: selected.id })}
         onclear={() => pick(null)}
         onlaunch={() => onsubmit?.()}
       />
+    {:else}
+      <div class="fpb-row" role="group" aria-label="Flow presets">
+        <button
+          type="button"
+          class="fpb-trigger"
+          aria-haspopup="menu"
+          data-testid="flow-picker"
+          onclick={openPicker}
+        >
+          <Icon name="split" size={12} />
+          <span>Run a flow</span>
+          <Icon name="chevronDown" size={12} />
+        </button>
+        <button type="button" class="fpb-manage" data-testid="flow-presets-all" onclick={() => (modal = { id: null })}>
+          Manage presets
+        </button>
+      </div>
     {/if}
   </div>
 {/if}
@@ -191,48 +204,42 @@
     flex-wrap: wrap;
     justify-content: center;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
   }
-  .fpb-lead {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .fpb-pill {
+  .fpb-trigger {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    max-inline-size: 240px;
-    block-size: 26px;
-    padding-inline: 10px;
+    block-size: 28px;
+    padding-inline: 10px 8px;
     border: 1px solid var(--border);
-    border-radius: 999px;
+    border-radius: var(--radius-m);
     background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
+    cursor: pointer;
+    transition: background var(--dur-fast) ease-out, border-color var(--dur-fast) ease-out;
+  }
+  .fpb-trigger:hover {
+    background: var(--hover);
+    border-color: var(--border-strong);
+  }
+  .fpb-trigger :global(svg:first-child) {
+    color: var(--accent-text);
+  }
+  .fpb-manage {
+    padding: 4px 6px;
+    border: 0;
+    border-radius: var(--radius-s);
+    background: transparent;
     color: var(--text-dim);
     font: inherit;
     font-size: var(--fs-xs);
     cursor: pointer;
   }
-  .fpb-pill:hover {
-    background: var(--hover);
+  .fpb-manage:hover {
     color: var(--text);
-    border-color: var(--border-strong);
-  }
-  .fpb-pill.on {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    border-color: var(--accent-solid);
-  }
-  .fpb-all {
-    border-style: dashed;
-  }
-  .fpb-key {
-    padding-inline: 4px;
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
+    background: var(--hover);
   }
 </style>

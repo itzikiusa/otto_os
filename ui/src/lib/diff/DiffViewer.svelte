@@ -7,7 +7,7 @@
   import type { DiffLine, DiffResp, FileDiff, Hunk, HunkOp, StageHunkResp } from '../api/types';
   import { ctxMenu } from '../contextmenu.svelte';
   import { registerFindProvider } from '../findProviders';
-  import { ensureHljs, langFromPath } from '../hl';
+  import { ensureHljs, langFromPath, onHljsLanguageLoaded } from '../hl';
   import { loadErrorText } from '../loadError';
   import { plural } from '../plural';
   import DiffRowView from './DiffRowView.svelte';
@@ -64,6 +64,7 @@
   let wrapLines = $state(true);
 
   let hlReady = $state(false);
+  let hlGen = $state(0);
   const hl = new DeferredHighlighter();
   const expandedLines = new SvelteSet<string>();
 
@@ -125,8 +126,14 @@
   const matchCount = $derived(filteredFiles.length);
 
   $effect(() => {
-    void ensureHljs().then(() => (hlReady = true));
+    void ensureHljs().then(() => (hlReady = true)).catch(() => {});
   });
+  $effect(() =>
+    onHljsLanguageLoaded(() => {
+      langCache.clear();
+      hlGen += 1;
+    }),
+  );
 
   const totals = $derived(computeDiffTotals(diff));
   const collapseAll = $derived(
@@ -623,6 +630,7 @@
 
   const langCache = new Map<string, string | null>();
   function langOf(path: string): string | null {
+    void hlGen;
     if (!hlReady) return null;
     let l = langCache.get(path);
     if (l === undefined) {

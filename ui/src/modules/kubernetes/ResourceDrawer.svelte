@@ -38,6 +38,7 @@
   import { clusterContext, kubectlDescribeCmd, kubectlExecCmd, kubectlGetCmd, kubectlLogsCmd } from './cliSnippet';
   import { clipLongScalars, formatAge, formatBytes, formatMillicores, healthTone, kindDef, podContainers, rowAge } from './k8s-util';
   import { workloadKindFor } from './podHttp';
+  import { resolveHttpWorkload, resolveRelatedResource, resolveWorkloadSelector } from './resourceRelations';
 
   /** Split a Kubernetes label selector on top-level commas only so set-based
    *  expressions like `tier in (front,back)` remain intact as one chip. */
@@ -80,13 +81,17 @@
     onaction: (def: ActionDef, row: K8sRow) => void;
     /** Workloads: jump to one of this object’s pods (its own drawer). */
     onopenpod?: (ns: string, pod: string, tab?: K8sDrawerTab) => void;
+    /** Jump to a related resource (e.g. Deployment ↔ Argo Rollout, HPA target). */
+    onopenresource?: (kind: K8sResourceKind, ns: string, name: string) => void;
+    /** Open the main Pods table filtered to this workload's namespace & selector. */
+    onshowinpods?: (ns: string, selector: string, workloadName: string) => void;
     /** Bumped by the workspace after an action on this object (KS-4): the
      *  drawer re-reads its detail quietly. */
     reloadNonce?: number;
     /** Open this workload’s row in the Monitor view (K-2). */
     onmonitor?: (ns: string, workload: string) => void;
   }
-  let { clusterId, kind, ns, name, row, tab, canEdit, autoExec = false, onautoexec, ontab, onclose, onaction, onopenpod, reloadNonce = 0, onmonitor }: Props = $props();
+  let { clusterId, kind, ns, name, row, tab, canEdit, autoExec = false, onautoexec, ontab, onclose, onaction, onopenpod, onopenresource, onshowinpods, reloadNonce = 0, onmonitor }: Props = $props();
 
   $effect(() => {
     void resourceAccess.load('k8s_cluster', clusterId);
@@ -100,30 +105,10 @@
   const canExec = $derived(canOperation('exec'));
   const isPod = $derived(kind === 'pods');
   const def = $derived(kindDef(kind));
-  /** The pod-http workload this drawer is, or — for a pod — the workload that
-   *  owns it (ReplicaSet → its Deployment by the pod-template-hash suffix). */
-  const httpWorkload = $derived.by((): { kind: string; name: string } | null => {
-    const wk = workloadKindFor(kind);
-    if (wk) return { kind: wk, name };
-    if (!isPod) return null;
-    const owner = (detail?.manifest as { metadata?: { ownerReferences?: { kind: string; name: string }[] } } | null)?.metadata?.ownerReferences?.[0];
-    if (!owner) return null;
-    if (owner.kind === 'ReplicaSet') {
-      const hash = (detail?.manifest as { metadata?: { labels?: Record<string, string> } }).metadata?.labels?.['pod-template-hash'];
-      return hash && owner.name.endsWith(`-${hash}`) ? { kind: 'deployment', name: owner.name.slice(0, -hash.length - 1) } : { kind: 'replicaset', name: owner.name };
-    }
-    const k = owner.kind.toLowerCase();
-    return ['statefulset', 'daemonset', 'job'].includes(k) ? { kind: k, name: owner.name } : null;
-  });
+  const httpWorkload = $derived.by(() => resolveHttpWorkload(kind, name, detail?.manifest ?? null, row));
   const canHttp = $derived((isPod || !!workloadKindFor(kind)) && canOperation('workloads_view'));
-  /** `spec.selector` of a workload (row extra, or the manifest when the row
-   *  is gone) — unlocks the Pods + Logs tabs. */
-  const selector = $derived.by((): string => {
-    if (isPod) return '';
-    if (row?.extra?.selector) return row.extra.selector;
-    const m = (detail?.manifest as { spec?: { selector?: { matchLabels?: Record<string, string> } } } | null)?.spec?.selector?.matchLabels;
-    return m ? Object.entries(m).map(([k, v]) => `${k}=${v}`).join(',') : '';
-  });
+  const selector = $derived.by(() => resolveWorkloadSelector(kind, row, detail?.manifest ?? null));
+  const relatedResource = $derived(resolveRelatedResource(kind, row));
   const TABS = $derived<{ id: K8sDrawerTab; label: string }[]>([
     { id: 'overview' as const, label: 'Overview' },
     ...(selector
@@ -497,7 +482,7 @@
     {#if activeTab === 'overview'}
       <div class="ov">
         {#if row}
-          {#if isPod || selector || (canEdit && actions.length)}
+          {#if isPod || selector || relatedResource || (canEdit && actions.length)}
             <div class="ov-actions">
               {#if isPod}
                 <button class="btn small" disabled={!canLogs} title={canLogs ? undefined : "You don’t have permission to read logs in this namespace"} onclick={() => ontab('logs')}><Icon name="file" size={12} /> Logs</button>
@@ -505,6 +490,9 @@
               {:else if selector}
                 <button class="btn small" onclick={() => ontab('pods')}><Icon name="box" size={12} /> Pods</button>
                 <button class="btn small" disabled={!canLogs} title={canLogs ? undefined : "You don’t have permission to read logs in this namespace"} onclick={() => ontab('logs')}><Icon name="file" size={12} /> Logs</button>
+              {/if}
+              {#if onopenresource && relatedResource}
+                <button class="btn small" onclick={() => onopenresource(relatedResource.kind, ns, relatedResource.name)} title="{relatedResource.label}: {relatedResource.name}" data-testid="k8s-drawer-related"><Icon name="link" size={12} /> {relatedResource.label}</button>
               {/if}
               {#if onmonitor && httpWorkload}
                 <button class="btn small" onclick={() => onmonitor(ns, httpWorkload.name)} title="Open {httpWorkload.name} in the Monitor (history, restarts, req/s)" data-testid="k8s-drawer-monitor"><Icon name="gauge" size={12} /> Monitor</button>
@@ -615,7 +603,7 @@
         {/if}
       {/if}
     {:else if activeTab === 'pods'}
-      <LazyMount lazy={PodsLazy} what="the pods" variant="panel" props={{ clusterId, ns, selector, canEdit: canExec, onopenpod: (pod: string, t?: K8sDrawerTab) => onopenpod?.(ns, pod, t) }} />
+      <LazyMount lazy={PodsLazy} what="the pods" variant="panel" props={{ clusterId, ns, selector, canEdit: canExec, onopenpod: (pod: string, t?: K8sDrawerTab) => onopenpod?.(ns, pod, t), onshowinpods: onshowinpods ? () => onshowinpods(ns, selector, name) : undefined }} />
     {:else if activeTab === 'logs' && !isPod && canLogs}
       <LazyMount lazy={LogsLazy} what="the logs" variant="panel" props={{ clusterId, ns, selector, title: name, containers: templateContainers, onopenpod: (pod: string) => onopenpod?.(ns, pod, 'logs') }} />
     {:else if activeTab === 'logs' && canLogs}

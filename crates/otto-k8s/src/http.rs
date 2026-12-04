@@ -473,7 +473,7 @@ async fn list_resources(
                     // The cluster's GET-only list gateway while a console
                     // polls (perf R3); `None` ⇒ kubectl.
                     let gw = crate::list_gateway::get(c.id.as_str(), &k).await;
-                    let page = resources::list_page(
+                    let mut page = resources::list_page(
                         &k,
                         gw.as_deref(),
                         kind,
@@ -485,6 +485,30 @@ async fn list_resources(
                         q.continue_token.as_deref(),
                     )
                     .await?;
+                    // When Argo Rollouts are installed and Deployments on this
+                    // page are scaled to 0 (the `workloadRef` pattern), surface
+                    // the owning Rollout's live replica counts + link on those
+                    // Deployment rows. Shared 15 s index cache keyed by
+                    // `(cluster, namespace)` prevents redundant Rollout scans
+                    // across pages/polls, bounded to 3 s so Deployments never stall.
+                    if kind == Kind::Deployments
+                        && caps.argo_rollouts
+                        && page
+                            .items
+                            .iter()
+                            .any(|r| r.extra.get("desired").map(String::as_str) == Some("0"))
+                    {
+                        if let Some(rollouts) = cached_rollouts_for_enrichment(
+                            c.id.as_str(),
+                            q.ns.as_deref(),
+                            &k,
+                            gw.as_deref(),
+                        )
+                        .await
+                        {
+                            resources::enrich_deployments_with_rollouts(&mut page.items, &rollouts);
+                        }
+                    }
                     let kind_s = kind.as_str();
                     let l = tokio::task::spawn_blocking(move || {
                         list_cache::build_paged(
@@ -522,6 +546,78 @@ async fn list_resources(
         listed.body.clone(),
     )
         .into_response())
+}
+
+/// Short-lived (15 s positive / 5 s negative) per-`(cluster, namespace)`
+/// cache of Rollout rows used to enrich scaled-down `workloadRef` Deployments
+/// without repeating a full Rollouts inventory scan on every Deployment poll or
+/// page. The 3 s budget covers BOTH single-flight lock wait and the API fetch
+/// so timed-out clusters cannot queue up Deployment pages.
+async fn cached_rollouts_for_enrichment(
+    cluster_id: &str,
+    ns: Option<&str>,
+    k: &crate::cli::Kubectl,
+    gw: Option<&crate::monitor::gateway::KubeProxy>,
+) -> Option<Arc<Vec<resources::K8sRow>>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const OK_TTL: Duration = Duration::from_secs(15);
+    const ERR_TTL: Duration = Duration::from_secs(5);
+    const BUDGET: Duration = Duration::from_secs(3);
+    type Entry = (Instant, Option<Arc<Vec<resources::K8sRow>>>);
+    type RolloutCache = Mutex<HashMap<(String, String), Entry>>;
+    static CACHE: OnceLock<RolloutCache> = OnceLock::new();
+
+    let is_fresh = |at: Instant, val: &Option<Arc<Vec<resources::K8sRow>>>| -> bool {
+        at.elapsed() < if val.is_some() { OK_TTL } else { ERR_TTL }
+    };
+
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (cluster_id.to_string(), ns.unwrap_or("").to_string());
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, rows)) = guard.get(&key) {
+            if is_fresh(*at, rows) {
+                return rows.clone();
+            }
+        }
+    }
+    let flight_key = format!("rollout-enrich:{}:{}", key.0, key.1);
+    let work = async {
+        let _flight = crate::monitor::cache::flight(&flight_key).await;
+        if let Ok(guard) = cache.lock() {
+            if let Some((at, rows)) = guard.get(&key) {
+                if is_fresh(*at, rows) {
+                    return rows.clone();
+                }
+            }
+        }
+        let fetched =
+            resources::list_page(k, gw, Kind::Rollouts, ns, None, None, false, None, None)
+                .await
+                .ok()
+                .map(|ro| Arc::new(ro.items));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 64 {
+                guard.retain(|_, (at, val)| is_fresh(*at, val));
+                if guard.len() > 64 {
+                    guard.clear();
+                }
+            }
+            guard.insert(key.clone(), (Instant::now(), fetched.clone()));
+        }
+        fetched
+    };
+    match tokio::time::timeout(BUDGET, work).await {
+        Ok(res) => res,
+        Err(_) => {
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(key, (Instant::now(), None));
+            }
+            None
+        }
+    }
 }
 
 async fn resource_detail(

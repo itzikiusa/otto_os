@@ -112,6 +112,8 @@ pub enum Transport {
     Auto,
     Proxy,
     PortForward,
+    /// Kubernetes API + metrics-server only (skip HTTP pod probes).
+    None,
 }
 
 impl Transport {
@@ -120,12 +122,14 @@ impl Transport {
             Transport::Auto => "auto",
             Transport::Proxy => "proxy",
             Transport::PortForward => "port_forward",
+            Transport::None => "none",
         }
     }
     fn parse(s: &str) -> Self {
         match s {
             "proxy" => Transport::Proxy,
             "port_forward" => Transport::PortForward,
+            "none" => Transport::None,
             _ => Transport::Auto,
         }
     }
@@ -475,13 +479,18 @@ pub fn from_row(row: &K8sMonitorConfigRow) -> MonitorConfig {
     fn list<T: for<'de> Deserialize<'de>>(v: &serde_json::Value) -> Vec<T> {
         serde_json::from_value(v.clone()).unwrap_or_default()
     }
+    let transport = Transport::parse(&row.transport);
+    let mut probes: Vec<Probe> = list(&row.probes);
+    if transport == Transport::None && probes.is_empty() {
+        probes = list(&row.saved_probes);
+    }
     MonitorConfig {
         enabled: row.enabled,
         interval_secs: row.interval_secs.clamp(0, i64::from(u32::MAX)) as u32,
         namespaces: list(&row.namespaces),
-        probes: list(&row.probes),
+        probes,
         exclusions: list(&row.exclusions),
-        transport: Transport::parse(&row.transport),
+        transport,
         concurrency: row.concurrency.clamp(0, i64::from(u32::MAX)) as u32,
         retention_days: row.retention_days.clamp(0, i64::from(u32::MAX)) as u32,
         series_cap: row.series_cap.clamp(0, i64::from(u32::MAX)) as u32,
@@ -491,12 +500,18 @@ pub fn from_row(row: &K8sMonitorConfigRow) -> MonitorConfig {
 }
 
 pub fn to_row(cluster_id: &str, c: &MonitorConfig) -> K8sMonitorConfigRow {
+    let encoded_probes = serde_json::to_value(&c.probes).unwrap_or_default();
+    let (probes, saved_probes) = if c.transport == Transport::None {
+        (serde_json::Value::Array(vec![]), encoded_probes)
+    } else {
+        (encoded_probes, serde_json::Value::Array(vec![]))
+    };
     K8sMonitorConfigRow {
         cluster_id: cluster_id.to_string(),
         enabled: c.enabled,
         interval_secs: i64::from(c.interval_secs),
         namespaces: serde_json::to_value(&c.namespaces).unwrap_or_default(),
-        probes: serde_json::to_value(&c.probes).unwrap_or_default(),
+        probes,
         exclusions: serde_json::to_value(&c.exclusions).unwrap_or_default(),
         transport: c.transport.as_str().into(),
         concurrency: i64::from(c.concurrency),
@@ -504,6 +519,7 @@ pub fn to_row(cluster_id: &str, c: &MonitorConfig) -> K8sMonitorConfigRow {
         series_cap: i64::from(c.series_cap),
         metrics_server: c.metrics_server,
         request_labels: c.request_labels,
+        saved_probes,
         updated_at: String::new(),
     }
 }
@@ -661,6 +677,24 @@ mod tests {
         let r2 = to_row("c1", &cfg());
         assert_eq!(from_row(&r2), cfg());
         assert_eq!(r2.transport, "auto");
+    }
+
+    #[test]
+    fn none_transport_stashes_probes_for_rollback_safety_and_restores_them() {
+        let mut c = cfg();
+        c.transport = Transport::None;
+        let row = to_row("c1", &c);
+        assert_eq!(row.transport, "none");
+        assert_eq!(
+            row.probes,
+            serde_json::json!([]),
+            "legacy probes_json must be empty so a rolled-back daemon never restarts HTTP probes"
+        );
+        assert_eq!(
+            from_row(&row).probes,
+            c.probes,
+            "new daemon restores stashed probes so switching transport back is lossless"
+        );
     }
 
     #[test]

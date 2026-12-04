@@ -65,6 +65,7 @@
   const FlowBar = lazyComponent(() => import('./flows/FlowPresetBar.svelte'));
   let flowBar: FlowBarHandle | null = null;
   let flowSlash = $state.raw<ComposerSlashCommand[]>([]);
+  let flowSelected = $state(false);
 
   const PROMPT_TEMPLATES = [
     { label: 'Review changes', text: 'Review the uncommitted changes and point out bugs, regressions, or missing tests.' },
@@ -499,9 +500,9 @@
       lazy={FlowBar}
       what="flow presets"
       quiet
-      props={{ draft: liveDraft, workspaceId: targetWs, onready: (h: FlowBarHandle | null) => (flowBar = h), onslash: (c: ComposerSlashCommand[]) => (flowSlash = c), onsubmit: () => composer?.retry() }}
+      props={{ draft: liveDraft, workspaceId: targetWs, onready: (h: FlowBarHandle | null) => (flowBar = h), onslash: (c: ComposerSlashCommand[]) => (flowSlash = c), onsubmit: () => composer?.retry(), onselected: (active: boolean) => (flowSelected = active) }}
     />
-    {#if !liveDraft.trim()}
+    {#if !liveDraft.trim() && !flowSelected}
       <div class="nt-starters" data-testid="new-thread-starters">
         {#each PROMPT_TEMPLATES as tpl (tpl.label)}
           <button type="button" class="nt-chip" onclick={() => composer?.setDraft(tpl.text)}>

@@ -41,7 +41,7 @@
   import './diff-pr.css';
   import type { DiffResp, FileDiff, DiffLine, Hunk, HunkOp, PrComment, StageHunkResp } from '../../lib/api/types';
   import { refocusRow } from '../../lib/diff/diffRowFocus';
-  import { langFromPath, ensureHljs } from '../../lib/hl';
+  import { langFromPath, ensureHljs, onHljsLanguageLoaded } from '../../lib/hl';
   import { api, isAbortError } from '../../lib/api/client';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -167,7 +167,7 @@
   const hiddenTests = $derived(diff.files.length - visibleFiles.length);
   let mode = $state<'unified' | 'split'>(readPref(PREF_SPLIT, false) ? 'split' : 'unified');
   $effect(() => writePref(PREF_SPLIT, mode === 'split')); // remembered per device, like wrap and whitespace
-  let hlReady = $state(false);
+  let hlReady = $state(false), hlGen = $state(0);
   const hl = new DeferredHighlighter();
   // Minified/generated lines: the DOM only ever gets the first LINE_CUT chars
   // of a line until the user expands it — layout + measurement of a single
@@ -289,9 +289,8 @@
   const filteredFiles = $derived(matchSet ? visibleFiles.filter((f) => matchSet.has(f.path)) : visibleFiles);
   const matchCount = $derived(filteredFiles.length);
 
-  $effect(() => {
-    void ensureHljs().then(() => (hlReady = true));
-  });
+  $effect(() => { void ensureHljs().then(() => (hlReady = true)).catch(() => {}); });
+  $effect(() => onHljsLanguageLoaded(() => { langCache.clear(); hlGen += 1; }));
 
   // ── Stats + collapse defaults (derived — never an after-render effect) ────
   const totals = $derived.by(() => {
@@ -1083,7 +1082,7 @@
 
   const langCache = new Map<string, string | null>();
   function langOf(path: string): string | null {
-    if (!hlReady) return null;
+    if (hlGen < 0 || !hlReady) return null;
     let l = langCache.get(path);
     if (l === undefined) {
       l = langFromPath(path);

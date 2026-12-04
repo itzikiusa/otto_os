@@ -18,7 +18,6 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { keyContext } from '../../lib/keys';
   import { api } from '../../lib/api/client';
@@ -38,6 +37,7 @@
   import { actionsFor, isActionPending, runAction } from './actions';
   import { chooseK9sMode, type K9sMode } from './k9sLaunch';
   import { formatAge, kindDef, visibleKinds, type KindDef } from './k8s-util';
+  import { buildRowMenuItems } from './resourceRelations';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import K8sViewSwitch from './K8sViewSwitch.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -140,13 +140,20 @@
     if (tab) k8s.drawerTab = tab;
     router.go(`${base}/${kind}/${encodeURIComponent(r.namespace || '-')}/${encodeURIComponent(r.name)}`);
   }
-  /** From a workload drawer to one of its pods: switch the table to Pods and
-   *  route to that pod so its own drawer (Logs / Terminal / Metrics) opens. */
   function openPod(podNs: string, pod: string, tab?: K8sDrawerTab): void {
+    openResource('pods', podNs, pod, tab);
+  }
+  function openResource(targetKind: K8sResourceKind, targetNs: string, targetName: string, tab: K8sDrawerTab = 'overview'): void {
     autoExec = false;
-    k8s.drawerTab = tab ?? 'overview';
-    if (podNs && podNs !== k8s.namespace && k8s.namespace !== '') k8s.setNamespace(podNs);
-    router.go(`${base}/pods/${encodeURIComponent(podNs || '-')}/${encodeURIComponent(pod)}`);
+    k8s.drawerTab = tab;
+    if (targetNs && targetNs !== k8s.namespace && k8s.namespace !== '') k8s.setNamespace(targetNs);
+    router.go(`${base}/${targetKind}/${encodeURIComponent(targetNs || '-')}/${encodeURIComponent(targetName)}`);
+  }
+  function showInPods(targetNs: string, selector: string, workloadName: string): void {
+    autoExec = false;
+    if (targetNs && targetNs !== k8s.namespace) k8s.setNamespace(targetNs);
+    k8s.presetFilter(cluster.id, 'pods', selector ? `label:${selector}` : workloadName);
+    router.go(`${base}/pods`);
   }
   function closeDrawer(): void {
     autoExec = false;
@@ -225,27 +232,16 @@
 
   function rowMenu(e: MouseEvent | KeyboardEvent, r: K8sRow): void {
     if (r.namespace) void resourceAccess.load('k8s_cluster', cluster.id, `namespace:${r.namespace}`);
-    const items: MenuItem[] = [
-      { label: 'Details', icon: 'info', action: () => openRow(r, 'overview') },
-      { label: 'Manifest (YAML)', icon: 'file', action: () => openRow(r, 'manifest') },
-      { label: 'Describe', icon: 'note', action: () => openRow(r, 'describe') },
-    ];
-    if (kind === 'pods') {
-      if (can('logs', r.namespace)) items.push({ label: 'Logs', icon: 'file', action: () => openRow(r, 'logs') });
-      if (can('exec', r.namespace)) items.push({ label: 'Shell (exec)', icon: 'terminal', action: () => openRow(r, 'terminal', true) });
-    } else if (r.extra?.selector) {
-      items.push({ label: 'Pods', icon: 'box', action: () => openRow(r, 'pods') });
-      if (can('logs', r.namespace)) items.push({ label: 'Logs (all pods)', icon: 'file', action: () => openRow(r, 'logs') });
-    }
-    const acts = actionsFor(kind, r).filter(a => canAction(a, r));
-    if (acts.length) {
-      items.push({ separator: true });
-      for (const a of acts) {
-        const busy = isActionPending(cluster.id, kind, r.namespace, r.name, a.id);
-        items.push({ label: busy ? `${a.label.replace(/…$/, '')}…` : a.label, icon: a.icon, danger: a.danger, disabled: busy, action: () => void doAction(a, r) });
-      }
-    }
-    ctxMenu.show(e, items);
+    ctxMenu.show(e, buildRowMenuItems({
+      kind,
+      row: r,
+      can,
+      actions: actionsFor(kind, r).filter((a) => canAction(a, r)),
+      isBusy: (id) => isActionPending(cluster.id, kind, r.namespace, r.name, id),
+      onOpenRow: (tab, exec = false) => openRow(r, tab, exec),
+      onOpenResource: openResource,
+      onAction: (a) => void doAction(a, r),
+    }));
   }
   // --- k9s -------------------------------------------------------------------------
   const activeK9s = $derived(
@@ -501,6 +497,8 @@
               ontab={(t) => (k8s.drawerTab = t)}
               onclose={closeDrawer}
               onopenpod={openPod}
+              onopenresource={openResource}
+              onshowinpods={showInPods}
               onaction={(a, r) => void doAction(a, r)}
               reloadNonce={drawerNonce}
               onmonitor={openInMonitor}

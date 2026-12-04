@@ -159,8 +159,10 @@
   .exec {
     display: flex;
     flex-direction: column;
+    flex: 1;
     height: 100%;
     min-height: 0;
+    overflow: hidden;
   }
   .exec-bar {
     display: flex;
@@ -169,6 +171,7 @@
     padding: 4px 10px;
     border-bottom: 1px solid var(--border);
     font-size: var(--fs-s);
+    flex-shrink: 0;
   }
   .spacer {
     flex: 1;

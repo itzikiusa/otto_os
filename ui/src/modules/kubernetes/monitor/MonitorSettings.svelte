@@ -301,9 +301,10 @@
     if (!cfg) return;
     const c = cfg;
     ctxMenu.show(e, [
-      { label: 'auto — try the API-server proxy, else port-forward', action: () => (c.transport = 'auto') },
+      { label: 'auto — try the API-server proxy, else port-forward (or API-only if RBAC denies both)', action: () => (c.transport = 'auto') },
       { label: 'proxy — pods/proxy through the API server', action: () => (c.transport = 'proxy') },
       { label: 'port_forward — kubectl port-forward per pod', action: () => (c.transport = 'port_forward') },
+      { label: 'none — API + metrics-server only (no pod scraping)', action: () => (c.transport = 'none') },
     ]);
   }
   // Spoken at the state edge through the shell's always-mounted announcer: a
@@ -328,7 +329,7 @@
         <div class="row">
           {#if canEdit}
             <button class="btn small" onclick={() => void runNow()} disabled={running || saving} title="Run one collection cycle now"><Icon name="play" size={12} /> {running ? 'Running…' : 'Run once'}</button>
-            <button class="btn small" onclick={() => { testOpen = true; testResult = null; testError = ''; }} disabled={!cfg.probes.length}><Icon name="zap" size={12} /> Test probes</button>
+            <button class="btn small" onclick={() => { testOpen = true; testResult = null; testError = ''; }}><Icon name="zap" size={12} /> {cfg.probes.length ? 'Test probes' : 'Test'}</button>
             <button class="btn small primary" onclick={() => void save()} disabled={saving || toggling || testBusy} data-testid="k8s-monitor-save">{saving ? 'Saving…' : 'Save'}</button>
           {/if}
         </div>
@@ -463,7 +464,10 @@
       <p class="dim help">Saves the current form, then fetches every probe from one pod and shows what parsed. Nothing is written to the metrics store.</p>
       {#if testError}<div class="error">{testError}</div>{/if}
       {#if testResult}
-        <div class="dim small">Pod <b class="mono">{testResult.namespace}/{testResult.pod}</b> · transport <b>{testResult.transport}</b> · metrics-server <b>{testResult.metrics_server.split(':')[0]}</b></div>
+        <div class="dim small">Pod <b class="mono">{testResult.namespace}/{testResult.pod}</b> · transport <b>{testResult.transport === 'none' ? 'API + metrics-server only' : testResult.transport}</b> · metrics-server <b>{testResult.metrics_server.split(':')[0]}</b></div>
+        {#if testResult.transport === 'none' && !testResult.probes.length}
+          <div class="dim small">Pod scraping is disabled or denied by cluster RBAC. Pod status, restarts, events, and metrics-server CPU/memory are still collected.</div>
+        {/if}
         {#each testResult.probes as pr (pr.name)}
           <div class="tp" class:bad={!pr.ok} data-testid="k8s-monitor-test-probe">
             <div class="row between">

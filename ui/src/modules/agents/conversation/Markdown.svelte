@@ -4,7 +4,7 @@
   // with the chat's own extensions (chatMarkdown.ts): file references that
   // open the side panel, PR / issue chips, IDE-style code blocks (line
   // numbers, whole-block highlighting, Wrap · Open · Copy, fold).
-  import { ensureHljs } from '../../../lib/hl';
+  import { ensureHljs, onHljsLanguageLoaded } from '../../../lib/hl';
   import { createMdCache } from './mdCache';
   import { renderChatMarkdown } from './chatMarkdown';
   import { streamingBlocksRenderer, type StreamingBlocksRenderer } from './streamingMd';
@@ -21,6 +21,7 @@
     const withEmoji = key.charCodeAt(0) === 49; // '1'
     return renderChatMarkdown(key.slice(2), withEmoji);
   }, CACHE_OPTS);
+  onHljsLanguageLoaded(() => cache.clear());
   // Perf-spec probe (formerly e2e/desktop-conversation-perf.spec.ts): opt-in via a
   // `window.__ottoMdProbe` object installed before load; nothing otherwise.
   if (typeof window !== 'undefined') {
@@ -118,19 +119,16 @@
   };
 
   let hlReady = $state(hlLoaded);
-  if (!hlLoaded) {
-    void ensureHljs().then(() => {
-      hlLoaded = true;
-      hlReady = true;
-    });
-  }
+  let hlExtraGen = $state(0);
+  if (!hlLoaded) void ensureHljs().then(() => { hlLoaded = true; hlReady = true; }).catch(() => {});
+  $effect(() => onHljsLanguageLoaded(() => (hlExtraGen += 1)));
   let streamRender: StreamingBlocksRenderer | null = null;
   let streamKey = '';
   const rendered = $derived.by((): { blocks: string[]; openFence: { lang: string; code: string } | null } => {
     const fenced = FENCE.test(md);
     const cacheable = !fenced || hlReady;
     const withEmoji = emoji && agentEmojiFor(md);
-    const key = `${withEmoji} ${cacheable}`;
+    const key = `${withEmoji} ${cacheable} ${fenced ? hlExtraGen : 0}`;
     if (streaming) {
       if (!streamRender || key !== streamKey) {
         streamKey = key;
@@ -138,7 +136,7 @@
       }
       return streamRender.parts(md);
     }
-    // Read hlReady only when it matters, so fence-free blocks never re-render.
+    if (fenced) void hlExtraGen;
     const whole = cache.get(`${withEmoji ? 1 : 0}\0${md}`, cacheable);
     const done = streamRender && key === streamKey ? streamRender.finish(md, whole) : [whole];
     streamRender = null;

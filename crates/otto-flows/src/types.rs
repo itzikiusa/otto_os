@@ -504,6 +504,10 @@ pub struct ControlFlowReq {
     pub action: ControlAction,
     pub step_key: Option<String>,
     pub reason: Option<String>,
+    /// Explicitly adopt a completed manual JSON report from the root thread
+    /// when resuming a failed flow (never done implicitly on plain Resume).
+    #[serde(default)]
+    pub adopt_reply: bool,
 }
 
 #[derive(Debug, Deserialize)]

@@ -251,6 +251,58 @@ pub async fn restore_mcp_profile(
     Ok(ProfileRestore::MergedBuiltin)
 }
 
+/// Merge an archived global built-in Thread Flow preset into this install's
+/// seeded copy, matching [`restore_mcp_profile`]: every install seeds the
+/// global built-in presets (`workspace_id IS NULL`) on boot, so a plain insert
+/// would falsely conflict on fresh-profile restore. Workspace-scoped overrides
+/// (`workspace_id IS NOT NULL`) also carry `builtin = 1` and keep
+/// `created_at == updated_at` on creation, so they must go through normal
+/// conflict handling instead of being merged or overwritten.
+pub async fn restore_thread_flow_preset(
+    conn: &mut SqliteConnection,
+    row: &ArchiveRow,
+) -> Result<ProfileRestore> {
+    let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    let is_global = row.get("workspace_id").is_none_or(Value::is_null);
+    if !truthy(row, "builtin") || !is_global {
+        return Ok(ProfileRestore::Insert);
+    }
+    let local = sqlx::query(
+        "SELECT created_at = updated_at AS pristine
+         FROM thread_flow_presets
+         WHERE id = ? AND workspace_id IS NULL AND builtin = 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| invalid(&e.to_string()))?;
+    let Some(local) = local else {
+        return Ok(ProfileRestore::Insert);
+    };
+    if local.get::<i64, _>("pristine") != 0 {
+        let text = |c: &str| row.get(c).and_then(Value::as_str).unwrap_or("").to_owned();
+        let opt_text = |c: &str| row.get(c).and_then(Value::as_str).map(ToOwned::to_owned);
+        sqlx::query(
+            "UPDATE thread_flow_presets
+             SET name = ?, description = ?, category = ?, icon = ?, shortcut = ?,
+                 config_json = ?, updated_at = ?
+             WHERE id = ? AND workspace_id IS NULL AND builtin = 1",
+        )
+        .bind(text("name"))
+        .bind(text("description"))
+        .bind(text("category"))
+        .bind(text("icon"))
+        .bind(opt_text("shortcut"))
+        .bind(text("config_json"))
+        .bind(text("updated_at"))
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| invalid(&e.to_string()))?;
+    }
+    Ok(ProfileRestore::MergedBuiltin)
+}
+
 /// Re-apply the archive's default profile through the repo's one-default
 /// switch — only onto an install still on the initial default (`full`), so
 /// a default chosen here is kept, and only when the profile was restored.

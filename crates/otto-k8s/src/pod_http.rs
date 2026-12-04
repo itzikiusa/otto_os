@@ -236,10 +236,12 @@ pub fn workload_kind(kind: &str) -> Result<Kind> {
             | Kind::Statefulsets
             | Kind::Daemonsets
             | Kind::Replicasets
-            | Kind::Jobs),
+            | Kind::Jobs
+            | Kind::Rollouts),
         ) => Ok(k),
         _ => Err(Error::Invalid(
-            "workload kind must be deployment, statefulset, daemonset, replicaset or job".into(),
+            "workload kind must be deployment, rollout, statefulset, daemonset, replicaset or job"
+                .into(),
         )),
     }
 }
@@ -431,8 +433,11 @@ pub fn body_sha256(body: Option<&[u8]>) -> Option<String> {
 }
 
 /// The pods behind a target: the named pod, or the workload's running pods
-/// (label selector from `spec.selector.matchLabels` + `matchExpressions`),
-/// name-sorted, capped.
+/// (label selector from `spec.selector` or Rollout `status.selector`), verified
+/// against controller UID ownership (`Pod → ReplicaSet → Deployment/Rollout`)
+/// when targeting a Deployment or Argo Rollout so co-existing migration
+/// workloads with identical labels never cross-target, and blue/green Rollout
+/// preview pods are included.
 pub async fn resolve_pods(k: &Kubectl, ns: &str, target: &Target) -> Result<Vec<String>> {
     let (kind, name) = match target {
         Target::Pod(p) => return Ok(vec![p.clone()]),
@@ -442,13 +447,50 @@ pub async fn resolve_pods(k: &Kubectl, ns: &str, target: &Target) -> Result<Vec<
     let item = k
         .json(["get", object.as_str(), "-n", ns, "-o", "json"])
         .await?;
-    let selector = crate::resources::WorkloadSelector::from_item(&item)
+    let mut selector = crate::resources::WorkloadSelector::from_item(&item)
         .ok_or_else(|| Error::Invalid(format!("{} {name} has no label selector", kind.as_str())))?;
+    // For Rollouts whose selector fell back to `status.selector`, Argo may
+    // include the active ReplicaSet's `rollouts-pod-template-hash` (which would
+    // exclude blue/green preview pods). Strip the hash from the pod list filter
+    // and rely on exact ReplicaSet controller-UID ownership below.
+    let uses_rs_ownership = matches!(kind, Kind::Deployments | Kind::Rollouts);
+    if kind == Kind::Rollouts && item.pointer("/spec/selector").is_none() {
+        selector.match_labels.remove("rollouts-pod-template-hash");
+    }
     let sel = selector.to_selector_string();
-    let pods = k
-        .json(["get", "pods", "-n", ns, "-l", sel.as_str(), "-o", "json"])
-        .await?;
-    let mut names = running_pod_names_matching(&pods, Some(&selector));
+    let pods = if sel.is_empty() {
+        k.json(["get", "pods", "-n", ns, "-o", "json"]).await?
+    } else {
+        k.json(["get", "pods", "-n", ns, "-l", sel.as_str(), "-o", "json"])
+            .await?
+    };
+    let owned_rs = if uses_rs_ownership {
+        let workload_uid = item.pointer("/metadata/uid").and_then(Value::as_str);
+        let rs_list = if sel.is_empty() {
+            k.json(["get", "replicasets", "-n", ns, "-o", "json"])
+                .await?
+        } else {
+            k.json([
+                "get",
+                "replicasets",
+                "-n",
+                ns,
+                "-l",
+                sel.as_str(),
+                "-o",
+                "json",
+            ])
+            .await?
+        };
+        Some(owned_replicaset_uids(&rs_list, kind, name, workload_uid))
+    } else {
+        None
+    };
+    let mut names = running_pod_names_owned(
+        &pods,
+        (!sel.is_empty()).then_some(&selector),
+        owned_rs.as_ref(),
+    );
     names.sort();
     if names.is_empty() {
         return Err(Error::NotFound(format!(
@@ -466,9 +508,59 @@ pub async fn resolve_pods(k: &Kubectl, ns: &str, target: &Target) -> Result<Vec<
     Ok(names)
 }
 
+/// Collect ReplicaSet UIDs (and names as fallback when UIDs are absent) whose
+/// `controller: true` ownerReference points to the given Deployment or Rollout.
+pub fn owned_replicaset_uids(
+    rs_list: &Value,
+    kind: Kind,
+    workload_name: &str,
+    workload_uid: Option<&str>,
+) -> std::collections::HashSet<String> {
+    let expected_kind = match kind {
+        Kind::Deployments => "Deployment",
+        Kind::Rollouts => "Rollout",
+        _ => return std::collections::HashSet::new(),
+    };
+    let mut out = std::collections::HashSet::new();
+    for rs in rs_list
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let owned = rs
+            .pointer("/metadata/ownerReferences")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|oref| {
+                let is_controller = oref.get("controller").and_then(Value::as_bool) == Some(true);
+                if !is_controller {
+                    return false;
+                }
+                if let Some(uid) = workload_uid {
+                    oref.get("uid").and_then(Value::as_str) == Some(uid)
+                } else {
+                    oref.get("kind").and_then(Value::as_str) == Some(expected_kind)
+                        && oref.get("name").and_then(Value::as_str) == Some(workload_name)
+                }
+            });
+        if owned {
+            if let Some(uid) = rs.pointer("/metadata/uid").and_then(Value::as_str) {
+                out.insert(uid.to_string());
+            } else if let Some(name) = rs.pointer("/metadata/name").and_then(Value::as_str) {
+                // Only fall back to name matching when the ReplicaSet object
+                // carries no UID (e.g. synthetic fixtures).
+                out.insert(format!("name:{name}"));
+            }
+        }
+    }
+    out
+}
+
 /// Names of `Running`, not-terminating pods in a `get pods -o json` list.
 pub fn running_pod_names(list: &Value) -> Vec<String> {
-    running_pod_names_matching(list, None)
+    running_pod_names_owned(list, None, None)
 }
 
 /// Names of `Running`, not-terminating pods in a `get pods -o json` list,
@@ -477,6 +569,16 @@ pub fn running_pod_names_matching(
     list: &Value,
     selector: Option<&crate::resources::WorkloadSelector>,
 ) -> Vec<String> {
+    running_pod_names_owned(list, selector, None)
+}
+
+/// Names of `Running`, not-terminating pods verified against optional label
+/// `selector` AND optional controller-owned ReplicaSet UIDs (`owned_rs`).
+pub fn running_pod_names_owned(
+    list: &Value,
+    selector: Option<&crate::resources::WorkloadSelector>,
+    owned_rs: Option<&std::collections::HashSet<String>>,
+) -> Vec<String> {
     list.get("items")
         .and_then(Value::as_array)
         .into_iter()
@@ -484,6 +586,32 @@ pub fn running_pod_names_matching(
         .filter(|p| p.pointer("/status/phase").and_then(Value::as_str) == Some("Running"))
         .filter(|p| p.pointer("/metadata/deletionTimestamp").is_none())
         .filter(|p| selector.is_none_or(|sel| sel.matches_pod(p)))
+        .filter(|p| {
+            let Some(allowed) = owned_rs else {
+                return true;
+            };
+            p.pointer("/metadata/ownerReferences")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|oref| {
+                    if oref.get("controller").and_then(Value::as_bool) != Some(true)
+                        || oref.get("kind").and_then(Value::as_str) != Some("ReplicaSet")
+                    {
+                        return false;
+                    }
+                    // When the pod's controller ownerReference carries a UID,
+                    // require exact UID equality (never accept a same-named
+                    // ReplicaSet with a different UID).
+                    if let Some(u) = oref.get("uid").and_then(Value::as_str) {
+                        allowed.contains(u)
+                    } else {
+                        oref.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| allowed.contains(&format!("name:{n}")))
+                    }
+                })
+        })
         .filter_map(|p| p.pointer("/metadata/name").and_then(Value::as_str))
         .map(str::to_string)
         .collect()
@@ -1084,6 +1212,112 @@ mod tests {
         assert_eq!(
             running_pod_names_matching(&pods, Some(&selector)),
             vec!["billing-ok".to_string()]
+        );
+    }
+
+    #[test]
+    fn workload_kind_accepts_rollout() {
+        assert_eq!(workload_kind("rollout").unwrap(), Kind::Rollouts);
+        assert_eq!(workload_kind("rollouts").unwrap(), Kind::Rollouts);
+        assert_eq!(workload_kind("ro").unwrap(), Kind::Rollouts);
+    }
+
+    #[test]
+    fn rollout_and_deployment_ownership_isolates_migration_pods_and_includes_bluegreen_preview() {
+        let rs_list = serde_json::json!({
+            "items": [
+                {
+                    "metadata": {
+                        "name": "alea-deploy-rs",
+                        "uid": "rs-deploy-1",
+                        "ownerReferences": [
+                            {"kind": "Deployment", "name": "alea", "uid": "uid-deploy", "controller": true}
+                        ]
+                    }
+                },
+                {
+                    "metadata": {
+                        "name": "alea-ro-active",
+                        "uid": "rs-ro-active",
+                        "ownerReferences": [
+                            {"kind": "Rollout", "name": "alea", "uid": "uid-rollout", "controller": true}
+                        ]
+                    }
+                },
+                {
+                    "metadata": {
+                        "name": "alea-ro-preview",
+                        "uid": "rs-ro-preview",
+                        "ownerReferences": [
+                            {"kind": "Rollout", "name": "alea", "uid": "uid-rollout", "controller": true}
+                        ]
+                    }
+                }
+            ]
+        });
+        let pods = serde_json::json!({
+            "items": [
+                {
+                    "metadata": {
+                        "name": "alea-deploy-pod",
+                        "labels": {"app": "alea"},
+                        "ownerReferences": [{"kind": "ReplicaSet", "name": "alea-deploy-rs", "uid": "rs-deploy-1", "controller": true}]
+                    },
+                    "status": {"phase": "Running"}
+                },
+                {
+                    "metadata": {
+                        "name": "alea-ro-active-pod",
+                        "labels": {"app": "alea", "rollouts-pod-template-hash": "aaa111"},
+                        "ownerReferences": [{"kind": "ReplicaSet", "name": "alea-ro-active", "uid": "rs-ro-active", "controller": true}]
+                    },
+                    "status": {"phase": "Running"}
+                },
+                {
+                    "metadata": {
+                        "name": "alea-ro-preview-pod",
+                        "labels": {"app": "alea", "rollouts-pod-template-hash": "bbb222"},
+                        "ownerReferences": [{"kind": "ReplicaSet", "name": "alea-ro-preview", "uid": "rs-ro-preview", "controller": true}]
+                    },
+                    "status": {"phase": "Running"}
+                }
+            ]
+        });
+
+        let ro_owned = owned_replicaset_uids(&rs_list, Kind::Rollouts, "alea", Some("uid-rollout"));
+        let mut ro_pods = running_pod_names_owned(&pods, None, Some(&ro_owned));
+        ro_pods.sort();
+        assert_eq!(
+            ro_pods,
+            vec!["alea-ro-active-pod".to_string(), "alea-ro-preview-pod".to_string()],
+            "Rollout HTTP must include active + preview pods and exclude co-existing Deployment pods"
+        );
+
+        let dep_owned =
+            owned_replicaset_uids(&rs_list, Kind::Deployments, "alea", Some("uid-deploy"));
+        let dep_pods = running_pod_names_owned(&pods, None, Some(&dep_owned));
+        assert_eq!(
+            dep_pods,
+            vec!["alea-deploy-pod".to_string()],
+            "Deployment HTTP must exclude co-existing Rollout pods"
+        );
+
+        // Same ReplicaSet name with a DIFFERENT UID must be rejected.
+        let stale_uid_pods = serde_json::json!({
+            "items": [
+                {
+                    "metadata": {
+                        "name": "stale-recreated-pod",
+                        "labels": {"app": "alea"},
+                        "ownerReferences": [{"kind": "ReplicaSet", "name": "alea-ro-active", "uid": "rs-old-uid-999", "controller": true}]
+                    },
+                    "status": {"phase": "Running"}
+                }
+            ]
+        });
+        assert!(
+            running_pod_names_owned(&stale_uid_pods, None, Some(&ro_owned)).is_empty(),
+            "same ReplicaSet name with mismatched UID must never match"
         );
     }
 }

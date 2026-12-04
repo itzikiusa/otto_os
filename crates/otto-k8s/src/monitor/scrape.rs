@@ -35,6 +35,9 @@ use crate::cli::Kubectl;
 pub enum TransportUsed {
     Proxy,
     PortForward,
+    /// No pod-HTTP transport available (either configured `none` or cluster
+    /// RBAC denies both `pods/proxy` and `pods/portforward`).
+    None,
 }
 
 impl TransportUsed {
@@ -42,6 +45,7 @@ impl TransportUsed {
         match self {
             TransportUsed::Proxy => "proxy",
             TransportUsed::PortForward => "port_forward",
+            TransportUsed::None => "none",
         }
     }
 }
@@ -212,10 +216,29 @@ pub fn sniff_sample<T: Clone>(targets: &[T]) -> Vec<T> {
     idx.into_iter().map(|i| targets[i].clone()).collect()
 }
 
+/// True when `kubectl port-forward` failed specifically due to RBAC denial
+/// (`pods/portforward` forbidden) rather than expired credentials
+/// (`Unauthorized`) or a transient pod/network error. Expired tokens stay
+/// retryable instead of being cached as RBAC-denied for an hour.
+pub fn is_port_forward_denied(err: &Error) -> bool {
+    if matches!(err, Error::Forbidden(_)) {
+        return true;
+    }
+    if matches!(err, Error::Unauthorized) {
+        return false;
+    }
+    let m = err.to_string().to_ascii_lowercase();
+    m.contains("is forbidden")
+        || m.contains("cannot create resource \"pods/portforward\"")
+        || (m.contains("pods/portforward") && m.contains("forbidden"))
+}
+
 /// The `Auto` sniff over several pods (K1). Only an API-server-level failure
-/// (RBAC `Status`, a broken hop) selects port-forward; an app's own non-2xx
-/// proves the proxy works. Returns the transport and whether it is
-/// conclusive — the collector caches a conclusive answer per cluster.
+/// (RBAC `Status`, a broken hop) falls back from proxy to port-forward; an
+/// app's own non-2xx proves the proxy works. When proxy is denied, we also
+/// check ONE sample pod for `pods/portforward` RBAC denial so a cluster that
+/// forbids both skips pod scraping cleanly ([`TransportUsed::None`]) instead of
+/// spawning hundreds of failing `kubectl port-forward` processes every cycle.
 pub async fn pick_transport_multi(
     k: &Kubectl,
     gw: Option<&KubeProxy>,
@@ -226,6 +249,7 @@ pub async fn pick_transport_multi(
     match want {
         Transport::Proxy => (TransportUsed::Proxy, true),
         Transport::PortForward => (TransportUsed::PortForward, true),
+        Transport::None => (TransportUsed::None, true),
         Transport::Auto => {
             let mut verdicts = Vec::with_capacity(samples.len());
             for sample in samples.iter().take(SNIFF_TARGETS) {
@@ -234,10 +258,13 @@ pub async fn pick_transport_multi(
                     Some(gw) => {
                         verdict_from_gateway(&gw.get(&p, Duration::from_secs(5), MAX_BODY).await)
                     }
-                    None => verdict_from_kubectl(
-                        &k.run_timeout(["get", "--raw", p.as_str()], Duration::from_secs(5))
-                            .await,
-                    ),
+                    None => {
+                        let raw = k.raw_path(&p);
+                        verdict_from_kubectl(
+                            &k.run_timeout(["get", "--raw", raw.as_str()], Duration::from_secs(5))
+                                .await,
+                        )
+                    }
                 };
                 verdicts.push(v);
                 if v != SniffVerdict::Inconclusive {
@@ -246,6 +273,34 @@ pub async fn pick_transport_multi(
             }
             let (t, conclusive) = decide(&verdicts);
             if t == TransportUsed::PortForward {
+                if let Some(sample) = samples.first() {
+                    match spawn_forward(k, sample).await {
+                        Ok((mut child, _)) => {
+                            let _ = child.kill().await;
+                            tracing::debug!(
+                                "k8s monitor: proxy denied by the API server; using port-forward"
+                            );
+                            return (TransportUsed::PortForward, true);
+                        }
+                        Err(e) if is_port_forward_denied(&e) => {
+                            tracing::info!(
+                                "k8s monitor: proxy and port-forward both denied by cluster RBAC; skipping pod HTTP probes"
+                            );
+                            return (TransportUsed::None, true);
+                        }
+                        Err(e) if crate::cli::is_credentials_rejected(&e) => {
+                            tracing::warn!(
+                                "k8s monitor: credentials rejected during port-forward sniff ({e}); skipping pod probes this cycle"
+                            );
+                            return (TransportUsed::None, false);
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "k8s monitor: port-forward sniff inconclusive ({e}); using port-forward"
+                            );
+                        }
+                    }
+                }
                 tracing::debug!("k8s monitor: proxy denied by the API server; using port-forward");
             }
             (t, conclusive)
@@ -318,6 +373,7 @@ pub async fn fetch_pooled(
                     .collect(),
             }
         }
+        TransportUsed::None => Vec::new(),
     }
 }
 
@@ -651,7 +707,7 @@ async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> reqwest::R
 
 async fn fetch_proxy(k: &Kubectl, target: &ScrapeTarget, p: &Probe) -> Result<ProbeResult> {
     let started = Instant::now();
-    let path = proxy_path(target, &p.path);
+    let path = k.raw_path(&proxy_path(target, &p.path));
     // Capped while reading (S6-09): a probe on `/actuator/heapdump` × the
     // cycle's concurrency must not buffer whole bodies before the cap.
     let out = k
@@ -933,6 +989,7 @@ mod tests {
             base: vec![],
             base_stream: vec![],
             env: vec![],
+            api_prefix: String::new(),
             reauth: None,
         };
         let probes: Vec<Probe> = vec![serde_json::from_value(serde_json::json!({
@@ -1135,5 +1192,28 @@ mod tests {
         let (g, un) = group_by_port(&[mk("b", None)], None);
         assert!(g.is_empty());
         assert_eq!(un, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn is_port_forward_denied_distinguishes_rbac_from_expired_credentials() {
+        assert!(is_port_forward_denied(&Error::Forbidden(
+            "pods/portforward".into()
+        )));
+        assert!(is_port_forward_denied(&Error::Upstream(
+            r#"Error from server (Forbidden): pods "alea-1" is forbidden: User "u" cannot create resource "pods/portforward" in API group "" in the namespace "koala-production""#.into()
+        )));
+        assert!(
+            !is_port_forward_denied(&Error::Unauthorized),
+            "expired tokens must stay retryable, not cached as RBAC-denied"
+        );
+        assert!(
+            !is_port_forward_denied(&Error::Upstream(
+                "error: You must be logged in to the server (Unauthorized)".into()
+            )),
+            "unauthorized text must not trigger 1h RBAC denial cache"
+        );
+        assert!(!is_port_forward_denied(&Error::Upstream(
+            "connection refused".into()
+        )));
     }
 }

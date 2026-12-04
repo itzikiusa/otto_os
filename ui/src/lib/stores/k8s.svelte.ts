@@ -18,6 +18,7 @@ import { k8sApi } from '../api/k8s';
 import { resourcesPollMs, resourcesValidator } from '../k8s/resourcePoll';
 import { TickCoalescer, browserTickEnv } from '../k8s/monitor/tickCoalescer';
 import { parseClusterUi, type K8sClusterUi, type K8sDrawerTab, type K8sMonitorUi } from '../k8s/viewState';
+import { matchesLabelSelector } from '../k8s/labelSelector';
 import type {
   ImportK8sClusterReq,
   K8sCapabilities,
@@ -262,8 +263,14 @@ class K8sStore {
   private readonly hay = $derived(this.rows.map(rowHaystack));
   readonly filteredRows = $derived.by(() => {
     if (this.rowsKey !== this.currentKey) return [];
-    const q = this.filter.trim().toLowerCase();
-    if (!q) return this.rows;
+    const raw = this.filter.trim();
+    if (!raw) return this.rows;
+    if (raw.toLowerCase().startsWith('label:')) {
+      const sel = raw.slice(6).trim();
+      if (!sel) return this.rows;
+      return this.rows.filter((r) => matchesLabelSelector(r.labels, sel));
+    }
+    const q = raw.toLowerCase();
     const hay = this.hay;
     return this.rows.filter((_, i) => hay[i].includes(q));
   });

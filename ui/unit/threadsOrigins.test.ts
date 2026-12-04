@@ -34,6 +34,20 @@ test('embedded and background sources are helpers (one notion with the session b
   assert.equal(threadOrigin(row({ source: 'channel' })), 'helper');
 });
 
+test('flow root threads stay in main; child flow workers group under Flow workers', () => {
+  const newRoot = row({ surface: 'threads', flow_root: true, run_id: 'run1' });
+  const legacyRoot = row({ source: 'thread_flow', run_id: 'run2', root_session_id: null });
+  const selfRoot = { id: 'root-self', title: 'x', last_active_at: '2026-11-12T10:00:00Z', archived: false, meta: { source: 'thread_flow', root_session_id: 'root-self' } };
+  const worker = row({ source: 'thread_flow', surface: 'threads', flow_root: false, run_id: 'run1', root_session_id: newRoot.id });
+  assert.equal(threadOrigin(newRoot), 'main');
+  assert.equal(threadOrigin(legacyRoot), 'main');
+  assert.equal(threadOrigin(selfRoot), 'main');
+  assert.equal(threadOrigin(worker), 'helper');
+  const groups = originGroups([newRoot, legacyRoot, worker]);
+  assert.deepEqual(Array.from(groups, (g: { label: string }) => g.label), ['Flow workers']);
+  assert.deepEqual(Array.from(groups[0].items, (s: { id: string }) => s.id), [worker.id]);
+});
+
 test('groups: Agent runs first, newest first; helpers by label; main threads left out', () => {
   const old = row({ source: 'personal_agent', run_id: 'r1' }, '2026-11-12T08:00:00Z');
   const fresh = row({ source: 'personal_agent', run_id: 'r2' }, '2026-11-12T09:00:00Z');

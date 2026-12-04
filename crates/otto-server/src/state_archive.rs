@@ -475,6 +475,15 @@ async fn apply_rows(
                     continue;
                 }
             }
+            if table == "thread_flow_presets" {
+                if let schema::ProfileRestore::MergedBuiltin =
+                    schema::restore_thread_flow_preset(conn, &row).await?
+                {
+                    signature.update(table.as_bytes());
+                    signature.update(row_key(&row, spec).as_bytes());
+                    continue;
+                }
+            }
             let mut reconnect = BTreeSet::new();
             schema::sanitize_with(
                 table,

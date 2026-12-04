@@ -357,9 +357,6 @@ async fn test_probes(
         crate::resources::validate_name("pod", pod)?;
     }
     let (cluster, cfg, _) = load(&ctx, &id).await?;
-    if cfg.probes.is_empty() {
-        return Err(Error::Invalid("no probes configured".into()).into());
-    }
     let namespaces = cfg.effective_namespaces(cluster.default_namespace.as_deref());
     let ns = req
         .ns
@@ -405,6 +402,13 @@ async fn test_probes(
         }
     };
 
+    if cfg.probes.is_empty() || cfg.transport == probes::Transport::None {
+        return Ok(Json(json!({
+            "namespace": pod.namespace, "pod": pod.name, "workload": pod.workload,
+            "transport": scrape::TransportUsed::None.as_str(), "metrics_server": metrics_server, "probes": [],
+        })));
+    }
+
     let probe0 = &cfg.probes[0];
     let sample = ScrapeTarget {
         namespace: pod.namespace.clone(),
@@ -413,8 +417,23 @@ async fn test_probes(
     };
     let transport = scrape::pick_transport(&k, cfg.transport, &sample, &probe0.path).await;
 
-    let (by_port, unresolved) = scrape::group_by_port(&cfg.probes, pod.first_port);
     let mut out: Vec<Value> = Vec::new();
+    if transport == scrape::TransportUsed::None {
+        for probe in &cfg.probes {
+            out.push(json!({
+                "name": probe.name,
+                "ok": false,
+                "port": probe.port.or(pod.first_port),
+                "error": "skipped: cluster RBAC denies pods/proxy and pods/portforward (API + metrics-server monitoring still works)",
+            }));
+        }
+        return Ok(Json(json!({
+            "namespace": pod.namespace, "pod": pod.name, "workload": pod.workload,
+            "transport": transport.as_str(), "metrics_server": metrics_server, "probes": out,
+        })));
+    }
+
+    let (by_port, unresolved) = scrape::group_by_port(&cfg.probes, pod.first_port);
     for name in unresolved {
         out.push(json!({"name": name, "ok": false, "error": "no port: the probe has none and the container declares none"}));
     }

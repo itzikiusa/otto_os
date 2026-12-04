@@ -20,7 +20,13 @@
   const snap = $derived(threadFlows.snapshotFor(sessionId));
   const run = $derived(snap?.run ?? null);
   const counts = $derived(snap ? flowCounts(snap) : null);
-  const current = $derived(snap?.steps.find((s) => s.id === run?.current_step_id) ?? snap?.steps.find((s) => s.status === 'running') ?? null);
+  const current = $derived(
+    snap?.steps.find((s) => s.id === run?.current_step_id)
+      ?? snap?.steps.find((s) => s.status === 'running' || s.status === 'waiting_input' || s.status === 'failed')
+      ?? null,
+  );
+  const currentSpec = $derived(current && run ? (run.config.steps[current.step_order] ?? null) : null);
+  const canSkipCurrent = $derived(!!current && current.status !== 'completed' && (currentSpec?.skippable ?? true));
   const live = $derived(run ? runIsLive(run.status) : false);
   const m = $derived(run?.metrics ?? {});
   const res = $derived(m.resources ?? null);
@@ -33,12 +39,23 @@
     threads.setInspectorTab('flow');
   }
 
-  async function control(action: FlowControlAction): Promise<void> {
+  async function control(action: FlowControlAction, adoptReply = false): Promise<void> {
     if (!run || busy) return;
-    if (action === 'cancel' && !(await confirmer.ask('Running agents stop; finished work and worktrees stay.', { title: `Cancel “${run.title}”?`, confirmLabel: 'Cancel flow', danger: true }))) return;
+    if (action === 'cancel') {
+      const failed = run.status === 'failed';
+      const body = failed
+        ? 'Deletes this flow’s worktrees, including any uncommitted agent changes.'
+        : 'Running agents stop and this flow’s worktrees are removed; already-integrated changes in your checkout stay.';
+      const ok = await confirmer.ask(body, {
+        title: failed ? `Discard “${run.title}”?` : `Cancel “${run.title}”?`,
+        confirmLabel: failed ? 'Discard flow' : 'Cancel flow',
+        danger: true,
+      });
+      if (!ok) return;
+    }
     busy = true;
     try {
-      await threadFlows.control(run.id, action, action === 'skip_step' ? current?.step_key : undefined);
+      await threadFlows.control(run.id, action, action === 'skip_step' ? current?.step_key : undefined, adoptReply);
     } catch (e) {
       toastError('Couldn’t change the flow', e);
     } finally {
@@ -71,10 +88,21 @@
         {:else}
           <button type="button" class="icon-btn" disabled={busy} aria-label="Pause flow" title="Pause flow" data-testid="thread-flow-pause" onclick={() => void control('pause')}><Icon name="pause" size={13} /></button>
         {/if}
-        {#if current && current.status !== 'completed'}
+        {#if canSkipCurrent && current}
           <button type="button" class="icon-btn" disabled={busy} aria-label="Skip step {current.title}" title="Skip step: {current.title}" onclick={() => void control('skip_step')}><Icon name="stepOver" size={13} /></button>
         {/if}
         <button type="button" class="icon-btn" disabled={busy} aria-label="Cancel flow" title="Cancel flow" onclick={() => void control('cancel')}><Icon name="stop" size={13} /></button>
+      {:else if run.status === 'failed'}
+        <button type="button" class="btn small primary" disabled={busy} data-testid="thread-flow-retry" title="Retry the failed step with a fresh budget" onclick={() => void control('resume')}>
+          <Icon name="play" size={12} /> Continue flow
+        </button>
+        <button type="button" class="btn small ghost" disabled={busy} data-testid="thread-flow-adopt-reply" title="Import a completed JSON report from this thread into the failed step" onclick={() => void control('resume', true)}>
+          Use reply
+        </button>
+        {#if canSkipCurrent && current}
+          <button type="button" class="icon-btn" disabled={busy} aria-label="Skip step {current.title}" title="Skip failed step: {current.title}" onclick={() => void control('skip_step')}><Icon name="stepOver" size={13} /></button>
+        {/if}
+        <button type="button" class="icon-btn" disabled={busy} aria-label="Discard failed flow" title="Discard failed flow and clean up worktrees" data-testid="thread-flow-discard" onclick={() => void control('cancel')}><Icon name="stop" size={13} /></button>
       {/if}
       <button type="button" class="btn small ghost" data-testid="thread-flow-open-monitor" onclick={() => openMonitor()}>Open Flow Monitor</button>
     </div>

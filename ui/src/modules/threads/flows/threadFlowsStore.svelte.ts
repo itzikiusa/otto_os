@@ -174,8 +174,14 @@ class ThreadFlowsStore {
     return snap;
   }
 
-  async control(runId: string, action: FlowControlAction, stepKey?: string): Promise<void> {
-    this.put(await flowsApi.controlFlowRun(runId, { action, ...(stepKey ? { step_key: stepKey } : {}) }));
+  async control(runId: string, action: FlowControlAction, stepKey?: string, adoptReply?: boolean): Promise<void> {
+    this.put(
+      await flowsApi.controlFlowRun(runId, {
+        action,
+        ...(stepKey ? { step_key: stepKey } : {}),
+        ...(adoptReply ? { adopt_reply: true } : {}),
+      }),
+    );
   }
 
   async answer(runId: string, questionId: string, answer: string, dismiss = false): Promise<void> {

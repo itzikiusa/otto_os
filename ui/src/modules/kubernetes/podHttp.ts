@@ -107,6 +107,7 @@ export function parseHeaderLines(text: string): ParsedHeaderLines {
 
 const WORKLOAD_KINDS: Partial<Record<K8sResourceKind, string>> = {
   deployments: 'deployment',
+  rollouts: 'rollout',
   statefulsets: 'statefulset',
   daemonsets: 'daemonset',
   replicasets: 'replicaset',
