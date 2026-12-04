@@ -32,6 +32,9 @@
   import { announceShown } from '../../lib/announce.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import type { FlowBarHandle } from './flows/flowModel';
   import { saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
   import { threadRepos } from './threadRepos.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
@@ -57,6 +60,9 @@
   let wtError = $state<string | null>(null);
   let liveDraft = $state('');
   let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string): void } | null>(null);
+  // Thread Flows: the preset strip (lazy). While a preset is picked, send starts the flow.
+  const FlowBar = lazyComponent(() => import('./flows/FlowPresetBar.svelte'));
+  let flowBar: FlowBarHandle | null = null;
 
   const PROMPT_TEMPLATES = [
     { label: 'Review changes', text: 'Review the uncommitted changes and point out bugs, regressions, or missing tests.' },
@@ -339,6 +345,7 @@
         return false;
       }
     }
+    if (flowBar?.active() && req.withPrompt) return flowBar.launch(req.message, dir);
     const firstMsg = req.message;
     try {
       const meta: Record<string, unknown> = {
@@ -482,6 +489,12 @@
         {/if}
       {/snippet}
     </RuntimeStartComposer>
+    <LazyMount
+      lazy={FlowBar}
+      what="flow presets"
+      quiet
+      props={{ draft: liveDraft, workspaceId: targetWs, cwd: cleanCwd, onready: (h: FlowBarHandle | null) => (flowBar = h), onlaunched: () => composer?.setDraft('') }}
+    />
     {#if !liveDraft.trim()}
       <div class="nt-starters" data-testid="new-thread-starters">
         {#each PROMPT_TEMPLATES as tpl (tpl.label)}

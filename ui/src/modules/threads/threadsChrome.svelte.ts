@@ -24,7 +24,7 @@ interface Persisted {
 
 const clampGridRatio = (pct: number): number => Math.max(25, Math.min(75, Math.round(pct)));
 
-const SURFACES: readonly ThreadsInspectorTab[] = ['files', 'changes', 'pr', 'side', 'connections', 'browser'];
+const SURFACES: readonly ThreadsInspectorTab[] = ['files', 'changes', 'pr', 'side', 'connections', 'browser', 'flow'];
 
 function read(): Persisted {
   try {

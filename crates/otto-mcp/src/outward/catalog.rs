@@ -11,6 +11,9 @@ use super::exec::{i64_lenient, wants_resolved};
 use super::ui_commands;
 
 pub const DEFAULT_ENABLED: &[&str] = &[
+    "list_thread_flow_presets",
+    "list_thread_flows",
+    "get_thread_flow",
     "get_context_packet",
     "ask_human_approval",
     // Asks the thread's owner for a secret in a private card: the value goes
@@ -183,6 +186,11 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     // (Vault v2 structural reads removed — Vault feature disabled.)
 ];
 pub const DANGEROUS: &[&str] = &[
+    "start_thread_flow",
+    "control_thread_flow",
+    "answer_flow_question",
+    "update_flow_task",
+    "report_flow_finding",
     "run_goal_loop",
     "control_workflow_run",
     // Creating/altering/running a recurring autonomous job that triggers agents and
@@ -1261,6 +1269,7 @@ pub fn otto_tool_specs() -> Vec<Value> {
 fn extra_tool_specs() -> impl Iterator<Item = Value> {
     agent_admin_specs()
         .into_iter()
+        .chain(super::flows::specs())
         .chain(super::goals::specs())
         .chain(super::simulators::specs())
         .chain(super::jenkins::specs())
@@ -2147,6 +2156,7 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
     let short = tool.strip_prefix("otto.").unwrap_or(tool);
     if let Some(d) = slack_detail(short, args)
         .or_else(|| media_detail(short, args))
+        .or_else(|| super::flows::dangerous_detail(short, args))
         .or_else(|| super::goals::dangerous_detail(short, args))
         .or_else(|| super::simulators::dangerous_detail(short, args))
     {

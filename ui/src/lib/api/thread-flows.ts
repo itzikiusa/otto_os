@@ -1,0 +1,74 @@
+// Thread Flows REST client (docs/contracts/api.md "Thread Flows"). Live
+// changes arrive as `thread_flow_updated` events (modules/threads/flows/
+// threadFlowsStore.svelte.ts); these calls are the reads and the actions.
+import { api } from './client';
+import type {
+  AnswerFlowQuestionReq,
+  CreateFlowPresetReq,
+  DeleteFlowPresetResp,
+  FlowControlReq,
+  FlowPreset,
+  FlowRunSnapshot,
+  HeavyLockStatus,
+  ReportFlowFindingReq,
+  StartThreadFlowReq,
+  ThreadFlowFinding,
+  ThreadFlowQuestion,
+  ThreadFlowRun,
+  ThreadFlowTask,
+  UpdateFlowFindingReq,
+  UpdateFlowPresetReq,
+  UpdateFlowTaskReq,
+} from './types';
+
+const enc = encodeURIComponent;
+const run = (id: string): string => `/thread-flows/${enc(id)}`;
+
+export function listFlowPresets(workspaceId: string | null): Promise<{ presets: FlowPreset[] }> {
+  return api.get(`/thread-flows/presets${workspaceId ? `?workspace_id=${enc(workspaceId)}` : ''}`);
+}
+export function createFlowPreset(req: CreateFlowPresetReq): Promise<FlowPreset> {
+  return api.post('/thread-flows/presets', req);
+}
+export function updateFlowPreset(id: string, req: UpdateFlowPresetReq): Promise<FlowPreset> {
+  return api.put(`/thread-flows/presets/${enc(id)}`, req);
+}
+/** Deletes a custom preset, or resets a built-in to its factory default. */
+export function deleteFlowPreset(id: string): Promise<DeleteFlowPresetResp> {
+  return api.del(`/thread-flows/presets/${enc(id)}`);
+}
+
+export function listFlowRuns(
+  workspaceId: string,
+  q: { session_id?: string; status?: string; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<{ runs: ThreadFlowRun[] }> {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== '') p.set(k, String(v));
+  const qs = p.toString();
+  return api.get(`/workspaces/${enc(workspaceId)}/thread-flows${qs ? `?${qs}` : ''}`, signal);
+}
+export function startFlowRun(workspaceId: string, req: StartThreadFlowReq): Promise<FlowRunSnapshot> {
+  return api.post(`/workspaces/${enc(workspaceId)}/thread-flows/start`, req);
+}
+export function getFlowRun(id: string, signal?: AbortSignal): Promise<FlowRunSnapshot> {
+  return api.get(run(id), signal);
+}
+export function controlFlowRun(id: string, req: FlowControlReq): Promise<FlowRunSnapshot> {
+  return api.post(`${run(id)}/control`, req);
+}
+export function answerFlowQuestion(id: string, qid: string, req: AnswerFlowQuestionReq): Promise<ThreadFlowQuestion> {
+  return api.post(`${run(id)}/questions/${enc(qid)}/answer`, req);
+}
+export function updateFlowTask(id: string, tid: string, req: UpdateFlowTaskReq): Promise<ThreadFlowTask> {
+  return api.patch(`${run(id)}/tasks/${enc(tid)}`, req);
+}
+export function reportFlowFinding(id: string, req: ReportFlowFindingReq): Promise<ThreadFlowFinding> {
+  return api.post(`${run(id)}/findings`, req);
+}
+export function updateFlowFinding(id: string, fid: string, req: UpdateFlowFindingReq): Promise<ThreadFlowFinding> {
+  return api.patch(`${run(id)}/findings/${enc(fid)}`, req);
+}
+export function heavyLockStatus(): Promise<HeavyLockStatus> {
+  return api.get('/thread-flows/heavy-lock/status');
+}

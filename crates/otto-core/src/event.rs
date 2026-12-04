@@ -610,6 +610,15 @@ pub enum Event {
         session_id: Id,
         artifact: serde_json::Value,
     },
+    /// A workspace's Thread Flow run or one of its live records changed.
+    ThreadFlowUpdated {
+        workspace_id: Id,
+        run_id: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_session_id: Option<Id>,
+        kind: String,
+        payload: serde_json::Value,
+    },
     /// Structured agent runtime: one normalized event of a runtime session
     /// (`otto_core::agent_runtime`). High-rate (token deltas) — published on
     /// the streaming path. Session-family scoped; the owner rides the event
@@ -816,6 +825,7 @@ impl Event {
             Event::TranscriptAppended { .. } => "transcript_appended",
             Event::TranscriptLive { .. } => "transcript_live",
             Event::ArtifactAdded { .. } => "artifact_added",
+            Event::ThreadFlowUpdated { .. } => "thread_flow_updated",
             Event::AgentRuntimeEvent { .. } => "agent_runtime_event",
             Event::K8sMonitorCycle { .. } => "k8s_monitor_cycle",
             Event::UiControlRequested { .. } => "ui_control_requested",

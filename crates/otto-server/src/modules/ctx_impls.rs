@@ -316,6 +316,15 @@ impl otto_aws::AwsCtx for ServerCtx {
     }
 }
 
+impl otto_flows::FlowsCtx for ServerCtx {
+    fn flows(&self) -> &Arc<otto_flows::FlowsService> {
+        &self.flows
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        &self.roles
+    }
+}
+
 impl otto_agent_protocol::RuntimeCtx for ServerCtx {
     fn agent_runtime(&self) -> &otto_agent_protocol::AgentRuntime {
         &self.agent_runtime

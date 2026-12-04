@@ -197,6 +197,7 @@ pub struct ServerCtxInner {
     pub ui_bridge: Arc<crate::ui_bridge::UiBridge>,
     /// Structured agent runtime (`/runtime-sessions`, otto-agent-protocol).
     pub agent_runtime: otto_agent_protocol::AgentRuntime,
+    pub flows: Arc<otto_flows::FlowsService>,
     /// Full multi-language IDE engine (`/ide/*`, `otto-ide`).
     pub ide: Arc<otto_ide::IdeEngine>,
     /// Mobile Simulators & Emulators service (`/simulators/*`, `otto-simulators`).

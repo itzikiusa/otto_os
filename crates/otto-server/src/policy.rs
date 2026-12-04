@@ -291,6 +291,7 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
             Require(Database, rw)
         }
         "sessions" => sessions_policy(p, get),
+        "thread-flows" => Require(Agents, rw),
         "snips" | "scratches" | "projects" | "runtime-sessions" | "providers"
         | "secret-requests" | "app" | "name-themes" => match p {
             "/providers/models" => Require(Agents, View),
@@ -675,6 +676,7 @@ fn workspaces_policy(
             "/workspaces/{id}/sessions/open" => Require(Agents, Edit),
             _ => Deny,
         },
+        "thread-flows" => Require(Agents, if get { View } else { Edit }),
         "runtime-sessions" if p.starts_with("/workspaces/{id}/runtime-sessions") => {
             Require(Agents, if get { View } else { Edit })
         }

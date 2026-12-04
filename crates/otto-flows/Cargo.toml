@@ -1,0 +1,31 @@
+[package]
+name = "otto-flows"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+otto-agent-protocol.workspace = true
+otto-agent-run.workspace = true
+otto-core.workspace = true
+otto-git-cmd.workspace = true
+otto-sessions.workspace = true
+otto-state.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+sysinfo = "0.40.1"
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["fs"] }
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }

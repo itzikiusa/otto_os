@@ -371,7 +371,7 @@ impl SelfCall {
             body: Some(body),
         }
     }
-    fn patch(path: String, body: Value) -> Self {
+    pub(super) fn patch(path: String, body: Value) -> Self {
         Self {
             method: Method::Patch,
             path,
@@ -1223,6 +1223,9 @@ fn close_session_call(args: &Value) -> Result<SelfCall, Error> {
 /// endpoint's native RBAC when the call is later executed as the user. `ask_human_approval`
 /// is handled earlier (in `execute_otto_tool`) and never reaches here.
 pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
+    if let Some(call) = super::flows::route_for(tool, args) {
+        return call;
+    }
     if let Some(call) = thread_route(tool, args).or_else(|| slack_route(tool, args)) {
         return call;
     }

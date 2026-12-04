@@ -3270,3 +3270,72 @@ fn close_session_uses_the_guarded_lifecycle_routes() {
     assert!(tool_is_irreversible("close_session"));
     assert!(NATIVE_SESSION_WRITERS.contains(&"close_session"));
 }
+
+#[test]
+fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
+    use super::exec::{route_for, Method};
+    let cases = [
+        (
+            "list_thread_flow_presets",
+            Method::Get,
+            "/api/v1/thread-flows/presets?workspace_id=w%20s",
+        ),
+        (
+            "list_thread_flows",
+            Method::Get,
+            "/api/v1/workspaces/w%20s/thread-flows?status=verified&limit=2",
+        ),
+        (
+            "get_thread_flow",
+            Method::Get,
+            "/api/v1/thread-flows/r%2Fx?workspace_id=w%20s",
+        ),
+        (
+            "start_thread_flow",
+            Method::Post,
+            "/api/v1/workspaces/w%20s/thread-flows/start",
+        ),
+        (
+            "control_thread_flow",
+            Method::Post,
+            "/api/v1/thread-flows/r%2Fx/control?workspace_id=w%20s",
+        ),
+        (
+            "answer_flow_question",
+            Method::Post,
+            "/api/v1/thread-flows/r%2Fx/questions/q/answer?workspace_id=w%20s",
+        ),
+        (
+            "update_flow_task",
+            Method::Patch,
+            "/api/v1/thread-flows/r%2Fx/tasks/t?workspace_id=w%20s",
+        ),
+        (
+            "report_flow_finding",
+            Method::Patch,
+            "/api/v1/thread-flows/r%2Fx/findings/f?workspace_id=w%20s",
+        ),
+    ];
+    for (tool, method, path) in cases {
+        let call = route_for(tool, &json!({
+            "workspace_id":"w s", "run_id":"r/x", "question_id":"q", "task_id":"t", "finding_id":"f",
+            "limit":2, "action":"pause", "status":"verified",
+        })).unwrap();
+        assert_eq!(call.method, method, "{tool}");
+        assert_eq!(call.path, path, "{tool}");
+        assert_eq!(
+            super::catalog::tool_is_mutating(tool),
+            method != Method::Get
+        );
+        if let Some(body) = call.body {
+            assert!(body.get("workspace_id").is_none() && body.get("run_id").is_none());
+        }
+    }
+    let new = route_for(
+        "report_flow_finding",
+        &json!({"run_id":"r", "claim":"race"}),
+    )
+    .unwrap();
+    assert_eq!(new.method, Method::Post);
+    assert_eq!(new.path, "/api/v1/thread-flows/r/findings");
+}

@@ -49,6 +49,7 @@ export * from './types/simulators';
 export * from './types/skills-context';
 export * from './types/skills-eval';
 export * from './types/telemetry';
+export * from './types/thread-flows';
 export * from './types/transcript';
 export * from './types/ui-control';
 export * from './types/usage-limits';

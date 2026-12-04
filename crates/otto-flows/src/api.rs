@@ -1,0 +1,515 @@
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, patch, post, put},
+};
+use otto_core::{
+    Error, Id, Result,
+    api::Problem,
+    auth::{AuthContext, AuthUser, RoleChecker},
+    cancel_signal::CancelSignal,
+    domain::{User, WorkspaceRole},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::heavy_lock::{
+    AcquireHeavyLockReq, HeavyLockLease, HeavyLockStatus, ReleaseHeavyLockReq,
+};
+use crate::presets;
+use crate::service::FlowsService;
+use crate::types::*;
+
+pub trait FlowsCtx: Send + Sync + 'static {
+    fn flows(&self) -> &Arc<FlowsService>;
+    fn roles(&self) -> &Arc<dyn RoleChecker>;
+}
+
+pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
+    Router::new()
+        .route(
+            "/thread-flows/presets",
+            get(list_presets).post(create_preset),
+        )
+        .route(
+            "/thread-flows/presets/{id}",
+            put(update_preset).delete(delete_preset),
+        )
+        .route("/workspaces/{wid}/thread-flows", get(list_runs))
+        .route("/workspaces/{wid}/thread-flows/start", post(start))
+        .route("/thread-flows/{run_id}", get(snapshot))
+        .route("/thread-flows/{run_id}/control", post(control))
+        .route(
+            "/thread-flows/{run_id}/questions/{qid}/answer",
+            post(answer),
+        )
+        .route("/thread-flows/{run_id}/tasks/{tid}", patch(update_task))
+        .route("/thread-flows/{run_id}/findings", post(report_finding))
+        .route(
+            "/thread-flows/{run_id}/findings/{fid}",
+            patch(update_finding),
+        )
+        .route("/thread-flows/heavy-lock/acquire", post(acquire))
+        .route("/thread-flows/heavy-lock/release", post(release))
+        .route("/thread-flows/heavy-lock/status", get(heavy_status))
+        .with_state(ctx)
+}
+
+struct ApiError(Error);
+
+impl From<Error> for ApiError {
+    fn from(error: Error) -> Self {
+        Self(error)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        use Error::*;
+        let status = match &self.0 {
+            NotFound(_) => StatusCode::NOT_FOUND,
+            Unauthorized => StatusCode::UNAUTHORIZED,
+            Forbidden(_) => StatusCode::FORBIDDEN,
+            Conflict(_) => StatusCode::CONFLICT,
+            Invalid(_) => StatusCode::BAD_REQUEST,
+            PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            UnsupportedMedia(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Upstream(_) => StatusCode::BAD_GATEWAY,
+            Internal(_) => {
+                tracing::error!(error = %self.0, "Thread Flows HTTP");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        (
+            status,
+            Json(Problem {
+                code: self.0.code().into(),
+                message: self.0.public_message(),
+            }),
+        )
+            .into_response()
+    }
+}
+
+type ApiResult<T> = std::result::Result<T, ApiError>;
+
+#[derive(Default, Deserialize)]
+struct WorkspaceQuery {
+    workspace_id: Option<Id>,
+}
+
+async fn workspace(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    auth: Option<&AuthContext>,
+    id: &Id,
+    role: WorkspaceRole,
+) -> Result<()> {
+    if auth
+        .and_then(|a| a.mcp_scope.as_ref())
+        .and_then(|s| s.workspace_id.as_ref())
+        .is_some_and(|pin| pin != id)
+    {
+        return Err(Error::Forbidden(
+            "credential is scoped to another workspace".into(),
+        ));
+    }
+    ctx.roles().check(user, id, role).await
+}
+
+async fn run_access(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    auth: Option<&AuthContext>,
+    id: &str,
+    role: WorkspaceRole,
+) -> Result<Id> {
+    let service = ctx.flows();
+    service.initialize().await?;
+    let run = service.store.run(id).await?;
+    workspace(ctx, user, auth, &run.workspace_id, role).await?;
+    Ok(run.workspace_id)
+}
+
+async fn scoped_run_access(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    auth: Option<&AuthContext>,
+    id: &str,
+    role: WorkspaceRole,
+    expected: Option<&Id>,
+) -> Result<()> {
+    let actual = run_access(ctx, user, auth, id, role).await?;
+    if expected.is_some_and(|id| id != &actual) {
+        return Err(Error::Forbidden(
+            "run belongs to a different workspace".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn write_preset(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    auth: Option<&AuthContext>,
+    ws: Option<&Id>,
+) -> Result<()> {
+    match ws {
+        Some(wid) => workspace(ctx, user, auth, wid, WorkspaceRole::Editor).await,
+        None if user.is_root
+            && auth.is_none_or(|a| {
+                a.mcp_scope
+                    .as_ref()
+                    .is_none_or(|s| s.workspace_id.is_none())
+            }) =>
+        {
+            Ok(())
+        }
+        None => Err(Error::Forbidden(
+            "only the root user can change global presets".into(),
+        )),
+    }
+}
+
+async fn list_presets(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Query(q): Query<WorkspaceQuery>,
+) -> ApiResult<Json<Value>> {
+    if let Some(wid) = &q.workspace_id {
+        workspace(&*ctx, &user, auth.as_deref(), wid, WorkspaceRole::Viewer).await?;
+    }
+    let service = ctx.flows();
+    service.initialize().await?;
+    Ok(Json(
+        json!({"presets": presets::list(&service.store, q.workspace_id.as_deref()).await?}),
+    ))
+}
+
+async fn create_preset(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Json(req): Json<CreateFlowPresetReq>,
+) -> ApiResult<(StatusCode, Json<FlowPreset>)> {
+    write_preset(&*ctx, &user, auth.as_deref(), req.workspace_id.as_ref()).await?;
+    let service = ctx.flows();
+    service.initialize().await?;
+    let _write = service.preset_writes.lock().await;
+    Ok((
+        StatusCode::CREATED,
+        Json(presets::create(&service.store, &user.id, req).await?),
+    ))
+}
+
+async fn update_preset(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<Id>,
+    Json(req): Json<UpdateFlowPresetReq>,
+) -> ApiResult<Json<FlowPreset>> {
+    let service = ctx.flows();
+    service.initialize().await?;
+    let _write = service.preset_writes.lock().await;
+    let preset = if presets::is_builtin(&id) {
+        write_preset(&*ctx, &user, auth.as_deref(), req.workspace_id.as_ref()).await?;
+        presets::resolve(&service.store, req.workspace_id.as_deref(), &id).await?
+    } else {
+        let row = service.store.preset(&id).await?;
+        if row.builtin {
+            return Err(Error::NotFound("preset".into()).into());
+        }
+        write_preset(&*ctx, &user, auth.as_deref(), row.workspace_id.as_ref()).await?;
+        if req
+            .workspace_id
+            .as_ref()
+            .is_some_and(|id| row.workspace_id.as_ref() != Some(id))
+        {
+            return Err(Error::Invalid(
+                "workspace_id does not match the custom preset's workspace".into(),
+            )
+            .into());
+        }
+        row
+    };
+    Ok(Json(
+        presets::update(&service.store, preset, &user.id, req).await?,
+    ))
+}
+
+async fn delete_preset(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<Id>,
+    Query(q): Query<WorkspaceQuery>,
+) -> ApiResult<Json<Value>> {
+    let service = ctx.flows();
+    service.initialize().await?;
+    let _write = service.preset_writes.lock().await;
+    let preset = if presets::is_builtin(&id) {
+        write_preset(&*ctx, &user, auth.as_deref(), q.workspace_id.as_ref()).await?;
+        presets::resolve(&service.store, q.workspace_id.as_deref(), &id).await?
+    } else {
+        let row = service.store.preset(&id).await?;
+        if row.builtin {
+            return Err(Error::NotFound("preset".into()).into());
+        }
+        write_preset(&*ctx, &user, auth.as_deref(), row.workspace_id.as_ref()).await?;
+        row
+    };
+    let reset = presets::delete(&service.store, preset, q.workspace_id.as_deref()).await?;
+    Ok(Json(json!({"deleted": true, "reset_builtin": reset})))
+}
+
+async fn list_runs(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(wid): Path<Id>,
+    Query(q): Query<ListRuns>,
+) -> ApiResult<Json<Value>> {
+    workspace(&*ctx, &user, auth.as_deref(), &wid, WorkspaceRole::Viewer).await?;
+    ctx.flows().initialize().await?;
+    Ok(Json(json!({"runs":ctx.flows().store.runs(&wid, q).await?})))
+}
+
+async fn start(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(wid): Path<Id>,
+    Json(mut req): Json<StartThreadFlowReq>,
+) -> ApiResult<(StatusCode, Json<FlowRunSnapshot>)> {
+    workspace(&*ctx, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
+    if !user.is_root
+        || auth
+            .as_ref()
+            .is_some_and(|a| a.managed_session_id.is_some() || a.mcp_internal)
+    {
+        let ws = otto_state::WorkspacesRepo::new(ctx.flows().store.pool.clone())
+            .get(&wid)
+            .await?;
+        let root = tokio::fs::canonicalize(&ws.root_path)
+            .await
+            .map_err(|_| Error::Invalid("workspace directory is unavailable".into()))?;
+        let cwd = tokio::fs::canonicalize(&req.cwd)
+            .await
+            .map_err(|_| Error::Invalid("flow directory is unavailable".into()))?;
+        if !cwd.starts_with(root) {
+            return Err(
+                Error::Forbidden("flow directory must be within the workspace".into()).into(),
+            );
+        }
+        req.cwd = cwd.to_string_lossy().into_owned();
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(ctx.flows().start(wid, user.id, req).await?),
+    ))
+}
+
+async fn snapshot(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(run): Path<Id>,
+    Query(scope): Query<WorkspaceQuery>,
+) -> ApiResult<Json<FlowRunSnapshot>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Viewer,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok(Json(ctx.flows().snapshot(&run).await?))
+}
+
+async fn control(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(run): Path<Id>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<ControlFlowReq>,
+) -> ApiResult<Json<FlowRunSnapshot>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok(Json(ctx.flows().control(&run, req).await?))
+}
+
+async fn answer(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path((run, q)): Path<(Id, Id)>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<AnswerFlowQuestionReq>,
+) -> ApiResult<Json<ThreadFlowQuestion>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok(Json(ctx.flows().answer(&run, &q, &user.id, req).await?))
+}
+
+async fn update_task(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path((run, task)): Path<(Id, Id)>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<UpdateFlowTaskReq>,
+) -> ApiResult<Json<ThreadFlowTask>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok(Json(ctx.flows().update_task(&run, &task, req).await?))
+}
+
+async fn report_finding(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(run): Path<Id>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<ReportFlowFindingReq>,
+) -> ApiResult<Json<ThreadFlowFinding>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok(Json(ctx.flows().report_finding(&run, req).await?))
+}
+
+async fn update_finding(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path((run, finding)): Path<(Id, Id)>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<UpdateFlowFindingReq>,
+) -> ApiResult<Json<ThreadFlowFinding>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok(Json(ctx.flows().update_finding(&run, &finding, req).await?))
+}
+
+async fn acquire(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Json(req): Json<AcquireHeavyLockReq>,
+) -> ApiResult<Json<HeavyLockLease>> {
+    run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &req.run_id,
+        WorkspaceRole::Editor,
+    )
+    .await?;
+    Ok(Json(ctx.flows().acquire(req, &CancelSignal::new()).await?))
+}
+
+async fn release(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Json(req): Json<ReleaseHeavyLockReq>,
+) -> ApiResult<Json<Value>> {
+    let service = ctx.flows();
+    let holder = service
+        .heavy_status()
+        .holder
+        .filter(|h| h.lease_id == req.lease_id)
+        .ok_or_else(|| Error::NotFound("heavy lock lease".into()))?;
+    run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &holder.run_id,
+        WorkspaceRole::Editor,
+    )
+    .await?;
+    service.release(&req.lease_id).await?;
+    Ok(Json(json!({"released":true})))
+}
+
+async fn heavy_status(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+) -> ApiResult<Json<HeavyLockStatus>> {
+    let mut status = ctx.flows().heavy_status();
+    if let Some(holder) = &status.holder
+        && run_access(
+            &*ctx,
+            &user,
+            auth.as_deref(),
+            &holder.run_id,
+            WorkspaceRole::Viewer,
+        )
+        .await
+        .is_err()
+    {
+        status.holder = None;
+    }
+    let mut visible = Vec::new();
+    for waiter in status.waiting {
+        if run_access(
+            &*ctx,
+            &user,
+            auth.as_deref(),
+            &waiter.run_id,
+            WorkspaceRole::Viewer,
+        )
+        .await
+        .is_ok()
+        {
+            visible.push(waiter);
+        }
+    }
+    status.queue_depth = visible.len();
+    status.waiting = visible;
+    Ok(Json(status))
+}

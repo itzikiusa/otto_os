@@ -2101,3 +2101,29 @@ assessment starts and when the persisted `Review.scope_plan` becomes available;
 clients refetch the review. No extra event shape is introduced. A fix-goal launch
 returns a Goal Loop id and subsequent progress/cancellation uses the existing Goal
 Loop event contract.
+
+## Thread Flow updates
+
+`/ws/events` delivers `thread_flow_updated` to viewers of the event's
+workspace. A client can subscribe to that topic and match `run_id` or
+`root_session_id` to its open flow.
+
+```json
+{
+  "type": "thread_flow_updated",
+  "workspace_id": "<id>",
+  "run_id": "<id>",
+  "root_session_id": "<id>",
+  "kind": "task",
+  "payload": { "id": "<task-id>", "run_id": "<id>", "status": "in_review" }
+}
+```
+
+`root_session_id` is omitted when the run has no linked thread. The payload is
+the full changed row for `run`, `step`, `task`, `question`, `finding` and
+`agent`. The example abbreviates the task row. The `metrics` payload is
+`FlowRunMetrics`. The `summary` payload is
+`{summary_markdown: string | null, comparison: ComparisonMetric[] | null}`.
+Events are broadcast after their data and audit record commit together. Use
+the REST snapshot after reconnect or a `resync` frame. See the
+[Thread Flows REST contract](./api.md#thread-flows).

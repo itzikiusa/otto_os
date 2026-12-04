@@ -31,6 +31,8 @@
   const RuntimeThread = lazyComponent(() => import('./runtime/RuntimeThread.svelte'));
   // A plain shell thread's terminal (and its wrapper) loads with the first one.
   const ShellTerminal = lazyComponent(() => import('../../lib/components/LazyTerminal.svelte'));
+  // Thread Flows: the live flow bar (renders nothing for a thread with no flow).
+  const FlowBanner = lazyComponent(() => import('./flows/ThreadFlowBanner.svelte'));
   const LegacyConversation = lazyComponent(() => import('../agents/conversation/ConversationView.svelte')); // ui-guards: allow — experimental threads embeds shared ConversationView
 
   interface Props {
@@ -427,6 +429,7 @@
     </header>
   {/if}
 
+  {#if runtime}<LazyMount lazy={FlowBanner} what="the flow" variant="compact" quiet props={{ sessionId: paneId, workspaceId: runtime.workspace_id }} />{/if}
   <div class="tp-body">
     {#if !session}
       <EmptyState

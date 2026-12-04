@@ -635,6 +635,7 @@ fn scope_of(event: &Event) -> Scope<'_> {
         | Event::BudgetExceeded { workspace_id, .. }
         // Scheduled-task run updates go to the task's workspace members.
         | Event::ScheduledTaskRunUpdated { workspace_id, .. }
+        | Event::ThreadFlowUpdated { workspace_id, .. }
         // Personal-agent run updates + room messages go to the workspace members
         // (rooms are always fully user-visible by design).
         | Event::PersonalAgentRunUpdated { workspace_id, .. }

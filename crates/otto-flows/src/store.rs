@@ -1,0 +1,438 @@
+use std::collections::HashMap;
+
+use chrono::Utc;
+use otto_core::{Error, Id, Result, event::Event};
+use otto_state::DbPool;
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, SqliteConnection};
+use tokio::sync::{Mutex, broadcast};
+
+use crate::types::*;
+
+pub(crate) fn db(err: sqlx::Error) -> Error {
+    Error::Internal(format!("thread flows SQLite: {err}"))
+}
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Scalar,
+    Json,
+    Bool,
+}
+
+struct Column {
+    name: &'static str,
+    field: &'static str,
+    encoding: Encoding,
+}
+
+trait Row: Serialize + DeserializeOwned {
+    const TABLE: &'static str;
+    const COLUMNS: &'static [Column];
+    const ORDER: &'static str = "id";
+
+    fn encode(&self) -> Result<Value> {
+        Ok(serde_json::to_value(self)?)
+    }
+}
+
+macro_rules! column {
+    ($name:ident) => { Column {name: stringify!($name), field: stringify!($name), encoding: Encoding::Scalar} };
+    ($name:ident : $kind:ident) => { Column {encoding: Encoding::$kind, ..column!($name)} };
+    ($name:ident : $kind:ident => $field:ident) => {
+        Column {field: stringify!($field), ..column!($name : $kind)}
+    };
+}
+
+macro_rules! row {
+    ($ty:ty, $table:literal, $order:literal; $($name:ident $(: $kind:ident $(=> $field:ident)?)?),+ $(,)?) => {
+        impl Row for $ty {
+            const TABLE: &'static str = $table;
+            const COLUMNS: &'static [Column] = &[$(column!($name $(: $kind $(=> $field)?)?)),+];
+            const ORDER: &'static str = $order;
+        }
+    };
+}
+
+impl Row for FlowPreset {
+    const TABLE: &'static str = "thread_flow_presets";
+    const COLUMNS: &'static [Column] = &[
+        column!(id),
+        column!(workspace_id),
+        column!(name),
+        column!(description),
+        column!(category),
+        column!(icon),
+        column!(shortcut),
+        column!(builtin: Bool),
+        column!(config_json: Json => config),
+        column!(created_by),
+        column!(created_at),
+        column!(updated_at),
+    ];
+
+    fn encode(&self) -> Result<Value> {
+        let mut value = serde_json::to_value(self)?;
+        value["created_by"] = json!(self.created_by);
+        Ok(value)
+    }
+}
+
+row!(ThreadFlowRun, "thread_flow_runs", "created_at DESC, id DESC";
+    id, workspace_id, root_session_id, preset_id, preset_name, title, prompt, cwd, status,
+    current_step_id, current_iteration, config_json: Json => config,
+    external_links_json: Json => external_links, skills_json: Json => skills, instructions,
+    context_digest_json: Json => context_digest, metrics_json: Json => metrics,
+    summary_markdown, comparison_json: Json => comparison, error_message, created_by,
+    created_at, updated_at, finished_at,
+);
+
+row!(ThreadFlowStep, "thread_flow_steps", "step_order, id";
+    id, run_id, step_key, title, step_order, status, delegated_to_ai: Bool, iteration,
+    budget_secs, active_secs, lock_wait_secs, output_summary, started_at, finished_at,
+);
+
+row!(ThreadFlowTask, "thread_flow_tasks", "seq, id";
+    id, run_id, seq, title, description, owned_files_json: Json => owned_files, status,
+    assigned_provider, assigned_model, assigned_session_id, worktree_path,
+    required_skills_json: Json => required_skills, skill_checks_json: Json => skill_checks,
+    review_notes, fix_attempts, tokens_used, created_at, updated_at,
+);
+
+row!(ThreadFlowQuestion, "thread_flow_questions", "created_at, id";
+    id, run_id, task_id, step_key, question, context, options_json: Json => options,
+    status, answer, answered_by, blocking: Bool, created_at, answered_at,
+);
+
+row!(ThreadFlowFinding, "thread_flow_findings", "round, created_at, id";
+    id, run_id, round, lens, severity, title, file_path, line_start, symbol, claim, evidence,
+    fingerprint, duplicate_of, status, verifier_note, assigned_task_id, reviewer_session_id,
+    fixer_session_id, created_at, updated_at,
+);
+
+row!(ThreadFlowAgent, "thread_flow_agents", "started_at, id";
+    id, run_id, role, label, provider, model, session_id, task_id, lens, worktree_path,
+    status, activity, budget_secs, active_secs, lock_wait_secs, tokens_in, tokens_out,
+    tokens_cached, last_heartbeat_at, started_at, finished_at,
+);
+
+// Both table names and projections come only from the static Row definitions.
+fn select<T: Row>(filter: &str) -> AssertSqlSafe<String> {
+    let pairs = T::COLUMNS
+        .iter()
+        .map(|col| {
+            let expr = match col.encoding {
+                Encoding::Scalar => col.name.to_string(),
+                Encoding::Json => format!("json({})", col.name),
+                Encoding::Bool => format!("json(iif({},'true','false'))", col.name),
+            };
+            format!("'{}', {expr}", col.field)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    AssertSqlSafe(format!(
+        "SELECT json_object({pairs}) FROM {} {filter}",
+        T::TABLE
+    ))
+}
+
+fn decode<T: Row>(s: &str) -> Result<T> {
+    serde_json::from_str(s).map_err(|e| Error::Internal(format!("invalid {} row: {e}", T::TABLE)))
+}
+
+async fn put<T: Row>(conn: &mut SqliteConnection, row: &T) -> Result<()> {
+    let cols = T::COLUMNS;
+    let names = cols.iter().map(|c| c.name).collect::<Vec<_>>().join(", ");
+    let values = cols
+        .iter()
+        .map(|c| {
+            let path = format!("'$.{}'", c.field);
+            match c.encoding {
+                Encoding::Json => format!("NULLIF(?1 -> {path}, 'null')"),
+                _ => format!("json_extract(?1, {path})"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let update = cols
+        .iter()
+        .skip(1)
+        .map(|c| format!("{} = excluded.{}", c.name, c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let table = T::TABLE;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {table} ({names}) VALUES ({values}) ON CONFLICT(id) DO UPDATE SET {update}"
+    )))
+    .bind(row.encode()?.to_string())
+    .execute(conn)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+async fn get<T: Row>(conn: &mut SqliteConnection, id: &str) -> Result<T> {
+    let value: Option<String> = sqlx::query_scalar(select::<T>("WHERE id = ?"))
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?;
+    decode(&value.ok_or_else(|| Error::NotFound(format!("Thread Flow {id}")))?)
+}
+
+async fn children<T: Row>(conn: &mut SqliteConnection, id: &str) -> Result<Vec<T>> {
+    let sql = select::<T>(&format!("WHERE run_id = ? ORDER BY {}", T::ORDER));
+    let rows: Vec<String> = sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_all(conn)
+        .await
+        .map_err(db)?;
+    rows.iter().map(|row| decode(row)).collect()
+}
+
+async fn snapshot(conn: &mut SqliteConnection, id: &str) -> Result<FlowRunSnapshot> {
+    Ok(FlowRunSnapshot {
+        run: get(conn, id).await?,
+        steps: children(conn, id).await?,
+        tasks: children(conn, id).await?,
+        questions: children(conn, id).await?,
+        findings: children(conn, id).await?,
+        agents: children(conn, id).await?,
+    })
+}
+
+pub(crate) struct Store {
+    pub(crate) pool: DbPool,
+    events: broadcast::Sender<Event>,
+    // Serialize commits and their live broadcasts so two writers cannot deliver
+    // a newer snapshot followed by an older one.
+    writes: Mutex<()>,
+}
+
+type Payloads = Vec<(&'static str, Value)>;
+
+impl Store {
+    pub fn new(pool: DbPool, events: broadcast::Sender<Event>) -> Self {
+        Self {
+            pool,
+            events,
+            writes: Mutex::new(()),
+        }
+    }
+
+    pub async fn snapshot(&self, id: &str) -> Result<FlowRunSnapshot> {
+        let mut tx = self.pool.begin_read().await.map_err(db)?;
+        let snap = snapshot(&mut tx, id).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(snap)
+    }
+
+    pub async fn run(&self, id: &str) -> Result<ThreadFlowRun> {
+        let mut conn = self.pool.reader().acquire().await.map_err(db)?;
+        get(&mut conn, id).await
+    }
+
+    pub async fn runs(&self, ws: &str, filters: ListRuns) -> Result<Vec<ThreadFlowRun>> {
+        let status = filters
+            .status
+            .map(|s| json!(s).as_str().unwrap_or_default().to_string());
+        let rows: Vec<String> = sqlx::query_scalar(select::<ThreadFlowRun>(
+            "WHERE workspace_id = ?1 AND (?2 IS NULL OR root_session_id = ?2)
+             AND (?3 IS NULL OR status = ?3) ORDER BY created_at DESC, id DESC LIMIT ?4",
+        ))
+        .bind(ws)
+        .bind(filters.session_id)
+        .bind(status)
+        .bind(filters.limit.unwrap_or(50).min(500))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter().map(|row| decode(row)).collect()
+    }
+
+    pub async fn stale_runs(&self) -> Result<Vec<Id>> {
+        sqlx::query_scalar("SELECT id FROM thread_flow_runs WHERE status IN ('running','queued')")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)
+    }
+
+    pub async fn preset(&self, id: &str) -> Result<FlowPreset> {
+        let mut conn = self.pool.reader().acquire().await.map_err(db)?;
+        get(&mut conn, id).await
+    }
+
+    pub async fn presets(&self, ws: Option<&str>) -> Result<Vec<FlowPreset>> {
+        let rows: Vec<String> = sqlx::query_scalar(select::<FlowPreset>(
+            "WHERE workspace_id IS NULL OR workspace_id = ? ORDER BY workspace_id IS NOT NULL, id",
+        ))
+        .bind(ws)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter().map(|row| decode(row)).collect()
+    }
+
+    pub async fn save_preset(&self, row: &FlowPreset) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        put(&mut tx, row).await?;
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn seed_presets(&self, rows: &[FlowPreset]) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        for row in rows {
+            let exists = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM thread_flow_presets WHERE id = ?)",
+            )
+            .bind(&row.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+            if !exists {
+                put(&mut tx, row).await?;
+            }
+        }
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn remove_preset(&self, key: &str) -> Result<bool> {
+        let r = sqlx::query("DELETE FROM thread_flow_presets WHERE id = ?")
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(r.rows_affected() != 0)
+    }
+
+    pub async fn insert(&self, snap: &FlowRunSnapshot) -> Result<()> {
+        let _write = self.writes.lock().await;
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        put(&mut tx, &snap.run).await?;
+        let mut payloads = vec![("run", json!(snap.run))];
+        for step in &snap.steps {
+            put(&mut tx, step).await?;
+            payloads.push(("step", json!(step)));
+        }
+        record(&mut tx, &snap.run.id, &payloads).await?;
+        tx.commit().await.map_err(db)?;
+        self.publish(&snap.run, payloads);
+        Ok(())
+    }
+
+    pub async fn change<'a, T: Send + 'a>(
+        &'a self,
+        id: &'a str,
+        f: impl FnOnce(&mut FlowRunSnapshot, &mut Payloads) -> Result<T> + Send + 'a,
+    ) -> Result<T> {
+        let _write = self.writes.lock().await;
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let before = snapshot(&mut tx, id).await?;
+        let mut after = before.clone();
+        let mut payloads = Vec::new();
+        let result = f(&mut after, &mut payloads)?;
+        if after != before {
+            after.run.updated_at = Utc::now();
+            if after.run != before.run {
+                put(&mut tx, &after.run).await?;
+                // Record metrics/summary separately from the run header.
+                let mut header = after.run.clone();
+                header.updated_at = before.run.updated_at;
+                header.metrics = before.run.metrics.clone();
+                header.summary_markdown = before.run.summary_markdown.clone();
+                header.comparison = before.run.comparison.clone();
+                if header != before.run {
+                    payloads.push(("run", json!(after.run)));
+                }
+                if after.run.metrics != before.run.metrics {
+                    payloads.push(("metrics", json!(after.run.metrics)));
+                }
+                if after.run.summary_markdown != before.run.summary_markdown
+                    || after.run.comparison != before.run.comparison
+                {
+                    payloads.push(("summary", json!({
+                        "summary_markdown": after.run.summary_markdown, "comparison": after.run.comparison,
+                    })));
+                }
+            }
+            macro_rules! save {
+                ($field:ident, $kind:literal) => {
+                    changed(
+                        &mut tx,
+                        &mut payloads,
+                        $kind,
+                        &before.$field,
+                        &after.$field,
+                        |v| &v.id,
+                    )
+                    .await?;
+                };
+            }
+            save!(steps, "step");
+            save!(tasks, "task");
+            save!(questions, "question");
+            save!(findings, "finding");
+            save!(agents, "agent");
+        }
+        record(&mut tx, id, &payloads).await?;
+        tx.commit().await.map_err(db)?;
+        self.publish(&after.run, payloads);
+        Ok(result)
+    }
+
+    pub async fn checkpoint(&self, run: &str, key: &str) -> Result<Option<Value>> {
+        let value: Option<String> = sqlx::query_scalar(
+            "SELECT payload_json -> '$.value' FROM thread_flow_events WHERE run_id = ? AND kind = 'checkpoint'
+             AND json_extract(payload_json, '$.key') = ? ORDER BY seq DESC LIMIT 1",
+        ).bind(run).bind(key).fetch_optional(&self.pool).await.map_err(db)?;
+        value
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(Error::from)
+    }
+
+    fn publish(&self, run: &ThreadFlowRun, payloads: Payloads) {
+        for (kind, payload) in payloads {
+            if kind != "checkpoint" {
+                let _ = self.events.send(Event::ThreadFlowUpdated {
+                    workspace_id: run.workspace_id.clone(),
+                    run_id: run.id.clone(),
+                    root_session_id: run.root_session_id.clone(),
+                    kind: kind.into(),
+                    payload,
+                });
+            }
+        }
+    }
+}
+
+async fn changed<T: Row + PartialEq>(
+    conn: &mut SqliteConnection,
+    out: &mut Payloads,
+    kind: &'static str,
+    before: &[T],
+    after: &[T],
+    id: impl Fn(&T) -> &Id,
+) -> Result<()> {
+    let old: HashMap<_, _> = before.iter().map(|row| (id(row), row)).collect();
+    for row in after {
+        if old.get(id(row)).copied() != Some(row) {
+            put(conn, row).await?;
+            out.push((kind, serde_json::to_value(row)?));
+        }
+    }
+    Ok(())
+}
+
+async fn record(conn: &mut SqliteConnection, run: &str, payloads: &Payloads) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    for (kind, value) in payloads {
+        sqlx::query(
+            "INSERT INTO thread_flow_events (run_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+        ).bind(run).bind(*kind).bind(value.to_string()).bind(&now)
+          .execute(&mut *conn).await.map_err(db)?;
+    }
+    Ok(())
+}
