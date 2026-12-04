@@ -216,7 +216,8 @@ mod tests {
 
     /// Bill `rows` the way `scan_agy` does; returns (input, output,
     /// cache_read, cost) owed by this batch.
-    fn bill(
+    async fn bill(
+        journal: &crate::ingestion::IngestionJournal,
         state: &mut super::super::NativeState,
         rows: &[AgyUsageRecord],
     ) -> (u64, u64, u64, f64) {
@@ -229,8 +230,16 @@ mod tests {
                 row.usage.cache_read,
                 row.usage.cache_write,
             );
-            if let Some((delta, cost)) =
-                state.delta_aliased(&row.dedup_key, &row.aliases, &row.usage, Some(cost))
+            if let Some((delta, cost)) = state
+                .delta_aliased(
+                    journal,
+                    &row.dedup_key,
+                    &row.aliases,
+                    &row.usage,
+                    Some(cost),
+                )
+                .await
+                .unwrap()
             {
                 owed.0 += delta.input;
                 owed.1 += delta.output;
@@ -253,6 +262,11 @@ mod tests {
             .await
             .unwrap();
         sqlx::raw_sql("CREATE TABLE steps(idx INTEGER, metadata BLOB); CREATE TABLE gen_metadata(idx INTEGER,data BLOB); CREATE TABLE trajectory_metadata_blob(data BLOB);").execute(&mut writer).await.unwrap();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let journal =
+            crate::ingestion::IngestionJournal::open(&journal_dir.path().join("usage.db"))
+                .await
+                .unwrap();
         let mut incremental = super::super::NativeState::default();
         let mut mark = Mark::default();
         let mut owed = (0, 0, 0, 0.0);
@@ -280,7 +294,7 @@ mod tests {
             }
             let snapshot = read(&path, &mark).await.unwrap();
             last_batch = snapshot.rows.len();
-            let batch = bill(&mut incremental, &snapshot.rows);
+            let batch = bill(&journal, &mut incremental, &snapshot.rows).await;
             owed = (
                 owed.0 + batch.0,
                 owed.1 + batch.1,
@@ -296,7 +310,12 @@ mod tests {
         );
         let full = read(&path, &Mark::default()).await.unwrap();
         assert_eq!(full.rows.len(), (next - 1) as usize);
-        let whole = bill(&mut super::super::NativeState::default(), &full.rows);
+        let whole = bill(
+            &journal,
+            &mut super::super::NativeState::default(),
+            &full.rows,
+        )
+        .await;
         assert_eq!((owed.0, owed.1, owed.2), (whole.0, whole.1, whole.2));
         assert!((owed.3 - whole.3).abs() < 1e-9, "{} vs {}", owed.3, whole.3);
         // A recreated DB (rows now end below the mark) is read from scratch.

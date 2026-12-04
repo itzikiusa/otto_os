@@ -927,7 +927,7 @@ impl UsageEngine {
         }
     }
 
-    async fn ingestion(&self) -> Result<&Arc<crate::ingestion::IngestionJournal>> {
+    pub(crate) async fn ingestion(&self) -> Result<&Arc<crate::ingestion::IngestionJournal>> {
         self.ingestion
             .get_or_try_init(|| async {
                 tokio::fs::create_dir_all(&self.data_dir)
@@ -975,7 +975,7 @@ impl UsageEngine {
         checkpoint: serde_json::Value,
         events: &[UsageEvent],
     ) -> Result<()> {
-        self.commit_ingestion_with_edits(checkpoint, Vec::new(), events)
+        self.commit_ingestion_with_edits(checkpoint, Default::default(), events)
             .await
     }
 

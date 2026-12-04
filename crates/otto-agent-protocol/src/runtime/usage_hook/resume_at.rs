@@ -6,11 +6,13 @@
 //! was changed or cleared meanwhile or the thread was closed.
 
 use chrono::{DateTime, Utc};
-use otto_core::agent_runtime::{RuntimeSession, RuntimeSessionStatus};
+use otto_core::agent_runtime::{
+    RuntimePromptReq, RuntimeSession, RuntimeSessionStatus, ERROR_CLASS_USAGE_LIMIT,
+};
 use otto_core::{Id, Result};
 use serde_json::Value;
 
-use super::super::AgentRuntime;
+use super::super::{AgentRuntime, Starting};
 
 /// The session-meta key holding the armed resume time (sent to clients
 /// with the thread meta, `provider_session.updated` `thread`).
@@ -84,28 +86,39 @@ impl AgentRuntime {
             tokio::time::sleep((at - Utc::now()).to_std().unwrap_or_default()).await;
             let Some(inner) = me.upgrade() else { return };
             let rt = AgentRuntime { inner };
-            {
+            let Ok(live) = rt.live(&id).await else { return };
+            // Order the timer with manual prompts and close/reopen before
+            // consuming the durable arm. A re-arm can still cancel this task
+            // while it waits for prompt admission.
+            let _prompt = live.prompt_lock.lock().await;
+            let starting = {
                 let mut timers = rt.inner.resume_timers.lock().await;
                 let Ok(rec) = rt.inner.repo.get(&id).await else {
                     return;
                 };
                 if rec.closed || resume_at_of(&rec.session) != Some(at) {
-                    return; // cancelled, re-armed for another time, or closed
+                    return;
                 }
-                timers.remove(&id);
+                let limited = live.lock().session.last_error_class.as_deref()
+                    == Some(ERROR_CLASS_USAGE_LIMIT);
+                // Stop can still interrupt admission after the arm clears.
+                let starting = limited.then(|| Starting::new(&live));
                 let clear = serde_json::Map::from_iter([(RESUME_AT.into(), Value::Null)]);
+                timers.remove(&id);
                 if rt.update_thread_meta(&id, clear).await.is_err() {
                     return;
                 }
-            }
-            // Only a thread still stopped on its limit (the person may have
-            // sent something themselves meanwhile).
-            let limited = rt.get(&id).await.is_ok_and(|s| {
-                s.last_error_class.as_deref()
-                    == Some(otto_core::agent_runtime::ERROR_CLASS_USAGE_LIMIT)
-            });
-            if limited {
-                let _ = rt.prompt(&id, RESUME_TEXT).await;
+                starting
+            };
+            if starting.is_some() {
+                let req = RuntimePromptReq::of(RESUME_TEXT);
+                // The arm was consumed above. The ordinary prompt entry point
+                // could cancel a newer arm the person just set.
+                let _ = otto_telemetry::context::measure_result(
+                    "threads.prompt",
+                    otto_core::heap(|| rt.prompt_locked(&id, &live, &req)),
+                )
+                .await;
             }
         })
         .abort_handle()

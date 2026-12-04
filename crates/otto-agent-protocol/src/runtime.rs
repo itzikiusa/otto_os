@@ -1223,9 +1223,9 @@ impl AgentRuntime {
     /// A prompt with an optional model / effort / access mode and inline
     /// images and files.
     pub async fn prompt_with(&self, id: &Id, req: &RuntimePromptReq) -> Result<RuntimePromptResp> {
-        self.cancel_resume(id).await; // new input (a switch, a fresh start) takes over
         let live = self.live(id).await?;
         let _prompt = live.prompt_lock.lock().await;
+        self.cancel_resume(id).await; // new input (a switch, a fresh start) takes over
         otto_telemetry::context::measure_result(
             "threads.prompt",
             otto_core::heap(|| self.prompt_locked(id, &live, req)),

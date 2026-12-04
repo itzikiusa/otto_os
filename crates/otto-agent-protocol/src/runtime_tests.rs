@@ -1497,7 +1497,28 @@ async fn a_resume_re_arm_cancel_or_close_ends_the_earlier_timer() {
         }
     };
     let at = Utc::now() + chrono::Duration::hours(2);
+    // A due timer cannot consume the arm while a turn lifecycle operation is
+    // holding the prompt lock. The person can still replace it during that wait.
+    let live = rt.live(&sid).await.unwrap();
+    let prompt_guard = live.prompt_lock.lock().await;
+    let due = Utc::now() - chrono::Duration::seconds(1);
+    rt.set_resume_at(&sid, Some(due)).await.unwrap();
+    let consumed = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            if super::usage_hook::resume_at::resume_at_of(&rt.get(&sid).await.unwrap()).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        consumed.is_err(),
+        "timer consumed an arm while turn admission was locked"
+    );
     rt.set_resume_at(&sid, Some(at)).await.unwrap();
+    drop(prompt_guard);
+    drop(live);
     rt.set_resume_at(&sid, Some(at + chrono::Duration::minutes(1)))
         .await
         .unwrap();

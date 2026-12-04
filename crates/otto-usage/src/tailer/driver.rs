@@ -331,7 +331,7 @@ impl UsageTailer {
                     return;
                 }
                 // Adopt legacy source checkpoints without rewriting historical rows.
-                let failure = match self.usage.ingestion_checkpoint().await {
+                let failure = match self.read_tailer_checkpoint().await {
                     Ok(Some(state)) => {
                         if let Err(e) = self.restore_checkpoint(state) {
                             tracing::error!(
@@ -674,10 +674,17 @@ impl UsageTailer {
         if all || self.codex_counters_dirty {
             state["codex"] = self.codex_counters.checkpoint();
         }
-        if all {
-            state["native"] = serde_json::json!(self.native);
-        }
         state
+    }
+
+    async fn read_tailer_checkpoint(&self) -> Result<Option<serde_json::Value>, String> {
+        self.usage
+            .ingestion()
+            .await
+            .map_err(|e| e.to_string())?
+            .tailer_checkpoint()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     fn restore_checkpoint(&mut self, mut state: serde_json::Value) -> Result<(), String> {
@@ -729,10 +736,10 @@ impl UsageTailer {
         }
         // Serialization of the bounded state runs off the runtime worker too.
         let (checkpoint, edits) = blocking_io(|| {
-            let edits = if self.checkpoint_initialized && self.native.dirty {
+            let edits = if self.native.dirty || !self.checkpoint_initialized {
                 self.native.checkpoint_edits()
             } else {
-                Vec::new()
+                Default::default()
             };
             (self.checkpoint(), edits)
         });
@@ -782,7 +789,10 @@ impl UsageTailer {
                 tracing::debug!("usage tailer: evicted {removed} cursor(s) of deleted transcripts");
                 // A deleted Grok `updates.jsonl` takes its per-turn
                 // baselines with it (other providers' keys never match).
-                self.native.forget_grok_files(&dead);
+                let grok_root = self.grok_sessions_root();
+                self.native.forget_grok_files(
+                    dead.iter().filter(|f| Path::new(f).starts_with(&grok_root)),
+                );
             }
         }
         if self.codex_meta.len() > codex.len() {
@@ -2882,6 +2892,25 @@ mod accounting_tests {
         }
     }
 
+    #[tokio::test]
+    async fn native_zero_usage_still_commits_the_new_baseline() {
+        let (root, pool, usage, mut tailer) = owner_fixture("native-zero").await;
+        tailer.persist().await.unwrap();
+        let zero = crate::ParsedUsage::default();
+        assert!(tailer
+            .native
+            .delta(usage.ingestion().await.unwrap(), "grok:zero", &zero, None)
+            .await
+            .unwrap()
+            .is_none());
+        tailer.persist().await.unwrap();
+        let stored = usage.ingestion_checkpoint().await.unwrap().unwrap();
+        assert!(stored["native"]["totals"]["grok:zero"].is_object());
+        usage.shutdown().await;
+        pool.close().await;
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
     /// A pass that changed only Claude/Codex state must not rebuild the
     /// native baselines (~95% of a real journal): the stored native rows stay
     /// as they were. Before, every commit serialized, cloned and flattened
@@ -2892,16 +2921,16 @@ mod accounting_tests {
         tailer.persist().await.unwrap();
         assert!(tailer
             .native
-            .delta("grok:k", &native_usage(5), None)
+            .delta(
+                usage.ingestion().await.unwrap(),
+                "grok:k",
+                &native_usage(5),
+                None
+            )
+            .await
+            .unwrap()
             .is_some());
         tailer.persist().await.unwrap();
-        // An unflagged in-memory change: a pass that commits only a cursor
-        // must not carry it (proof that `native` was left out).
-        assert!(tailer
-            .native
-            .delta("grok:k", &native_usage(9), None)
-            .is_some());
-        tailer.native.dirty = false;
         tailer.cursors.set(Path::new("/elsewhere.jsonl"), 7);
         tailer.persist().await.unwrap();
         let stored = usage.ingestion_checkpoint().await.unwrap().unwrap();
@@ -2921,7 +2950,14 @@ mod accounting_tests {
         assert!(!tailer.native.dirty);
         let (delta, _) = tailer
             .native
-            .delta("grok:turn", &native_usage(40), None)
+            .delta(
+                usage.ingestion().await.unwrap(),
+                "grok:turn",
+                &native_usage(40),
+                None,
+            )
+            .await
+            .unwrap()
             .unwrap();
         tailer.pending_events.push(UsageEvent {
             provider: "grok".into(),
@@ -2936,12 +2972,19 @@ mod accounting_tests {
             root.join("home"),
         );
         restarted
-            .restore_checkpoint(usage.ingestion_checkpoint().await.unwrap().unwrap())
+            .restore_checkpoint(restarted.read_tailer_checkpoint().await.unwrap().unwrap())
             .unwrap();
         assert!(
             restarted
                 .native
-                .delta("grok:turn", &native_usage(40), None)
+                .delta(
+                    usage.ingestion().await.unwrap(),
+                    "grok:turn",
+                    &native_usage(40),
+                    None
+                )
+                .await
+                .unwrap()
                 .is_none(),
             "the same record must not be billed twice"
         );

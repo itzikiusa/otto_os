@@ -38,12 +38,12 @@
     const b = breakdown;
     const part = (head: string, rows: { who: string; detail: string }[]): string[] =>
       rows.length ? [head, ...rows.map((r) => `  ${r.who} — ${r.detail}`)] : [];
-    const rows = b ? [...part('At limit', b.atLimit), ...part('Available', b.available)] : [];
+    const rows = b ? [...part('At limit', b.atLimit), ...part('Available', b.available), ...part('Older readings', b.stale)] : [];
     return [...(rows.length ? rows : meter.lines), 'Click for the breakdown'].join('\n');
   });
   function showBreakdown(e: MouseEvent): void {
     const b = breakdown;
-    if (!b || (b.atLimit.length === 0 && b.available.length === 0)) return openUsage();
+    if (!b || (b.atLimit.length === 0 && b.available.length === 0 && b.stale.length === 0)) return openUsage();
     const items: MenuItem[] = [];
     const section = (head: string, icon: string, rows: { who: string; detail: string }[]): void => {
       if (!rows.length) return;
@@ -53,6 +53,7 @@
     };
     section('At limit', 'warning', b.atLimit);
     section('Available', 'check', b.available);
+    section('Older readings', 'clock', b.stale);
     items.push({ separator: true }, { label: 'Open Usage', icon: 'chart', action: openUsage });
     ctxMenu.showAt(e.currentTarget as HTMLElement, items);
   }

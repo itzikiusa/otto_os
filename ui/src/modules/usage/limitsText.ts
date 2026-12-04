@@ -201,6 +201,8 @@ export interface LimitGroup {
   exhausted: boolean;
   /** "resets in 2 h 34 min" for the soonest exhausted window ('' when unknown). */
   reset: string;
+  /** "5h at limit (resets in 2 h 34 min) · 50% weekly" — which window hit 0% plus any remaining window. */
+  blockedDetail: string;
   /** "98% 5h, 18% weekly" — what is left in the group's live windows. */
   left: string;
   windows: WindowLimit[];
@@ -225,10 +227,15 @@ export function limitGroups(a: Pick<AccountLimits, 'windows'>, now: number): Lim
       .filter((t): t is number => t !== null)
       .sort((x, y) => x - y)[0];
     const live = windows.filter((w) => w.active !== false && !windowReset(w, now) && w.left_percent !== null);
+    const reset = soonest === undefined ? '' : resetText({ resets_at: new Date(soonest).toISOString() }, now);
+    const hitNames = hit.map((w) => shortLen(w)).join(', ');
+    const remaining = live.filter((w) => !isExhausted(w, now)).map((w) => `${Math.round(w.left_percent ?? 0)}% ${shortLen(w)}`).join(', ');
+    const head = hitNames ? `${hitNames} at limit${reset ? ` (${reset})` : ''}` : reset || 'waiting for the reset';
     return {
       name: groupName(g),
       exhausted: hit.length > 0,
-      reset: soonest === undefined ? '' : resetText({ resets_at: new Date(soonest).toISOString() }, now),
+      reset,
+      blockedDetail: remaining ? `${head} · ${remaining}` : head,
       left: live.map((w) => `${Math.round(w.left_percent ?? 0)}% ${shortLen(w)}`).join(', '),
       windows,
     };
@@ -273,32 +280,43 @@ export interface BreakdownEntry {
   detail: string;
 }
 
-/** Every fresh login's model groups, split into at-limit and available —
- *  the status meter's breakdown. A fully blocked login lists only its
- *  exhausted groups (its other groups cannot run either). */
+/** Every login's model groups, split into at-limit, available, and stale
+ *  (older readings — always paired with their age) for the status meter's
+ *  breakdown. A fully blocked fresh login lists only its exhausted groups
+ *  (its other groups cannot run either). */
 export function limitsBreakdown(
   accounts: readonly AccountLimits[],
   staleAfterSecs: number,
   now: number,
-): { atLimit: BreakdownEntry[]; available: BreakdownEntry[] } {
+): { atLimit: BreakdownEntry[]; available: BreakdownEntry[]; stale: BreakdownEntry[] } {
   const atLimit: BreakdownEntry[] = [];
   const available: BreakdownEntry[] = [];
-  const fresh = accounts.filter((a) => a.status === 'ok' && !isStale(a, staleAfterSecs, now) && a.windows.length > 0);
-  for (const a of fresh) {
-    const several = fresh.filter((x) => x.provider === a.provider).length > 1;
-    const base = several ? `${providerName(a.provider)} ${a.label}` : providerName(a.provider);
-    const s = limitSummary(a, false, now);
+  const stale: BreakdownEntry[] = [];
+  const withWins = accounts.filter((a) => a.status !== 'unknown' && a.windows.length > 0);
+  const byProvider = new Map<string, number>();
+  for (const a of withWins) byProvider.set(a.provider, (byProvider.get(a.provider) ?? 0) + 1);
+  for (const a of withWins) {
+    const base = (byProvider.get(a.provider) ?? 0) > 1 ? `${providerName(a.provider)} ${a.label}` : providerName(a.provider);
+    const old = isStale(a, staleAfterSecs, now);
     const groups = limitGroups(a, now);
     const one = groups.length === 1;
+    if (old) {
+      const age = ageText(a.taken_at, now) || 'old reading';
+      for (const g of groups) {
+        if (g.left) stale.push({ who: one ? base : `${base} · ${g.name}`, detail: `${g.left} · ${age}` });
+      }
+      continue;
+    }
+    const s = limitSummary(a, false, now);
     for (const g of s.kind === 'none' ? [] : s.blocked) {
-      atLimit.push({ who: one && s.kind === 'full' ? base : `${base} · ${g.name}`, detail: g.reset || 'waiting for the reset' });
+      atLimit.push({ who: one && s.kind === 'full' ? base : `${base} · ${g.name}`, detail: g.blockedDetail });
     }
     if (s.kind === 'full') continue;
     for (const g of s.kind === 'partial' ? s.available : groups) {
       if (g.left) available.push({ who: one ? base : `${base} · ${g.name}`, detail: g.left });
     }
   }
-  return { atLimit, available };
+  return { atLimit, available, stale };
 }
 
 /** The daemon reuses a Claude check for 5 minutes (limits/cli.rs CHECK_TTL). */

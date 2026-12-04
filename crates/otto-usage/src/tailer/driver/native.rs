@@ -1,40 +1,31 @@
 //! Accounting for provider records whose usage can be updated in place.
 //! The checkpoint commits with the owed events through the tailer's journal.
 
+use crate::ingestion::{CheckpointEdits, IngestionJournal};
 use crate::ParsedUsage;
 
 #[path = "native/agy.rs"]
 mod agy;
 use std::collections::{HashMap, HashSet};
 
-/// Backstop cap on `totals` (like `SEEN_KEYS_CAP`): the per-source pruning
-/// below (a deleted Grok file, a vanished Antigravity DB) keeps the live set
-/// small; past this the oldest baselines go first. An evicted baseline is
-/// only owed again if its source record is re-read — Grok lines are read
-/// once past the cursor, Antigravity rows once past the high-water mark.
-const NATIVE_TOTALS_CAP: usize = 100_000;
-
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 pub(super) struct NativeState {
+    // Only uncommitted records live here. The journal holds older baselines,
+    // including aliases for provider responses that may reappear on replay.
+    #[serde(skip)]
     totals: HashMap<String, NativeTotals>,
-    #[serde(default)]
+    #[serde(skip)]
     aliases: HashMap<String, String>,
-    /// Source of [`NativeTotals::seq`]. Older checkpoints have none: their
-    /// baselines read as seq 0, i.e. the oldest.
+    #[serde(skip)]
+    removed_sources: Vec<String>,
     #[serde(default)]
     next_seq: u64,
     #[serde(skip)]
     pub(super) dirty: bool,
     #[serde(skip)]
-    totals_changed: HashSet<String>,
-    #[serde(skip)]
-    aliases_changed: HashSet<String>,
-    #[serde(skip)]
     agy_files_changed: HashSet<String>,
-    /// Per Antigravity DB (keyed by its lossy path): the fingerprint it was
-    /// last read at and the incremental read mark. Persisted so a restart
-    /// does not re-read every DB; older checkpoints lack it, which costs one
-    /// full read per DB (deduped against `totals`, so nothing is re-billed).
+    /// Per Antigravity DB, persist the fingerprint and incremental read mark
+    /// so the first scan after restart can skip unchanged history.
     #[serde(default)]
     agy_files: HashMap<String, agy::FileState>,
 }
@@ -43,174 +34,177 @@ pub(super) struct NativeState {
 struct NativeTotals {
     usage: ParsedUsage,
     cost_ticks: Option<u64>,
-    /// When this baseline last grew (FIFO order for [`NATIVE_TOTALS_CAP`]).
-    #[serde(default, skip_serializing_if = "is_zero")]
+    // Older builds use this field as their FIFO order after rollback.
+    #[serde(default)]
     seq: u64,
 }
 
-fn is_zero(n: &u64) -> bool {
-    *n == 0
-}
-
 impl NativeState {
-    pub(super) fn checkpoint_edits(&self) -> crate::ingestion::CheckpointEdits {
-        fn collect<T: serde::Serialize>(
-            name: &str,
-            map: &HashMap<String, T>,
-            changed: &HashSet<String>,
-            edits: &mut crate::ingestion::CheckpointEdits,
-        ) {
-            edits.push((
-                vec!["native".into(), name.into()],
-                map.is_empty().then(|| serde_json::json!({})),
-            ));
-            for key in changed {
-                edits.push((
-                    vec!["native".into(), name.into(), key.clone()],
-                    map.get(key).map(|value| serde_json::json!(value)),
-                ));
-            }
-        }
-        let mut edits = vec![(
+    pub(super) fn checkpoint_edits(&self) -> CheckpointEdits {
+        let mut entries = vec![(
             vec!["native".into(), "next_seq".into()],
             Some(serde_json::json!(self.next_seq)),
         )];
-        collect("totals", &self.totals, &self.totals_changed, &mut edits);
-        collect("aliases", &self.aliases, &self.aliases_changed, &mut edits);
-        collect(
-            "agy_files",
-            &self.agy_files,
-            &self.agy_files_changed,
-            &mut edits,
+        fn map_edits<'a>(
+            name: &'static str,
+            changes: impl Iterator<Item = (&'a String, Option<serde_json::Value>)>,
+            entries: &mut Vec<(Vec<String>, Option<serde_json::Value>)>,
+        ) {
+            let mut changes = changes.peekable();
+            if changes.peek().is_some() {
+                // An empty map marker sorts after its children on old readers.
+                entries.push((vec!["native".into(), name.into()], None));
+            }
+            entries.extend(
+                changes
+                    .map(|(key, value)| (vec!["native".into(), name.into(), key.clone()], value)),
+            );
+        }
+        map_edits(
+            "totals",
+            self.totals
+                .iter()
+                .map(|(k, v)| (k, Some(serde_json::json!(v)))),
+            &mut entries,
         );
-        edits
+        map_edits(
+            "aliases",
+            self.aliases
+                .iter()
+                .map(|(k, v)| (k, Some(serde_json::json!(v)))),
+            &mut entries,
+        );
+        map_edits(
+            "agy_files",
+            self.agy_files_changed
+                .iter()
+                .map(|k| (k, self.agy_files.get(k).map(|v| serde_json::json!(v)))),
+            &mut entries,
+        );
+        CheckpointEdits {
+            entries,
+            native_sources_removed: self.removed_sources.clone(),
+            ensure_native_totals: true,
+        }
     }
 
     pub(super) fn checkpoint_committed(&mut self) {
-        self.totals_changed.clear();
-        self.aliases_changed.clear();
+        self.totals = HashMap::new();
+        self.aliases = HashMap::new();
+        self.removed_sources.clear();
         self.agy_files_changed.clear();
         self.dirty = false;
     }
 
-    /// Drop every baseline (and alias) whose key starts with one of
-    /// `prefixes` — the records of a source that no longer exists.
-    fn forget_prefixes(&mut self, prefixes: &[String]) {
-        if prefixes.is_empty() {
-            return;
-        }
-        let gone = |k: &str| prefixes.iter().any(|p| k.starts_with(p.as_str()));
-        let before = self.totals.len() + self.aliases.len();
-        self.totals.retain(|k, _| {
-            if gone(k) {
-                self.totals_changed.insert(k.clone());
-                return false;
-            }
-            true
-        });
-        self.aliases.retain(|k, v| {
-            if gone(k) || gone(v) {
-                self.aliases_changed.insert(k.clone());
-                return false;
-            }
-            true
-        });
-        if self.totals.len() + self.aliases.len() != before {
+    fn forget_prefixes(&mut self, prefixes: impl IntoIterator<Item = String>) {
+        for prefix in prefixes {
+            self.totals.retain(|k, _| !k.starts_with(&prefix));
+            self.aliases.retain(|k, _| !k.starts_with(&prefix));
+            self.removed_sources.push(prefix);
             self.dirty = true;
         }
     }
 
-    /// Forget the per-turn baselines of Grok `updates.jsonl` files whose
-    /// cursor was evicted (the file is gone, so its turns never recur).
     pub(super) fn forget_grok_files<'a>(&mut self, files: impl IntoIterator<Item = &'a String>) {
-        let prefixes: Vec<String> = files.into_iter().map(|f| format!("grok:{f}:")).collect();
-        self.forget_prefixes(&prefixes);
+        self.forget_prefixes(files.into_iter().map(|f| format!("grok:{f}:")));
     }
 
-    /// FIFO backstop: past the cap, drop the oldest tenth of the baselines
-    /// (and the aliases resolving to them) in one O(n) pass.
-    fn enforce_cap(&mut self) {
-        self.enforce_cap_at(NATIVE_TOTALS_CAP);
+    fn source_removed(&self, key: &str) -> bool {
+        self.removed_sources
+            .iter()
+            .any(|source| key.starts_with(source))
     }
 
-    fn enforce_cap_at(&mut self, cap: usize) {
-        if self.totals.len() <= cap {
-            return;
+    async fn read_total(
+        &self,
+        journal: &IngestionJournal,
+        key: &str,
+    ) -> Result<Option<NativeTotals>, sqlx::Error> {
+        if let Some(totals) = self.totals.get(key) {
+            return Ok(Some(totals.clone()));
         }
-        let excess = self.totals.len() - cap + cap / 10;
-        let mut seqs: Vec<u64> = self.totals.values().map(|t| t.seq).collect();
-        let cutoff = *seqs.select_nth_unstable(excess - 1).1;
-        // Everything below the cutoff goes, then ties AT it until `excess`.
-        let mut ties = excess - seqs.iter().filter(|s| **s < cutoff).count();
-        let mut removed = HashSet::new();
-        self.totals.retain(|k, t| {
-            let drop = t.seq < cutoff
-                || (t.seq == cutoff && ties > 0 && {
-                    ties -= 1;
-                    true
-                });
-            if drop {
-                removed.insert(k.clone());
-            }
-            !drop
-        });
-        self.aliases.retain(|k, v| {
-            if removed.contains(k) || removed.contains(v) {
-                self.aliases_changed.insert(k.clone());
-                return false;
-            }
-            true
-        });
-        self.dirty = true;
-        tracing::debug!(
-            "usage tailer: evicted {} native baseline(s) past the cap",
-            removed.len()
-        );
-        self.totals_changed.extend(removed);
+        if self.source_removed(key) {
+            return Ok(None);
+        }
+        journal.native_record("totals", key).await
     }
 
-    /// A provider can add response ids after its first usage snapshot. Retain
-    /// the original ledger identity through any shared durable source alias.
-    fn delta_aliased(
+    async fn read_alias(
+        &self,
+        journal: &IngestionJournal,
+        key: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        if let Some(alias) = self.aliases.get(key) {
+            return Ok(Some(alias.clone()));
+        }
+        if self.source_removed(key) {
+            return Ok(None);
+        }
+        journal.native_record("aliases", key).await
+    }
+
+    /// Retain the original identity when the provider supplies response ids
+    /// later. Read and validate the baseline before modifying any aliases.
+    async fn delta_aliased(
         &mut self,
+        journal: &IngestionJournal,
         key: &str,
         aliases: &[String],
         usage: &ParsedUsage,
         cost: Option<f64>,
-    ) -> Option<(ParsedUsage, Option<f64>)> {
-        let canonical = std::iter::once(key)
-            .chain(aliases.iter().map(String::as_str))
-            .find_map(|alias| {
-                self.aliases
-                    .get(alias)
-                    .cloned()
-                    .or_else(|| self.totals.contains_key(alias).then(|| alias.to_owned()))
-            })
-            .unwrap_or_else(|| key.to_owned());
-        for alias in std::iter::once(key).chain(aliases.iter().map(String::as_str)) {
-            if self.aliases.get(alias) != Some(&canonical) {
+    ) -> Result<Option<(ParsedUsage, Option<f64>)>, sqlx::Error> {
+        let keys = || std::iter::once(key).chain(aliases.iter().map(String::as_str));
+        let mut baseline = None;
+        let mut canonical = key.to_owned();
+        let mut resolved = Vec::new();
+        for alias in keys() {
+            let target = self.read_alias(journal, alias).await?;
+            let lookup = target.as_deref().unwrap_or(alias);
+            let total = self.read_total(journal, lookup).await?;
+            let matched = target.is_some() || total.is_some();
+            if matched {
+                canonical = lookup.to_owned();
+                baseline = total;
+            }
+            resolved.push((alias, target));
+            if matched {
+                break;
+            }
+        }
+        let checked = resolved.len();
+        for alias in keys().skip(checked) {
+            resolved.push((alias, self.read_alias(journal, alias).await?));
+        }
+        for (alias, target) in resolved {
+            if target.as_ref() != Some(&canonical) {
                 self.aliases.insert(alias.to_owned(), canonical.clone());
-                self.aliases_changed.insert(alias.to_owned());
                 self.dirty = true;
             }
         }
-        self.delta(&canonical, usage, cost)
+        Ok(self.apply_delta(&canonical, baseline, usage, cost))
     }
 
-    pub(super) fn delta(
+    pub(super) async fn delta(
         &mut self,
+        journal: &IngestionJournal,
         key: &str,
         usage: &ParsedUsage,
         cost: Option<f64>,
+    ) -> Result<Option<(ParsedUsage, Option<f64>)>, sqlx::Error> {
+        let baseline = self.read_total(journal, key).await?;
+        Ok(self.apply_delta(key, baseline, usage, cost))
+    }
+
+    fn apply_delta(
+        &mut self,
+        key: &str,
+        baseline: Option<NativeTotals>,
+        usage: &ParsedUsage,
+        cost: Option<f64>,
     ) -> Option<(ParsedUsage, Option<f64>)> {
-        let new = !self.totals.contains_key(key);
-        if new {
-            self.enforce_cap();
-        }
-        let old = self.totals.entry(key.to_owned()).or_default();
-        if new || old.usage.model != usage.model {
-            self.totals_changed.insert(key.to_owned());
-        }
+        let new = baseline.is_none();
+        let mut old = baseline.unwrap_or_default();
+        let changed_model = old.usage.model != usage.model;
         let delta = ParsedUsage {
             model: usage.model.clone(),
             input: usage.input.saturating_sub(old.usage.input),
@@ -234,22 +228,20 @@ impl NativeState {
         if let Some(cost) = cost {
             old.cost_ticks = Some(old.cost_ticks.unwrap_or(0).max(cost));
         }
-        if delta.input == 0
-            && delta.output == 0
-            && delta.cache_read == 0
-            && delta.cache_write == 0
-            && cost_delta.unwrap_or(0.0) == 0.0
-        {
-            return None;
+        let grew = delta.input != 0
+            || delta.output != 0
+            || delta.cache_read != 0
+            || delta.cache_write != 0
+            || cost_delta.unwrap_or(0.0) != 0.0;
+        if grew {
+            self.next_seq += 1;
+            old.seq = self.next_seq;
         }
-        // Only a baseline that grew moves to the back of the FIFO. It must
-        // commit with the owed event: the journal stores `native` only when
-        // it is dirty.
-        self.dirty = true;
-        self.totals_changed.insert(key.to_owned());
-        self.next_seq += 1;
-        old.seq = self.next_seq;
-        Some((delta, cost_delta))
+        if new || changed_model || grew {
+            self.dirty = true;
+            self.totals.insert(key.to_owned(), old);
+        }
+        grew.then_some((delta, cost_delta))
     }
 }
 
@@ -272,7 +264,7 @@ impl super::UsageTailer {
             self.scan_grok().await?;
         }
         if agy {
-            self.scan_agy().await;
+            self.scan_agy().await?;
         }
         if muse {
             self.scan_muse().await?;
@@ -346,6 +338,12 @@ impl super::UsageTailer {
     }
 
     async fn scan_grok(&mut self) -> Result<(), String> {
+        let journal = self
+            .usage
+            .ingestion()
+            .await
+            .map_err(|e| e.to_string())?
+            .clone();
         use otto_transcript::grok_usage::{
             discover_update_files, fallback_for_updates, parse_turn_completed_line,
         };
@@ -404,7 +402,11 @@ impl super::UsageTailer {
                             )
                         });
                         let key = format!("grok:{}:{}", path.display(), row.dedupe_key);
-                        let Some((delta, cost)) = self.native.delta(&key, &usage, Some(cost))
+                        let Some((delta, cost)) = self
+                            .native
+                            .delta(&journal, &key, &usage, Some(cost))
+                            .await
+                            .map_err(|e| e.to_string())?
                         else {
                             continue;
                         };
@@ -441,7 +443,13 @@ impl super::UsageTailer {
         Ok(())
     }
 
-    async fn scan_agy(&mut self) {
+    async fn scan_agy(&mut self) -> Result<(), String> {
+        let journal = self
+            .usage
+            .ingestion()
+            .await
+            .map_err(|e| e.to_string())?
+            .clone();
         let home = self.home.clone();
         let extra = self.agy_extra_dir.clone();
         let files =
@@ -450,7 +458,7 @@ impl super::UsageTailer {
                 Ok(files) => files,
                 Err(error) => {
                     tracing::warn!("usage tailer: Antigravity discovery failed: {error}");
-                    return;
+                    return Ok(());
                 }
             };
         self.forget_vanished_agy(&files);
@@ -492,9 +500,17 @@ impl super::UsageTailer {
                     row.usage.cache_read,
                     row.usage.cache_write,
                 );
-                let Some((delta, cost)) =
-                    self.native
-                        .delta_aliased(&row.dedup_key, &row.aliases, &row.usage, Some(cost))
+                let Some((delta, cost)) = self
+                    .native
+                    .delta_aliased(
+                        &journal,
+                        &row.dedup_key,
+                        &row.aliases,
+                        &row.usage,
+                        Some(cost),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
                 else {
                     continue;
                 };
@@ -535,7 +551,7 @@ impl super::UsageTailer {
                 },
             );
         }
-        self.native.enforce_cap();
+        Ok(())
     }
 
     /// Drop the state of Antigravity DBs that no longer exist: their file
@@ -577,7 +593,7 @@ impl super::UsageTailer {
                 }
             }
         }
-        self.native.forget_prefixes(&prefixes);
+        self.native.forget_prefixes(prefixes);
     }
 
     async fn lookup_native(&mut self, provider: &str, id: &str) -> Option<super::SessionRef> {
@@ -613,57 +629,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_cap_evicts_the_oldest_baselines_and_their_aliases() {
-        // A pre-upgrade checkpoint: no `seq`, no `next_seq` — reads as oldest.
-        let mut state: NativeState = serde_json::from_value(serde_json::json!({
-            "totals": {"legacy": {"usage": usage(5), "cost_ticks": null}},
-            "aliases": {"legacy-alias": "legacy"},
-        }))
-        .unwrap();
-        for i in 0..10 {
-            state
-                .delta_aliased(&format!("k{i}"), &[format!("a{i}")], &usage(1), None)
-                .unwrap();
-        }
-        // k0 grows again: it moves behind k1..k9 in the FIFO.
-        state.delta("k0", &usage(2), None).unwrap();
-        state.enforce_cap_at(8);
-        // 11 entries, cap 8 → drop 3 + 0 (8 / 10): legacy, k1, k2.
-        assert_eq!(state.totals.len(), 8);
-        for gone in ["legacy", "k1", "k2"] {
-            assert!(!state.totals.contains_key(gone), "{gone}");
-        }
-        assert!(state.totals.contains_key("k0"), "a grown baseline is young");
-        assert!(!state.aliases.contains_key("legacy-alias"));
-        assert!(!state.aliases.contains_key("a1"));
-        assert_eq!(state.aliases.get("a3").map(String::as_str), Some("k3"));
-        // The restored order survives a checkpoint round trip.
-        let mut restored: NativeState =
-            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
-        restored.delta("k3", &usage(9), None).unwrap();
-        restored.enforce_cap_at(6);
-        assert!(restored.totals.contains_key("k3"));
-        assert!(!restored.totals.contains_key("k4"));
+    async fn commit(journal: &IngestionJournal, state: &mut NativeState) {
+        journal
+            .commit_with_edits(serde_json::json!({}), state.checkpoint_edits(), &[])
+            .await
+            .unwrap();
+        state.checkpoint_committed();
     }
 
-    #[test]
-    fn a_deleted_grok_file_forgets_only_its_own_turns() {
+    #[tokio::test]
+    async fn a_deleted_grok_file_forgets_only_its_own_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = IngestionJournal::open(&dir.path().join("journal.db"))
+            .await
+            .unwrap();
         let mut state = NativeState::default();
-        state.delta("grok:/s/a/updates.jsonl:t1", &usage(1), None);
-        state.delta("grok:/s/a/updates.jsonl:t2", &usage(1), None);
-        state.delta("grok:/s/ab/updates.jsonl:t1", &usage(1), None);
-        state.delta("agy:c:step:1:f9", &usage(1), None);
-        state.dirty = false;
-        state.forget_grok_files(&["/s/a/updates.jsonl".to_string()]);
-        let mut left: Vec<_> = state.totals.keys().cloned().collect();
-        left.sort();
-        assert_eq!(left, ["agy:c:step:1:f9", "grok:/s/ab/updates.jsonl:t1"]);
-        assert!(state.dirty, "the pruned state must commit");
+        let gone = "grok:/s/🦀/\"a/updates.jsonl:🦀";
+        let sibling = "grok:/s/🦀/\"ab/updates.jsonl:t1";
+        let agy_key = "agy:c:step:1:f9";
+        for key in [gone, sibling, agy_key] {
+            state.delta(&journal, key, &usage(1), None).await.unwrap();
+        }
+        commit(&journal, &mut state).await;
+        state.forget_grok_files(&["/s/🦀/\"a/updates.jsonl".to_string()]);
+        commit(&journal, &mut state).await;
+        assert!(state.read_total(&journal, gone).await.unwrap().is_none());
+        assert!(state.read_total(&journal, sibling).await.unwrap().is_some());
+        assert!(state.read_total(&journal, agy_key).await.unwrap().is_some());
     }
 
-    #[test]
-    fn late_response_identity_does_not_rebill_a_source_step() {
+    #[tokio::test]
+    async fn late_response_identity_does_not_rebill_a_source_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = IngestionJournal::open(&dir.path().join("journal.db"))
+            .await
+            .unwrap();
         let mut state = NativeState::default();
         let usage = ParsedUsage {
             model: "m".into(),
@@ -673,29 +673,53 @@ mod tests {
         };
         let source = "agy:c:step:1:f9".to_string();
         state
-            .delta_aliased(&source, std::slice::from_ref(&source), &usage, Some(0.1))
+            .delta_aliased(
+                &journal,
+                &source,
+                std::slice::from_ref(&source),
+                &usage,
+                Some(0.1),
+            )
+            .await
+            .unwrap()
             .unwrap();
         let response = "agy:c:resp:new";
         assert!(state
-            .delta_aliased(response, std::slice::from_ref(&source), &usage, Some(0.1))
+            .delta_aliased(
+                &journal,
+                response,
+                std::slice::from_ref(&source),
+                &usage,
+                Some(0.1)
+            )
+            .await
+            .unwrap()
             .is_none());
-        let mut restored: NativeState =
-            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        commit(&journal, &mut state).await;
+        let mut restored = state;
         assert!(restored
-            .delta_aliased(response, &[], &usage, Some(0.1))
+            .delta_aliased(&journal, response, &[], &usage, Some(0.1))
+            .await
+            .unwrap()
             .is_none());
         let updated = ParsedUsage {
             output: 20,
             ..usage
         };
         let (delta, _) = restored
-            .delta_aliased(response, &[source], &updated, Some(0.2))
+            .delta_aliased(&journal, response, &[source], &updated, Some(0.2))
+            .await
+            .unwrap()
             .unwrap();
         assert_eq!((delta.input, delta.output), (0, 10));
     }
 
-    #[test]
-    fn generation_first_step_later_retains_the_committed_baseline() {
+    #[tokio::test]
+    async fn generation_first_step_later_retains_the_committed_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = IngestionJournal::open(&dir.path().join("journal.db"))
+            .await
+            .unwrap();
         let mut state = NativeState::default();
         let usage = ParsedUsage {
             model: "m".into(),
@@ -707,29 +731,40 @@ mod tests {
         let response = "agy:c:resp:r1".to_string();
         state
             .delta_aliased(
+                &journal,
                 &generation,
                 std::slice::from_ref(&response),
                 &usage,
                 Some(0.1),
             )
+            .await
+            .unwrap()
             .unwrap();
-        let mut state: NativeState =
-            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        commit(&journal, &mut state).await;
         let step = "agy:c:step:1:f9";
         assert!(state
-            .delta_aliased(step, &[generation, response], &usage, Some(0.1))
+            .delta_aliased(&journal, step, &[generation, response], &usage, Some(0.1))
+            .await
+            .unwrap()
             .is_none());
         assert!(
             state.dirty,
             "the new alias must commit even when no new usage is owed"
         );
-        let mut state: NativeState =
-            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
-        assert!(state.delta_aliased(step, &[], &usage, Some(0.1)).is_none());
+        commit(&journal, &mut state).await;
+        assert!(state
+            .delta_aliased(&journal, step, &[], &usage, Some(0.1))
+            .await
+            .unwrap()
+            .is_none());
     }
 
-    #[test]
-    fn native_history_replay_and_late_growth_only_bill_the_difference() {
+    #[tokio::test]
+    async fn native_history_replay_and_late_growth_only_bill_the_difference() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = IngestionJournal::open(&dir.path().join("journal.db"))
+            .await
+            .unwrap();
         let mut state = NativeState::default();
         let first = ParsedUsage {
             model: "model".into(),
@@ -738,23 +773,35 @@ mod tests {
             cache_read: 50,
             cache_write: 0,
         };
-        let (got, cost) = state.delta("grok:turn:model", &first, Some(0.25)).unwrap();
+        let (got, cost) = state
+            .delta(&journal, "grok:turn:model", &first, Some(0.25))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (got.input, got.output, got.cache_read, cost),
             (100, 10, 50, Some(0.25))
         );
-        assert!(state.delta("grok:turn:model", &first, Some(0.25)).is_none());
-        let encoded = serde_json::to_value(&state).unwrap();
-        let mut restored: NativeState = serde_json::from_value(encoded).unwrap();
+        assert!(state
+            .delta(&journal, "grok:turn:model", &first, Some(0.25))
+            .await
+            .unwrap()
+            .is_none());
+        commit(&journal, &mut state).await;
+        let mut restored = state;
         assert!(restored
-            .delta("grok:turn:model", &first, Some(0.25))
+            .delta(&journal, "grok:turn:model", &first, Some(0.25))
+            .await
+            .unwrap()
             .is_none());
         let final_usage = ParsedUsage {
             output: 25,
             ..first.clone()
         };
         let (got, cost) = restored
-            .delta("grok:turn:model", &final_usage, Some(0.5))
+            .delta(&journal, "grok:turn:model", &final_usage, Some(0.5))
+            .await
+            .unwrap()
             .unwrap();
         assert_eq!(
             (got.input, got.output, got.cache_read, cost),
@@ -762,13 +809,17 @@ mod tests {
         );
         assert!(
             restored
-                .delta("grok:turn:model", &first, Some(0.25))
+                .delta(&journal, "grok:turn:model", &first, Some(0.25))
+                .await
+                .unwrap()
                 .is_none(),
             "an older source copy must not reduce the durable baseline"
         );
         assert_eq!(
             restored
-                .delta("agy:conversation:1", &first, None)
+                .delta(&journal, "agy:conversation:1", &first, None)
+                .await
+                .unwrap()
                 .unwrap()
                 .0
                 .input,

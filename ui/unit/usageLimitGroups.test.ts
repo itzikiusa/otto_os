@@ -126,12 +126,15 @@ test('the breakdown splits every provider and model group into at limit / availa
   const old = acct('grok', [win('subscription', 'Monthly', 10, 43200)], { taken_at: iso(NOW - 5 * HOUR) });
   const b = limitsBreakdown([agyPartial, codex, claudeFull, old], 1800, NOW);
   assert.deepEqual(b.atLimit, [
-    { who: 'Antigravity · Claude and GPT models', detail: 'resets in 2 h 34 min' },
-    { who: 'Claude', detail: 'resets in 40 min' },
+    { who: 'Antigravity · Claude and GPT models', detail: '5h at limit (resets in 2 h 34 min) · 50% weekly' },
+    { who: 'Claude', detail: '5h at limit (resets in 40 min) · 30% weekly' },
   ]);
   assert.deepEqual(b.available, [
     { who: 'Antigravity · Gemini Models', detail: '18% weekly, 98% 5h' },
     { who: 'Codex', detail: '60% 5h, 75% weekly' },
+  ]);
+  assert.deepEqual(b.stale, [
+    { who: 'Grok', detail: '10% 30d · 5 h ago' },
   ]);
 });
 
